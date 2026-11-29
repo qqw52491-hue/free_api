@@ -140,8 +140,12 @@ async fn dispatch_inner(
                 params["offset"].as_u64().unwrap_or(0),
                 &ctx.model_routing.flash,
             )?;
-            let selected = crate::agent::external_agents::active_for_session(ctx.state.inner(), ctx.final_session_id)?;
-            catalog["project_external_agent"] = selected.map(|(agent, _)| json!({"name":agent.name,"kind":"codex","executor":crate::agent::external_agents::EXECUTOR})).unwrap_or(Value::Null);
+            let connections = crate::agent::external_agents::project_catalog(
+                ctx.state.inner(), ctx.final_session_id,
+            )?;
+            catalog["project_external_agent"] = connections.iter()
+                .find(|agent| agent["is_default"] == true).cloned().unwrap_or(Value::Null);
+            catalog["project_external_agents"] = json!(connections);
             return Ok(output(catalog));
         }
         "list" => {
@@ -525,7 +529,6 @@ async fn dispatch_external(
     key: String,
     slot: Option<usize>,
 ) -> Result<DispatchResult, String> {
-    use crate::agent::external_agents;
     let db = ctx.state.inner();
     if let Some(id) = child_task::find_task(db, ctx.final_session_id, &key)? {
         let body = child_task::result(db, ctx.final_session_id, &id)?;
@@ -557,32 +560,16 @@ async fn dispatch_external(
     {
         return Err("外部 Agent 仅可由项目主任务派发；本次未启动。".into());
     }
-    let (agent, project_root) = external_agents::active_for_session(db, ctx.final_session_id)?
-        .ok_or("项目未选择启用的外部 Agent；请在项目页选择后重新派发。")?;
-    let workspace = std::path::Path::new(&project_root).canonicalize()
-        .map_err(|e| format!("项目工作区不可用，未启动本地 Codex：{e}"))?;
-    if ctx.workspace_dir.canonicalize().ok().as_ref() != Some(&workspace) {
-        return Err("当前会话工作区与外部 Agent 所属项目不一致；未启动本地 Codex。".into());
-    }
-    let command = std::path::PathBuf::from(&agent.command);
-    if !command.is_absolute() || !command.is_file() {
-        return Err("本地 Codex 启动文件不可用，请更新「外部 Agent」连接；本次未启动。".into());
-    }
-    let prompt = format!(
-        "请在当前项目工作区完成以下只读子任务，并回交结论、证据出处、验证结果和未解决事项。\n\n【子任务】\n{}\n\n【父任务提供的参考材料】\n{}",
-        params["task"].as_str().unwrap_or_default(), params["context"].as_str().unwrap_or_default(),
-    );
+    let (request, metadata) = child_task::external::prepare(db, ctx.final_session_id, ctx.workspace_dir, &params)?;
     let workspace_guard = crate::agent::workspace_lock::acquire_delegation_lock(
-        &workspace, ctx.final_session_id, ctx.parent_run_id,
+        &request.workspace, ctx.final_session_id, ctx.parent_run_id,
     ).await?;
     ctx.checkpoint.prepare_child_dispatch(inst, ctx.context, None, true)?;
     save_checkpoint(db, ctx.checkpoint)?;
-    let metadata = json!({"name":agent.name,"kind":"codex"});
     let binding = child_task::external::register(
-        db, ctx.final_session_id, ctx.parent_run_id, &workspace, key, &params, &metadata,
+        db, ctx.final_session_id, ctx.parent_run_id, &request.workspace, key, &params, &metadata,
     )?;
     let id = binding.child_run.clone();
-    let request = child_task::external::Request { command, workspace, prompt };
     if let Err(error) = child_task::runtime::spawn_external(
         ctx.app.clone(), db.clone(), binding.clone(), request, workspace_guard,
     ) {

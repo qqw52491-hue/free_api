@@ -2,8 +2,8 @@ use super::*;
 use crate::agent::{
     agent_mailbox::{self, Actor},
     checkpoint::{load_checkpoint, AgentCheckpoint},
-    child_task::{self, runtime, team_view},
     child_receipt::collect_task,
+    child_task::{self, runtime, team_view},
     context::SandwichContext,
 };
 use std::{
@@ -51,7 +51,7 @@ for line in sys.stdin:
         send(id=3, result={"thread":{"id":"fixture-thread"},"activePermissionProfile":{"id":profile},
                            "approvalPolicy":"never","sandbox":{"type":"readOnly","networkAccess":False}})
     elif method == "turn/start":
-        assert request["params"]["input"][0]["text"] == "查调用点"
+        assert "查调用点" in request["params"]["input"][0]["text"]
         send(id=4, result={"turn":{"id":"fixture-turn"}})
         Path("mock-turn-started").touch()
         wait_for("mock-show-wait")
@@ -194,4 +194,169 @@ async fn external_codex_progress_and_parent_receipt_with_local_process() {
     assert_eq!(interrupted["execution_status"], "cancelled");
     assert_eq!(interrupted["host_error"], INTERRUPTED);
     assert_eq!(status()["execution_status"], "succeeded");
+}
+
+#[tokio::test]
+async fn external_codex_default_and_named_connections_have_distinct_graph_receipts() {
+    use tauri::Manager;
+
+    let workdir =
+        Temp(std::env::temp_dir().join(format!("external-project-{}", uuid::Uuid::new_v4())));
+    std::fs::create_dir_all(&workdir.0).unwrap();
+    let db = DbState(Arc::new(Mutex::new(
+        crate::db::init_db(&workdir.0.join("tasks.db")).unwrap(),
+    )));
+    let session = "two-connection-session";
+    let parent_run = "two-connection-parent";
+    {
+        let conn = db.writer().unwrap();
+        conn.execute(
+            "INSERT INTO agent_projects(id,name,root_path,created_at,updated_at)
+             VALUES ('project','Project',?1,'now','now')",
+            [workdir.0.to_str().unwrap()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO chat_sessions(id,title,model_id,created_at,updated_at)
+             VALUES (?1,'Session','','now','now')",
+            [session],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO agent_project_sessions(session_id,project_id,created_at)
+             VALUES (?1,'project','now')",
+            [session],
+        )
+        .unwrap();
+        for (id, name, is_default) in [("first", "调查助手", true), ("second", "复核助手", false)]
+        {
+            let command = workdir.0.join(format!("{id}-local-codex"));
+            let fixture = MOCK_CODEX
+                .replace("mock-", &format!("{id}-"))
+                .replace("模拟结论：找到两个调用点。", &format!("本地回执 {id}"));
+            std::fs::write(&command, fixture).unwrap();
+            std::fs::set_permissions(&command, std::fs::Permissions::from_mode(0o700)).unwrap();
+            conn.execute(
+                "INSERT INTO external_agents (id,name,command,enabled) VALUES (?1,?2,?3,1)",
+                params![id, name, command.to_str().unwrap()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO agent_project_external_agents VALUES ('project',?1,?2)",
+                params![id, is_default],
+            )
+            .unwrap();
+        }
+    }
+
+    let app = tauri::test::mock_app();
+    app.manage(db.clone());
+    let mut context = SandwichContext::new("system".into(), "parent goal".into());
+    let mut checkpoint = AgentCheckpoint::new(session.into(), &context);
+    let mut children = Vec::new();
+    for (id, name, named) in [("first", "调查助手", false), ("second", "复核助手", true)] {
+        let mut dispatch = json!({"executor":"project_external","task":"查调用点"});
+        if named {
+            dispatch["external_agent_id"] = json!(id);
+        }
+        crate::agent::tools::input_validation::validate_native("child_task", "dispatch", &dispatch)
+            .unwrap();
+        let key = child_task::dispatch::key(&context.history_task_id, 1, &dispatch, None);
+        let (request, metadata) = prepare(&db, session, &workdir.0, &dispatch).unwrap();
+        assert_eq!(metadata, json!({"id": id, "name": name, "kind":"codex"}));
+        let binding = register(
+            &db,
+            session,
+            parent_run,
+            &request.workspace,
+            key.clone(),
+            &dispatch,
+            &metadata,
+        )
+        .unwrap();
+        assert_eq!(
+            child_task::find_task(&db, session, &key)
+                .unwrap()
+                .as_deref(),
+            Some(binding.child_run.as_str())
+        );
+        runtime::spawn_external(
+            app.handle().clone(),
+            db.clone(),
+            binding.clone(),
+            request,
+            None,
+        )
+        .unwrap();
+        children.push((id, binding.child_run, metadata));
+    }
+    assert_ne!(children[0].1, children[1].1);
+
+    until(|| {
+        children
+            .iter()
+            .all(|(id, _, _)| workdir.0.join(format!("{id}-turn-started")).exists())
+    })
+    .await;
+    let view =
+        child_task::control_child_task(app.state(), session.into(), "list".into(), json!({}))
+            .await
+            .unwrap();
+    for (_, child, expected) in &children {
+        let task = view["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|task| task["child_run_id"] == *child)
+            .unwrap();
+        assert_eq!(&task["external_agent"], expected);
+    }
+
+    db.writer()
+        .unwrap()
+        .execute(
+            "UPDATE external_agents SET name='新名称' WHERE id='second'",
+            [],
+        )
+        .unwrap();
+    for (id, _, _) in &children {
+        for phase in ["show-wait", "show-running", "finish"] {
+            std::fs::write(workdir.0.join(format!("{id}-{phase}")), "").unwrap();
+        }
+    }
+    until(|| {
+        children.iter().all(|(_, child, _)| {
+            child_task::status(&db, session, child).unwrap()["execution_status"] == "succeeded"
+        })
+    })
+    .await;
+    for (id, child, expected) in &children {
+        let result = child_task::result(&db, session, child).unwrap();
+        assert_eq!(
+            &result["external_agent"], expected,
+            "old receipts keep their original name and stable ID"
+        );
+        assert_eq!(result["delivery"]["output"], format!("本地回执 {id}"));
+        assert!(collect_task(&db, session, child, &mut checkpoint, &mut context).unwrap());
+    }
+    let view =
+        child_task::control_child_task(app.state(), session.into(), "list".into(), json!({}))
+            .await
+            .unwrap();
+    for (_, child, expected) in &children {
+        let receipt = view["receipts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|receipt| receipt["child_run_id"] == *child)
+            .unwrap();
+        assert!(receipt["collected_at"].is_string());
+        let task = view["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|task| task["child_run_id"] == *child)
+            .unwrap();
+        assert_eq!(&task["external_agent"], expected);
+    }
 }

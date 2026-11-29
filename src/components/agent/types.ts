@@ -480,6 +480,7 @@ export interface ContractSchema {
 }
 
 export interface AgentExternalWorker {
+    id?: string;
     name: string;
     kind: "codex";
 }

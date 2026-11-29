@@ -37,7 +37,7 @@
                             <span class="agent-big-icon">{{ getRoleIcon(selectedWorker.role) }}</span>
                             <div class="detail-name-meta">
                                 <strong class="detail-agent-name" :title="selectedWorker.name">{{ formatWorkerName(selectedWorker.name) }} 链路</strong>
-                                <span v-if="selectedWorker.externalAgent" class="detail-agent-tool">{{ selectedWorker.externalAgent.name }} · 外部 Agent</span>
+                                <span v-if="selectedWorker.externalAgent" class="detail-agent-tool" :title="selectedWorker.externalAgent.id">{{ selectedWorker.externalAgent.name }} · 外部 Agent</span>
                                 <span v-else class="detail-agent-tool">{{ selectedWorker.roleLabel }}<template v-if="selectedWorker.currentTool"> · {{ getShortToolName(selectedWorker.currentTool) }}</template></span>
                                 <span v-if="selectedWorker.model" class="worker-card-model" :title="`模型: ${selectedWorker.model}`">{{ selectedWorker.model }}</span>
                             </div>

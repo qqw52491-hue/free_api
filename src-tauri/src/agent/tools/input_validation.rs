@@ -140,9 +140,15 @@ pub(crate) fn validate_native(tool: &str, action: &str, params: &Value) -> Resul
                 if effective != "dispatch" || params["executor"] != crate::agent::external_agents::EXECUTOR {
                     return Err("executor 仅用于子任务派发，可选值 project_external；本次未执行。".into());
                 }
-                if params.as_object().is_some_and(|fields| fields.keys().any(|field| !matches!(field.as_str(), "executor" | "action" | "task" | "context"))) {
-                    return Err("外部 Agent 派发只接受 executor、task 和可选 context；本次未启动。".into());
+                if params.as_object().is_some_and(|fields| fields.keys().any(|field| !matches!(field.as_str(), "executor" | "action" | "task" | "context" | "external_agent_id"))) {
+                    return Err("外部 Agent 派发只接受 executor、task 和可选 context、external_agent_id；本次未启动。".into());
                 }
+            }
+            if params.get("external_agent_id").is_some() {
+                if params["executor"] != crate::agent::external_agents::EXECUTOR {
+                    return Err("external_agent_id 仅用于 executor='project_external' 的派发；本次未执行。".into());
+                }
+                text(&tool, params, &["external_agent_id"], false)?;
             }
             match effective.as_str(){
                 "send"|"ask"=>crate::agent::agent_mailbox::validate_payload(params)?,

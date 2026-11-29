@@ -214,6 +214,12 @@ async function main() {
  assert.equal(externalWorker.currentStep, '正在读取会话配置');
  assert.equal(externalWorker.status, 'running');
  assert.equal(externalWorker.externalWaitReason, undefined);
+ const resolvedAgent = {name:'本地 Codex',kind:'codex',id:'connection-first'};
+ const otherAgent = {name:'复核助手',kind:'codex',id:'connection-second'};
+ const otherChild = {...externalChild,child_run_id:'aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa',task:'复核证据',external_agent:otherAgent};
+ syncTeam({detail:{...externalTeam,tasks:[{...externalChild,external_agent:resolvedAgent},otherChild]}});
+ assert.deepEqual(externalWorker.externalAgent, resolvedAgent);
+ assert.deepEqual(reopened.teamState.value.workers.find(worker=>worker.id===otherChild.child_run_id)?.externalAgent, otherAgent);
  const waitingChild = {...externalChild,external_wait_reason:'等待 Codex 响应'};
  syncTeam({detail:{...externalTeam,tasks:[waitingChild]}});
  assert.equal(externalWorker.externalWaitReason, '等待 Codex 响应');
@@ -233,6 +239,7 @@ async function main() {
  assert.equal(externalWorker.status, 'succeeded', 'late progress cannot reopen a settled external child');
  assert.equal(externalWorker.externalWaitReason, undefined);
  assert.equal(reopened.teamState.value.receipts.get(c).collected_at, collected);
+ assert.deepEqual(externalWorker.externalAgent, resolvedAgent, 'older snapshots leave the recorded connection ID intact');
  console.log('PASS: child association, batch partial failure, failover, resume, both event channels, reactivity, external wait and result collection');
 }
 main().then(()=>process.exit(0),e=>{console.error(e);process.exit(1)});

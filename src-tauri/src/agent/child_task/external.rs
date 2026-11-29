@@ -1,6 +1,6 @@
 //! External Codex hands back findings through the ordinary child receipt ledger.
 use super::TaskBinding;
-use crate::{agent::external_agents::PURPOSE, db::DbState};
+use crate::{agent::external_agents::{self, PURPOSE}, db::DbState};
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -9,6 +9,31 @@ pub(crate) struct Request {
     pub command: PathBuf,
     pub workspace: PathBuf,
     pub prompt: String,
+}
+
+pub(crate) fn prepare(
+    db: &DbState,
+    session: &str,
+    workspace: &Path,
+    dispatch: &Value,
+) -> Result<(Request, Value), String> {
+    let agent_id = dispatch["external_agent_id"].as_str().map(str::trim);
+    let (agent, project_root) = external_agents::resolve_for_session(db, session, agent_id)?;
+    let project_root = Path::new(&project_root).canonicalize()
+        .map_err(|error| format!("项目工作区不可用，未启动本地 Codex：{error}"))?;
+    if workspace.canonicalize().ok().as_ref() != Some(&project_root) {
+        return Err("当前会话工作区与外部 Agent 所属项目不一致；未启动本地 Codex。".into());
+    }
+    let command = PathBuf::from(&agent.command);
+    if !command.is_absolute() || !command.is_file() {
+        return Err("本地 Codex 启动文件不可用，请更新「外部 Agent」连接；本次未启动。".into());
+    }
+    let prompt = format!(
+        "请在当前项目工作区完成以下只读子任务，并回交结论、证据出处、验证结果和未解决事项。\n\n【子任务】\n{}\n\n【父任务提供的参考材料】\n{}",
+        dispatch["task"].as_str().unwrap_or_default(), dispatch["context"].as_str().unwrap_or_default(),
+    );
+    let metadata = json!({"id":agent.id,"name":agent.name,"kind":"codex"});
+    Ok((Request { command, workspace: project_root, prompt }, metadata))
 }
 
 pub(crate) fn register(

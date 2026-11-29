@@ -1,8 +1,9 @@
 //! User-managed local Codex connections and project selection.
 use crate::db::DbState;
-use rusqlite::{params, OptionalExtension, Row};
+use rusqlite::{params, Connection, OptionalExtension, Row, TransactionBehavior};
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use serde_json::{json, Value};
+use std::{collections::BTreeSet, path::Path};
 
 pub(crate) const PURPOSE: &str = "external_codex";
 pub(crate) const EXECUTOR: &str = "project_external";
@@ -70,55 +71,133 @@ fn save(db: &DbState, agent: ExternalAgentInput) -> Result<ExternalAgent, String
     })
 }
 
-fn select(db: &DbState, project: &str, agent: Option<&str>) -> Result<(), String> {
-    let conn = db.writer()?;
-    let exists: bool = conn
+#[derive(Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub(crate) struct ProjectAgentSelection {
+    agent_ids: Vec<String>,
+    default_agent_id: Option<String>,
+}
+
+fn project_selection(conn: &Connection, project: &str) -> Result<ProjectAgentSelection, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT agent_id,is_default FROM agent_project_external_agents
+         WHERE project_id=?1 ORDER BY is_default DESC,agent_id",
+        )
+        .map_err(|e| e.to_string())?;
+    let mut rows = stmt.query([project]).map_err(|e| e.to_string())?;
+    let mut selection = ProjectAgentSelection::default();
+    while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+        let id: String = row.get(0).map_err(|e| e.to_string())?;
+        if row.get::<_, bool>(1).map_err(|e| e.to_string())? {
+            selection.default_agent_id = Some(id.clone());
+        }
+        selection.agent_ids.push(id);
+    }
+    Ok(selection)
+}
+
+fn set_project_selection(
+    db: &DbState,
+    project: &str,
+    selection: ProjectAgentSelection,
+) -> Result<(), String> {
+    let agents: BTreeSet<_> = selection.agent_ids.iter().map(String::as_str).collect();
+    let default = selection.default_agent_id.as_deref();
+    let valid_default = default.map_or(agents.is_empty(), |id| agents.contains(id));
+    if !valid_default {
+        return Err("有已选连接时，请从中选择一个默认连接。".into());
+    }
+
+    let mut conn = db.writer()?;
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|e| e.to_string())?;
+    let exists: bool = tx
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM agent_projects WHERE id=?1)",
             [project],
-            |r| r.get(0),
+            |row| row.get(0),
         )
         .map_err(|e| e.to_string())?;
     if !exists {
         return Err("项目已不存在。".into());
     }
-    if let Some(id) = agent {
-        let changed = conn
-            .execute(
-                "INSERT INTO agent_project_external_agents(project_id,agent_id)
-             SELECT ?1,id FROM external_agents WHERE id=?2 AND enabled=1
-             ON CONFLICT(project_id) DO UPDATE SET agent_id=excluded.agent_id",
+    for id in &agents {
+        // A globally disabled connection may remain linked, so re-enabling it restores access.
+        let selectable: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM external_agents a WHERE a.id=?2 AND
+               (a.enabled=1 OR EXISTS(SELECT 1 FROM agent_project_external_agents b
+                 WHERE b.project_id=?1 AND b.agent_id=a.id)))",
                 params![project, id],
+                |row| row.get(0),
             )
             .map_err(|e| e.to_string())?;
-        if changed == 0 {
-            return Err("外部 Agent 不存在或已停用。".into());
+        if !selectable {
+            return Err("有连接不存在或已停用，请刷新后重新选择。".into());
         }
-    } else {
-        conn.execute(
-            "DELETE FROM agent_project_external_agents WHERE project_id=?1",
-            [project],
-        )
-        .map_err(|e| e.to_string())?;
     }
-    Ok(())
+
+    tx.execute(
+        "DELETE FROM agent_project_external_agents WHERE project_id=?1",
+        [project],
+    )
+    .map_err(|e| e.to_string())?;
+    for id in agents {
+        tx.execute(
+            "INSERT INTO agent_project_external_agents(project_id,agent_id,is_default) VALUES (?1,?2,?3)",
+            params![project, id, default == Some(id)],
+        ).map_err(|e| e.to_string())?;
+    }
+    tx.commit().map_err(|e| e.to_string())
 }
 
-pub(crate) fn active_for_session(
+pub(crate) fn resolve_for_session(
     db: &DbState,
     session: &str,
-) -> Result<Option<(ExternalAgent, String)>, String> {
-    let conn = db.reader()?;
-    conn.query_row(
+    agent_id: Option<&str>,
+) -> Result<(ExternalAgent, String), String> {
+    db.reader()?.query_row(
         "SELECT a.id,a.name,a.command,a.enabled,p.root_path
          FROM agent_project_sessions s JOIN agent_projects p ON p.id=s.project_id
          JOIN agent_project_external_agents b ON b.project_id=p.id
-         JOIN external_agents a ON a.id=b.agent_id AND a.enabled=1 WHERE s.session_id=?1",
-        [session],
-        |row| Ok((read(row)?, row.get(4)?)),
-    )
-    .optional()
-    .map_err(|e| e.to_string())
+         JOIN external_agents a ON a.id=b.agent_id AND a.enabled=1
+         WHERE s.session_id=?1 AND ((?2 IS NULL AND b.is_default=1) OR b.agent_id=?2)",
+        params![session, agent_id], |row| Ok((read(row)?, row.get(4)?)),
+    ).optional().map_err(|e| e.to_string())?.ok_or_else(|| {
+        if agent_id.is_some() {
+            "指定的外部 Agent 未在当前项目启用或连接已停用，请用 child_task.models 查看可用连接；本次未启动。".into()
+        } else {
+            "当前项目没有可用的默认外部 Agent。请在项目页设置默认连接，或用 child_task.models 查看可点名的连接；本次未启动。".into()
+        }
+    })
+}
+
+pub(crate) fn project_catalog(db: &DbState, session: &str) -> Result<Vec<Value>, String> {
+    let conn = db.reader()?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT a.id,a.name,b.is_default
+         FROM agent_project_sessions s
+         JOIN agent_project_external_agents b ON b.project_id=s.project_id
+         JOIN external_agents a ON a.id=b.agent_id AND a.enabled=1
+         WHERE s.session_id=?1 ORDER BY b.is_default DESC,a.name COLLATE NOCASE,a.id",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([session], |row| {
+            Ok(json!({
+                "id": row.get::<_, String>(0)?,
+                "name": row.get::<_, String>(1)?,
+                "kind": "codex",
+                "executor": EXECUTOR,
+                "is_default": row.get::<_, bool>(2)?,
+                "capabilities": {"read":true,"write":false,"cancel":true,"resume":false},
+            }))
+        })
+        .map_err(|e| e.to_string())?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -145,28 +224,21 @@ pub(crate) async fn save_external_agent(
 }
 
 #[tauri::command]
-pub(crate) async fn get_project_external_agent(
+pub(crate) async fn get_project_external_agents(
     state: tauri::State<'_, DbState>,
     project_id: String,
-) -> Result<Option<String>, String> {
-    state
-        .reader()?
-        .query_row(
-            "SELECT agent_id FROM agent_project_external_agents WHERE project_id=?1",
-            [project_id],
-            |r| r.get(0),
-        )
-        .optional()
-        .map_err(|e| e.to_string())
+) -> Result<ProjectAgentSelection, String> {
+    let conn = state.reader()?;
+    project_selection(&conn, &project_id)
 }
 
 #[tauri::command]
-pub(crate) async fn set_project_external_agent(
+pub(crate) async fn set_project_external_agents(
     state: tauri::State<'_, DbState>,
     project_id: String,
-    agent_id: Option<String>,
+    selection: ProjectAgentSelection,
 ) -> Result<(), String> {
-    select(state.inner(), &project_id, agent_id.as_deref())
+    set_project_selection(state.inner(), &project_id, selection)
 }
 
 #[cfg(test)]
@@ -198,44 +270,71 @@ mod tests {
             command: path.clone(),
             enabled,
         };
-        let agent = save(&db, draft(None, true)).unwrap();
-        assert!(active_for_session(&db, "a").unwrap().is_none());
-        select(&db, "one", Some(&agent.id)).unwrap();
+        let first = save(&db, draft(None, true)).unwrap().id;
+        let second = save(&db, draft(None, true)).unwrap().id;
+        let selection = |default: &str| ProjectAgentSelection {
+            agent_ids: vec![first.clone(), second.clone()],
+            default_agent_id: Some(default.to_owned()),
+        };
+        let resolved =
+            |session, id| resolve_for_session(&db, session, id).map(|(agent, _)| agent.id);
+        assert!(resolved("a", None).is_err());
+        set_project_selection(&db, "one", selection(&first)).unwrap();
+        assert_eq!(resolved("a", None).unwrap(), first);
+        assert_eq!(resolved("a", Some(&second)).unwrap(), second);
+        assert!(resolved("b", Some(&second)).is_err());
+        assert!(resolved("a", Some("missing")).is_err());
+        assert!(set_project_selection(&db, "missing", selection(&first)).is_err());
+        assert!(set_project_selection(&db, "one", selection("missing")).is_err());
         assert_eq!(
-            active_for_session(&db, "a").unwrap().unwrap().0.id,
-            agent.id
+            resolved("a", None).unwrap(),
+            first,
+            "invalid updates are atomic"
         );
-        assert!(active_for_session(&db, "b").unwrap().is_none());
-        assert!(select(&db, "missing", Some(&agent.id)).is_err());
 
-        save(&db, draft(Some(agent.id.clone()), false)).unwrap();
-        assert!(select(&db, "two", Some(&agent.id)).is_err());
-        assert!(active_for_session(&db, "a").unwrap().is_none());
-        save(&db, draft(Some(agent.id.clone()), true)).unwrap();
+        set_project_selection(&db, "one", selection(&second)).unwrap();
+        assert_eq!(resolved("a", None).unwrap(), second);
+        assert_eq!(resolved("a", Some(&first)).unwrap(), first);
+        let catalog = project_catalog(&db, "a").unwrap();
+        assert_eq!(catalog[0]["id"], second);
+        assert_eq!(catalog[0]["is_default"], true);
+        assert_eq!(catalog[1]["id"], first);
+        assert_eq!(catalog[1]["capabilities"]["write"], false);
+        assert!(project_catalog(&db, "b").unwrap().is_empty());
+
+        save(&db, draft(Some(second.clone()), false)).unwrap();
+        assert!(set_project_selection(&db, "two", selection(&second)).is_err());
         assert!(
-            active_for_session(&db, "a").unwrap().is_some(),
-            "re-enabling retains the binding"
+            resolved("a", None).is_err(),
+            "disabled default cannot route elsewhere"
         );
-        select(&db, "one", None).unwrap();
-        assert!(active_for_session(&db, "a").unwrap().is_none());
-        select(&db, "one", Some(&agent.id)).unwrap();
+        assert!(resolved("a", Some(&second)).is_err());
+        assert_eq!(resolved("a", Some(&first)).unwrap(), first);
+        assert_eq!(project_catalog(&db, "a").unwrap()[0]["is_default"], false);
+        set_project_selection(&db, "one", selection(&second)).unwrap();
+        save(&db, draft(Some(second.clone()), true)).unwrap();
+        assert_eq!(
+            resolved("a", None).unwrap(),
+            second,
+            "re-enabling restores the binding"
+        );
+
+        set_project_selection(&db, "one", ProjectAgentSelection::default()).unwrap();
+        assert!(resolved("a", None).is_err());
+        assert!(resolved("a", Some(&first)).is_err());
+        set_project_selection(&db, "one", selection(&first)).unwrap();
         let conn = db.writer().unwrap();
         conn.execute("DELETE FROM agent_projects WHERE id='one'", [])
             .unwrap();
         assert_eq!(
-            conn.query_row(
-                "SELECT COUNT(*) FROM agent_project_external_agents",
-                [],
-                |r| r.get::<_, usize>(0)
-            )
-            .unwrap(),
-            0
+            project_selection(&conn, "one").unwrap(),
+            ProjectAgentSelection::default()
         );
         assert_eq!(
-            conn.query_row("SELECT COUNT(*) FROM external_agents", [], |r| r
+            conn.query_row("SELECT COUNT(*) FROM external_agents", [], |row| row
                 .get::<_, usize>(0))
                 .unwrap(),
-            1
+            2,
         );
     }
 }

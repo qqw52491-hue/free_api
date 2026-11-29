@@ -33,9 +33,43 @@ pub fn init_read_pool(path: &PathBuf) -> Result<ReadPool, String> {
     Ok(pool)
 }
 
+fn migrate_project_external_agents(conn: &mut Connection) -> Result<()> {
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let legacy: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('agent_project_external_agents')
+                       WHERE name='project_id' AND pk=1)
+            AND NOT EXISTS(SELECT 1 FROM pragma_table_info('agent_project_external_agents')
+                           WHERE name='is_default')",
+        [], |row| row.get(0),
+    )?;
+    if legacy {
+        tx.execute_batch(
+            "ALTER TABLE agent_project_external_agents RENAME TO legacy_project_external_agents;",
+        )?;
+    }
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS agent_project_external_agents (
+            project_id TEXT NOT NULL REFERENCES agent_projects(id) ON DELETE CASCADE,
+            agent_id TEXT NOT NULL REFERENCES external_agents(id) ON DELETE RESTRICT,
+            is_default INTEGER NOT NULL CHECK(is_default IN (0, 1)),
+            PRIMARY KEY(project_id, agent_id)
+         );
+         CREATE UNIQUE INDEX IF NOT EXISTS idx_project_external_agent_default
+             ON agent_project_external_agents(project_id) WHERE is_default=1;",
+    )?;
+    if legacy {
+        tx.execute_batch(
+            "INSERT INTO agent_project_external_agents(project_id, agent_id, is_default)
+             SELECT project_id, agent_id, 1 FROM legacy_project_external_agents;
+             DROP TABLE legacy_project_external_agents;",
+        )?;
+    }
+    tx.commit()
+}
+
 pub fn init_db(path: &PathBuf) -> Result<Connection> {
     std::fs::create_dir_all(path.parent().unwrap()).ok();
-    let conn = Connection::open(path)?;
+    let mut conn = Connection::open(path)?;
 
     conn.execute_batch(
         "
@@ -99,10 +133,6 @@ pub fn init_db(path: &PathBuf) -> Result<Connection> {
             name TEXT NOT NULL,
             command TEXT NOT NULL,
             enabled INTEGER NOT NULL CHECK(enabled IN (0, 1))
-        );
-        CREATE TABLE IF NOT EXISTS agent_project_external_agents (
-            project_id TEXT PRIMARY KEY REFERENCES agent_projects(id) ON DELETE CASCADE,
-            agent_id TEXT NOT NULL REFERENCES external_agents(id) ON DELETE RESTRICT
         );
         -- 资源只保存项目内 canonical 路径及元数据；读取时再次 canonicalize 并校验边界。
         CREATE TABLE IF NOT EXISTS agent_project_resources (
@@ -536,6 +566,8 @@ pub fn init_db(path: &PathBuf) -> Result<Connection> {
     ",
     )?;
 
+    migrate_project_external_agents(&mut conn)?;
+
     // 门禁触发遥测：每次拦截落一行，回答"哪些机制真实触发过、频率如何"，
     // 为门禁机制的保留/退役提供数据。纯观测，不参与任何门禁逻辑。
     // 注意顺序：先建表/补列，最后建索引——索引引用的新列在旧库上必须先经 ALTER 补齐。
@@ -878,4 +910,47 @@ pub fn init_db(path: &PathBuf) -> Result<Connection> {
     }
 
     Ok(conn)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn existing_project_external_agent_becomes_the_default_member() {
+        let mut conn = init_db(&PathBuf::from(":memory:")).unwrap();
+        conn.execute_batch(
+            "DROP TABLE agent_project_external_agents;
+             CREATE TABLE agent_project_external_agents (
+               project_id TEXT PRIMARY KEY REFERENCES agent_projects(id) ON DELETE CASCADE,
+               agent_id TEXT NOT NULL REFERENCES external_agents(id) ON DELETE RESTRICT
+             );
+             INSERT INTO agent_projects(id,name,root_path,created_at,updated_at)
+                VALUES ('project','Project','/project','now','now');
+             INSERT INTO external_agents(id,name,command,enabled) VALUES
+                ('legacy','Legacy','/codex',0), ('second','Second','/other-codex',1);
+             INSERT INTO agent_project_external_agents VALUES ('project','legacy');",
+        ).unwrap();
+
+        migrate_project_external_agents(&mut conn).unwrap();
+        let read_default = |conn: &Connection| conn.query_row(
+            "SELECT agent_id FROM agent_project_external_agents WHERE project_id='project' AND is_default=1",
+            [], |row| row.get::<_, String>(0),
+        ).unwrap();
+        assert_eq!(read_default(&conn), "legacy");
+        assert!(conn.execute(
+            "INSERT INTO agent_project_external_agents VALUES ('project','second',1)", [],
+        ).is_err());
+        conn.execute(
+            "INSERT INTO agent_project_external_agents VALUES ('project','second',0)", [],
+        ).unwrap();
+
+        migrate_project_external_agents(&mut conn).unwrap();
+        assert_eq!(read_default(&conn), "legacy");
+        let count: u32 = conn.query_row(
+            "SELECT COUNT(*) FROM agent_project_external_agents WHERE project_id='project'",
+            [], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(count, 2);
+    }
 }

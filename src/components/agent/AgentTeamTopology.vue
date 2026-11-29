@@ -28,7 +28,7 @@
                             <span class="node-marker" :data-status="workerWaits.get(worker.id) ? 'waiting' : worker.status" aria-hidden="true"></span>
                             <span class="node-copy">
                                 <strong>{{ worker.name }}</strong>
-                                <span v-if="worker.externalAgent" class="external-agent-label">{{ worker.externalAgent.name }} · 外部 Agent</span>
+                                <span v-if="worker.externalAgent" class="external-agent-label" :title="worker.externalAgent.id">{{ worker.externalAgent.name }} · 外部 Agent</span>
                                 <span v-if="workerWaits.get(worker.id)" class="wait-line">{{ workerWaits.get(worker.id) }}</span>
                                 <small v-if="!receiptViews.has(worker.id) && nodeProgress(worker)">{{ nodeProgress(worker) }}</small>
                                 <span v-if="receiptViews.get(worker.id)" class="receipt-line" :data-state="receiptViews.get(worker.id)?.state">
@@ -189,6 +189,7 @@ function describeNode(id: string): AgentPreviewDetails | undefined {
     const wait = workerWaits.value.get(id);
     const step = nodeProgress(worker);
     const receipt = receiptViews.value.get(id);
+    if (worker.externalAgent?.id) rows.push({ label: "连接 ID", value: worker.externalAgent.id });
     if (wait) rows.push({ label: "等待", value: wait, tone: "waiting" });
     if (step) rows.push({ label: "当前进度", value: step });
     if (receipt) {

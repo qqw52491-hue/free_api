@@ -188,14 +188,24 @@ fn artifact_base(conn: &rusqlite::Connection, id: &str) -> Result<std::path::Pat
 /// 只有父会话可取本任务交接；不得用任意 session/output 取得跨会话数据。
 pub(crate) fn result(db: &DbState, parent: &str, id: &str) -> Result<Value, String> {
     let conn = db.0.lock().map_err(|e| e.to_string())?;
-    let (status, result): (String, Option<String>) = conn.query_row(
-        "SELECT status,result_json FROM agent_child_runs WHERE id=?1 AND parent_session_id=?2 AND kind='task'",
-        params![id, parent], |r| Ok((r.get(0)?, r.get(1)?)),
+    let (status, result, external_agent): (String, Option<String>, Option<String>) = conn.query_row(
+        "SELECT status,result_json,
+                CASE WHEN purpose=?3 AND json_valid(execution_checkpoint_json)
+                    THEN execution_checkpoint_json -> '$.state.dispatch_input.external_agent' END
+         FROM agent_child_runs WHERE id=?1 AND parent_session_id=?2 AND kind='task'",
+        params![id, parent, crate::agent::external_agents::PURPOSE],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     ).map_err(|_| "该通用子任务不属于当前父会话或不存在。".to_string())?;
     let mut body = result
         .and_then(|s| serde_json::from_str::<Value>(&s).ok())
         .filter(Value::is_object)
         .unwrap_or_else(|| json!({}));
+    if let Some(agent) = external_agent
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .filter(Value::is_object)
+    {
+        body["external_agent"] = agent;
+    }
     body["delivery_accepted"] = json!(status == "succeeded" && body["delivery_accepted"] == true);
     body["handoff_accepted"] = json!(status == "succeeded" && body["handoff_accepted"] == true);
     body["execution_ended"] = json!(status != "running");
@@ -528,7 +538,6 @@ pub(crate) fn status(db: &DbState, parent: &str, id: &str) -> Result<Value, Stri
             if let Ok(parsed) = serde_json::from_str::<Value>(&raw_cp) {
                 let input = &parsed["state"]["dispatch_input"];
                 if let Some(selection)=input.get("model_selection") {body["model_selection"]=selection.clone();}
-                if let Some(agent) = input.get("external_agent") { body["external_agent"] = agent.clone(); }
                 let params = &input["params"];
                 if let Some(clean_task) = params["task"]
                     .as_str()

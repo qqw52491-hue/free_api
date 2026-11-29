@@ -1258,8 +1258,10 @@ export function useAgentSession(sessionId: string, options?: UseAgentSessionOpti
         worker.waitingForHuman = !ended && Object.keys(asRecord(taskRecord.human_request)).length > 0;
         const externalAgent = asRecord(taskRecord.external_agent);
         const externalName = toText(externalAgent.name);
-        if (externalAgent.kind === "codex" && externalName && worker.externalAgent?.name !== externalName) {
-            worker.externalAgent = { kind: "codex", name: externalName };
+        const connectionId = toText(externalAgent.id) || worker.externalAgent?.id;
+        if (externalAgent.kind === "codex" && externalName
+            && (worker.externalAgent?.name !== externalName || worker.externalAgent?.id !== connectionId)) {
+            worker.externalAgent = { kind: "codex", name: externalName, ...(connectionId ? { id: connectionId } : {}) };
         }
         if (worker.externalAgent) {
             worker.externalWaitReason = ended ? undefined : toText(taskRecord.external_wait_reason) || undefined;
