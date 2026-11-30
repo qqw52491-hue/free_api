@@ -7,21 +7,42 @@
                 :role="interactive ? 'dialog' : 'tooltip'" :aria-labelledby="interactive ? `${tooltipId}-title` : undefined"
                 :style="layout?.card" @pointerenter="holdCard" @pointerleave="leave()" @focusin="holdCard" @focusout="blurCard"
             >
-                <header>
-                    <strong :id="`${tooltipId}-title`">{{ details.title }}</strong>
-                    <span class="preview-state" :data-tone="details.tone">{{ details.status }}</span>
-                    <button v-if="interactive" type="button" class="preview-close" aria-label="关闭步骤浮卡" @click="closeCard">×</button>
-                </header>
-                <div v-if="details.subtitle" class="preview-subtitle">{{ details.subtitle }}</div>
-                <p v-if="details.description" class="preview-description" tabindex="0">{{ details.description }}</p>
-                <dl v-if="details.rows.length">
-                    <div v-for="row in details.rows" :key="row.label">
-                        <dt>{{ row.label }}</dt>
-                        <dd :class="row.kind && `preview-${row.kind}`" :data-tone="row.tone">{{ row.value }}</dd>
+                <div class="preview-head">
+                    <header>
+                        <strong :id="`${tooltipId}-title`">{{ details.title }}</strong>
+                        <span class="preview-state" :data-tone="details.tone">{{ details.status }}</span>
+                        <button v-if="interactive" type="button" class="preview-close" aria-label="关闭步骤浮卡" @click="closeCard">×</button>
+                    </header>
+                    <div v-if="details.subtitle || details.badges?.length" class="preview-meta-row">
+                        <span v-if="details.subtitle" class="preview-subtitle">{{ details.subtitle }}</span>
+                        <span
+                            v-for="badge in details.badges"
+                            :key="badge.label"
+                            class="preview-badge"
+                            :data-tone="badge.tone"
+                        >{{ badge.label }}</span>
                     </div>
-                </dl>
-                <div v-if="details.sections?.length" :key="revision" class="preview-sections">
-                    <AgentPreviewPayload v-for="section in details.sections" :key="section.id" :section="section" />
+                </div>
+                <div class="preview-body">
+                    <div v-if="details.error" class="preview-error">
+                        <div class="preview-error-head">
+                            <span>异常报错</span>
+                            <button type="button" class="preview-error-copy" @click="copyError(details.error)">
+                                {{ copiedError ? "已复制 ✓" : "复制" }}
+                            </button>
+                        </div>
+                        <pre tabindex="0">{{ details.error }}</pre>
+                    </div>
+                    <p v-if="details.description" class="preview-description" tabindex="0">{{ details.description }}</p>
+                    <dl v-if="details.rows.length">
+                        <div v-for="row in details.rows" :key="row.label">
+                            <dt>{{ row.label }}</dt>
+                            <dd :class="row.kind && `preview-${row.kind}`" :data-tone="row.tone">{{ row.value }}</dd>
+                        </div>
+                    </dl>
+                    <div v-if="details.sections?.length" :key="revision" class="preview-sections">
+                        <AgentPreviewPayload v-for="section in details.sections" :key="section.id" :section="section" />
+                    </div>
                 </div>
             </div>
         </div>
@@ -36,8 +57,10 @@ export interface AgentPreviewDetails {
     status: string;
     tone: string;
     subtitle?: string;
+    badges?: { label: string; tone?: string }[];
     description?: string;
-    rows: { label: string; value: string; tone?: string; kind?: "command" | "output" }[];
+    error?: string;
+    rows: { label: string; value: string; tone?: string; kind?: "command" | "output" | "path" }[];
     sections?: AgentPreviewSection[];
 }
 </script>
@@ -51,6 +74,8 @@ const tooltipId = `agent-anchor-preview-${useId()}`;
 const card = ref<HTMLElement | null>(null);
 const active = shallowRef<HTMLElement | null>(null);
 const revision = ref(0);
+const copiedError = ref(false);
+let copyErrorTimer = 0;
 const details = computed(() => {
     const node = active.value;
     const id = node?.dataset.previewId;
@@ -150,6 +175,11 @@ function clearActive() {
     layout.value = null;
     nextPoint = undefined;
     relativePoint = undefined;
+    copiedError.value = false;
+    if (copyErrorTimer) {
+        window.clearTimeout(copyErrorTimer);
+        copyErrorTimer = 0;
+    }
 }
 
 function keepOpen() {
@@ -241,7 +271,7 @@ function position() {
     let maxHeight: number | undefined;
     let verticalSide: "above" | "below" | undefined;
     if (props.interactive) {
-        const viewportLimit = Math.max(0, Math.min(560, height - margin * 2));
+        const viewportLimit = Math.max(0, Math.min(680, Math.round(height * 0.78), height - margin * 2));
         maxHeight = viewportLimit;
         if (!opensLeft && !opensRight) {
             const previousSide = layout.value?.verticalSide;
@@ -345,7 +375,25 @@ function handleKey(event: KeyboardEvent) {
     escape(event);
 }
 
-onBeforeUnmount(() => dismiss());
+async function copyError(text: string) {
+    if (!text) return;
+    try {
+        await navigator.clipboard.writeText(text);
+        copiedError.value = true;
+        if (copyErrorTimer) window.clearTimeout(copyErrorTimer);
+        copyErrorTimer = window.setTimeout(() => {
+            copiedError.value = false;
+            copyErrorTimer = 0;
+        }, 1600);
+    } catch {
+        // Ignore clipboard denial in restricted environments.
+    }
+}
+
+onBeforeUnmount(() => {
+    if (copyErrorTimer) window.clearTimeout(copyErrorTimer);
+    dismiss();
+});
 defineExpose({ show, move, leave, dismiss, escape, blurAnchor });
 </script>
 
@@ -379,19 +427,92 @@ defineExpose({ show, move, leave, dismiss, escape, blurAnchor });
 .preview-card header { display: flex; align-items: flex-start; gap: 8px; justify-content: space-between; }
 .preview-card strong { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden; font-size: 13px; line-height: 1.42; overflow-wrap: anywhere; }
 .preview-card.is-interactive {
-    width: min(560px, calc(100vw - 28px));
+    width: min(620px, calc(100vw - 28px));
+    padding: 0;
     overflow: auto;
     overscroll-behavior: contain;
 }
+.preview-card.is-interactive .preview-head {
+    position: sticky;
+    top: 0;
+    z-index: 2;
+    padding: 11px 14px 10px;
+    border-bottom: 1px solid var(--theme-border, #272d37);
+    background: linear-gradient(145deg, color-mix(in srgb, var(--preview-accent) 10%, var(--theme-bg-panel, #171a20)), var(--theme-bg-panel, #171a20) 60%);
+}
+.preview-card.is-interactive .preview-body {
+    padding: 10px 14px 12px;
+}
+.preview-card.is-interactive .preview-body:empty { display: none; }
 .preview-card.is-interactive strong { flex: 1; }
-.preview-description {
-    max-height: min(144px, 24vh);
-    margin: 9px 0 0;
+.preview-meta-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 5px 8px;
+    margin-top: 4px;
+}
+.preview-badge {
+    display: inline-flex;
+    align-items: center;
+    padding: 1px 6px;
+    border: 1px solid color-mix(in srgb, currentColor 28%, var(--theme-border, #272d37));
+    border-radius: 999px;
+    background: rgba(var(--theme-foreground-rgb), 0.04);
+    color: var(--theme-text-secondary, #a4a9b5);
+    font-size: 10px;
+    line-height: 1.4;
+}
+.preview-error {
+    margin: 0 0 9px;
+    border: 1px solid color-mix(in srgb, var(--theme-status-danger, #e77879) 48%, var(--theme-border, #272d37));
+    border-radius: 7px;
+    background: color-mix(in srgb, var(--theme-status-danger, #e77879) 9%, var(--theme-bg-base, #15181e));
+    overflow: hidden;
+}
+.preview-error-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 5px 9px;
+    border-bottom: 1px solid color-mix(in srgb, var(--theme-status-danger, #e77879) 28%, transparent);
+    color: var(--theme-status-danger, #e77879);
+    font-size: 11px;
+    font-weight: 600;
+}
+.preview-error-copy {
+    padding: 1px 6px;
+    border: 1px solid color-mix(in srgb, var(--theme-status-danger, #e77879) 40%, transparent);
+    border-radius: 4px;
+    background: transparent;
+    color: var(--theme-status-danger, #e77879);
+    font-size: 10.5px;
+    cursor: pointer;
+}
+.preview-error-copy:hover {
+    background: color-mix(in srgb, var(--theme-status-danger, #e77879) 14%, transparent);
+}
+.preview-error pre {
+    max-height: 140px;
+    margin: 0;
     padding: 8px 9px;
     overflow: auto;
     overscroll-behavior: contain;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    font: 11px/1.5 ui-monospace, SFMono-Regular, Consolas, monospace;
+    color: var(--theme-text-primary, #f3f4f6);
+}
+.preview-description {
+    max-height: min(120px, 20vh);
+    margin: 0 0 9px;
+    padding: 7px 9px;
+    overflow: auto;
+    overscroll-behavior: contain;
     border-inline-start: 2px solid var(--preview-edge);
-    background: color-mix(in srgb, var(--preview-accent) 5%, transparent);
+    border-radius: 0 5px 5px 0;
+    background: color-mix(in srgb, var(--preview-accent) 6%, transparent);
     line-height: 1.55;
     white-space: pre-wrap;
     overflow-wrap: anywhere;
@@ -410,7 +531,8 @@ defineExpose({ show, move, leave, dismiss, escape, blurAnchor });
     line-height: 1;
 }
 .preview-close:hover { background: rgba(var(--theme-foreground-rgb), 0.1); }
-.preview-sections { display: grid; gap: 6px; margin-top: 10px; }
+.preview-sections { display: grid; gap: 8px; margin-top: 8px; }
+.preview-body > .preview-sections:first-child { margin-top: 0; }
 .preview-state {
     flex: none;
     padding: 2px 6px;
@@ -424,12 +546,14 @@ defineExpose({ show, move, leave, dismiss, escape, blurAnchor });
 [data-tone="waiting"], [data-tone="pending"] { color: var(--theme-status-warning, #d9a44d); }
 [data-tone="succeeded"], [data-tone="collected"] { color: var(--theme-status-success, #36c295); }
 [data-tone="failed"] { color: var(--theme-status-danger, #e77879); }
-.preview-subtitle { margin-top: 3px; color: var(--theme-text-secondary, #a4a9b5); font-size: 10px; overflow-wrap: anywhere; }
-.preview-card dl { display: grid; gap: 7px; margin: 10px 0 0; padding-top: 9px; border-top: 1px solid var(--theme-border, #272d37); }
-.preview-card dl > div { display: grid; grid-template-columns: 64px minmax(0, 1fr); gap: 7px; line-height: 1.45; }
-.preview-card dt { color: var(--theme-text-secondary, #a4a9b5); }
+.preview-subtitle { color: var(--theme-text-secondary, #a4a9b5); font-size: 10.5px; overflow-wrap: anywhere; }
+.preview-card dl { display: grid; gap: 6px; margin: 10px 0 0; padding-top: 9px; border-top: 1px solid var(--theme-border, #272d37); }
+.preview-card.is-interactive dl { margin: 0 0 9px; padding: 7px 9px; border: 1px solid var(--theme-border, #272d37); border-radius: 7px; background: color-mix(in srgb, var(--theme-bg-base, #15181e) 42%, transparent); }
+.preview-card dl > div { display: grid; grid-template-columns: 60px minmax(0, 1fr); gap: 7px; line-height: 1.45; }
+.preview-card dt { color: var(--theme-text-secondary, #a4a9b5); font-size: 11px; }
 .preview-card dd { display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; margin: 0; overflow-wrap: anywhere; }
-.preview-card dd.preview-command { -webkit-line-clamp: 7; white-space: pre-wrap; }
+.preview-card dd.preview-path { font: 11px/1.5 ui-monospace, SFMono-Regular, Consolas, monospace; -webkit-line-clamp: 3; }
+.preview-card dd.preview-command { -webkit-line-clamp: 5; white-space: pre-wrap; font: 11px/1.5 ui-monospace, SFMono-Regular, Consolas, monospace; }
 .preview-card dd.preview-output { -webkit-line-clamp: 10; white-space: pre-wrap; }
 .preview-leader {
     position: absolute;

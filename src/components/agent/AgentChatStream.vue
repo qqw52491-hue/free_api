@@ -2442,20 +2442,21 @@ function stepPreviewText(value: unknown, limit: number, multiline = false) {
     return characters.length > limit || value.length > sample.length ? `${characters.slice(0, limit).join("")}…` : text;
 }
 
-function stepOutputPreview(step: AgentStepItem) {
+function stepErrorPreview(step: AgentStepItem) {
     const raw = asRecord(step.rawResult);
     const summarized = asRecord(step.result);
     const terminal = step.view?.kind === "terminal" ? step.view : undefined;
-    const values = step.status === "failed"
+    const isFailed = step.status === "failed";
+    const values = isFailed
         ? [raw.stderr, summarized.stderr, asRecord(raw.error).message, raw.error,
             asRecord(summarized.error).message, summarized.error, terminal?.spawn_error,
             step.rawResult, terminal?.output_tail, step.result]
-        : [terminal?.output_tail, raw.stdout, summarized.stdout, step.result, step.rawResult];
+        : [terminal?.spawn_error, asRecord(raw.error).message, raw.error, asRecord(summarized.error).message, summarized.error];
     for (const value of values) {
-        const text = stepPreviewText(value, 2400, true);
+        const text = stepPreviewText(value, 1800, true);
         if (text) return text;
     }
-    return "";
+    return isFailed ? "工具调用执行异常，未返回标准成功信号。" : "";
 }
 
 function describeStepPreview(id: string, node: HTMLElement): AgentPreviewDetails | undefined {
@@ -2472,40 +2473,66 @@ function describeStepPreview(id: string, node: HTMLElement): AgentPreviewDetails
     const fallbackCommand = operation.actionText.startsWith("$ ") ? operation.actionText.slice(2) : undefined;
     const target = isCommand
         ? stepPreviewText(command, 1200, true) || stepPreviewText(fallbackCommand, 1200, true)
-        : stepPreviewText(view?.kind === "search" ? view.query : operation.filePath, 190);
+        : stepPreviewText(view?.kind === "search" ? view.query : operation.filePath, 240);
     const intent = step.description.trim();
     const description = ["执行操作", "操作", "执行下一步操作"].includes(intent) ? "" : intent;
     const explanation = step.explanation?.trim() || "";
+    const reflection = step.reflection?.trim() || "";
     const heading = description || explanation || operation.actionText;
     const title = stepPreviewText(heading.split(/\r?\n/, 1)[0], 132) || step.tool;
-    const note = [...new Set([description, explanation])].filter(text => text && text !== title).join("\n\n");
+    const note = [...new Set([description, explanation, reflection])].filter(text => text && text !== title).join("\n\n");
     const duration = formatDurationSeconds(step.metrics?.toolDurationMs ?? step.durationMs);
     const time = Number.isFinite(step.timestamp) && step.timestamp > 0 ? formatClock(step.timestamp) : "";
+    const badges: NonNullable<AgentPreviewDetails["badges"]> = [];
+    if (terminal && typeof view.exit_code === "number" && Number.isFinite(view.exit_code)) {
+        badges.push({ label: `退出码 ${view.exit_code}`, tone: view.exit_code === 0 ? "succeeded" : "failed" });
+    }
+    if (view?.kind === "search" && typeof view.total_hits === "number" && Number.isFinite(view.total_hits)) {
+        badges.push({ label: `命中 ${view.total_hits} 项` });
+    }
+    if (step.modelTier) {
+        badges.push({ label: step.modelTier });
+    }
     const rows: AgentPreviewDetails["rows"] = [];
     if (target && target !== title) {
         const label = isCommand ? "命令" : view?.kind === "search" ? "查询" : "目标路径";
-        rows.push({ label, value: target, kind: isCommand ? "command" : undefined });
+        rows.push({ label, value: target, kind: isCommand ? "command" : "path" });
     }
-    if (terminal && typeof view.exit_code === "number" && Number.isFinite(view.exit_code)) {
-        rows.push({ label: "退出码", value: String(view.exit_code) });
-    }
-    if (view?.kind === "search" && typeof view.total_hits === "number" && Number.isFinite(view.total_hits)) {
-        rows.push({ label: "结果", value: `找到 ${view.total_hits} 项` });
-    }
-    const output = stepOutputPreview(step);
-    if (output) {
-        rows.push({ label: step.status === "failed" ? "失败信息" : "输出摘要", value: output, kind: "output" });
-    }
+    const error = stepErrorPreview(step);
+    const toolTag = step.tool && step.tool !== operation.badgeLabel ? step.tool : "";
     return {
         title,
         status: statusLabel(step.status),
         tone: step.status === "challenged" ? "waiting" : step.status,
-        subtitle: [operation.badgeLabel, duration && `耗时 ${duration}`, time].filter(Boolean).join(" · "),
+        subtitle: [
+            step.source,
+            Number.isFinite(step.stepId) ? `步骤 #${step.stepId + 1}` : "",
+            operation.badgeLabel,
+            toolTag,
+            duration && `耗时 ${duration}`,
+            time,
+        ].filter(Boolean).join(" · "),
+        badges: badges.length ? badges : undefined,
+        error: error || undefined,
         description: note || undefined,
         rows,
         sections: [
-            { id: "input", label: "输入参数", value: step.rawParams ?? step.params, emptyText: "这一步没有记录输入参数。" },
-            { id: "output", label: "执行输出", value: step.rawResult ?? step.result ?? view, emptyText: "这一步没有记录输出。" },
+            {
+                id: "input",
+                label: "调用输入",
+                value: step.rawParams ?? step.params,
+                emptyText: "这一步没有记录输入参数。",
+                defaultOpen: true,
+                maxHeight: "145px",
+            },
+            {
+                id: "output",
+                label: "执行输出",
+                value: step.rawResult ?? step.result ?? view,
+                emptyText: "这一步没有记录输出。",
+                defaultOpen: true,
+                maxHeight: "230px",
+            },
         ],
     };
 }
