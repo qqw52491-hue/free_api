@@ -1330,7 +1330,7 @@ dependencies = [
 
 [[package]]
 name = "free-api-chat"
-version = "0.5.4"
+version = "0.5.5"
 dependencies = [
  "agent-client-protocol",
  "anyhow",
