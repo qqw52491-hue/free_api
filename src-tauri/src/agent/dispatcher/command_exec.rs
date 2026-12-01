@@ -600,6 +600,8 @@ pub(crate) fn mcp_raw_results_view(items: Vec<serde_json::Value>) -> Option<serd
 pub(crate) fn append_file_tool_result(target: &mut Vec<serde_json::Value>, tool: &str, params: &serde_json::Value, result: &DispatchResult) {
     if let Some(items) = result.view.as_ref().and_then(|v| v.get("tool_views")).and_then(|v| v.as_array()) {
         target.extend(items.iter().cloned());
+    } else if result.success && result.view.as_ref().is_some_and(|view| view["kind"] == "registered_artifact") {
+        target.push(json!({"tool":tool,"success":true,"view":result.view}));
     } else if tool.eq_ignore_ascii_case("local_file") {
         target.push(json!({"tool":tool,"params":params,"success":result.success,"route":result.route,"view":result.view}));
     }

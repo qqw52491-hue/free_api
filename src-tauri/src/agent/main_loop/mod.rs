@@ -1233,6 +1233,15 @@ pub(crate) async fn run_agent_main_loop_in_workspace_inner(
                 recovered_instruction = None;
             }
         }
+        RecoveryDecision::ResumeWaiting if checkpoint.is_waiting_for_manual_final_review() => {
+            if let Some(outcome) = checkpoint.apply_manual_final_review_reply(&goal) {
+                context.add_host_feedback(&outcome);
+            }
+            checkpoint.begin_planning(checkpoint.step_id, &context);
+            crate::agent::checkpoint::save_checkpoint_and_claim_chats(
+                state.inner(), &mut checkpoint, &run_id, &mut context,
+            )?;
+        }
         RecoveryDecision::ResumeWaiting if checkpoint.stage_arbitration.is_some() => {
             if let Some(count) = checkpoint.apply_stage_arbitration_reply(&goal) {
                 context.add_host_feedback(&format!("人工阶段仲裁：{count} 条仍匹配卡片的问题移交终审。"));

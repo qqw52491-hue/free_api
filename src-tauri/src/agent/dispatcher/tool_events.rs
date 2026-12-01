@@ -78,11 +78,15 @@ pub fn emit_tool_event(
         result_summary: event_summary(result, 16000),
         duration_ms,
         timestamp: Utc::now().to_rfc3339(),
-        view: view
-            .filter(|v| {
-                v.get("kind").and_then(|k| k.as_str()) != Some(MCP_RAW_RESULTS_KIND)
-            })
-            .cloned(),
+        view: view.and_then(|view| {
+            if view["kind"] == MCP_RAW_RESULTS_KIND {
+                // Raw MCP data stays off the event stream. Native receipts travel
+                // with the step even if the same batch also has MCP results.
+                view.get("tool_views").map(|views| json!({"kind":"tool_results","tool_views":views}))
+            } else {
+                Some(view.clone())
+            }
+        }),
     };
     let _ = app.emit_agent_tool_event(session_id, payload);
 }

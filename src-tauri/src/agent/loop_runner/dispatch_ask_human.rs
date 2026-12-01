@@ -40,6 +40,7 @@ pub(super) async fn dispatch_ask_human(
             .to_ascii_lowercase();
 
         let is_stage_arbitration = ask_kind == "stage_review_arbitration";
+        let is_manual_final_review = matches!(ask_kind.as_str(), "manual_final_review_finding" | "final_review_takeover");
 
         // 与前端 normalizeHumanForm 的别名表保持一致（plan_approval / plan / approval），
         // 显式声明为审批/门禁放行类型的表单
@@ -52,7 +53,7 @@ pub(super) async fn dispatch_ask_human(
             }
         }
 
-        let ask_msg = params
+        let mut ask_msg = params
             .get("message")
             .or_else(|| form_val.and_then(|f| f.get("title")))
             .or_else(|| form_val.and_then(|f| f.get("description")))
@@ -70,7 +71,7 @@ pub(super) async fn dispatch_ask_human(
             .collect();
 
         // 历史提问次数和文本相似度只作建议，不推断此前已有答案或本次不应询问。
-        if !is_plan_approval_kind && !is_stage_arbitration {
+        if !is_plan_approval_kind && !is_stage_arbitration && !is_manual_final_review {
             if !crate::agent::checkpoint::is_credential_inquiry_kind(&ask_kind) {
                 let budget = crate::agent::channel::config::max_human_inquiry_budget();
                 if let Some(notice) = ctx.checkpoint.inquiry_budget_notice(budget) {
@@ -86,7 +87,7 @@ pub(super) async fn dispatch_ask_human(
         // 人工仲裁与放行上下文识别：
         // 明确带有 plan_approval/plan/approval kind，或门禁阻断/审查耗尽显式指示仲裁。
         let asks_git_operation = ctx.checkpoint.git_destructive_pending.iter().any(|command| ask_msg.contains(command));
-        let is_approval_context = !is_stage_arbitration && (is_plan_approval_kind || (!asks_git_operation && ( ctx.checkpoint.gate_human_escape_directed
+        let is_approval_context = !is_stage_arbitration && !is_manual_final_review && (is_plan_approval_kind || (!asks_git_operation && ( ctx.checkpoint.gate_human_escape_directed
             || ctx.checkpoint.last_review_blocking_count > 0
             || (form_val.is_none()
                 && ctx.checkpoint.plan_reviewer_retry_count
@@ -151,6 +152,25 @@ pub(super) async fn dispatch_ask_human(
             let request = ctx.checkpoint.stage_arbitration.as_ref().unwrap();
             final_form_val = Some(request.form(&ask_msg));
         }
+        if is_manual_final_review {
+            let form = if ask_kind == "final_review_takeover" {
+                ctx.checkpoint.request_final_review_takeover()
+            } else {
+                let finding_id = params["finding_id"].as_u64().and_then(|id| usize::try_from(id).ok());
+                finding_id.ok_or_else(|| "请提供数字 finding_id，例如 FR-1 对应 finding_id: 1。".to_string())
+                    .and_then(|id| ctx.checkpoint.request_manual_final_review_finding(id, params["evidence"].as_str().unwrap_or_default()))
+            };
+            match form {
+                Ok(form) => {
+                    ask_msg = form["title"].as_str().unwrap_or_default().to_string();
+                    final_form_val = Some(form);
+                }
+                Err(stderr) => return Ok(ArmOutcome::Early(DispatchResult {
+                    view: None, success: false, stdout: String::new(), stderr,
+                    route: "final_review:human_request_rejected".into(),
+                })),
+            }
+        }
 
         println!("⏸️ [阻塞点] 模型触发 ask_human 挂起，正在死等前端人类唤醒...");
 
@@ -164,7 +184,7 @@ pub(super) async fn dispatch_ask_human(
         // git 破坏命令确认链路：若问题原文引用了挂起的命令指纹，标记为
         // 「本次所问即该命令」——回复回来后按指纹核销（语义上确认与否归人类，
         // 机械上只认命令原文在场）。
-        if !is_stage_arbitration {
+        if !is_stage_arbitration && !is_manual_final_review {
             ctx.checkpoint.git_destructive_mark_asked(&ask_msg);
         }
         ctx.checkpoint.wait_for_human(ask_msg.clone(), ctx.context);
@@ -225,9 +245,9 @@ pub(super) async fn dispatch_ask_human(
                     route: RUN_INTERRUPTED_ROUTE.to_string(),
                 }))
             }
-            None if is_stage_arbitration || ctx.checkpoint.auto_plan_approval_pending => {
+            None if is_stage_arbitration || is_manual_final_review || ctx.checkpoint.auto_plan_approval_pending => {
                 return Ok(ArmOutcome::Early(DispatchResult { view: None, success: true,
-                    stdout: "人工审批通道已关闭，方案尚未批准。".into(), stderr: String::new(),
+                    stdout: "人工确认通道已关闭，未记录批准或问题关闭。".into(), stderr: String::new(),
                     route: RUN_INTERRUPTED_ROUTE.to_string() }));
             }
             None => ("人类未回复，通道异常关闭".to_string(), false),
@@ -237,6 +257,12 @@ pub(super) async fn dispatch_ask_human(
             let count = ctx.checkpoint.apply_stage_arbitration_reply(&reply).unwrap_or(0);
             ctx.checkpoint.stage_arbitration = None;
             ctx.context.add_host_feedback(&format!("人工阶段仲裁：{count} 条仍匹配卡片的问题移交终审。"));
+        }
+        let manual_review_outcome = if is_manual_final_review {
+            ctx.checkpoint.apply_manual_final_review_reply(&reply)
+        } else { None };
+        if let Some(outcome) = &manual_review_outcome {
+            ctx.context.add_host_feedback(outcome);
         }
         ctx.context.add_error_feedback(&format!("【人类回复】{}", reply));
         // 按钮是明确结构化操作；自由文本留给主模型正常下一轮理解。
@@ -249,7 +275,7 @@ pub(super) async fn dispatch_ask_human(
             // 自由文本仍由主模型判断；不重复弹出同一方案。
             ctx.checkpoint.auto_plan_approval_pending = false;
         }
-        if received_human_reply {
+        if received_human_reply && !is_manual_final_review {
             ctx.checkpoint.register_human_reply(if is_approval_context {&waiver_question} else {&ask_msg}, &reply, is_approval_context && explicit_plan.is_none());
         }
         ctx.checkpoint.begin_planning(ctx.step_id, ctx.context);
@@ -278,7 +304,7 @@ pub(super) async fn dispatch_ask_human(
         // 伪造一个成功的执行结果，把人类的话当作工具输出返回给大模型
         crate::agent::types::DispatchResult { view: reply_message_id.map(|id| json!({ "kind": "human_reply", "message_id": id })),
             success: true,
-            stdout: format!("人类的回复是: {}", reply),
+            stdout: manual_review_outcome.unwrap_or_else(|| format!("人类的回复是: {}", reply)),
             stderr: String::new(),
             route: "ask_human_resolved".to_string(),
         }

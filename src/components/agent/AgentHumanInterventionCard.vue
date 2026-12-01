@@ -10,7 +10,8 @@
 
     <div v-if="renderedTitle" class="intervention-title-md md-content" v-html="renderedTitle"></div>
     <h3 v-else class="intervention-title">{{ formTitle }}</h3>
-    <div v-if="renderedDescription" class="intervention-desc-wrapper" :class="{ 'is-plan': formKind === 'plan_approval' }">
+    <div v-if="isManualFinalReview && formDescription" class="intervention-desc-wrapper manual-review-evidence" v-text="formDescription"></div>
+    <div v-else-if="renderedDescription" class="intervention-desc-wrapper" :class="{ 'is-plan': formKind === 'plan_approval' }">
       <button
         v-if="formKind === 'plan_approval'"
         type="button"
@@ -110,6 +111,15 @@
       </button>
       <button type="button" class="choice-btn revise-btn" :disabled="isSending" @click="submitAnswer('【阶段仲裁】不批准继续修复。')">
         不批准
+      </button>
+    </div>
+
+    <div v-if="isManualFinalReview" class="plan-decision-actions">
+      <button type="button" class="choice-btn approve-btn" :disabled="isSending || !humanForm?.requestId" @click="submitFinalReviewDecision(true)">
+        {{ isFinalReviewTakeover ? '确认接管终审' : '确认这条已修复' }}
+      </button>
+      <button type="button" class="choice-btn revise-btn" :disabled="isSending || !humanForm?.requestId" @click="submitFinalReviewDecision(false)">
+        {{ isFinalReviewTakeover ? '保留 AI 终审' : '保留为未解决' }}
       </button>
     </div>
 
@@ -222,7 +232,7 @@
 
     <!-- 7. 兜底/附加补充输入框 (在选择题/确认题下方提供可选补充说明) -->
     <div
-      v-if="formKind !== 'custom_html' && formKind !== 'text' && formKind !== 'plan_approval' && formKind !== 'stage_review_arbitration' && !customHtmlCode"
+      v-if="formKind !== 'custom_html' && formKind !== 'text' && formKind !== 'plan_approval' && formKind !== 'stage_review_arbitration' && !isManualFinalReview && !customHtmlCode"
       class="write-in-wrap"
       @click="focusWriteInInput"
     >
@@ -241,7 +251,7 @@
     </div>
 
     <!-- 提交动作栏 (非自定义 HTML 时展示标准提交按钮) -->
-    <div v-if="formKind !== 'custom_html' && formKind !== 'plan_approval' && formKind !== 'stage_review_arbitration' && !customHtmlCode" class="intervention-actions">
+    <div v-if="formKind !== 'custom_html' && formKind !== 'plan_approval' && formKind !== 'stage_review_arbitration' && !isManualFinalReview && !customHtmlCode" class="intervention-actions">
       <button
         type="button"
         class="submit-intervention-btn"
@@ -287,6 +297,8 @@ const formKind = computed<AgentHumanFormKind>(() => {
 });
 
 const formTitle = computed(() => props.humanForm?.title || props.pauseReason || "请提供反馈或确认下一步");
+const isFinalReviewTakeover = computed(() => formKind.value === "final_review_takeover");
+const isManualFinalReview = computed(() => formKind.value === "manual_final_review_finding" || isFinalReviewTakeover.value);
 const formDescription = computed(() => props.humanForm?.description || "");
 const formOptions = computed(() => props.humanForm?.options || []);
 const customHtmlCode = computed(() => props.humanForm?.html || (props.humanForm?.kind === "custom_html" ? props.humanForm.description || "" : ""));
@@ -363,6 +375,8 @@ const formTypeLabel = computed(() => {
     case "file_picker": return "文件上传";
     case "custom_html": return "自定义交互应用";
     case "stage_review_arbitration": return "阶段审查仲裁";
+    case "manual_final_review_finding": return "终审逐条复核";
+    case "final_review_takeover": return "终审接管";
     case "plan_approval": return "方案审查与审批";
     case "text": return "问答输入";
     default: return "问答输入";
@@ -388,6 +402,20 @@ function approveStageRepair() {
   const id = props.humanForm?.requestId;
   if (!id || props.isSending) return;
   submitAnswer(`【阶段仲裁】允许继续修复，问题移交终审。\n<!--stage-review-approval:${id}-->`);
+}
+
+function submitFinalReviewDecision(confirmedFixed: boolean) {
+  const id = props.humanForm?.requestId;
+  if (!id || props.isSending) return;
+  if (isFinalReviewTakeover.value) {
+    submitAnswer(confirmedFixed
+      ? `【终审接管】确认转人工验收。\n<!--final-review-takeover:${id}-->`
+      : "【终审接管】保留 AI 终审。");
+    return;
+  }
+  submitAnswer(confirmedFixed
+    ? `【终审复核】确认已修复。\n<!--final-review-fixed:${id}-->`
+    : `【终审复核】保留未解决。\n<!--final-review-open:${id}-->`);
 }
 
 function handlePlanApprove() {
@@ -542,6 +570,10 @@ function handleCustomHtmlCancel(reason: string) {
 </script>
 
 <style scoped>
+.manual-review-evidence {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
 .human-intervention-card {
   margin: 12px 0;
   padding: 16px 18px;

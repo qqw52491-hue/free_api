@@ -37,6 +37,16 @@ pub(crate) fn commit_completed_run(
     }
     let mut disclosures = receipt.material_notices.iter()
         .map(|notice| format!("材料变化披露：{notice}")).collect::<Vec<_>>();
+    if matches!(receipt.review, crate::agent::finalization::ReceiptReview::TakenOverByUser) {
+        disclosures.push("终审状态：用户已接管本任务的最终验收，独立 AI 终审未取得结论。".into());
+        let confirmed: Vec<_> = checkpoint.manual_final_review_decisions.iter()
+            .filter(|decision| decision.confirmed_fixed)
+            .map(|decision| format!("FR-{}", decision.finding_id))
+            .collect();
+        if !confirmed.is_empty() {
+            disclosures.push(format!("人工复核确认已修复：{}。", confirmed.join("、")));
+        }
+    }
     if let crate::agent::finalization::ReceiptVerification::Waived { reason } = &receipt.verification {
         disclosures.push(format!("验证披露：{reason}"));
     }
@@ -116,6 +126,11 @@ pub(crate) fn commit_completed_run(
                 map.insert("final_review_role_outputs".into(), json!(receipt.final_review_role_outputs));
             } else {
                 map.remove("final_review_role_outputs");
+            }
+            if !checkpoint.manual_final_review_decisions.is_empty() {
+                map.insert("manual_final_review_decisions".into(), json!(checkpoint.manual_final_review_decisions));
+            } else {
+                map.remove("manual_final_review_decisions");
             }
         }
     }

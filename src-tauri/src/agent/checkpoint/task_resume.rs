@@ -114,6 +114,7 @@ impl AgentCheckpoint {
             }
             if self.phase == AgentPhase::WaitUser && self.pending.is_none()
                 && !self.auto_plan_approval_pending
+                && !self.is_waiting_for_manual_final_review()
                 && self.stage_arbitration.is_none() {
                 self.begin_planning(self.step_id, context);
             }
@@ -176,6 +177,8 @@ impl AgentCheckpoint {
         self.pending_task_failure = None;
         self.reviewer_dispatches.clear();
         self.prepared_instruction = None;
+        self.pending_manual_final_review = None;
+        self.pending_final_review_takeover = None;
         self.last_error = None;
         // 尚无确定结果的副作用只恢复人工核实入口，绝不自动重放。
         self.phase = if self.pending.is_some() {
@@ -188,6 +191,15 @@ impl AgentCheckpoint {
             "【同一任务续跑】已恢复原目标、方案、契约和审查要求。上次停止原因：{}\n本次用户说明：{}\n旧运行的后台等待句柄不再沿用；失败/取消不算审查通过。",
             stopped_reason, reply,
         ));
+        if self.manual_final_review_at.is_some() {
+            context.add_host_feedback("【用户已接管终审】续跑本任务时由用户最终验收。请保留已有审查发现和实际验证状态，核对剩余事项后正常提交 finish，并披露尚未核验的内容。");
+            for (id, issue) in self.open_manual_final_review_findings() {
+                context.add_host_feedback(&format!("终审问题 FR-{id} 尚未关闭：[{}] {}。原修复要求：{}。完成修复后用 ask_human(kind: manual_final_review_finding, finding_id: {id}, evidence: 修复和证据说明) 请求人工确认。", issue.file, issue.issue, issue.requirement));
+            }
+        }
+        if self.stages.stage_review == Some(false) {
+            context.add_host_feedback("本任务后续不自动派阶段审查。已有阶段审查发现仍保留；方案审查、终审及验证各按本任务设置执行。");
+        }
         if !self.plan_phase.is_approved() {
             if let Some(plan) = &self.submitted_plan {
                 context.add_error_feedback(&format!(

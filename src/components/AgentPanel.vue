@@ -200,6 +200,17 @@
                         @fork="handleFork"
                     />
                 </div>
+                <div v-if="session.canResumeTask.value && (session.taskWorkflowSnapshot.value?.can_take_over_final_review || session.taskWorkflowSnapshot.value?.manual_final_review_at)" class="manual-final-review">
+                    <span v-if="session.taskWorkflowSnapshot.value.manual_final_review_at">已转人工验收。可续跑原任务，核对已有结果。</span>
+                    <template v-else>
+                        <span>终审未取得结论。你可以接管本任务的最终验收。</span>
+                        <button type="button" :disabled="savingReviewChange || session.stopRequested.value" @click="confirmSavedReviewChange('take_over_saved_final_review')">转人工验收</button>
+                    </template>
+                </div>
+                <div v-if="session.canResumeTask.value && session.taskWorkflowSnapshot.value?.can_disable_stage_review" class="manual-final-review">
+                    <span>该设置只影响当前任务接下来自动派发的阶段审查。</span>
+                    <button type="button" :disabled="savingReviewChange || session.stopRequested.value" @click="confirmSavedReviewChange('disable_saved_stage_review')">关闭本任务阶段审查</button>
+                </div>
                 <AgentComposer
                     ref="composerRef"
                     :draft="composerDraft"
@@ -332,6 +343,7 @@
 <script setup lang="ts">
 import { computed, nextTick, provide, ref, watch } from "vue";
 import { invoke } from "@tauri-apps/api/core";
+import { ask } from "@tauri-apps/plugin-dialog";
 import AgentChatStream from "./agent/AgentChatStream.vue";
 import AgentComposer from "./agent/AgentComposer.vue";
 import AgentDelegatedTasks from "./agent/AgentDelegatedTasks.vue";
@@ -376,6 +388,32 @@ const session = useAgentSession(props.panelId, {
     },
 });
 provide(stopReviewKey, session.stopReview);
+
+const savingReviewChange = ref(false);
+async function confirmSavedReviewChange(action: "take_over_saved_final_review" | "disable_saved_stage_review") {
+    const checkpoint = session.taskWorkflowSnapshot.value;
+    if (!checkpoint || savingReviewChange.value) return;
+    savingReviewChange.value = true;
+    const takeOver = action === "take_over_saved_final_review";
+    try {
+        const accepted = await ask(takeOver
+            ? "本任务改由你最终验收。已有审查发现和验证要求仍然有效，交付会注明 AI 终审未完成。"
+            : "续跑原任务后不再自动派发阶段审查。已有审查发现仍然有效，方案审查、终审和验证按原设置执行。", {
+            title: takeOver ? "转人工验收" : "关闭本任务阶段审查",
+            kind: "warning",
+            okLabel: takeOver ? "确认接管" : "确认关闭",
+            cancelLabel: "取消",
+        });
+        if (accepted) {
+            await session.changeSavedReview(checkpoint, action);
+            if (!takeOver) emit("show-toast", "已关闭本任务后续阶段审查。可续跑原任务。", "success");
+        }
+    } catch (error) {
+        emit("show-toast", String(error), "warning");
+    } finally {
+        savingReviewChange.value = false;
+    }
+}
 
 const telemetry = computed(() => session.sessionTelemetry.value);
 const headerContextLevelClass = computed(() => {
@@ -1124,6 +1162,26 @@ defineExpose({
     flex-direction: column;
     overflow: hidden;
     background: var(--theme-bg-base, #141416);
+}
+
+.manual-final-review {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 8px 16px;
+    border-top: 1px solid var(--theme-border-default, #34343a);
+    color: var(--theme-status-warning, #fbbf24);
+    font-size: 12px;
+}
+
+.manual-final-review button {
+    padding: 4px 8px;
+    border: 1px solid currentColor;
+    border-radius: 5px;
+    background: transparent;
+    color: inherit;
 }
 
 /* 💬 全宽主对话流列 */

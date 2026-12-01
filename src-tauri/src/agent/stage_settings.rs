@@ -23,6 +23,37 @@ mod tests {
         context::SandwichContext,
     };
     use serde_json::json;
+
+    #[test]
+    fn disabling_stage_review_on_a_saved_task_preserves_other_reviews_and_blockers() {
+        use crate::agent::checkpoint::{disable_saved_stage_review, AgentCheckpointSummary};
+        let db = crate::db::DbState(std::sync::Arc::new(std::sync::Mutex::new(
+            crate::db::init_db(&std::path::PathBuf::from(":memory:")).unwrap(),
+        )));
+        let mut ctx = SandwichContext::new("sys".into(), "goal".into());
+        let mut cp = AgentCheckpoint::new("stage-review-task".into(), &ctx);
+        cp.stages.plan_review = Some(true);
+        cp.stages.stage_review = Some(true);
+        cp.stages.final_review = Some(true);
+        cp.stage_review_blockers_open = 1;
+        save_checkpoint(&db, &mut cp).unwrap();
+        assert!(disable_saved_stage_review(&db, &cp.run_id, cp.version).is_err());
+
+        cp.mark_failed("user requested stop".into(), &ctx);
+        save_checkpoint(&db, &mut cp).unwrap();
+        assert!(AgentCheckpointSummary::from_checkpoint(cp.clone()).can_disable_stage_review);
+        assert!(disable_saved_stage_review(&db, &cp.run_id, cp.version - 1).is_err());
+        disable_saved_stage_review(&db, &cp.run_id, cp.version).unwrap();
+        let mut resumed = load_checkpoint(&db, &cp.run_id).unwrap().unwrap();
+        resumed.restore_task_for_entry(&mut ctx, "续跑原任务");
+        assert_eq!(resumed.stages.stage_review, Some(false));
+        assert_eq!(resumed.stages.plan_review, Some(true));
+        assert_eq!(resumed.stages.final_review, Some(true));
+        assert_eq!(resumed.stage_review_blockers_open, 1);
+        assert!(crate::agent::plan_gate::stage_blocker_interception(&resumed, &db).is_some());
+        assert!(crate::agent::stage_review::should_fire(&resumed, &db, &ctx, &Default::default(), &Default::default()).is_none());
+        assert!(AgentCheckpoint::new(cp.run_id, &ctx).stages.stage_review.is_none());
+    }
     #[test]
     fn defaults_and_conflicts_are_explicit_and_legacy_json_loads() {
         let auto: StageSettings = serde_json::from_str("{}").unwrap();

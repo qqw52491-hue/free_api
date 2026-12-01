@@ -667,7 +667,7 @@ pub fn dispatch(
                         "status": rec.status,
                         "message": format!("交付物文件「{}」已安全写入受管目录并登记入账 (ID: {})", rec.display_name, rec.id)
                     });
-                    DispatchResult { view: None,
+                    DispatchResult { view: Some(json!({"kind":"registered_artifact","artifact":result_payload})),
                         stdout: serde_json::to_string_pretty(&result_payload).unwrap_or_default(),
                         stderr: String::new(),
                         success: true,
@@ -712,7 +712,7 @@ pub fn dispatch(
                         "status": rec.status,
                         "message": format!("工作区文件「{}」已登记入产物账本，任务完成时将自动回推给用户 (ID: {})", rec.display_name, rec.id),
                     });
-                    DispatchResult { view: None,
+                    DispatchResult { view: Some(json!({"kind":"registered_artifact","artifact":result_payload})),
                         stdout: serde_json::to_string_pretty(&result_payload).unwrap_or_default(),
                         stderr: String::new(),
                         success: true,

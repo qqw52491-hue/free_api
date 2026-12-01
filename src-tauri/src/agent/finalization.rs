@@ -139,6 +139,8 @@ pub enum ReceiptReview {
         model_id: String,
         blocking_count: usize,
     },
+    /// 用户接管未取得结论的独立终审，保留实际验收事实。
+    TakenOverByUser,
 }
 
 impl ReceiptReview {
@@ -149,6 +151,7 @@ impl ReceiptReview {
             ReceiptReview::Passed { .. }
                 | ReceiptReview::DeliveredWithWarnings { .. }
                 | ReceiptReview::NotRequired
+                | ReceiptReview::TakenOverByUser
         )
     }
 }

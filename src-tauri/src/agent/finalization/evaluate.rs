@@ -53,7 +53,7 @@ pub(crate) fn acceptance_fingerprint(
     finish_payload: &Value,
 ) -> String {
     use sha2::{Digest, Sha256};
-    let raw = json!({
+    let mut raw = json!({
         "version": 8,
         "current_goal": context.effective_goal(),
         "effects": context.side_effects,
@@ -75,6 +75,10 @@ pub(crate) fn acceptance_fingerprint(
         "details": finish_payload.get("details"),
         "delivery_files": (["artifacts", "files", "created_files", "paths"].map(|key| finish_payload.get(key))),
     });
+    if let Some(at) = &checkpoint.manual_final_review_at {
+        raw["manual_final_review_at"] = json!(at);
+        raw["manual_final_review_decisions"] = json!(checkpoint.manual_final_review_decisions);
+    }
     format!("{:x}", Sha256::digest(crate::agent::context::determinism::canonical_json(raw).as_bytes()))
 }
 
@@ -275,7 +279,7 @@ pub(crate) async fn evaluate_completion<R: tauri::Runtime>(
             );
             return CompletionEvaluation {
                 receipt,
-                review_result: checkpoint.last_review_result.clone(),
+                review_result: checkpoint.last_review_result.clone().filter(|_| checkpoint.manual_final_review_at.is_none()),
             };
         }
     }
@@ -393,18 +397,27 @@ pub(crate) async fn evaluate_completion<R: tauri::Runtime>(
         }
     }
     notices.push(crate::agent::review_team::parent_workflow_context(checkpoint));
-    let review_enabled = checkpoint.stages.final_review.unwrap_or(!handoff);
+    let manual_review = checkpoint.manual_final_review_at.as_ref();
+    let review_enabled = manual_review.is_none() && checkpoint.stages.final_review.unwrap_or(!handoff);
     if !review_enabled {
-        review=ReceiptReview::NotRequired;
-        material_notices.push("按本轮配置未新增独立终审；实际验证及已有阻塞继续保留。".into());
+        if manual_review.is_some() {
+            review = ReceiptReview::TakenOverByUser;
+            blockers.extend(checkpoint.open_manual_final_review_findings().map(|(id, issue)| format!(
+                "终审问题 FR-{id} 仍待人工复核：[{}] {}。修复要求：{}。提交证据时调用 ask_human(kind: manual_final_review_finding, finding_id: {id}, evidence: 修复和证据说明)。",
+                issue.file, issue.issue, issue.requirement,
+            )));
+        } else {
+            review = ReceiptReview::NotRequired;
+            material_notices.push("按本轮配置未新增独立终审；实际验证及已有阻塞继续保留。".into());
+            if let Some(previous) = checkpoint.last_review_result.as_ref().filter(|r| !r.is_service_failure()) {
+                blockers.extend(previous.blocking_issues.iter().map(|issue| format!("已有审查阻塞未核销：[{}] {}", issue.file, issue.issue)));
+            }
+        }
         if !checkpoint.stage_review_final_only.is_empty() {
             material_notices.push(format!(
                 "以下阶段发现已保留，尚未经独立终审核对：\n{}",
                 checkpoint.stage_review_final_only.join("\n")
             ));
-        }
-        if let Some(previous)=checkpoint.last_review_result.as_ref().filter(|r|!r.is_passed()&&!r.is_service_failure()) {
-            blockers.extend(previous.blocking_issues.iter().map(|issue|format!("已有审查阻塞未核销：[{}] {}",issue.file,issue.issue)));
         }
     }
     if review_enabled && blockers.is_empty() && !interrupted_since(interrupt_rx, generation) {
@@ -497,6 +510,11 @@ pub(crate) async fn evaluate_completion<R: tauri::Runtime>(
             break;
         }
         let result = completed_review.expect("bounded review produces a result");
+        if !result.is_service_failure() {
+            checkpoint.last_final_review_blockers.clone_from(&result.blocking_issues);
+        } else if let Some(previous) = checkpoint.last_review_result.as_ref().filter(|r| !r.is_service_failure()) {
+            checkpoint.last_final_review_blockers.clone_from(&previous.blocking_issues);
+        }
         // 审查服务不可用只表示本次尚未取得结论：保留未就绪收据与人工处理出口，
         // 不把通道故障升级成父任务失败。多人部分不可用已由委员会按有效结论汇总。
         review = review_acceptance(
@@ -628,7 +646,7 @@ fn save_successful_obligation_receipt(
 
 fn review_failure_report(result: &ReviewResult, retries: u32) -> String {
     if result.is_service_failure() {
-        return format!("终审未完成，本次尚未取得有效结论，未提交交付；这不是对产物的否决。\n诊断：{}\n可重试、换用可用审查模型，或调用 ask_human 请用户决定如何继续；不能把不可用当成审查通过，也不必因此调用 fail_task。", result.summary);
+        return format!("终审未完成，本次尚未取得有效结论，未提交交付。\n诊断：{}\n若用户愿意接管，调用 ask_human(kind: final_review_takeover) 展示接管卡片；用户点击确认后可直接继续。普通子 Agent 的审查意见不能代替正式终审。", result.summary);
     }
     let issues = result
         .blocking_issues

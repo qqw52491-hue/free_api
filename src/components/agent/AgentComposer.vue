@@ -1255,7 +1255,8 @@ const workflowSnapshotText = computed(() => {
     const stages = cp.stages;
     const legacyStage = cp.task_review_routing?.stage_reviewer_override?.trim().toLowerCase();
     const effectiveStage = stages?.stage_review == null && (legacyStage === 'disabled' || legacyStage === 'none') ? '关闭（旧配置）' : stageValue(stages?.stage_review);
-    const stageText = stages ? `方案 ${stageValue(stages.plan)}，方案审查 ${stageValue(stages.plan_review)}，阶段审查 ${effectiveStage}，最终审查 ${stageValue(stages.final_review)}` : '工作环节未读取到';
+    const effectiveFinal = cp.manual_final_review_at ? '人工验收' : stageValue(stages?.final_review);
+    const stageText = stages ? `方案 ${stageValue(stages.plan)}，方案审查 ${stageValue(stages.plan_review)}，阶段审查 ${effectiveStage}，最终审查 ${effectiveFinal}` : '工作环节未读取到';
     const routing = cp.task_review_routing;
     const reviewText = routing ? `审查人数：${routing.stage_review_committee ? '多人（最多3位）' : '自适应单人'}；旧阶段审查覆盖：${routing.stage_reviewer_override || '未指定'}` : '旧任务未保存审查人数和阶段审查覆盖，首次续跑将采用当前设置并记录';
     return `已记录模式：${mode}；${stageText}；${reviewText}。实际审查仍需满足触发条件。`;

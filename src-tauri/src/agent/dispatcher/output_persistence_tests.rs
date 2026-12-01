@@ -147,6 +147,33 @@ async fn nested_parallel_file_views_preserve_individual_results() {
 }
 
 #[test]
+fn pipeline_keeps_registered_artifact_view_after_later_failure_and_mcp_archiving() {
+    let f = Fixture::new();
+    let report = f.root.join("report.md");
+    std::fs::write(&report, "# 报告").unwrap();
+    let missing = f.root.join("missing.md");
+    let mut result = f.execute(json!({"commands":[
+        {"tool":"artifact_manager","params":{"action":"register_file","path":report}},
+        {"tool":"artifact_store","params":{"action":"register_workspace_file","path":missing}},
+    ]}));
+    assert!(!result.success);
+    assert_eq!(result.route, "pipeline_fail_at_2");
+    let receipts = result.view.as_ref().unwrap()["tool_views"].as_array().unwrap().clone();
+    assert_eq!(receipts.len(), 1);
+    assert_eq!(receipts[0]["view"]["kind"], "registered_artifact");
+    let registered = crate::agent::artifact_manager::list_session_artifacts(&f.db, &f.session).unwrap();
+    assert_eq!(registered.len(), 1);
+    assert_eq!(receipts[0]["view"]["artifact"]["artifact_id"], registered[0].id);
+
+    let mcp = mcp_raw_result_view("p", "t", &json!({}), &json!({"content":[]}));
+    let mut items = Vec::new();
+    append_mcp_raw_results(&mut items, Some(&mcp));
+    result.view = composite_results_view(items, receipts.clone());
+    f.archive(&mut result);
+    assert_eq!(result.view.as_ref().unwrap()["tool_views"], json!(receipts));
+}
+
+#[test]
 fn failed_tool_streams_remain_retrievable_even_without_stderr() {
     let f = Fixture::new();
     for stderr in ["", "执行失败的错误信息"] {

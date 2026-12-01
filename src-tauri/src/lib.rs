@@ -248,6 +248,8 @@ pub fn run() {
             agent::replace_agent_goal,
             agent::cancel_agent_execution,
             agent::cancel_agent_waiting_checkpoint,
+            agent::control::take_over_saved_final_review,
+            agent::control::disable_saved_stage_review,
             agent::review_control::stop_review_member,
             // 微信通道（页面 ↔ Node 桥代理）
             agent::channel::bridge::wechat_bridge_start,

@@ -218,11 +218,32 @@ async function testExecutionBoundaries() {
     assert.equal(s.isWaitingForHuman.value,false);
     s = await session('cancelled', {invoke:savedFixture});
     assert.equal(s.isWaitingForHuman.value,false, 'stopped saved wait stays dismissed after reopen');
-    saved = {version:24,user_goal:'另一个保存的任务'};
+    saved = {version:24,user_goal:'另一个保存的任务',form:{
+        kind:'manual_final_review_finding',request_id:'request-1',title:'复核终审问题 FR-1',description:'修复证据 output-1',
+    }};
     s = await session('waiting_human', {invoke:savedFixture});
-    assert.equal(await s.answerHuman('明确回答保存的审批'), true);
+    assert.equal(s.humanForm.value.kind, 'manual_final_review_finding');
+    assert.equal(s.humanForm.value.requestId, 'request-1');
+    const approval = '【终审复核】确认已修复。\n<!--final-review-fixed:request-1-->';
+    assert.equal(await s.answerHuman(approval, undefined, 'saved:23'), false);
+    assert.equal(await s.answerHuman(approval, undefined, s.humanWaitKey.value), true);
     assert.equal(requests[0].taskStartMode, 'resume');
     assert.equal(requests[0].waitingCheckpointVersion, 24);
+    assert.equal(requests[0].goal, approval);
+
+    let reviewCheckpoint = {version:30, can_disable_stage_review:true, stages:{stage_review:true, final_review:true}};
+    s = await session('cancelled', {invoke:{
+        get_agent_checkpoint: () => reviewCheckpoint,
+        disable_saved_stage_review: args => {
+            assert.deepEqual(args, {sessionId:'existing-session',checkpointVersion:30});
+            reviewCheckpoint = {version:31,can_disable_stage_review:false,stages:{stage_review:false,final_review:true}};
+        },
+    }});
+    const oldCheckpoint = s.taskWorkflowSnapshot.value;
+    await s.changeSavedReview(oldCheckpoint, 'disable_saved_stage_review');
+    assert.equal(s.taskWorkflowSnapshot.value.stages.stage_review, false);
+    assert.equal(s.taskWorkflowSnapshot.value.stages.final_review, true);
+    await assert.rejects(s.changeSavedReview(oldCheckpoint, 'disable_saved_stage_review'));
 
     const previousTrace = deferred();
     let reads = 0;

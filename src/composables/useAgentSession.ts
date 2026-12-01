@@ -5,7 +5,8 @@ import { useAgentTaskResources } from "./useAgentTaskResources";
 import { useModelRoutingPreferences } from "./useModelRoutingPreferences";
 import { usePersistedAgentConversation, type PersistedConversationMessage } from "./usePersistedAgentConversation";
 import type { ArtifactDescriptor, AgentArtifactInput } from "../types/artifact";
-import { normalizeArtifact, normalizeArtifactList } from "../utils/artifact";
+import { listSessionArtifacts, normalizeArtifactList } from "../utils/artifact";
+import { legacyPipelineArtifactReferences, mergeRunArtifacts, registeredStepArtifacts } from "../components/agent/stepArtifacts";
 import { finishSummaryText } from "../utils/agentCompletionText";
 import { activeReviewAnchor, applyReviewProgress, type ReviewProgressItem } from "../components/agent/reviewProgress";
 import { historicalReviewer, updateReviewWorkerSteps } from "../components/agent/reviewWorkerSteps";
@@ -311,6 +312,8 @@ export function normalizeHumanForm(raw: unknown, fallbackTitle: string): AgentHu
         file: "file_picker", file_picker: "file_picker", upload: "file_picker", files: "file_picker",
         custom_html: "custom_html", html: "custom_html", custom: "custom_html",
         stage_review_arbitration: "stage_review_arbitration",
+        manual_final_review_finding: "manual_final_review_finding",
+        final_review_takeover: "final_review_takeover",
         plan_approval: "plan_approval", plan: "plan_approval", approval: "plan_approval",
     };
     const htmlCode = toText(data.html || data.custom_html || (rawKind === "custom_html" || rawKind === "html" ? data.description : ""));
@@ -473,6 +476,19 @@ export function useAgentSession(sessionId: string, options?: UseAgentSessionOpti
         const latest = historyRuns.value[historyRuns.value.length - 1];
         return !isRunning.value && !!latest && ["failed", "cancelled", "running", "waiting_human"].includes(latest.status);
     });
+    async function changeSavedReview(expected: TaskWorkflowSnapshot, action: "take_over_saved_final_review" | "disable_saved_stage_review") {
+        const session = activeSessionId.value;
+        const available = action === "take_over_saved_final_review" ? expected.can_take_over_final_review : expected.can_disable_stage_review;
+        if (disposed || isRunning.value || stopRequested.value || !canResumeTask.value ||
+            taskWorkflowSnapshot.value !== expected || expected.version === undefined || !available) {
+            throw new Error("任务状态已变化，请重新查看后再确认。");
+        }
+        try {
+            await invoke(action, { sessionId: session, checkpointVersion: expected.version });
+        } finally {
+            if (!disposed && session === activeSessionId.value) await refreshTaskWorkflowSnapshot(session);
+        }
+    }
     const displayedSteps = computed(() => [...historyTurns.value.flatMap((turn) => turn.steps), ...steps.value]);
     const selectedStepId = ref<string | null>(null);
     const thought = ref("");
@@ -823,29 +839,11 @@ export function useAgentSession(sessionId: string, options?: UseAgentSessionOpti
             lastStep?.tool === "finish" && !["failed", "challenged"].includes(lastStep.status)
         );
     });
-    const currentRunArtifacts = ref<ArtifactDescriptor[]>([]);
-
     const finalArtifacts = computed<ArtifactDescriptor[]>(() => {
-        const output = finishOutput.value || {};
-        const candidates = [
-            ...currentRunArtifacts.value,
-            output.artifacts,
-            output.files,
-            output.created_files,
-            output.paths,
-        ];
-        const flatList: AgentArtifactInput[] = candidates
-            .flatMap((candidate) => Array.isArray(candidate) ? candidate : candidate ? [candidate] : [])
-            .filter((item) => {
-                if (typeof item === "string") return !isLegacySystemSummary(item);
-                if (item && typeof item === "object") {
-                    const path = (item as any).localPath || (item as any).local_path || (item as any).path || (item as any).name || "";
-                    return !isLegacySystemSummary(String(path));
-                }
-                return true;
-            });
-
-        return normalizeArtifactList(flatList);
+        return mergeRunArtifacts([
+            ...steps.value.flatMap(registeredStepArtifacts),
+            ...artifactPaths(finishOutput.value || {}),
+        ]);
     });
     function traceStepStatus(value: unknown): AgentToolStatus {
         const normalized = toText(value).toLowerCase();
@@ -954,20 +952,7 @@ export function useAgentSession(sessionId: string, options?: UseAgentSessionOpti
                 if (s && d && s !== d) return `${s}\n\n${d}`;
                 return s || d || "";
             })(),
-            artifacts: (() => {
-                const list = [...artifactPaths(completion)];
-                for (const step of steps) {
-                    if (step.tool === "artifact_manager" || step.action === "create_document") {
-                        try {
-                            const parsed = typeof step.result === "string" ? JSON.parse(step.result) : step.result;
-                            if (parsed && (parsed.artifact_id || parsed.canonical_path)) {
-                                list.push(normalizeArtifact(parsed));
-                            }
-                        } catch { }
-                    }
-                }
-                return normalizeArtifactList(list);
-            })(),
+            artifacts: mergeRunArtifacts([...artifactPaths(completion), ...steps.flatMap(registeredStepArtifacts)]),
             startedAt,
             completedAt,
         };
@@ -1022,6 +1007,22 @@ export function useAgentSession(sessionId: string, options?: UseAgentSessionOpti
             const traces = await invoke<unknown[]>("get_session_run_traces", { sessionId: session });
             if (!isCurrent()) return;
             const normalized = (Array.isArray(traces) ? traces : []).map((trace) => normalizeRunTrace(trace));
+            const legacy = normalized.flatMap(run => {
+                const references = run.steps.flatMap(legacyPipelineArtifactReferences);
+                return references.length ? [{ run, references }] : [];
+            });
+            if (legacy.length) {
+                const ledger = await listSessionArtifacts(session);
+                if (!isCurrent()) return;
+                const byId = new Map(ledger.map(record => [record.artifactId, record]));
+                for (const { run, references } of legacy) {
+                    const verified = references.flatMap(reference => {
+                        const record = byId.get(reference.artifactId);
+                        return record?.status === "ready" && record.localPath === reference.localPath ? [record] : [];
+                    });
+                    run.artifacts = mergeRunArtifacts([...run.artifacts, ...verified]);
+                }
+            }
             normalized.forEach((run) => {
                 if (!run.summary && ["succeeded", "failed", "cancelled"].includes(run.status)) {
                     run.summary = summaryFromConversation(run);
@@ -2142,18 +2143,6 @@ export function useAgentSession(sessionId: string, options?: UseAgentSessionOpti
                 if (payload.output) {
                     existing.result = payload.output;
                     existing.rawResult = payload.output;
-                    if (existing.tool === "artifact_manager" || existing.action === "create_document") {
-                        try {
-                            const parsed = typeof payload.output === "string" ? JSON.parse(payload.output) : payload.output;
-                            if (parsed && (parsed.artifact_id || parsed.canonical_path)) {
-                                const desc = normalizeArtifact(parsed);
-                                if (desc && !currentRunArtifacts.value.some(a => a.id === desc.id || a.artifactId === desc.artifactId)) {
-                                    currentRunArtifacts.value.push(desc);
-                                }
-                            }
-                        } catch { }
-                    }
-
                 }
             }
             if (existing) syncWorkersFromStep(existing);
@@ -2265,7 +2254,6 @@ export function useAgentSession(sessionId: string, options?: UseAgentSessionOpti
         completionMessage.value = "";
         streamingSummary.value = "";
         finishOutput.value = null;
-        currentRunArtifacts.value = [];
         hasError.value = false;
         currentGoal.value = "";
         clearHumanWait();
@@ -2983,6 +2971,7 @@ export function useAgentSession(sessionId: string, options?: UseAgentSessionOpti
         currentGoal,
         canResumeTask,
         taskWorkflowSnapshot,
+        changeSavedReview,
         sessionTitle,
         runState,
         statusDescription,

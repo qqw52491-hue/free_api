@@ -79,7 +79,7 @@ export interface AgentSessionTelemetry {
     contextWindow: number;
     contextUsagePercent: number;
 }
-export type AgentHumanFormKind = "single_select" | "multi_select" | "confirm" | "file_picker" | "text" | "custom_html" | "plan_approval" | "stage_review_arbitration";
+export type AgentHumanFormKind = "single_select" | "multi_select" | "confirm" | "file_picker" | "text" | "custom_html" | "plan_approval" | "stage_review_arbitration" | "manual_final_review_finding" | "final_review_takeover";
 export interface AgentHumanFormOption {
     id: string;
     label: string;
@@ -418,6 +418,10 @@ export interface ModelRouting {
 
 export interface StageSettings { plan?: boolean; plan_review?: boolean; stage_review?: boolean; final_review?: boolean }
 export interface TaskWorkflowSnapshot {
+    version?: number;
+    can_take_over_final_review?: boolean;
+    can_disable_stage_review?: boolean;
+    manual_final_review_at?: string | null;
     plan_mode?: string | null;
     stages?: StageSettings | null;
     task_review_routing?: { stage_reviewer_override: string | null; stage_review_committee: boolean } | null;

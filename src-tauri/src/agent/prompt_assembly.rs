@@ -58,17 +58,25 @@ const BUILTIN_TOOL_SPECS: &[BuiltinToolSpec] = &[
     BuiltinToolSpec {
         name: "finish",
         summary: "终态交付：工作完成后优先直接调用 finish，宿主会执行与 prepare_finish 相同的适用验收，复杂任务同样适用；直接交付不表示跳过验证或审查。summary 为简短结论，较长说明放在 command.details；两者正文均支持 Markdown，字符串按 JSON 规则转义。代码类任务先完成适用验证并处理已有待办与审查问题；文件产物路径放进 command.artifacts（支持 tmp/ 会话产物路径）。【直接交付示例】已取得服务状态查询结果时：{\"tool\":\"finish\",\"command\":{\"summary\":\"已确认目标服务正在运行\",\"details\":\"状态查询返回 active；该结论仅覆盖本次服务状态查询。\"}}。示例内容应替换为本次实际结果。【可选预检】需要先查看尚未满足的验收条件时，可单独调用 prepare_finish，并在 prepare_finish 对象内提交准备交付的 summary、details 及适用的产物和角色输出字段；就绪后将相同交付内容放入 finish 参数，材料与验收状态未变时复用收据。正文补充或修改后需要重新核验；未就绪时按具体反馈补正后可直接 finish。",
-        actions: &["finish(summary: string, details?: string, artifacts?: string[])"],
+        actions: &[
+            "finish(summary: string, details?: string, artifacts?: string[])",
+            "交付同会话已登记的文件时，取 artifact_manager.list_artifacts 返回的 canonical_path，原样填入 artifacts 即可。示例：{\"tool\":\"finish\",\"params\":{\"summary\":\"已附上原报告\",\"artifacts\":[\"/path/to/report.md\"]}}。路径换成实际回执中的 canonical_path；artifact_id 用于 read_artifact。仅重新展示时无需读取或重写正文。",
+            "终审未取得结论而用户希望接管时，调用 ask_human(kind: final_review_takeover) 展示确认卡片；普通聊天答复和自行派发的子审查不改变终审状态。收到宿主接管通知后，保留验证和已有阻塞，正常收尾。",
+        ],
     },
     BuiltinToolSpec {
         name: "ask_human",
         summary: "请求人类输入、选择或确认；form支持 single_select|multi_select|confirm|text|file_picker|custom_html",
-        actions: &["ask_human(message: string, kind?: plan_approval|stage_review_arbitration, form?: {kind, title, options?: [{id, label}]}) — 阶段仲裁用于修复写入被阶段审查拦截，message 说明拟修改内容和验证方法"],
+        actions: &[
+            "ask_human(message: string, kind?: plan_approval|stage_review_arbitration, form?: {kind, title, options?: [{id, label}]}) — 阶段仲裁用于修复写入被阶段审查拦截，message 说明拟修改内容和验证方法",
+            "终审接管：{\"tool\":\"ask_human\",\"params\":{\"kind\":\"final_review_takeover\"}}。终审未取得结论时由宿主提供确认卡，用户可接管本任务并直接继续。",
+            "人工接管终审后，按宿主列出的 FR 编号逐条复核。示例：{\"tool\":\"ask_human\",\"params\":{\"kind\":\"manual_final_review_finding\",\"finding_id\":1,\"evidence\":\"已修复空值处理；src/parser.rs:20，测试回执 output_id=实际ID\"}}。证据写实际修复、出处与结果。用户点确认只关闭这条，验证照常执行。",
+        ],
     },
     BuiltinToolSpec {
         name: "get_step_output",
         summary: "分页取回宿主已保存的工具回执；上游未返回、截断或采集失败而未保存的内容无法恢复。归档摘要是历史线索，具体事实可按 output_id 回查核实，不保证所有历史无损还原",
-        actions: &["get_step_output(output_id: string, branch_id?: string [批量回执中的原始分支 ID，选中后 offset 在分支内计数], offset?: number, limit?: number, raw?: boolean)"],
+        actions: &["get_step_output(output_id: string, branch_id?: string [批量回执中的原始分支 ID，选中后 offset 在分支内计数], offset?: number, limit?: number [默认 3000，最多 6000 字符], raw?: boolean) — has_more 为 true 且需要继续读取时，保持 output_id、分支及 raw 设置，用返回的 next_offset 作为下一页 offset。"],
     },
     BuiltinToolSpec {
         name: "capability_search",
@@ -277,7 +285,7 @@ const BUILTIN_TOOL_SPECS: &[BuiltinToolSpec] = &[
         actions: &[
             "create_document(title: string, content: string, format: md|html|json|csv|txt)",
             "register_file(path: string) — 将已生成的产物文件登记入产物账本（会话 tmp/ 目录与工作区内文件均可，tmp/ 为推荐落点；如 Excel/PDF），任务完成时自动回推给用户",
-            "list_artifacts()",
+            "list_artifacts() — 列出当前会话已登记的文件及 canonical_path；重新交付原件时可直接将路径传给 finish。",
             "read_artifact(artifact_id: string)",
         ],
     },
@@ -372,6 +380,8 @@ mod tests {
         assert!(menu.contains("delete(id|name: string, confirm: true)"));
         assert!(menu.contains("upsert_records(resource_id: string, records: array)"));
         assert!(menu.contains("get_step_output(output_id: string"));
+        assert!(menu.contains("默认 3000，最多 6000 字符"));
+        assert!(menu.contains("用返回的 next_offset 作为下一页 offset"));
         assert!(menu.contains("read_resource(resource_id: string)"));
         assert!(menu.contains("add_platform(name: string, base_url: string"));
         assert!(menu.contains("update_platform(platform_id|platform_name: string"));
@@ -385,6 +395,7 @@ mod tests {
         use crate::agent::{checkpoint::AgentCheckpoint, context::SandwichContext,
             finalization::{acceptance_fingerprint, delivery_body}, types::AgentInstruction};
         let spec = BUILTIN_TOOL_SPECS.iter().find(|s| s.name == "finish").unwrap();
+        assert!(build_local_tools_menu().contains("ask_human(kind: final_review_takeover)"));
         let start = spec.summary.find('{').expect("交付示例缺失");
         let value = serde_json::Deserializer::from_str(&spec.summary[start..])
             .into_iter::<serde_json::Value>().next().unwrap().unwrap();
@@ -400,6 +411,20 @@ mod tests {
         let fingerprint = acceptance_fingerprint(&c, &cp, &payload);
         payload["details"] = serde_json::json!("服务状态尚未核实");
         assert_ne!(fingerprint, acceptance_fingerprint(&c, &cp, &payload));
+    }
+
+    #[test]
+    fn existing_artifact_example_delivers_a_path_through_finish() {
+        let menu = build_local_tools_menu();
+        let line = menu.lines()
+            .find(|line| line.contains("取 artifact_manager.list_artifacts 返回的 canonical_path"))
+            .expect("已有文件交付示例缺失");
+        let json_start = line.find('{').expect("缺少 JSON 示例");
+        let instruction = serde_json::Deserializer::from_str(&line[json_start..])
+            .into_iter::<crate::agent::types::AgentInstruction>()
+            .next().unwrap().unwrap();
+        assert!(crate::agent::dispatcher::is_finish_instruction(&instruction));
+        assert_eq!(instruction.get_params()["artifacts"], serde_json::json!(["/path/to/report.md"]));
     }
 
     #[test]

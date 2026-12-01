@@ -133,6 +133,26 @@ try {
  await evaluate('window.denyClipboard=true;document.execCommand=()=>false');
  await click('button.code-copy-btn');
  await waitFor('document.querySelector("button.code-copy-btn").textContent==="复制失败"');
+ await evaluate(`window.reviewAnswers=[];Object.assign(window.fixtureProps, {
+  isWaitingForHuman:true,humanWaitKey:'live:run-a:wait-a',isSendingHuman:false,
+  humanForm:{kind:'manual_final_review_finding',requestId:'request-a',title:'复核终审问题 FR-1',description:'原审查意见：空值处理失败\\nAgent 提交的修复证据：output-1',options:[]},
+  onSubmitHuman:(...args)=>window.reviewAnswers.push(args),
+ });`);
+ await waitFor(`!!document.querySelector('.manual-review-evidence')`);
+ assert.equal(await evaluate(`document.querySelector('.manual-review-evidence').textContent`), '原审查意见：空值处理失败\nAgent 提交的修复证据：output-1');
+ assert.equal(await evaluate(`document.querySelectorAll('.human-intervention-card button').length`),2);
+ await click('.human-intervention-card .approve-btn');
+ assert.deepEqual(await evaluate('window.reviewAnswers'), [['【终审复核】确认已修复。\n<!--final-review-fixed:request-a-->','live:run-a:wait-a']]);
+ await click('.human-intervention-card .revise-btn');
+ assert.deepEqual(await evaluate('window.reviewAnswers[1]'), ['【终审复核】保留未解决。\n<!--final-review-open:request-a-->','live:run-a:wait-a']);
+ await evaluate(`Object.assign(window.fixtureProps, {
+  humanWaitKey:'live:run-a:wait-b',
+  humanForm:{kind:'final_review_takeover',requestId:'takeover-b',title:'接管本任务终审',description:'AI 终审未取得结论',options:[]},
+ });`);
+ await waitFor(`document.querySelector('.human-intervention-card .approve-btn')?.textContent.includes('确认接管终审')`);
+ await click('.human-intervention-card .approve-btn');
+ assert.deepEqual(await evaluate('window.reviewAnswers[2]'), ['【终审接管】确认转人工验收。\n<!--final-review-takeover:takeover-b-->','live:run-a:wait-b']);
+ console.log('PASS manual final-review card: original finding and evidence, approve/reject bound to the displayed request');
  console.log('PASS real AgentChatStream: copy/fork, keyboard and fallback, streaming selection preservation, single-click deselection, native double-click, explicit code copy');
  console.log('Screenshot: '+join(profile,'screenshot.png'));
 

@@ -86,6 +86,38 @@ fn finalization_preserves_reviewer_role_outputs_in_run_history() {
 }
 
 #[test]
+fn manual_final_review_is_disclosed_in_live_and_saved_delivery() {
+    let db = db();
+    let mut c = context();
+    let mut cp = AgentCheckpoint::new("s".into(), &c);
+    cp.manual_final_review_at = Some("2026-12-01T07:15:00Z".into());
+    cp.last_final_review_blockers.push(crate::agent::reviewer_gatekeeper::BlockingIssue {
+        file: "src/parser.rs".into(), issue: "空值处理失败".into(), requirement: "补覆盖测试".into(),
+    });
+    let form = cp.request_manual_final_review_finding(1, "回归输出 output-1").unwrap();
+    let request = form["request_id"].as_str().unwrap();
+    cp.apply_manual_final_review_reply(&format!("【终审复核】确认已修复。\n<!--final-review-fixed:{request}-->")).unwrap();
+    let mut receipt = ready(&c, &cp);
+    receipt.review = ReceiptReview::TakenOverByUser;
+    cp.pending_finalization = Some(receipt);
+
+    let completion = commit(&db, &mut cp, &mut c).unwrap();
+    let disclosure = "独立 AI 终审未取得结论";
+    assert!(completion["summary"].as_str().unwrap().contains(disclosure));
+    assert_eq!(completion["manual_final_review_decisions"][0]["original_finding"]["issue"], "空值处理失败");
+    let raw: String = db.0.lock().unwrap().query_row(
+        "SELECT completion_json FROM agent_run_traces WHERE id='run'", [], |row| row.get(0),
+    ).unwrap();
+    let saved: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(saved["manual_final_review_decisions"][0]["submitted_evidence"], "回归输出 output-1");
+    let content: String = db.0.lock().unwrap().query_row(
+        "SELECT content FROM chat_messages WHERE session_id='s' AND role='assistant'", [], |row| row.get(0),
+    ).unwrap();
+    assert!(content.contains(disclosure));
+    assert!(content.contains("人工复核确认已修复：FR-1"));
+}
+
+#[test]
 fn executor_payload_cannot_create_final_review_role_outputs() {
     let db = db();
     let mut c = context();

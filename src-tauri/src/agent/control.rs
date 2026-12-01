@@ -532,6 +532,26 @@ pub async fn cancel_agent_waiting_checkpoint(
     crate::agent::checkpoint::cancel_waiting_checkpoint(state.inner(), &session_id, checkpoint_version)
 }
 
+#[tauri::command]
+pub async fn take_over_saved_final_review(
+    state: State<'_, DbState>,
+    session_id: String,
+    checkpoint_version: i64,
+) -> Result<(), String> {
+    let _owner = SessionExecutionOwner::acquire(&session_id, &uuid::Uuid::new_v4().to_string())?;
+    crate::agent::checkpoint::take_over_saved_final_review(state.inner(), &session_id, checkpoint_version)
+}
+
+#[tauri::command]
+pub async fn disable_saved_stage_review(
+    state: State<'_, DbState>,
+    session_id: String,
+    checkpoint_version: i64,
+) -> Result<(), String> {
+    let _owner = SessionExecutionOwner::acquire(&session_id, &uuid::Uuid::new_v4().to_string())?;
+    crate::agent::checkpoint::disable_saved_stage_review(state.inner(), &session_id, checkpoint_version)
+}
+
 pub(crate) async fn cancel_run(
     session_id: &str,
     expected_run: Option<&str>,

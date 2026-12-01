@@ -14,6 +14,7 @@ use uuid::Uuid;
 mod durable;
 mod child_dispatch;
 mod inquiry_ops;
+mod manual_final_review;
 mod plan_batch;
 mod plan_ops;
 mod review_state;
@@ -88,6 +89,18 @@ pub struct AgentCheckpoint {
     /// 上次审查结果（审查指纹=diff+交付摘要未变时复用上次拦截，避免浪费 Token）
     #[serde(default)]
     pub last_review_result: Option<crate::agent::reviewer_gatekeeper::ReviewResult>,
+    /// 后续终审请求失败时，仍保留最近一次已经核实的阻塞意见。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) last_final_review_blockers: Vec<crate::agent::reviewer_gatekeeper::BlockingIssue>,
+    /// 用户通过桌面入口接管本任务的独立终审。值为确认时间，随原任务恢复。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) manual_final_review_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) pending_manual_final_review: Option<manual_final_review::ManualFinalReviewRequest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) pending_final_review_takeover: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) manual_final_review_decisions: Vec<manual_final_review::ManualFinalReviewDecision>,
     /// prepare_finish 沉淀的终态收据：diff/scope/契约未变时 finish 直接复用其结论，
     /// 不重复执行义务验证与终审 LLM 调用。
     #[serde(default)]
@@ -427,6 +440,11 @@ impl AgentCheckpoint {
             repeated_blocker_count: 0,
             last_reviewed_diff_hash: None,
             last_review_result: None,
+            last_final_review_blockers: Vec::new(),
+            manual_final_review_at: None,
+            pending_manual_final_review: None,
+            pending_final_review_takeover: None,
+            manual_final_review_decisions: Vec::new(),
             pending_finalization: None,
             pending_task_failure: None,
             reviewer_dispatches: Default::default(),
@@ -666,6 +684,8 @@ impl AgentCheckpoint {
     pub fn mark_failed(&mut self, reason: String, context: &SandwichContext) {
         self.phase = AgentPhase::Failed;
         self.prepared_instruction = None;
+        self.pending_manual_final_review = None;
+        self.pending_final_review_takeover = None;
         self.last_error = Some(reason);
         self.refresh_context(context);
     }
@@ -1002,6 +1022,9 @@ pub struct AgentCheckpointSummary {
     pub auto_pilot: bool,
     #[serde(default)]
     pub stages: crate::agent::stage_settings::StageSettings,
+    pub can_take_over_final_review: bool,
+    pub can_disable_stage_review: bool,
+    pub manual_final_review_at: Option<String>,
     #[serde(default)]
     pub task_review_routing: Option<TaskReviewRouting>,
     pub step_id: usize,
@@ -1021,9 +1044,12 @@ pub async fn get_agent_checkpoint(
 
 impl AgentCheckpointSummary {
     pub(crate) fn from_checkpoint(cp: AgentCheckpoint) -> Self {
-        let form = cp.stage_arbitration.as_ref()
+        let can_take_over_final_review = cp.can_take_over_final_review();
+        let can_disable_stage_review = cp.can_disable_stage_review();
+        let form = (cp.phase == AgentPhase::WaitUser).then(|| cp.manual_final_review_form()).flatten()
+            .or_else(|| cp.stage_arbitration.as_ref()
             .filter(|_| cp.phase == AgentPhase::WaitUser)
-            .map(|request| request.form(cp.last_error.as_deref().unwrap_or_default()))
+            .map(|request| request.form(cp.last_error.as_deref().unwrap_or_default())))
             .or_else(|| cp
             .prepared_instruction
             .as_ref()
@@ -1041,6 +1067,9 @@ impl AgentCheckpointSummary {
             plan_mode: Some(cp.plan_mode.as_str().to_string()),
             auto_pilot: cp.auto_pilot,
             stages: cp.stages,
+            can_take_over_final_review,
+            can_disable_stage_review,
+            manual_final_review_at: cp.manual_final_review_at,
             task_review_routing: cp.task_review_routing,
             step_id: cp.step_id,
             user_goal: if cp.data.current_goal.is_empty() {
@@ -1053,6 +1082,36 @@ impl AgentCheckpointSummary {
             form,
         }
     }
+}
+
+impl AgentCheckpoint {
+    fn can_take_over_final_review(&self) -> bool {
+        self.phase == AgentPhase::Failed && self.can_request_final_review_takeover()
+    }
+
+    fn can_disable_stage_review(&self) -> bool {
+        self.phase == AgentPhase::Failed
+            && !self.data.history_task_id.is_empty()
+            && self.stages.stage_review != Some(false)
+    }
+}
+
+/// 入口持有会话执行权，版本校验防止迟到的确认误用到另一任务。
+pub(crate) fn take_over_saved_final_review(db: &DbState, session: &str, version: i64) -> Result<(), String> {
+    let mut checkpoint = load_checkpoint(db, session)?
+        .filter(|cp| cp.version == version && cp.can_take_over_final_review())
+        .ok_or("终审状态已变化，或当前没有可以接管的未完成终审。请重新查看任务。")?;
+    checkpoint.accept_final_review_takeover();
+    save_checkpoint(db, &mut checkpoint)
+}
+
+pub(crate) fn disable_saved_stage_review(db: &DbState, session: &str, version: i64) -> Result<(), String> {
+    let mut checkpoint = load_checkpoint(db, session)?
+        .filter(|cp| cp.version == version && cp.can_disable_stage_review())
+        .ok_or("任务状态已变化，或阶段审查已关闭。请重新查看任务。")?;
+    checkpoint.stages.stage_review = Some(false);
+    checkpoint.pending_finalization = None;
+    save_checkpoint(db, &mut checkpoint)
 }
 
 pub(crate) fn load_waiting_checkpoint(
@@ -1071,6 +1130,8 @@ pub(crate) fn cancel_waiting_checkpoint(db: &DbState, session_id: &str, version:
     let reason = "用户停止了已保存的人工等待。";
     checkpoint.phase = AgentPhase::Failed;
     checkpoint.prepared_instruction = None;
+    checkpoint.pending_manual_final_review = None;
+    checkpoint.pending_final_review_takeover = None;
     checkpoint.last_error = Some(reason.into());
     checkpoint.updated_at = Utc::now().to_rfc3339();
     let mut conn = db.0.lock().map_err(|error| error.to_string())?;

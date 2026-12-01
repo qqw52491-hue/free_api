@@ -912,6 +912,72 @@ async fn disabled_final_review_still_executes_verification_for_full_delivery() {
 }
 
 #[tokio::test]
+async fn user_takes_over_unavailable_final_review_on_resume_without_waiving_checks() {
+    use crate::agent::checkpoint::{load_checkpoint, save_checkpoint, take_over_saved_final_review, AgentCheckpointSummary};
+    use crate::agent::child_reviewer::retirement_tests::MockReviewer;
+
+    let mock = MockReviewer::new(vec![json!({"verdict":"passed","score":90,"blocking_issues":[],"summary":"fixture"})]).await;
+    let workspace = mock.root.join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let baseline = GitBaseline::non_git();
+    let app = tauri::test::mock_app();
+    let (_tx, mut rx) = watch::channel(0);
+    let instruction = serde_json::from_value(json!({"tool":"finish","params":{"summary":"检查报告"}})).unwrap();
+    let mut routing = ModelRoutingConfig::default();
+    routing.role_models.insert("reviewer".into(), "mock".into());
+
+    for (name, command, preserve_blocker) in [("pass", "true", false), ("verify-fails", "false", true), ("known-blocker", "true", true)] {
+        let mut c = context();
+        c.record_side_effect(1, "local_file".into(), "report.txt".into());
+        c.change_verification = Some(ChangeVerification { status: "verified".into(), evidence_refs: vec!["step_1".into()], waived_reason: None });
+        c.review_contract = Some(serde_json::from_value(json!({"scope_statement":"current task","obligations":[{
+            "id":"check","question":"explicit verification","status":"evidenced","evidence_refs":["step_1"],"closure_form":"command","verify_command":command
+        }]})).unwrap());
+        let mut cp = AgentCheckpoint::new(name.into(), &c);
+        cp.stages.final_review = Some(true);
+        cp.stages.stage_review = Some(true);
+        cp.last_review_result = Some(ReviewResult::failed_open("所有配置的审查模型均不可用", "mock", "diff"));
+        if preserve_blocker {
+            cp.last_final_review_blockers.push(BlockingIssue { file: "report.txt".into(), issue: "缺少已知验证证据".into(), requirement: "补充证据".into() });
+        }
+        cp.mark_failed("任务已停止".into(), &c);
+        save_checkpoint(&mock.db, &mut cp).unwrap();
+        assert!(AgentCheckpointSummary::from_checkpoint(cp.clone()).can_take_over_final_review);
+        assert!(take_over_saved_final_review(&mock.db, name, cp.version - 1).is_err());
+        assert!(load_checkpoint(&mock.db, name).unwrap().unwrap().manual_final_review_at.is_none());
+        take_over_saved_final_review(&mock.db, name, cp.version).unwrap();
+        let mut resumed = load_checkpoint(&mock.db, name).unwrap().unwrap();
+        assert!(!AgentCheckpointSummary::from_checkpoint(resumed.clone()).can_take_over_final_review);
+        resumed.resume_failed_task(&mut c, "续跑原任务");
+        assert!(resumed.manual_final_review_at.is_some());
+        assert!(c.turns_history.iter().any(|message| message.content.as_str().is_some_and(|s| s.contains("用户已接管终审") && s.contains("正常提交 finish"))));
+        assert_eq!(resumed.stages, cp.stages);
+        assert!(AgentCheckpoint::new(name.into(), &c).manual_final_review_at.is_none());
+
+        let evaluation = evaluate_completion(app.handle(), &mock.db, &mut c, &mut resumed,
+            name, name, 5, &workspace, &baseline, Utc::now(), &routing, &mut rx,
+            &instruction, CompletionMode::Finish, false, false).await;
+        assert_eq!(evaluation.receipt.review, ReceiptReview::TakenOverByUser);
+        assert!(evaluation.review_result.is_none());
+        assert_eq!(evaluation.receipt.is_ready(), name == "pass", "{:?}", evaluation.receipt);
+        assert_eq!(matches!(evaluation.receipt.verification, ReceiptVerification::Failed { .. }), name == "verify-fails");
+        assert_eq!(evaluation.receipt.blockers.iter().any(|b| b.contains("缺少已知验证证据")), preserve_blocker);
+        if preserve_blocker {
+            let form = resumed.request_manual_final_review_finding(1, "已修复，请核对实际测试记录").unwrap();
+            let request = form["request_id"].as_str().unwrap();
+            resumed.apply_manual_final_review_reply(&format!("【终审复核】确认已修复。\n<!--final-review-fixed:{request}-->")).unwrap();
+            let after = evaluate_completion(app.handle(), &mock.db, &mut c, &mut resumed,
+                name, name, 6, &workspace, &baseline, Utc::now(), &routing, &mut rx,
+                &instruction, CompletionMode::Finish, false, false).await;
+            assert!(!after.receipt.blockers.iter().any(|b| b.contains("缺少已知验证证据")));
+            assert_eq!(after.receipt.is_ready(), name == "known-blocker", "{:?}", after.receipt);
+            assert_eq!(matches!(after.receipt.verification, ReceiptVerification::Failed { .. }), name == "verify-fails");
+        }
+    }
+    assert!(mock.requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn complex_readonly_finish_cannot_skip_selected_discussion() {
     use std::sync::{Arc,Mutex};
     use crate::agent::checkpoint::PlanPhase;
