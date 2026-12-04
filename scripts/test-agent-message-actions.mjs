@@ -106,12 +106,14 @@ try {
  assert(await evaluate(`document.elementFromPoint(${start.x},${start.y})?.matches(${JSON.stringify(preview)})`),'drag starts over the preview text');
  await mouse('mouseMoved',start.x,start.y);
  await mouse('mousePressed',start.x,start.y);
+ const dragEnd = await rangePoint(11);
+ await call('Input.dispatchMouseEvent',{type:'mouseMoved',x:dragEnd.x,y:dragEnd.y,button:'left',buttons:1});
  await evaluate(`(()=>{const t=document.querySelector(${JSON.stringify(preview)}).firstChild;getSelection().setBaseAndExtent(t,0,t,11)})()`);
  const selected = await evaluate('getSelection().toString()');
  await evaluate(`window.fixtureProps.completionPreview+=' foxtrot golf hotel'`);
  await new Promise(r=>setTimeout(r,750));
  assert.equal(await evaluate(`document.querySelector(${JSON.stringify(preview)}).textContent`),'alpha bravo charlie delta echo','stream update keeps the selected DOM during drag');
- await mouse('mouseReleased',start.x,start.y);
+ await mouse('mouseReleased',dragEnd.x,dragEnd.y);
  assert.equal(await evaluate('getSelection().toString()'),selected,'releasing the pointer leaves the selected text intact');
  assert.equal(await evaluate('window.copied'),null,'drag selection does not write to the clipboard');
  await mouse('mousePressed',start.x,start.y);await mouse('mouseReleased',start.x,start.y);
@@ -122,13 +124,28 @@ try {
  }
  assert.equal(await evaluate('getSelection().toString()'),'alpha','double-click keeps native word selection');
  assert.equal(await evaluate('window.copied'),null);
+ await call('Input.dispatchKeyEvent',{type:'keyDown',key:'Escape',code:'Escape',windowsVirtualKeyCode:27});
+ await call('Input.dispatchKeyEvent',{type:'keyUp',key:'Escape',code:'Escape',windowsVirtualKeyCode:27});
+ assert(await evaluate('getSelection().isCollapsed'),'Escape dismisses a chat selection');
 
  await evaluate(`Object.assign(window.fixtureProps, {isRunning:false,completionPending:false,completionPreview:''});
- window.fixtureProps.legacyMessages[1].content='Selectable <span class="code-copy-btn" data-code="unwanted">text</span>\\n\\n\x60\x60\x60text\\nactual code\\n\x60\x60\x60';`);
+ window.fixtureProps.legacyMessages[1].content='Selectable <span class="code-copy-btn" data-code="unwanted">text</span>\\n\\n| Container | Status |\\n| --- | --- |\\n| service-a | Running |\\n\\n\x60\x60\x60text\\nactual code\\n\x60\x60\x60';`);
  await waitFor('!!document.querySelector(".code-block-header > button.code-copy-btn")');
  await evaluate('document.querySelector("span.code-copy-btn").click()');
  assert.equal(await evaluate('window.copied'),null,'a CSS class on ordinary text cannot initiate copy');
+ await evaluate(`(() => {
+  const message = document.querySelector('.saved-message.from-agent');
+  const table = message.querySelector('table');
+  const first = table.querySelector('th').firstChild;
+  const last = table.querySelector('td:last-child').firstChild;
+  const selectCells = () => getSelection().setBaseAndExtent(first, 0, last, last.length);
+  selectCells();
+  // Reapply the range during the release, after the pointerdown handler has cleared it.
+  document.addEventListener('mousedown', event => event.preventDefault(), {once:true});
+  document.addEventListener('mouseup', event => { event.preventDefault(); selectCells(); }, {once:true});
+ })()`);
  await click('button.code-copy-btn');
+ assert(await evaluate('getSelection().isCollapsed'),'clicking a control dismisses the old cross-cell selection');
  await waitFor('window.copied==="actual code"');
  await evaluate('window.denyClipboard=true;document.execCommand=()=>false');
  await click('button.code-copy-btn');
@@ -152,6 +169,43 @@ try {
  await waitFor(`document.querySelector('.human-intervention-card .approve-btn')?.textContent.includes('确认接管终审')`);
  await click('.human-intervention-card .approve-btn');
  assert.deepEqual(await evaluate('window.reviewAnswers[2]'), ['【终审接管】确认转人工验收。\n<!--final-review-takeover:takeover-b-->','live:run-a:wait-b']);
+
+ await evaluate(`Object.assign(window.fixtureProps, {
+  currentGoal:'', isWaitingForHuman:false, humanForm:null,
+  legacyMessages:Array.from({length:36}, (_, index)=>[
+   {id:'nav-q-'+index, role:'user', content:'Question '+index, created_at:'2026-11-05T05:38:32Z'},
+   {id:'nav-a-'+index, role:'assistant', content:('History paragraph '+index+'\\n\\n').repeat(12), created_at:'2026-11-05T05:39:00Z'},
+  ]).flat(),
+ });
+ window.selectAcrossHistory = () => {
+  const paragraphs = document.querySelectorAll('.saved-message.from-agent .markdown-segment p');
+  const first = paragraphs[0].firstChild;
+  const last = paragraphs[paragraphs.length-1].firstChild;
+  getSelection().setBaseAndExtent(first, 0, last, last.length);
+ };`);
+ const firstTick = '.question-nav-tick[data-preview-id="legacy-nav-q-0"]';
+ const lastTick = '.question-nav-tick[data-preview-id="legacy-nav-q-35"]';
+ await waitFor(`!!document.querySelector(${JSON.stringify(firstTick)}) && document.querySelectorAll('.saved-message.from-agent .markdown-segment p').length > 50`);
+ assert.equal(await evaluate(`document.querySelector('[data-tl="legacy-nav-q-0"]')`), null, 'the first question starts outside the mounted history');
+ await evaluate(`(() => { const stream = document.querySelector('.process-tree'); stream.scrollTop = stream.scrollHeight; window.selectAcrossHistory(); })()`);
+ assert(await evaluate(`getSelection().toString().includes('History paragraph 35') && document.querySelector('.process-tree').scrollTop > 1000`));
+ await click(firstTick);
+ assert(await evaluate('getSelection().isCollapsed'), 'one question-marker click removes a range spanning several messages');
+ await waitFor(`(() => {
+  const first = document.querySelector('[data-tl="legacy-nav-q-0"]')?.getBoundingClientRect();
+  const stream = document.querySelector('.process-tree').getBoundingClientRect();
+  return first && first.top >= stream.top && first.bottom < stream.bottom;
+ })()`);
+
+ const lastPoint = await evaluate(`(() => {const r = document.querySelector(${JSON.stringify(lastTick)}).getBoundingClientRect(); return { x:r.x+r.width/2, y:r.y+r.height/2 };})()`);
+ await mouse('mouseMoved',lastPoint.x,lastPoint.y);
+ await waitFor(`document.querySelector(${JSON.stringify(lastTick)}).hasAttribute('aria-describedby')`);
+ await evaluate('window.selectAcrossHistory()');
+ await call('Input.dispatchKeyEvent',{type:'keyDown',key:'Escape',code:'Escape',windowsVirtualKeyCode:27});
+ await call('Input.dispatchKeyEvent',{type:'keyUp',key:'Escape',code:'Escape',windowsVirtualKeyCode:27});
+ assert(await evaluate('getSelection().isCollapsed'), 'Escape clears cross-message selection even with a question preview open');
+ await waitFor(`!document.querySelector(${JSON.stringify(lastTick)}).hasAttribute('aria-describedby')`);
+ console.log('PASS question rail: one click reveals far history, cross-message selection clears, and Escape also closes the open preview');
  console.log('PASS manual final-review card: original finding and evidence, approve/reject bound to the displayed request');
  console.log('PASS real AgentChatStream: copy/fork, keyboard and fallback, streaming selection preservation, single-click deselection, native double-click, explicit code copy');
  console.log('Screenshot: '+join(profile,'screenshot.png'));

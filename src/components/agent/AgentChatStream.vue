@@ -1,5 +1,5 @@
 <template>
-    <div class="agent-stream-shell" @click.capture="stopSelectionClick">
+    <div ref="streamShell" class="agent-stream-shell" @click.capture="stopSelectionClick">
         <AgentQuestionNav :marks="questionMarks" :active-id="activeQuestionId" @select="jumpToQuestion" />
     <div ref="streamElement" class="process-tree" data-preview-viewport :class="{ 'is-running': isRunning }" aria-label="Agent 分层执行过程" @scroll.passive="onStreamScroll">
         <div class="stream-sticky-actions">
@@ -26,7 +26,7 @@
             </div>
         </div>
 
-        <div class="stream-centered-content" :class="{ 'is-ambient': streamViewMode === 'ambient' }">
+        <div class="stream-centered-content" data-selection-gutter :class="{ 'is-ambient': streamViewMode === 'ambient' }">
             <section v-if="!currentGoal && !timelineEntries.length && !visibleLegacyMessages.length" class="empty-conversation">
                 <div class="empty-logo">
                     <svg width="22" height="22" viewBox="0 0 24 24" fill="currentColor" stroke="none">
@@ -1425,7 +1425,7 @@
     </div>
 </template>
 <script setup lang="ts">
-import { stopSelectionClick } from "../../utils/selection";
+import { bindChatSelection, getSelectionIn, stopSelectionClick } from "../../utils/selection";
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowReactive, useTemplateRef, watch, type ComputedRef } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import { copyPlainText } from "../../utils/clipboard";
@@ -1667,16 +1667,35 @@ function pauseLiveFollow() {
 }
 
 let timelineNavigationRequest = 0;
-async function scrollToTimelineEntry(id: string) {
+function centerTimelineEntry(scroller: HTMLElement, entry: Element) {
+    const bounds = entry.getBoundingClientRect();
+    const centerOffset = Math.max(0, (scroller.clientHeight - bounds.height) / 2);
+    const top = scroller.scrollTop + bounds.top - scroller.getBoundingClientRect().top - scroller.clientTop - centerOffset;
+    const target = Math.max(0, Math.min(top, scroller.scrollHeight - scroller.clientHeight));
+    if (Math.abs(target - scroller.scrollTop) > 1) scroller.scrollTo({ top: target, behavior: "instant" });
+}
+
+async function scrollToTimelineEntry(id: string, immediate = false) {
     const request = ++timelineNavigationRequest;
     if (id.startsWith("legacy-")) await legacyHistoryList.value?.reveal(id.slice("legacy-".length));
     else await timelineSectionsRef.value?.reveal(id);
     await nextTick();
     if (request !== timelineNavigationRequest || !props.viewActive) return false;
-    const el = streamElement.value?.querySelector(`[data-tl="${CSS.escape(id)}"]`);
-    if (!el) return false;
+    const scroller = streamElement.value;
+    const el = scroller?.querySelector(`[data-tl="${CSS.escape(id)}"]`);
+    if (!scroller || !el) return false;
     pauseLiveFollow();
-    el.scrollIntoView({ behavior: "smooth", block: "center" });
+    if (immediate) {
+        centerTimelineEntry(scroller, el);
+        // Newly visible history can change size after the first scroll.
+        requestAnimationFrame(() => {
+            if (request === timelineNavigationRequest && props.viewActive && el.isConnected && streamElement.value === scroller) {
+                centerTimelineEntry(scroller, el);
+            }
+        });
+    } else {
+        el.scrollIntoView({ behavior: "smooth", block: "center" });
+    }
     // 短暂高亮锚定目标，让"跳到的是哪步"肉眼可辨
     el.classList.add("tl-anchor-flash");
     setTimeout(() => el.classList.remove("tl-anchor-flash"), 1600);
@@ -1967,6 +1986,7 @@ function handleDownloadArtifact(_artifact: ArtifactDescriptor) {
     // 下载逻辑由 ArtifactCard 自带处理，此处保留钩子
 }
 const streamElement = ref<HTMLElement | null>(null);
+const streamShell = useTemplateRef<HTMLElement>("streamShell");
 const legacyHistoryList = ref<{ reveal(id: string): Promise<boolean> } | null>(null);
 const timelineSectionsRef = ref<{ reveal(id: string): Promise<boolean> } | null>(null);
 const activeQuestionId = ref<string | null>(null);
@@ -2021,7 +2041,8 @@ function setQuestionAnchor(id: string, element: unknown) {
     scheduleQuestionPosition();
 }
 async function jumpToQuestion(id: string) {
-    if (await scrollToTimelineEntry(id)) activeQuestionId.value = id;
+    clearStreamSelection();
+    if (await scrollToTimelineEntry(id, true)) activeQuestionId.value = id;
 }
 onBeforeUnmount(() => {
     questionNavDisposed = true;
@@ -3633,12 +3654,27 @@ function onPaneScrollCapture(event: Event) {
     if (!el) return;
     if (el.scrollHeight - el.clientHeight - el.scrollTop < 12) detachedThoughtPanes.delete(el); // 回底→恢复
 }
+function clearStreamSelection() {
+    const stream = streamElement.value;
+    if (stream) getSelectionIn(stream)?.removeAllRanges();
+}
+function onSelectionEscape(event: KeyboardEvent) {
+    if (event.key === "Escape" && !event.defaultPrevented && !event.isComposing) {
+        clearStreamSelection();
+    }
+}
+let unbindChatSelection: (() => void) | undefined;
 onMounted(() => {
+    if (streamShell.value) unbindChatSelection = bindChatSelection(streamShell.value);
+    // The anchored tooltip can stop Escape before it reaches the document.
+    window.addEventListener("keydown", onSelectionEscape, true);
     streamElement.value?.addEventListener("wheel", onPaneWheelCapture, { capture: true, passive: true });
     streamElement.value?.addEventListener("touchmove", onPaneTouchCapture, { capture: true, passive: true });
     streamElement.value?.addEventListener("scroll", onPaneScrollCapture, true);
 });
 onBeforeUnmount(() => {
+    unbindChatSelection?.();
+    window.removeEventListener("keydown", onSelectionEscape, true);
     streamElement.value?.removeEventListener("wheel", onPaneWheelCapture, true);
     streamElement.value?.removeEventListener("touchmove", onPaneTouchCapture, true);
     streamElement.value?.removeEventListener("scroll", onPaneScrollCapture, true);

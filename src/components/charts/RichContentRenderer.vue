@@ -30,18 +30,19 @@ const sanitizeCache = new Map<string, string>();
 const MAX_SANITIZE_CACHE = 800;
 const MAX_SANITIZE_LENGTH = 60000;
 
-function renderSegmentMarkdown(segment: string): string {
-  const cached = sanitizeCache.get(segment);
+function renderSegmentMarkdown(segment: string, cache: boolean): string {
+  const cacheable = cache && segment.length <= MAX_SANITIZE_LENGTH;
+  const cached = cacheable ? sanitizeCache.get(segment) : undefined;
   if (cached !== undefined) {
     sanitizeCache.delete(segment);
     sanitizeCache.set(segment, cached);
     return cached;
   }
-  const sanitized = DOMPurify.sanitize(renderMarkdown(segment), {
+  const sanitized = DOMPurify.sanitize(renderMarkdown(segment, { cache }), {
     FORBID_TAGS: ["form", "iframe", "object", "embed", "script", "style"],
     USE_PROFILES: { html: true, svg: true, mathMl: true },
   });
-  if (segment.length <= MAX_SANITIZE_LENGTH) {
+  if (cacheable) {
     if (sanitizeCache.size >= MAX_SANITIZE_CACHE) {
       const oldestKeys = Array.from(sanitizeCache.keys()).slice(0, 100);
       for (const k of oldestKeys) sanitizeCache.delete(k);
@@ -52,7 +53,8 @@ function renderSegmentMarkdown(segment: string): string {
 }
 
 function renderMarkdownPreview(segment: string): string {
-  return DOMPurify.sanitize(renderMarkdown(segment), {
+  // A draft can still grow when the typing animation is paused or skipped.
+  return DOMPurify.sanitize(renderMarkdown(segment, { cache: false }), {
     USE_PROFILES: { html: true },
     FORBID_TAGS: ["form", "iframe", "object", "embed", "script", "style", "img", "video", "audio", "source"],
     FORBID_ATTR: ["style", "href", "src", "srcset"],
@@ -64,6 +66,7 @@ function renderMarkdownPreview(segment: string): string {
 import { computed, defineAsyncComponent, onBeforeUnmount, ref, shallowRef, watch } from "vue";
 import { marked } from "marked";
 import { copyPlainText } from "../../utils/clipboard";
+import { getSelectionIn } from "../../utils/selection";
 import MarkdownImageGallery from './MarkdownImageGallery.vue';
 import { standaloneImages, type MarkdownImage } from './markdownImages';
 
@@ -101,12 +104,7 @@ const renderState = shallowRef(renderInput.value);
 let selectionPointerId: number | null = null;
 
 function hasContentSelection(): boolean {
-  const selection = document.getSelection();
-  if (!root.value || !selection || selection.isCollapsed) return false;
-  for (let i = 0; i < selection.rangeCount; i++) {
-    if (selection.getRangeAt(i).intersectsNode(root.value)) return true;
-  }
-  return false;
+  return !!(root.value && getSelectionIn(root.value));
 }
 
 function updateRenderedContent() {
@@ -178,7 +176,7 @@ defineEmits<{
 const MERMAID_KEYWORDS = /^(?:flowchart|graph|sequenceDiagram|classDiagram|stateDiagram|erDiagram|gantt|mindmap|pie|gitGraph|journey|quadrantChart|xychart-beta|packet-beta|architecture-beta|kanban)/i;
 
 const parsedBlocks = computed<ContentBlock[]>(() => {
-  const { content: text, markdownPreview } = renderState.value;
+  const { content: text, streaming, markdownPreview } = renderState.value;
   if (!text) return [];
   if (markdownPreview) {
     return [{
@@ -197,7 +195,7 @@ const parsedBlocks = computed<ContentBlock[]>(() => {
   }
 
   if (!tokens || tokens.length === 0) {
-    return [{ type: "markdown", content: text, html: renderSegmentMarkdown(text) }];
+    return [{ type: "markdown", content: text, html: renderSegmentMarkdown(text, !streaming) }];
   }
 
   const blocks: ContentBlock[] = [];
@@ -209,7 +207,7 @@ const parsedBlocks = computed<ContentBlock[]>(() => {
       blocks.push({
         type: "markdown",
         content: trimmed,
-        html: renderSegmentMarkdown(trimmed),
+        html: renderSegmentMarkdown(trimmed, !streaming),
       });
     }
     accumulatedMarkdown = "";
@@ -266,7 +264,7 @@ const parsedBlocks = computed<ContentBlock[]>(() => {
   }
 
   flushMarkdown();
-  return blocks.length ? blocks : [{ type: "markdown", content: text, html: renderSegmentMarkdown(text) }];
+  return blocks.length ? blocks : [{ type: "markdown", content: text, html: renderSegmentMarkdown(text, !streaming) }];
 });
 
 function decorateStreamingTail(html: string): string {
@@ -331,8 +329,9 @@ function decorateStreamingTail(html: string): string {
 }
 
 function getBlockHtml(block: ContentBlock, idx: number): string {
-  const baseHtml = block.html ?? renderSegmentMarkdown(block.content);
-  if (!renderState.value.streaming || idx !== parsedBlocks.value.length - 1) {
+  const { streaming } = renderState.value;
+  const baseHtml = block.html ?? renderSegmentMarkdown(block.content, !streaming);
+  if (!streaming || idx !== parsedBlocks.value.length - 1) {
     return baseHtml;
   }
   return decorateStreamingTail(baseHtml);

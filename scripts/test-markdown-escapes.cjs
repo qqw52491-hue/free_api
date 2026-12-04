@@ -6,7 +6,7 @@ const vm = require('node:vm');
 const ts = require('typescript');
 const root = path.resolve(__dirname, '..');
 const file = path.join(root, 'src/components/agent/format.ts');
-const compiled = ts.transpileModule(fs.readFileSync(file, 'utf8'), {
+const compiled = ts.transpileModule(fs.readFileSync(file, 'utf8') + '\nexport { markdownCache };', {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true },
 }).outputText;
 const m = { exports: {} };
@@ -15,7 +15,7 @@ vm.runInThisContext('(function(require,module,exports){' + compiled + '\n})', { 
   if (id === '@tauri-apps/api/core') return { convertFileSrc: value => value };
   return require(id);
 }, m, m.exports);
-const { renderMarkdown, normalizeStreamingMarkdown } = m.exports;
+const { renderMarkdown, normalizeStreamingMarkdown, markdownCache } = m.exports;
 
 function copiedCode(markdown) {
   const html = renderMarkdown(markdown);
@@ -62,3 +62,17 @@ for (const source of [String.raw`解释 ---\n 的含义`, '`' + String.raw`---\n
   assert(!renderMarkdown(source).includes('<hr'), 'only a standalone non-code separator is repaired');
 }
 console.log('PASS standalone escaped separators: visible hr, raw source unchanged, code/inline/prose/indent/double escapes preserved');
+
+markdownCache.clear();
+const stableMarkdown = '## 已交付\n\n历史正文。';
+const stableHtml = renderMarkdown(stableMarkdown);
+const streamedMarkdown = '## 正在生成\n\n| 项目 | 状态 |\n| --- | --- |\n| 测试 | ✅ |\n\n```js\nconst text = "a\\nb";\n```\n\n$E=mc^2$';
+for (let length = 1; length <= streamedMarkdown.length; length++) {
+  renderMarkdown(streamedMarkdown.slice(0, length), { cache: false });
+}
+assert.deepEqual([...markdownCache.keys()], [stableMarkdown], 'streaming prefixes must not accumulate or displace stable entries');
+assert.equal(renderMarkdown(stableMarkdown, { cache: false }), stableHtml);
+const previewHtml = renderMarkdown(streamedMarkdown, { cache: false });
+assert.equal(renderMarkdown(streamedMarkdown), previewHtml, 'bypassing the cache preserves the formatted HTML');
+assert.equal(markdownCache.get(streamedMarkdown), previewHtml, 'the published message can still be cached');
+console.log('PASS streamed Markdown bypasses the formatter cache and preserves the final HTML');

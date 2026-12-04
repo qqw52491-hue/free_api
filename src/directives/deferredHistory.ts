@@ -1,3 +1,4 @@
+import { isTauri } from "@tauri-apps/api/core";
 import type { ObjectDirective } from "vue";
 
 type HistoryNode = {
@@ -48,7 +49,9 @@ function flush() {
 
 function enable(element: HTMLElement) {
   if (supported === undefined) {
-    supported = typeof CSS !== "undefined"
+    // Keep history paintable in Linux WebKitGTK while investigating stale selection highlights.
+    const isLinuxDesktop = isTauri() && /^Linux\b/.test(window.navigator.platform);
+    supported = !isLinuxDesktop && typeof CSS !== "undefined"
       && CSS.supports("content-visibility", "auto")
       && CSS.supports("contain-intrinsic-size", "auto 1px auto 1px");
   }

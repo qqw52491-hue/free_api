@@ -240,7 +240,7 @@
                                 {{ copiedKey === '思考内容' ? '已复制 ✓' : '复制思考' }}
                             </button>
                         </div>
-                        <div v-if="activeThoughtText" class="narrative-copy markdown-body" v-html="renderMarkdown(activeThoughtText)"></div>
+                        <div v-if="activeThoughtText" class="narrative-copy markdown-body" v-html="renderedActiveThought"></div>
                         <p v-else class="narrative-copy empty-placeholder">正在等待模型返回思考内容…</p>
                     </div>
                 </div>
@@ -675,6 +675,7 @@ const emit = defineEmits<{
 
 const selectedAgentId = ref("master");
 const activeTab = ref<"preview" | "detail" | "diff" | "team" | "context" | "resources">("detail");
+const renderedActiveThought = computed(() => renderMarkdown(props.activeThoughtText, { cache: false }));
 const displayedWorkersList = computed(() => props.teamState?.workers || []);
 const currentStepSubagents = computed(() => extractSubagentsFromStep(props.selectedStep, props.steps, displayedWorkersList.value));
 

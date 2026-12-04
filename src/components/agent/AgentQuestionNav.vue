@@ -68,6 +68,8 @@ function selectMark(id: string) {
     height: 0;
     width: 18px;
     z-index: 15;
+    -webkit-user-select: none;
+    user-select: none;
 }
 .question-nav-track {
     position: absolute;

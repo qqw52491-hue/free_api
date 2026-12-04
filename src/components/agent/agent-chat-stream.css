@@ -17,6 +17,8 @@
     padding: 18px clamp(16px, 4vw, 48px) 24px;
     overflow-y: auto;
     overscroll-behavior: contain;
+    -webkit-user-select: none;
+    user-select: none;
     background: var(--theme-bg-base, #141416);
     color: var(--theme-text-primary, #e4e4e7);
     font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
@@ -31,6 +33,8 @@
     display: flex;
     flex-direction: column;
     gap: var(--stream-entry-gap);
+    -webkit-user-select: text;
+    user-select: text;
 }
 
 /* 浮动跟随最新 */
@@ -104,12 +108,9 @@
     flex-direction: column;
     box-sizing: border-box;
     width: 100%;
-    content-visibility: auto;
-    contain-intrinsic-size: auto 96px;
 }
 
-/* The transparent message shell includes both the bubble and its footer, so
-   paint containment and hover remain continuous without painting the footer. */
+/* Keep the hover area continuous between the bubble and its footer. */
 .saved-message.from-user, .user-message {
     position: relative;
     display: flex;
@@ -390,6 +391,8 @@
     align-items: center;
     gap: 8px;
     margin-bottom: 6px;
+    -webkit-user-select: none;
+    user-select: none;
 }
 
 .agent-logo-pill {

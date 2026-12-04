@@ -8,6 +8,7 @@ const vue = require('vue');
 const { load } = require('./test-agent-task-resume.cjs');
 const root = path.resolve(__dirname, '../src/components/agent');
 const { buildQuestionMarks, questionPreview, questionAnswerPreview } = load(path.join(root, 'questionNavigation.ts'));
+const { getSelectionIn } = load(path.resolve(root, '../../utils/selection.ts'));
 
 const question = (id, text, pending = false) => ({ id, kind: 'question', text, pending });
 const answer = (id, text) => ({ id, kind: 'answer', text });
@@ -111,20 +112,33 @@ assert.equal(state.marks.length, 0, 'switching to an empty conversation leaves n
 const calls = [];
 const followLiveTail = { value: true };
 const activeQuestionId = { value: null };
-const target = { scrollIntoView: args => calls.push(['scroll', args]), classList: {
+let entryTop = 310;
+const selection = {
+    isCollapsed: true, rangeCount: 1,
+    getRangeAt: () => ({ intersectsNode: element => element === scroller }),
+    removeAllRanges() { this.isCollapsed = true; calls.push(['clear-selection']); },
+};
+const target = { isConnected: true, scrollIntoView: args => calls.push(['scroll', args]), classList: {
     add: name => calls.push(['highlight', name]), remove: () => {},
-} };
-const scroller = { scrollHeight: 2000, clientHeight: 600, scrollTop: 1400, querySelector: selector => {
-    calls.push(['selector', selector]); return selector.includes('missing') ? null : target;
-} };
+}, getBoundingClientRect: () => ({ top: 40 + entryTop - scroller.scrollTop, height: 100 }) };
+const scroller = {
+    scrollHeight: 2000, clientHeight: 600, clientTop: 0, scrollTop: 1400,
+    contains: () => false,
+    ownerDocument: { getSelection: () => selection },
+    getBoundingClientRect: () => ({ top: 40 }),
+    scrollTo({ top, behavior }) { calls.push(['scroll-chat', { top, behavior }]); this.scrollTop = top; },
+    querySelector(selector) {
+        calls.push(['selector', selector]); return selector.includes('missing') ? null : target;
+    },
+};
 let queuedFollow = null;
 let historyExpanded = false;
 const revealWaits = new Map();
 assert(component.includes('@before-expand="pauseLiveFollow"'), 'real virtual expansion pauses following before moving the viewport');
 const navigationSource = [
     declaration('timelineNavigationRequest'),
-    ...['pauseLiveFollow', 'scrollToTimelineEntry', 'jumpToQuestion', 'isNearBottom', 'onStreamScroll', 'followLatest', 'resumeLiveFollow'].map(fn),
-    '({pauseLiveFollow,scrollToTimelineEntry,jumpToQuestion,onStreamScroll,followLatest,resumeLiveFollow});',
+    ...['pauseLiveFollow', 'centerTimelineEntry', 'scrollToTimelineEntry', 'jumpToQuestion', 'isNearBottom', 'onStreamScroll', 'followLatest', 'resumeLiveFollow', 'clearStreamSelection', 'onSelectionEscape'].map(fn),
+    '({pauseLiveFollow,scrollToTimelineEntry,jumpToQuestion,onStreamScroll,followLatest,resumeLiveFollow,onSelectionEscape});',
 ].join('\n');
 const navigation = vm.runInNewContext(compiled(navigationSource), {
     streamElement: { value: scroller }, props: { isRunning: true, viewActive: true }, BOTTOM_THRESHOLD_PX: 56,
@@ -142,6 +156,7 @@ const navigation = vm.runInNewContext(compiled(navigationSource), {
     CSS: { escape: id => id }, followLiveTail, activeQuestionId, scrollRafId: 42, navigationLeavingBottom: false,
     requestAnimationFrame: callback => { queuedFollow = callback; return 43; },
     cancelAnimationFrame: id => { calls.push(['cancel', id]); queuedFollow = null; },
+    getSelectionIn,
     scheduleQuestionPosition: () => {}, setTimeout: () => 0,
 });
 async function verifyNavigation() {
@@ -170,7 +185,17 @@ async function verifyNavigation() {
     scroller.scrollTop = 1400;
     navigation.onStreamScroll({ currentTarget: scroller });
     assert.equal(followLiveTail.value, true, 'returning to the bottom after leaving it resumes follow');
-    await navigation.jumpToQuestion('history-user-run1');
+    selection.isCollapsed = false;
+    const clickStart = calls.length;
+    const farJump = navigation.jumpToQuestion('history-user-run1');
+    assert.deepEqual(calls[clickStart], ['clear-selection'], 'activating a question clears the entire chat range before revealing history');
+    assert.equal(selection.isCollapsed, true);
+    await farJump;
+    assert.deepEqual(calls.findLast(([kind]) => kind === 'scroll-chat'), ['scroll-chat', { top: 60, behavior: 'instant' }]);
+    assert.equal(scroller.scrollTop, 60, 'a single activation scrolls the chat directly across a long history');
+    entryTop += 360;
+    queuedFollow(); queuedFollow = null;
+    assert.equal(scroller.scrollTop, 420, 'history layout changing by 360px is corrected without a second activation');
     assert.equal(activeQuestionId.value, 'history-user-run1', 'jump highlights the reached question');
     navigation.resumeLiveFollow();
     assert.equal(followLiveTail.value, true, 'explicit follow overrides a navigation detach immediately');
@@ -195,6 +220,23 @@ async function verifyNavigation() {
     await older;
     assert.equal(activeQuestionId.value, 'newer-question', 'the slower reveal cannot replace a newer active mark');
     assert(!calls.some(([kind, value]) => kind === 'selector' && value === '[data-tl="older-question"]'));
+
+    const previousFrame = queuedFollow;
+    entryTop += 300;
+    await navigation.jumpToQuestion('latest-question');
+    const lastTop = scroller.scrollTop;
+    entryTop += 100;
+    previousFrame();
+    assert.equal(scroller.scrollTop, lastTop, 'an earlier click cannot apply its delayed position correction');
+    queuedFollow(); queuedFollow = null;
+    assert.equal(scroller.scrollTop, lastTop + 100);
+
+    assert.match(component, /window\.addEventListener\("keydown", onSelectionEscape, true\)/, 'Escape clears selection before an open preview stops propagation');
+    selection.isCollapsed = false;
+    navigation.onSelectionEscape({ key: 'Escape', isComposing: true });
+    assert.equal(selection.isCollapsed, false);
+    navigation.onSelectionEscape({ key: 'Escape' });
+    assert.equal(selection.isCollapsed, true);
     console.log('PASS question navigation: answer presence, stable history/live projection, virtual reveal, active jump ownership and live-follow isolation');
 }
 verifyNavigation().catch(error => { console.error(error); process.exitCode = 1; });

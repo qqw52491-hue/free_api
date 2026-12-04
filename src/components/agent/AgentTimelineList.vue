@@ -1,5 +1,5 @@
 <template>
-    <div v-if="entries.length" ref="listElement" class="agent-timeline-list">
+    <div v-if="entries.length" ref="listElement" class="agent-timeline-list" data-selection-gutter>
         <div v-if="hiddenCount" class="history-load-actions" role="group" aria-label="加载历史记录">
             <button type="button" @click="loadEarlier">加载更早记录（{{ hiddenCount }} 条）</button>
             <button type="button" class="history-load-all" @click="showAll">全部展开</button>

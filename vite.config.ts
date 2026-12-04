@@ -37,9 +37,6 @@ export default defineConfig(async () => ({
             if (id.includes("echarts") || id.includes("zrender")) {
               return "vendor-echarts";
             }
-            if (id.includes("mermaid")) {
-              return "vendor-mermaid";
-            }
             if (id.includes("katex")) {
               return "vendor-katex";
             }

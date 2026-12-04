@@ -584,9 +584,10 @@ export function resolveMarkdownMediaSource(href: string): string {
     return href;
 }
 
-export function renderMarkdown(content: string): string {
+export function renderMarkdown(content: string, { cache = true }: { cache?: boolean } = {}): string {
     if (!content) return "";
-    const cached = markdownCache.get(content);
+    const cacheable = cache && content.length <= MAX_CACHEABLE_LENGTH;
+    const cached = cacheable ? markdownCache.get(content) : undefined;
     if (cached !== undefined) {
         markdownCache.delete(content);
         markdownCache.set(content, cached);
@@ -824,7 +825,7 @@ export function renderMarkdown(content: string): string {
             }
             return `<td${attrs}><span class="codex-check-badge is-warn" aria-label="注意"><svg viewBox="0 0 16 16" fill="none"><circle cx="8" cy="8" r="7" fill="currentColor"/><path d="M8 4.8V8.6M8 11.2H8.01" stroke="#18181b" stroke-width="1.9" stroke-linecap="round"/></svg></span></td>`;
         });
-        if (content.length <= MAX_CACHEABLE_LENGTH) {
+        if (cacheable) {
             if (markdownCache.size >= MAX_MARKDOWN_CACHE_SIZE) {
                 const oldestKeys = Array.from(markdownCache.keys()).slice(0, 100);
                 for (const k of oldestKeys) markdownCache.delete(k);
@@ -834,7 +835,7 @@ export function renderMarkdown(content: string): string {
         return html;
     } catch {
         const fallback = content.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/\n/g, "<br>");
-        if (content.length <= MAX_CACHEABLE_LENGTH) {
+        if (cacheable) {
             markdownCache.set(content, fallback);
         }
         return fallback;

@@ -31,13 +31,26 @@ const { standaloneImages } = load(path.join(root, 'src/components/charts/markdow
 const componentFile = path.join(root, 'src/components/charts/MarkdownImageGallery.vue');
 const descriptor = sfc.parse(fs.readFileSync(componentFile, 'utf8')).descriptor;
 const Gallery = evaluate(sfc.compileScript(descriptor, { id: 'gallery-test', inlineTemplate: true }).content, componentFile, require).default;
-const source = sfc.parse(fs.readFileSync(path.join(root, 'src/components/charts/RichContentRenderer.vue'), 'utf8')).descriptor.scriptSetup.content;
+const richFile = path.join(root, 'src/components/charts/RichContentRenderer.vue');
+const rich = sfc.parse(fs.readFileSync(richFile, 'utf8')).descriptor;
+const source = rich.scriptSetup.content;
 const ast = ts.createSourceFile('rich.ts', source, ts.ScriptTarget.Latest, true);
 const grouping = ast.statements.filter(n => ts.isVariableStatement(n) && n.declarationList.declarations.some(d => ['parsedBlocks', 'MERMAID_KEYWORDS'].includes(d.name.getText(ast))));
-const props = vue.reactive({ content: '' });
+const formatterCalls = [];
+const { renderSegmentMarkdown, renderMarkdownPreview, sanitizeCache } = evaluate(
+  rich.script.content + '\nexport { renderSegmentMarkdown, renderMarkdownPreview, sanitizeCache };', richFile, id => {
+    if (id === 'dompurify') return { sanitize: html => html };
+    assert.equal(id, '../agent/format');
+    return { renderMarkdown(content, options) { formatterCalls.push(options); return renderMarkdown(content, options); } };
+  },
+);
+const renderState = vue.shallowRef({ content: '', streaming: false, markdownPreview: false });
 const blocks = vm.runInNewContext(ts.transpileModule(grouping.map(n => n.getText(ast)).join('\n') + '\nparsedBlocks;', { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText,
-  { computed: vue.computed, props, marked, standaloneImages, renderSegmentMarkdown: renderMarkdown });
-function parse(content) { props.content = content; return Array.from(blocks.value); }
+  { computed: vue.computed, renderState, marked, standaloneImages, renderSegmentMarkdown, renderMarkdownPreview });
+function parse(content, options = {}) {
+  renderState.value = { content, streaming: false, markdownPreview: false, ...options };
+  return Array.from(blocks.value);
+}
 const a = 'https://images.example.test/a.png', b = 'https://images.example.test/b.png';
 
 function node(type, text = '') {
@@ -89,6 +102,23 @@ async function main() {
   assert.deepEqual(result.map(b => b.type), ['images', 'markdown', 'images']);
   assert.equal(parse('![尚未结束](https://images.example.test/')[0].type, 'markdown', 'partial streaming image syntax stays text until complete');
 
+  const summary = '## 最终结果\n\n**格式与缓存核对**。';
+  for (const mode of [{ streaming: true }, { markdownPreview: true }]) {
+    for (let length = 1; length <= summary.length; length++) {
+      const prefix = summary.slice(0, length).trimEnd();
+      parse(prefix, mode);
+      assert.equal(formatterCalls.at(-1).cache, false);
+      assert.equal(sanitizeCache.has(prefix), false);
+    }
+  }
+  const draftHtml = parse(summary, { markdownPreview: true })[0].html;
+  assert.equal(parse(summary)[0].html, draftHtml);
+  assert.equal(formatterCalls.at(-1).cache, true);
+  assert(sanitizeCache.has(summary));
+  const formatterCallCount = formatterCalls.length;
+  parse(summary);
+  assert.equal(formatterCalls.length, formatterCallCount, 'final and historical content still uses the sanitized cache');
+
   const galleryProps = vue.reactive({ images: [{src:a,alt:'A',title:''},{src:b,alt:'B',title:'标题 B',sourceHref:'https://source.example.test/article'}] });
   const host = node('root');
   const app = renderer.createApp({ render: () => vue.h(Gallery, galleryProps) }); app.mount(host);
@@ -117,6 +147,6 @@ async function main() {
   byClass(host, 'image-retry')[0].props.onClick(); await vue.nextTick();
   assert.equal(all(byClass(host, 'image-thumbnail')[0], el => el.type === 'img')[0].props.src, a + '?signature=keep', 'query-bearing URLs are retried verbatim to preserve signatures');
   app.unmount();
-  console.log('PASS Markdown images: real grouping/rendering, reference/linked/local/data images, URI safety, streaming, unchanged prose/code/media/charts, native-dialog calls, navigation, source links, failure/retry');
+  console.log('PASS Markdown images, rich-content grouping, streaming cache bypass, and native gallery interactions');
 }
 main().then(() => process.exit(0), e => { console.error(e); process.exit(1); });
