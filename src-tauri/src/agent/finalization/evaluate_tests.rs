@@ -133,13 +133,107 @@ async fn enabled_final_review_keeps_the_existing_no_material_exemption() {
 }
 
 #[tokio::test]
+async fn retriage_review_survives_restore_and_invalidates_mechanical_receipt() {
+    use crate::agent::checkpoint::{load_checkpoint, save_checkpoint};
+    use crate::agent::child_reviewer::retirement_tests::MockReviewer;
+    use crate::agent::retriage::{apply_retriage_revision, REVIEW_AT_FINISH};
+    use crate::agent::types::TriageRevision;
+
+    let mock = MockReviewer::new(vec![json!({
+        "verdict": "passed", "score": 90, "blocking_issues": [], "nit_issues": [], "summary": "旧会话恢复核对通过"
+    })]).await;
+    let workspace = mock.root.join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let baseline = GitBaseline::non_git();
+    let mut c = context();
+    let mut cp = checkpoint(&c);
+    cp.triage_verdict = Some(serde_json::from_value(json!({
+        "route": "direct", "final_review_mode": "mechanical_only",
+    })).unwrap());
+    let mut routing = ModelRoutingConfig::default();
+    routing.role_models.insert("reviewer".into(), "mock".into());
+    let app = tauri::test::mock_app();
+    let (_tx, mut rx) = watch::channel(0);
+    let session = cp.run_id.clone();
+    let start = Utc::now();
+    let prepare = serde_json::from_value(json!({
+        "prepare_finish": {"summary": "旧会话恢复调查"}
+    })).unwrap();
+    let finish = serde_json::from_value(json!({
+        "tool": "finish", "params": {"summary": "旧会话恢复调查"}
+    })).unwrap();
+    assert_eq!(delivery_payload(&prepare), delivery_payload(&finish));
+    let initial = evaluate_completion(
+        app.handle(), &mock.db, &mut c, &mut cp, "retriage-run", &session, 10, &workspace,
+        &baseline, start, &routing, &mut rx, &prepare, CompletionMode::Prepare, false, false,
+    ).await;
+    assert!(initial.receipt.is_ready(), "{:?}", initial.receipt);
+    assert_eq!(initial.review_result.unwrap().model_id, "triage:mechanical_only");
+    assert!(mock.requests.lock().unwrap().is_empty());
+    let initial_fingerprint = initial.receipt.acceptance_fingerprint.clone();
+    cp.pending_finalization = Some(initial.receipt);
+
+    let question = "历史会话的数据能否经实际入口恢复？";
+    let revision = TriageRevision {
+        at_step: 11,
+        trigger: "agent_request".into(),
+        decision: REVIEW_AT_FINISH.into(),
+        reason: "第 9 步查到了写入持久化数据的调用".into(),
+        next_questions: vec![question.into()],
+        ..Default::default()
+    };
+    apply_retriage_revision(&mut c, &mut cp, &revision);
+    save_checkpoint(&mock.db, &mut cp).unwrap();
+    let mut resumed = load_checkpoint(&mock.db, &session).unwrap().unwrap();
+    assert_eq!(
+        resumed.pending_finalization.as_ref().unwrap().acceptance_fingerprint,
+        initial_fingerprint,
+    );
+    assert_eq!(
+        resumed.triage_verdict.as_ref().unwrap().final_review_mode,
+        "mechanical_only",
+    );
+    let reviewed = evaluate_completion(
+        app.handle(), &mock.db, &mut c, &mut resumed, "retriage-run", &session, 12, &workspace,
+        &baseline, start, &routing, &mut rx, &finish, CompletionMode::Finish, false, false,
+    ).await;
+    assert!(reviewed.receipt.is_ready(), "{:?}", reviewed.receipt);
+    assert_ne!(reviewed.receipt.acceptance_fingerprint, initial_fingerprint);
+    assert_eq!(reviewed.review_result.unwrap().model_id, "mock");
+    {
+        let requests = mock.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0]["messages"].to_string().contains(question));
+    }
+
+    resumed.pending_finalization = Some(reviewed.receipt);
+    let reused = evaluate_completion(
+        app.handle(), &mock.db, &mut c, &mut resumed, "retriage-run", &session, 13, &workspace,
+        &baseline, start, &routing, &mut rx, &finish, CompletionMode::Finish, false, false,
+    ).await;
+    assert!(reused.receipt.is_ready(), "{:?}", reused.receipt);
+    assert_eq!(mock.requests.lock().unwrap().len(), 1);
+
+    resumed.pending_finalization = Some(reused.receipt);
+    resumed.stages.final_review = Some(false);
+    let disabled = evaluate_completion(
+        app.handle(), &mock.db, &mut c, &mut resumed, "retriage-run", &session, 14, &workspace,
+        &baseline, start, &routing, &mut rx, &finish, CompletionMode::Finish, false, false,
+    ).await;
+    assert_eq!(disabled.receipt.review, ReceiptReview::NotRequired);
+    assert!(disabled.receipt.material_notices.iter().any(|notice| notice.contains(question)));
+    assert_eq!(mock.requests.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
 async fn review_logging_during_finish_keeps_receipt_valid_and_real_changes_reach_reviewer() {
     use crate::agent::child_reviewer::retirement_tests::MockReviewer;
-    for change_real_file in [false, true] {
+    for (change_real_file, override_mechanical) in [(false, false), (true, false), (true, true)] {
         let workspace = std::env::temp_dir().join(format!("finish-runtime-{}", uuid::Uuid::new_v4()));
         for dir in ["agent_logs", "src-tauri/agent_logs", "config"] {
             std::fs::create_dir_all(workspace.join(dir)).unwrap();
         }
+        let workspace = workspace.canonicalize().unwrap();
         std::fs::write(workspace.join(".gitignore"), "agent_logs/\n").unwrap();
         std::fs::write(workspace.join("config/settings.json"), r#"{"enabled":true}"#).unwrap();
         for args in [
@@ -165,6 +259,13 @@ async fn review_logging_during_finish_keeps_receipt_valid_and_real_changes_reach
         c.change_verification = Some(ChangeVerification {status:"waived".into(),
             evidence_refs:vec![], waived_reason:Some("只读诊断，终审核对报告".into())});
         let mut cp = checkpoint(&c);
+        if override_mechanical {
+            cp.stages.final_review = Some(true);
+            cp.triage_verdict = Some(serde_json::from_value(json!({
+                "route": "direct",
+                "final_review_mode": "mechanical_only",
+            })).unwrap());
+        }
         let mut routing = ModelRoutingConfig::default();
         routing.role_models.insert("reviewer".into(), "mock".into());
         let app = tauri::test::mock_app();

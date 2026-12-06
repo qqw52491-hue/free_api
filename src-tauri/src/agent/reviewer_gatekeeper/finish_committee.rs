@@ -22,13 +22,13 @@ pub(super) async fn evaluate_committee<R: tauri::Runtime>(
     // 终审须以命令退出码/终端输出/API 响应等语义证据核验这些项）
     gate_notices: &[String],
     approved_target_files: Option<&[String]>,
-    // 任务入口分流判决：mechanical_only 短路、终审角色与产物质量标准分流均由此驱动
+    // 任务入口分流判决提供终审角色与产物质量标准。
     triage: Option<&crate::agent::triage::TriageVerdict>,
-    // 保留参数：未来"控制面自改"机械升级规则将按模式分流（当前不变量由提示词契约承担）
-    _plan_mode: Option<crate::agent::checkpoint::PlanExecutionMode>,
+    review_focus: Option<&str>,
     // 调用方已组装 summary + details 的完整交付正文，参与审查与复用指纹。
     finish_summary: Option<&str>,
-    delivery_paths: &[String],
+    snapshot: &ReviewMaterialSnapshot,
+    mechanical_anomalies: &[String],
 ) -> ReviewResult {
     let primary = crate::agent::review_team::final_review_primary(
         db, triage.map(|v| v.final_review_roles.as_slice()).unwrap_or(&[]),
@@ -63,9 +63,10 @@ pub(super) async fn evaluate_committee<R: tauri::Runtime>(
             gate_notices,
             approved_target_files,
             triage,
-            _plan_mode,
+            review_focus,
             finish_summary,
-            delivery_paths,
+            snapshot,
+            mechanical_anomalies,
             "finish-review",
             None,
         )
@@ -111,9 +112,10 @@ pub(super) async fn evaluate_committee<R: tauri::Runtime>(
                 gate_notices,
                 approved_target_files,
                 Some(&member_triage),
-                _plan_mode,
+                review_focus,
                 finish_summary,
-            delivery_paths,
+                snapshot,
+                mechanical_anomalies,
                 &suffix,
                 Some(verification_lock),
             )

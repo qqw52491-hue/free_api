@@ -3,7 +3,9 @@ use super::*;
 use crate::agent::change_verification::ChangeVerification;
 #[cfg(test)]
 use crate::agent::change_verification::change_verification_blocker;
-use crate::agent::reviewer_gatekeeper::{GitBaseline, ReviewResult};
+use crate::agent::reviewer_gatekeeper::{
+    evaluate_finish_diff, task_review_snapshot, FinishReviewEvaluation, GitBaseline, ReviewResult,
+};
 use crate::agent::router::ModelRoutingConfig;
 use crate::agent::types::AgentInstruction;
 
@@ -78,6 +80,9 @@ pub(crate) fn acceptance_fingerprint(
     if let Some(at) = &checkpoint.manual_final_review_at {
         raw["manual_final_review_at"] = json!(at);
         raw["manual_final_review_decisions"] = json!(checkpoint.manual_final_review_decisions);
+    }
+    if let Some(revision) = crate::agent::retriage::final_review_revision(checkpoint) {
+        raw["retriage_final_review"] = json!(revision);
     }
     format!("{:x}", Sha256::digest(crate::agent::context::determinism::canonical_json(raw).as_bytes()))
 }
@@ -223,6 +228,29 @@ pub(crate) async fn evaluate_completion<R: tauri::Runtime>(
         Ok(config)=>{if let Some(blocker)=crate::agent::execution::runtime::workflow_blocker(&config,checkpoint.plan_phase.is_approved()) {blockers.push(blocker);}config.workflow.completion.as_deref()==Some("handoff")},
         Err(error)=>{blockers.push(error);false}
     };
+    let manual_review = checkpoint.manual_final_review_at.is_some();
+    let review_enabled = !manual_review && checkpoint.stages.final_review.unwrap_or(!handoff);
+    let review_focus = crate::agent::retriage::final_review_revision(checkpoint).map(|revision| {
+        format!(
+            "第 {} 步的重新分流依据\n{}\n\n终审核对问题\n{}",
+            revision.at_step,
+            revision.reason,
+            revision.next_questions.join("\n"),
+        )
+    });
+    let active_review_focus = review_focus.as_deref().filter(|_| review_enabled);
+    let mut review_triage = checkpoint.triage_verdict.clone();
+    if review_enabled && checkpoint.stages.final_review == Some(true) {
+        if let Some(verdict) = review_triage.as_mut() {
+            if verdict.final_review_mode.eq_ignore_ascii_case("mechanical_only") {
+                verdict.final_review_mode = "code_review".into();
+            }
+        }
+    }
+    let mechanical_review = active_review_focus.is_none()
+        && review_triage
+            .as_ref()
+            .is_some_and(|verdict| verdict.final_review_mode.eq_ignore_ascii_case("mechanical_only"));
     notices.push(format!("【宿主方案与阶段状态】{}。方案讨论、执行结束与最终验收是不同事实；按用户要求及真实回执核验。", json!({
         "plan_mode":checkpoint.plan_mode,"plan_phase":checkpoint.plan_phase,
         "stages":checkpoint.stages,"submitted_plan":checkpoint.submitted_plan,
@@ -237,7 +265,7 @@ pub(crate) async fn evaluate_completion<R: tauri::Runtime>(
     let state_fp = acceptance_fingerprint(context, checkpoint, &request_payload);
     let review_policy_fingerprint = crate::agent::review_team::final_review_policy_fingerprint(
         db, model_routing,
-        checkpoint.triage_verdict.as_ref().map(|verdict| verdict.final_review_roles.as_slice()).unwrap_or(&[]),
+        review_triage.as_ref().map(|verdict| verdict.final_review_roles.as_slice()).unwrap_or(&[]),
     );
     let child_state = crate::agent::reviewer_gatekeeper::review_history_tool(
         db, run_id, "list_child_runs", &json!({"limit":1}),
@@ -299,11 +327,7 @@ pub(crate) async fn evaluate_completion<R: tauri::Runtime>(
         .unwrap_or_default();
     // 预检可能先因 TODO / 阶段 Blocking 打回；只要执行来源与输入身份仍有效，
     // 也应携带此前真实契约验证回执，不要让这个新收据抹去唯一的宿主执行事实。
-    let prior = if new_effects
-        && !checkpoint.triage_verdict.as_ref().is_some_and(|v| {
-            v.final_review_mode.eq_ignore_ascii_case("mechanical_only")
-        })
-    {
+    let prior = if new_effects && !mechanical_review {
         reusable_frozen_verification(
             checkpoint.pending_finalization.as_ref(), context, run_id, workspace,
             &initial_hash, &contract_fp, &obligations,
@@ -387,8 +411,9 @@ pub(crate) async fn evaluate_completion<R: tauri::Runtime>(
         }
     }
     // 测试允许生成构建产物；冻结评审前的材料，而非执行测试前的目录快照。
-    let mut review_snapshot = crate::agent::reviewer_gatekeeper::task_review_snapshot(db, session_id, workspace, context, baseline, run_started_at, &delivery_paths).0;
-    let review_hash = review_snapshot.hash.clone();
+    let review_hash = task_review_snapshot(
+        db, session_id, workspace, context, baseline, run_started_at, &delivery_paths,
+    ).0.hash;
     let mut receipt_hash = review_hash.clone();
     let mut material_notices = Vec::new();
     if let Some(ref mut frozen) = frozen_verification_run {
@@ -397,10 +422,8 @@ pub(crate) async fn evaluate_completion<R: tauri::Runtime>(
         }
     }
     notices.push(crate::agent::review_team::parent_workflow_context(checkpoint));
-    let manual_review = checkpoint.manual_final_review_at.as_ref();
-    let review_enabled = manual_review.is_none() && checkpoint.stages.final_review.unwrap_or(!handoff);
     if !review_enabled {
-        if manual_review.is_some() {
+        if manual_review {
             review = ReceiptReview::TakenOverByUser;
             blockers.extend(checkpoint.open_manual_final_review_findings().map(|(id, issue)| format!(
                 "终审问题 FR-{id} 仍待人工复核：[{}] {}。修复要求：{}。提交证据时调用 ask_human(kind: manual_final_review_finding, finding_id: {id}, evidence: 修复和证据说明)。",
@@ -419,65 +442,71 @@ pub(crate) async fn evaluate_completion<R: tauri::Runtime>(
                 checkpoint.stage_review_final_only.join("\n")
             ));
         }
+        if let Some(focus) = &review_focus {
+            material_notices.push(format!("本轮按当前设置处理执行中的复核建议，未派发独立终审。\n{focus}"));
+        }
     }
     if review_enabled && blockers.is_empty() && !interrupted_since(interrupt_rx, generation) {
-        let mut review_triage = checkpoint.triage_verdict.clone();
-        if checkpoint.stages.final_review == Some(true) {
-            if let Some(v) = review_triage.as_mut() {
-                if v.final_review_mode == "mechanical_only" { v.final_review_mode = "code_review".into(); }
-            }
-        }
         let evidence = (!host_evidence.is_empty()).then(|| host_evidence.join("\n\n"));
         let human_waivers = checkpoint.human_waiver_text();
         let mut completed_review = None;
         // 稳定材料仍只审一次。观察到变化时补充一次现有审查，不把哈希变化判作缺陷；
         // 持续变化只披露覆盖边界，不无限追加审查或要求执行模型盲目重交。
-        for refresh in 0..=1 {
-            let result = crate::agent::child_reviewer::main_executor::in_parent_run(run_id, crate::agent::reviewer_gatekeeper::evaluate_finish_diff(
-                app,
-                db,
-                context,
-                model_routing,
-                step_id,
-                workspace,
-                baseline,
-                run_started_at,
-                session_id,
-                interrupt_rx,
-                if refresh == 0 {
-                    checkpoint.last_reviewed_diff_hash.as_deref()
-                } else {
-                    None
-                },
-                if refresh == 0 {
-                    checkpoint.last_review_result.as_ref()
-                } else {
-                    None
-                },
-                &checkpoint.stage_review_final_only,
-                evidence.as_deref(),
-                human_waivers.as_deref(),
-                &notices,
-                checkpoint.approved_target_files.as_deref(),
-                review_triage.as_ref(),
-                Some(checkpoint.plan_mode),
-                body.as_deref(),
-                &delivery_paths,
-            )).await;
-            let after_review = crate::agent::reviewer_gatekeeper::task_review_snapshot(db, session_id, workspace, context, baseline, run_started_at, &delivery_paths).0;
-            if review_snapshot.hash != after_review.hash {
-                let paths = after_review.changed_paths_since(&review_snapshot);
+        for refresh in [false, true] {
+            let FinishReviewEvaluation {
+                result,
+                snapshot: reviewed,
+                independent,
+            } = crate::agent::child_reviewer::main_executor::in_parent_run(
+                run_id,
+                evaluate_finish_diff(
+                    app,
+                    db,
+                    context,
+                    model_routing,
+                    step_id,
+                    workspace,
+                    baseline,
+                    run_started_at,
+                    session_id,
+                    interrupt_rx,
+                    if !refresh {
+                        checkpoint.last_reviewed_diff_hash.as_deref()
+                    } else {
+                        None
+                    },
+                    if !refresh {
+                        checkpoint.last_review_result.as_ref()
+                    } else {
+                        None
+                    },
+                    &checkpoint.stage_review_final_only,
+                    evidence.as_deref(),
+                    human_waivers.as_deref(),
+                    &notices,
+                    checkpoint.approved_target_files.as_deref(),
+                    review_triage.as_ref(),
+                    active_review_focus,
+                    body.as_deref(),
+                    &delivery_paths,
+                    refresh,
+                ),
+            )
+            .await;
+            let after_review = task_review_snapshot(
+                db, session_id, workspace, context, baseline, run_started_at, &delivery_paths,
+            )
+            .0;
+            if reviewed.hash != after_review.hash {
+                let paths = after_review.changed_paths_since(&reviewed);
                 // 已有具体 blocking 或宿主复验失败继续按原路径处理，不能借材料变化
                 // 重开一个空白审查环，把本轮真实失败的验证事实丢掉。
-                if refresh == 0
+                if !refresh
+                    && independent
                     && result.is_passed()
                     && !interrupted_since(interrupt_rx, generation)
-                    && (model_routing.stage_review_committee || !checkpoint
-                        .triage_verdict
-                        .as_ref()
-                        .is_some_and(|v| v.final_review_mode.eq_ignore_ascii_case("mechanical_only")))
                 {
-                    let mut notice = after_review.change_notice_since(&review_snapshot);
+                    let mut notice = after_review.change_notice_since(&reviewed);
                     notice.push_str(&format!(
                         "\n此前审查针对变化前材料，其结论仅供重新判断参考：{}\n",
                         serde_json::to_string(&result).unwrap_or_default()
@@ -496,15 +525,13 @@ pub(crate) async fn evaluate_completion<R: tauri::Runtime>(
                                 .join("、")
                         }
                     ));
-                    review_snapshot = after_review;
-                    receipt_hash = review_snapshot.hash.clone();
                     continue;
                 }
                 // 未审的最新状态不能冒充已经审查的版本；保留通过/阻塞的实际裁决。
-                receipt_hash = format!("unsettled:{}", review_snapshot.hash);
+                receipt_hash = format!("unsettled:{}", reviewed.hash);
                 material_notices.push(format!("审查收口期间材料仍有变化（涉及 {} 个文件）；后续变化未取得独立审查结论，本次按已有审查结果处理，不保证持续变化的最终版本。", paths.len()));
             } else {
-                receipt_hash = review_snapshot.hash.clone();
+                receipt_hash = reviewed.hash;
             }
             completed_review = Some(result);
             break;

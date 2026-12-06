@@ -3,7 +3,7 @@
 //! 定位（对应设计宪法的「认知流水线」）：
 //! - 触发是事实边界：模型主动申请（request_retriage）或资源里程点（可选 flag）；
 //! - 判断是认知外包：宿主只机械组装证据包，由 supervisor 档模型判决
-//!   continue / narrow / split / replan / escalate；
+//!   continue / narrow / split / replan / escalate / review_at_finish；
 //! - 结果持久化：追加进 checkpoint.triage_revisions，原 triage_verdict 永不改写；
 //! - 不是常驻监管：每 run 限额（默认 1 次），调用失败一律降级为 continue。
 //!
@@ -24,6 +24,15 @@ use tokio::sync::watch;
 
 const RETRIAGE_TIMEOUT_SECS: u64 = 45;
 const DEFAULT_MAX_RETRIAGE_PER_RUN: u32 = 1;
+pub(crate) const REVIEW_AT_FINISH: &str = "review_at_finish";
+
+pub(crate) fn final_review_revision(checkpoint: &AgentCheckpoint) -> Option<&TriageRevision> {
+    checkpoint
+        .triage_revisions
+        .iter()
+        .rev()
+        .find(|revision| revision.decision == REVIEW_AT_FINISH && revision.fallback.is_none())
+}
 
 /// 每 run 允许的 retriage 次数（0 = 整个机制关闭）。env 可调，封顶 3。
 pub(crate) fn max_retriage_per_run() -> u32 {
@@ -46,13 +55,21 @@ pub(crate) fn retriage_milestone_steps() -> usize {
 /// supervisor 结构化判决容错解析：未知 decision 收敛到 continue（不动 = 最安全判决）。
 fn normalize_revision(mut rev: TriageRevision) -> TriageRevision {
     rev.decision = match rev.decision.trim().to_ascii_lowercase().as_str() {
-        "continue" | "narrow" | "split" | "replan" | "escalate" => {
+        "continue" | "narrow" | "split" | "replan" | "escalate" | REVIEW_AT_FINISH => {
             rev.decision.trim().to_ascii_lowercase()
         }
         _ => "continue".to_string(),
     };
     rev.next_questions.retain(|q| !q.trim().is_empty());
-    rev.next_questions.truncate(6);
+    if rev.decision == REVIEW_AT_FINISH {
+        rev.next_questions.truncate(1);
+        if rev.reason.trim().is_empty() || rev.next_questions.is_empty() {
+            rev.decision = "continue".to_string();
+            rev.fallback = Some("终审核对建议缺少复核依据或核对问题".to_string());
+        }
+    } else {
+        rev.next_questions.truncate(6);
+    }
     rev.split_tasks.retain(|t| !t.trim().is_empty());
     rev.split_tasks.truncate(6);
     rev
@@ -146,12 +163,12 @@ pub(crate) async fn run_retriage<R: tauri::Runtime>(
 
     let packet =
         build_evidence_packet(db, checkpoint, goal, session_id, request_reason, request_questions);
-    let system_prompt = r#"你是任务分流复核员（Retriage Supervisor）。一个执行中的 Agent 探索了一段时间仍未收敛，请求你复核「最初的任务分流是否仍然成立」。
+    let system_prompt = r#"你是任务分流复核员（Retriage Supervisor）。一个执行中的 Agent 请求你复核最初的任务分流，请结合执行轨迹和新证据作出判断。
 你必须且仅输出一个合法的 JSON 对象，禁止输出任何 Markdown 标记、解释或多余文本：
 {
-  "decision": "continue | narrow | split | replan | escalate",
+  "decision": "continue | narrow | split | replan | escalate | review_at_finish",
   "reason": "判决理由（必须引用证据包中的具体事实）",
-  "next_questions": ["narrow 判决时给出 1~6 条窄化的取证问题，其他判决留空数组"],
+  "next_questions": ["narrow 时给出 1~6 条窄化的取证问题，review_at_finish 时给出 1 条终审核对问题，其余留空"],
   "split_tasks": ["split 判决时给出 1~6 个可并行派发的窄子任务描述，其他判决留空数组"],
   "recommended_tier": "current | stronger"
 }
@@ -162,6 +179,7 @@ pub(crate) async fn run_retriage<R: tauri::Runtime>(
 - split：任务实际可拆——给出窄子任务清单，宿主将建议并行派发侦察 worker；
 - replan：入口分流被新证据推翻（如预判是小改实际是系统性问题）——执行模型须携 revision_reason 重新提交方案；
 - escalate：任务本身超出当前执行模型的决策含量——建议后续关键步骤换更强模型。
+- review_at_finish：新证据显示有具体风险需要独立核对，当前实施方向仍可继续。说明哪条证据改变了原先判断，并提出一个可核对的问题。宿主按现有终审设置在交付时处理。
 
 【判定纪律】
 - 探索步数多不等于失败：广泛任务本来就需要大量取证，证据在推进就判 continue；
@@ -266,7 +284,7 @@ pub(crate) async fn run_retriage<R: tauri::Runtime>(
 /// 判决落地：追加审计历史 + 消耗配额（仅真实判决消耗，降级不烧配额）+
 /// 按 decision 接入现有通道。返回给执行模型的反馈文本。
 ///
-/// 不对称规则：narrow/split/escalate（加严/加监管）自动执行；
+/// 不对称规则：复核结果可收敛方向、提高模型档位或加强终审；
 /// supervisor 无权放宽任何门禁——本函数不产生任何放宽效果。
 pub(crate) fn apply_retriage_revision(
     context: &mut SandwichContext,
@@ -323,6 +341,10 @@ pub(crate) fn apply_retriage_revision(
             "{}\n【动作要求】入口分流已被新证据推翻：修正方案后重新输出 submit_plan，并携带 revision_reason 说明本次修订依据（将重开 Tech Lead 评审）。",
             header
         ),
+        REVIEW_AT_FINISH => format!(
+            "{}\n【终审核对问题】{}\n已记录复核建议，交付时按本轮终审设置处理。",
+            header, revision.next_questions.join("\n")
+        ),
         "escalate" => {
             let escalation_note = if let Some(block) = context.active_target_block_mut() {
                 match block.request_pro_escalation() {
@@ -367,6 +389,22 @@ mod tests {
         assert_eq!(rev.decision, "continue");
         let rev = normalize_revision(revision("NARROW"));
         assert_eq!(rev.decision, "narrow");
+    }
+
+    #[test]
+    fn final_review_revision_requires_a_concrete_focus() {
+        let mut review = revision("REVIEW_AT_FINISH");
+        review.next_questions.push("第二个问题".into());
+        let review = normalize_revision(review);
+        assert_eq!(review.decision, REVIEW_AT_FINISH);
+        assert_eq!(review.next_questions, vec!["查 checkpoint 保存路径"]);
+        assert!(review.fallback.is_none());
+
+        let mut missing_focus = review;
+        missing_focus.next_questions.clear();
+        let missing_focus = normalize_revision(missing_focus);
+        assert_eq!(missing_focus.decision, "continue");
+        assert!(missing_focus.fallback.is_some());
     }
 
     #[test]

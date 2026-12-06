@@ -172,8 +172,9 @@ pub(super) fn finish_review_bypass(
     mechanical_anomalies: &[String],
     has_task_files: bool,
     stage_carry_over: &[String],
+    review_focus: Option<&str>,
 ) -> Option<ReviewResult> {
-    if !mechanical_anomalies.is_empty() || !stage_carry_over.is_empty() {
+    if !mechanical_anomalies.is_empty() || !stage_carry_over.is_empty() || review_focus.is_some() {
         return None;
     }
     if triage.is_some_and(|v| v.final_review_mode.eq_ignore_ascii_case("mechanical_only")) {
@@ -195,8 +196,14 @@ pub(super) fn finish_review_bypass(
     None
 }
 
-/// 执行终态审查（Reviewer Gatekeeper）
-pub async fn evaluate_finish_diff<R: tauri::Runtime>(
+pub(crate) struct FinishReviewEvaluation {
+    pub(crate) result: ReviewResult,
+    pub(crate) snapshot: ReviewMaterialSnapshot,
+    pub(crate) independent: bool,
+}
+
+/// 同一份快照供免审判断、独立审查与审查后的材料比较使用。
+pub(crate) async fn evaluate_finish_diff<R: tauri::Runtime>(
     app: &AppHandle<R>,
     db: &DbState,
     context: &SandwichContext,
@@ -218,21 +225,43 @@ pub async fn evaluate_finish_diff<R: tauri::Runtime>(
     approved_target_files: Option<&[String]>,
     // 任务入口分流判决：mechanical_only 短路、终审角色与产物质量标准分流均由此驱动
     triage: Option<&crate::agent::triage::TriageVerdict>,
-    // 保留参数：未来"控制面自改"机械升级规则将按模式分流（当前不变量由提示词契约承担）
-    _plan_mode: Option<crate::agent::checkpoint::PlanExecutionMode>,
+    // 已生效的执行中复核建议，随审查材料和指纹传给实际 Reviewer。
+    review_focus: Option<&str>,
     // 调用方已组装 summary + details 的完整交付正文，参与审查与复用指纹。
     finish_summary: Option<&str>,
     delivery_paths: &[String],
-) -> ReviewResult {
-    if model_routing.stage_review_committee {
-        let (_, selected) = task_review_snapshot(db, session_id, workspace, context, baseline, run_started_at, delivery_paths);
-        let anomalies = sniff_task_file_anomalies(&selected.paths);
-        if let Some(result) = finish_review_bypass(context, session_id, run_started_at, triage, &anomalies, !selected.paths.is_empty() || !delivery_paths.is_empty(), stage_carry_over) {
-            return result;
+    refresh: bool,
+) -> FinishReviewEvaluation {
+    let (snapshot, selected) =
+        task_review_snapshot(db, session_id, workspace, context, baseline, run_started_at, delivery_paths);
+    let anomalies = sniff_task_file_anomalies(&selected.paths);
+    // 机械免审回执没有审查指纹。已有独立终审的任务继续按该决定处理新材料或重提，
+    // 即使最初促成派审的产物异常已经消失。
+    let independent_required = refresh || last_reviewed_hash.is_some_and(|hash| !hash.is_empty());
+    if !independent_required {
+        if let Some(result) = finish_review_bypass(
+            context, session_id, run_started_at, triage, &anomalies,
+            !selected.paths.is_empty() || !delivery_paths.is_empty(), stage_carry_over, review_focus,
+        ) {
+            return FinishReviewEvaluation { result, snapshot, independent: false };
         }
-        return super::finish_committee::evaluate_committee(app, db, context, model_routing, step_id, workspace, baseline, run_started_at, session_id, interrupt_rx, last_reviewed_hash, last_review_result, stage_carry_over, host_verification, human_waivers, gate_notices, approved_target_files, triage, _plan_mode, finish_summary, delivery_paths).await;
     }
-    evaluate_finish_diff_single(app, db, context, model_routing, step_id, workspace, baseline, run_started_at, session_id, interrupt_rx, last_reviewed_hash, last_review_result, stage_carry_over, host_verification, human_waivers, gate_notices, approved_target_files, triage, _plan_mode, finish_summary, delivery_paths, "finish-review", None).await
+    let result = if model_routing.stage_review_committee {
+        super::finish_committee::evaluate_committee(
+            app, db, context, model_routing, step_id, workspace, baseline, run_started_at,
+            session_id, interrupt_rx, last_reviewed_hash, last_review_result, stage_carry_over,
+            host_verification, human_waivers, gate_notices, approved_target_files, triage,
+            review_focus, finish_summary, &snapshot, &anomalies,
+        ).await
+    } else {
+        evaluate_finish_diff_single(
+            app, db, context, model_routing, step_id, workspace, baseline, run_started_at,
+            session_id, interrupt_rx, last_reviewed_hash, last_review_result, stage_carry_over,
+            host_verification, human_waivers, gate_notices, approved_target_files, triage,
+            review_focus, finish_summary, &snapshot, &anomalies, "finish-review", None,
+        ).await
+    };
+    FinishReviewEvaluation { result, snapshot, independent: true }
 }
 
 pub(super) async fn evaluate_finish_diff_single<R: tauri::Runtime>(
@@ -255,18 +284,24 @@ pub(super) async fn evaluate_finish_diff_single<R: tauri::Runtime>(
     // 终审须以命令退出码/终端输出/API 响应等语义证据核验这些项）
     gate_notices: &[String],
     approved_target_files: Option<&[String]>,
-    // 任务入口分流判决：mechanical_only 短路、终审角色与产物质量标准分流均由此驱动
+    // 任务入口分流判决提供终审角色与产物质量标准。
     triage: Option<&crate::agent::triage::TriageVerdict>,
-    // 保留参数：未来"控制面自改"机械升级规则将按模式分流（当前不变量由提示词契约承担）
-    _plan_mode: Option<crate::agent::checkpoint::PlanExecutionMode>,
+    review_focus: Option<&str>,
     // 调用方已组装 summary + details 的完整交付正文，参与审查与复用指纹。
     finish_summary: Option<&str>,
-    delivery_paths: &[String],
+    snapshot: &ReviewMaterialSnapshot,
+    mechanical_anomalies: &[String],
     log_suffix: &str,
     verification_lock: Option<std::sync::Arc<tokio::sync::Mutex<()>>>,
 ) -> ReviewResult {
     let interrupt_generation = *interrupt_rx.borrow();
-    let result = evaluate_finish_diff_once(app, db, context, model_routing, step_id, workspace, baseline, run_started_at, session_id, interrupt_rx, last_reviewed_hash, last_review_result, stage_carry_over, host_verification, human_waivers, gate_notices, approved_target_files, triage, _plan_mode, finish_summary, delivery_paths, None, log_suffix, verification_lock.as_ref()).await;
+    let result = evaluate_finish_diff_once(
+        app, db, context, model_routing, step_id, workspace, baseline, run_started_at,
+        session_id, interrupt_rx, last_reviewed_hash, last_review_result, stage_carry_over,
+        host_verification, human_waivers, gate_notices, approved_target_files, triage,
+        review_focus, finish_summary, snapshot, mechanical_anomalies, None, log_suffix,
+        verification_lock.as_ref(),
+    ).await;
     if !result.is_service_failure() || result.verdict == "cancelled" || *interrupt_rx.borrow() != interrupt_generation
         || crate::agent::review_control::ensure_allowed(db, session_id, &result.model_id).is_err() { return result; }
     let backup = match db.0.lock() {
@@ -277,7 +312,13 @@ pub(super) async fn evaluate_finish_diff_single<R: tauri::Runtime>(
         Ok(Some((id, name))) => {
             if crate::agent::review_control::ensure_allowed(db, session_id, &id).is_err() { return result; }
             let _ = app.emit_agent_log(&session_id, format!("终审通道失败；仅尝试用户配置的备用 {name}，不放行交付。"));
-            evaluate_finish_diff_once(app, db, context, model_routing, step_id, workspace, baseline, run_started_at, session_id, interrupt_rx, None, None, stage_carry_over, host_verification, human_waivers, gate_notices, approved_target_files, triage, _plan_mode, finish_summary, delivery_paths, Some(&id), log_suffix, verification_lock.as_ref()).await
+            evaluate_finish_diff_once(
+                app, db, context, model_routing, step_id, workspace, baseline, run_started_at,
+                session_id, interrupt_rx, None, None, stage_carry_over, host_verification,
+                human_waivers, gate_notices, approved_target_files, triage, review_focus,
+                finish_summary, snapshot, mechanical_anomalies, Some(&id), log_suffix,
+                verification_lock.as_ref(),
+            ).await
         }
         Ok(None) => result,
         Err(e) => ReviewResult::failed_open(&format!("{}；备用不可用：{e}", result.summary), &result.model_id, &result.diff_hash),
@@ -478,35 +519,23 @@ async fn evaluate_finish_diff_once<R: tauri::Runtime>(
     // 终审须以命令退出码/终端输出/API 响应等语义证据核验这些项）
     gate_notices: &[String],
     approved_target_files: Option<&[String]>,
-    // 任务入口分流判决：mechanical_only 短路、终审角色与产物质量标准分流均由此驱动
+    // 任务入口分流判决提供终审角色与产物质量标准。
     triage: Option<&crate::agent::triage::TriageVerdict>,
-    // 保留参数：未来"控制面自改"机械升级规则将按模式分流（当前不变量由提示词契约承担）
-    _plan_mode: Option<crate::agent::checkpoint::PlanExecutionMode>,
+    review_focus: Option<&str>,
     // 本次 finish 携带的交付摘要文本。分析/解答/报告类任务的成果物在 summary
     // 里而非 diff——终审必须能看到它，且它参与复用指纹（否则摘要改进永远
     // 撞在「Diff 未变」缓存上，实弹死循环）。
     finish_summary: Option<&str>,
-    delivery_paths: &[String],
+    snapshot: &ReviewMaterialSnapshot,
+    mechanical_anomalies: &[String],
     model_override: Option<&str>,
     log_suffix: &str,
     verification_lock: Option<&std::sync::Arc<tokio::sync::Mutex<()>>>,
 ) -> ReviewResult {
     let started_at = std::time::Instant::now();
 
-    // 0. 分流判决：终审仅需机械校验（mechanical_only）→ 直接通过，不调 LLM。
-    // 机械检查（义务验证/宿主验证/scope 对账）在进入本函数前已由上游执行完毕。
-    // 但先对会话 tmp 产物做机械嗅探：0 字节/魔数不符这类物理异常是
-    // 最粗糙的伪造形态，撞线则不直通——升级 LLM 审查并把异常注入材料
-    // （不直接判死：伪格式可能任务授权，审查者取证后裁量）。
-    // 嗅探对所有分流模式都跑：code_review/artifact_quality 的产物异常
-    // 同样注入材料作预警（此前只 mechanical_only 用，其他模式只能碰运气）。
-    let (snapshot, selected) = task_review_snapshot(db, session_id, workspace, context, baseline, run_started_at, delivery_paths);
-    let mechanical_anomalies = sniff_task_file_anomalies(&selected.paths);
-    if let Some(result) = finish_review_bypass(context, session_id, run_started_at, triage, &mechanical_anomalies,
-        !selected.paths.is_empty() || !delivery_paths.is_empty(), stage_carry_over) {
-        return result;
-    }
-    let (mut review_material, diff_hash) = (snapshot.material, snapshot.hash);
+    let mut review_material = snapshot.material.clone();
+    let diff_hash = &snapshot.hash;
 
     // 当前提交正文独立于工作区差异/辅助证据，原样传入，不从历史缩略文本重建。
     let delivery_text = finish_summary.map(str::trim).filter(|s| !s.is_empty());
@@ -515,17 +544,18 @@ async fn evaluate_finish_diff_once<R: tauri::Runtime>(
         "\n\n【执行跟踪参考：待办与验证申报】\n{}\n状态仅为申报；结合原始执行回执和当前用户要求判断完成度，不因缺少填表或未同步状态单独打回。\n",
         json!({"todos": context.todo_list, "verification": context.change_verification})
     ));
-    if review_material.trim().is_empty() && delivery_text.is_none() {
-        return ReviewResult::skipped_empty();
+    if let Some(focus) = review_focus {
+        review_material.push_str(&format!(
+            "\n\n【执行中复核要求核对的事项】\n{focus}\n结合原始证据核对该问题，并完成现有终审要求。\n"
+        ));
     }
-
     // 防敷衍复用键包括 diff/摘要/契约/scope：补正任一审查输入必须允许重审，
     // 否则文本型交付一旦被打回就永久锁死在旧拦截上。
     // 证据补正/范围变化即使没有改代码，也不能复用旧驳回。
     let mut contract_fp = crate::agent::finalization::contract_fingerprint(context.review_contract.as_ref());
     if let Some(model)=&context.last_execution_model {contract_fp.push_str(&format!(";parent_execution_model={model}"));}
     let base_review_fingerprint = compose_review_fingerprint(
-        &diff_hash, finish_summary, &contract_fp, context.resource_scope.revision,
+        diff_hash, finish_summary, &contract_fp, context.resource_scope.revision,
     );
 
     // 保留字段声明/既有写方线索；自动文字消费点不再生成裁决义务。
@@ -601,6 +631,10 @@ async fn evaluate_finish_diff_once<R: tauri::Runtime>(
         db, model_routing, triage.map(|verdict| verdict.final_review_roles.as_slice()).unwrap_or(&[]),
     );
     let review_fingerprint = with_execution_evidence_fingerprint(&review_fingerprint, Some(&review_policy));
+    let review_fingerprint = match review_focus {
+        Some(focus) => with_execution_evidence_fingerprint(&review_fingerprint, Some(focus)),
+        None => review_fingerprint,
+    };
 
     // 机械嗅探异常预警：物理异常只报不判——伪格式可能任务授权（实测
     // fakefmt），由审查者取证后裁量。mechanical_only 模式下本预警即
@@ -1243,9 +1277,9 @@ mod contract_handoff_tests {
         let mut triage = crate::agent::triage::TriageVerdict::fallback("fixture");
         triage.final_review_mode = "mechanical_only".into();
         assert!(finish_review_bypass(&context, "anomaly-fixture", chrono::Utc::now(),
-            Some(&triage), &["产物魔数不符".into()], true, &[]).is_none());
+            Some(&triage), &["产物魔数不符".into()], true, &[], None).is_none());
         assert!(finish_review_bypass(&context, "anomaly-fixture", chrono::Utc::now(),
-            None, &["产物为零字节".into()], true, &[]).is_none());
+            None, &["产物为零字节".into()], true, &[], None).is_none());
     }
 
     #[test]
@@ -1261,14 +1295,14 @@ mod contract_handoff_tests {
         ] {
             v.final_review_mode = mode.into();
             assert!(
-                finish_review_bypass(&c, "owner", chrono::Utc::now(), Some(&v), &[], false, &[]).is_none()
+                finish_review_bypass(&c, "owner", chrono::Utc::now(), Some(&v), &[], false, &[], None).is_none()
             );
         }
         v.route = "direct".into();
         v.final_review_mode = "mechanical_only".into();
-        assert!(finish_review_bypass(&c, "owner", chrono::Utc::now(), Some(&v), &[], false, &[]).is_some());
+        assert!(finish_review_bypass(&c, "owner", chrono::Utc::now(), Some(&v), &[], false, &[], None).is_some());
         assert!(finish_review_bypass(&c, "owner", chrono::Utc::now(), Some(&v), &[], false,
-            &["【人工仲裁移交终审】F1 待核对".into()]).is_none());
+            &["【人工仲裁移交终审】F1 待核对".into()], None).is_none());
     }
 
     #[test]
@@ -1384,11 +1418,13 @@ mod finish_review_regression_tests {
         context.record_side_effect(1, "edit_file".into(), "合成改动，用于进入审查链".into());
         let app = tauri::test::mock_app();
         let (_tx, mut rx) = watch::channel(0u64);
+        let start = chrono::Utc::now() - chrono::Duration::seconds(1);
+        let snapshot = task_review_snapshot(&mock.db, &sid, &workspace, &context, &baseline, start, &[]).0;
         let result = evaluate_finish_diff_once(
             app.handle(), &mock.db, &context, &ModelRoutingConfig::default(), 1,
-            &workspace, &baseline, chrono::Utc::now() - chrono::Duration::seconds(1), &sid, &mut rx,
+            &workspace, &baseline, start, &sid, &mut rx,
             None, None, &[], None, None, &[], None, None, None,
-            Some("核对附加工程文件"), &[], Some("mock"), "finish-review", None,
+            Some("核对附加工程文件"), &snapshot, &[], Some("mock"), "finish-review", None,
         ).await;
         assert!(result.is_passed(), "{result:?}");
         let requests = mock.requests.lock().unwrap();
@@ -1443,6 +1479,7 @@ mod finish_review_regression_tests {
     ) -> (ReviewResult, String, Vec<serde_json::Value>) {
         let workspace = mock.root.join("workspace");
         std::fs::create_dir_all(workspace.join("src")).unwrap();
+        let workspace = workspace.canonicalize().unwrap();
         let changed = workspace.join("src/changed.rs");
         std::fs::write(
             &changed,
@@ -1528,10 +1565,10 @@ mod finish_review_regression_tests {
                 crate::agent::retrieval::index_step_fts(&conn,id,&session_id,1,tool,"test",outcome,body).unwrap();
             }
         }
-        let diff_hash = task_review_snapshot(&mock.db, &session_id, &workspace, &context,
-            &baseline, run_started_at, &[]).0.hash;
+        let (snapshot, selected) = task_review_snapshot(&mock.db, &session_id, &workspace, &context,
+            &baseline, run_started_at, &[]);
         let fingerprint = compose_review_fingerprint(
-            &diff_hash,
+            &snapshot.hash,
             Some(summary),
             &crate::agent::finalization::contract_fingerprint(context.review_contract.as_ref()),
             context.resource_scope.revision,
@@ -1565,7 +1602,8 @@ mod finish_review_regression_tests {
             triage,
             None,
             Some(summary),
-            &[],
+            &snapshot,
+            &sniff_task_file_anomalies(&selected.paths),
             Some("mock"),
             "finish-review",
             None,

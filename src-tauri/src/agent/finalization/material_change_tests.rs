@@ -11,6 +11,19 @@ fn pass() -> Value {
         "blocking_issues":[],"nit_issues":[]})
 }
 
+fn reject_changed_material() -> Value {
+    json!({"verdict":"rejected","score":90,"summary":"新材料使报告断言失实",
+        "blocking_issues":[{"file":"runtime/status.json","issue":"报告断言与当前结果矛盾","requirement":"纠正断言并补充证据"}],"nit_issues":[]})
+}
+
+fn mechanical_triage() -> crate::agent::triage::TriageVerdict {
+    serde_json::from_value(json!({
+        "route": "direct",
+        "final_review_mode": "mechanical_only"
+    }))
+    .unwrap()
+}
+
 struct Scenario {
     mock: MockReviewer,
     workspace: std::path::PathBuf,
@@ -37,6 +50,7 @@ impl Scenario {
         let workspace =
             std::env::temp_dir().join(format!("material-decision-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(workspace.join("runtime")).unwrap();
+        let workspace = workspace.canonicalize().unwrap();
         std::fs::write(workspace.join("runtime/status.json"), r#"{"count":0}"#).unwrap();
         let baseline = GitBaseline::non_git();
         let changed_workspace = workspace.clone();
@@ -109,8 +123,7 @@ impl Scenario {
 async fn material_changes_are_reviewed_and_real_blockers_are_preserved() {
     for blocking in [false, true] {
         let verdict = if blocking {
-            json!({"verdict":"rejected","score":90,"summary":"新材料使报告断言失实",
-            "blocking_issues":[{"file":"runtime/status.json","issue":"报告断言与当前结果矛盾","requirement":"纠正断言并补充证据"}],"nit_issues":[]})
+            reject_changed_material()
         } else {
             pass()
         };
@@ -179,6 +192,68 @@ async fn material_changes_are_reviewed_and_real_blockers_are_preserved() {
                 2,
                 "已复核的稳定材料可以复用"
             );
+        }
+    }
+}
+
+#[tokio::test]
+async fn stage_carry_over_reviews_changed_material_with_mechanical_triage() {
+    let mut scenario = Scenario::new(vec![pass(), reject_changed_material()], false, None).await;
+    scenario.checkpoint.triage_verdict = Some(mechanical_triage());
+    let finding = "阶段移交 F1：核对当前运行状态";
+    scenario.checkpoint.stage_review_final_only.push(finding.into());
+    let (_tx, mut rx) = watch::channel(0);
+    let evaluation = scenario.evaluate(&mut rx).await;
+    assert!(!evaluation.receipt.is_ready(), "{:?}", evaluation.receipt);
+    let requests = scenario.mock.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert!(requests[0]["messages"].to_string().contains(finding));
+    let refreshed = requests[1]["messages"].to_string();
+    assert!(refreshed.contains(finding));
+    assert!(refreshed.contains("审查期间材料变化"));
+    assert!(evaluation.receipt.blockers.iter().any(|s| s.contains("报告断言与当前结果矛盾")));
+}
+
+#[tokio::test]
+async fn cleared_anomaly_keeps_review_of_new_material_and_its_blockers() {
+    for committee in [false, true] {
+        let members = if committee { 2 } else { 1 };
+        let mut verdicts = vec![pass(); members];
+        verdicts.extend(vec![reject_changed_material(); members]);
+        let mut scenario = Scenario::new(verdicts, false, None).await;
+        scenario.checkpoint.triage_verdict = Some(mechanical_triage());
+        scenario.routing.stage_review_committee = committee;
+        if committee {
+            crate::agent::review_team::tests::seed_cards(&scenario.mock.db, members);
+        }
+        std::fs::write(scenario.workspace.join("runtime/status.json"), "").unwrap();
+        let (_tx, mut rx) = watch::channel(0);
+        let evaluation = scenario.evaluate(&mut rx).await;
+        assert!(!evaluation.receipt.is_ready(), "{:?}", evaluation.receipt);
+        assert!(evaluation.receipt.blockers.iter().any(|s| s.contains("报告断言与当前结果矛盾")));
+        {
+            let requests = scenario.mock.requests.lock().unwrap();
+            assert_eq!(requests.len(), members * 2);
+            for request in &requests[..members] {
+                assert!(request["messages"].to_string().contains("0 字节空文件"));
+            }
+            for request in &requests[members..] {
+                let refreshed = request["messages"][1]["content"].as_str().unwrap();
+                assert!(refreshed.contains("审查期间材料变化"));
+                assert!(refreshed.contains(r#"{"count":1}"#));
+                assert!(!refreshed.contains("【⚠️ 机械嗅探异常】"));
+            }
+        }
+        if !committee {
+            use crate::agent::checkpoint::{load_checkpoint, save_checkpoint};
+            let checkpoint_id = scenario.checkpoint.run_id.clone();
+            scenario.checkpoint.pending_finalization = Some(evaluation.receipt);
+            save_checkpoint(&scenario.mock.db, &mut scenario.checkpoint).unwrap();
+            scenario.checkpoint = load_checkpoint(&scenario.mock.db, &checkpoint_id).unwrap().unwrap();
+            let retried = scenario.evaluate(&mut rx).await;
+            assert!(!retried.receipt.is_ready(), "{:?}", retried.receipt);
+            assert!(retried.receipt.blockers.iter().any(|s| s.contains("报告断言与当前结果矛盾")));
+            assert_eq!(scenario.mock.requests.lock().unwrap().len(), 2, "材料不变可沿用有效的阻塞结论");
         }
     }
 }

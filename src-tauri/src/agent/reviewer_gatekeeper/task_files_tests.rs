@@ -99,8 +99,9 @@ async fn host_logs_never_upgrade_read_only_finish_in_either_review_mode() {
             None,
             Some("只读配置解答"),
             &[],
+            false,
         )
-        .await;
+        .await.result;
         assert!(result.is_passed(), "{result:?}");
     }
     assert!(
@@ -143,7 +144,8 @@ async fn registered_products_are_checked_without_scanning_unregistered_tmp_files
         Some(&triage),
         &sniff_task_file_anomalies(&files.paths),
         true,
-        &[]
+        &[],
+        None,
     )
     .is_none());
 }

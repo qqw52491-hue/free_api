@@ -86,10 +86,11 @@ async fn review_task(
         None,
         Some("这是需要核对的完整分析报告"),
         &[],
+        false,
     )
     .await;
     let recorded = events.lock().unwrap().clone();
-    (result, recorded)
+    (result.result, recorded)
 }
 
 #[tokio::test]

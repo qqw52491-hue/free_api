@@ -285,13 +285,13 @@ pub struct TriageRevision {
     /// 触发来源：agent_request（模型主动申请）或 budget_milestone（资源里程点兜底）
     #[serde(default)]
     pub trigger: String,
-    /// 判决：continue|narrow|split|replan|escalate
+    /// 判决：continue|narrow|split|replan|escalate|review_at_finish
     #[serde(default)]
     pub decision: String,
     /// supervisor 给出的判决理由
     #[serde(default)]
     pub reason: String,
-    /// narrow 判决点名的后续取证问题（供主 Agent 继续探索）
+    /// narrow 的后续取证问题，或 review_at_finish 的终审核对问题
     #[serde(default)]
     pub next_questions: Vec<String>,
     /// split 判决给出的可并行窄子任务（供主 Agent 自行 dispatches 派发）
