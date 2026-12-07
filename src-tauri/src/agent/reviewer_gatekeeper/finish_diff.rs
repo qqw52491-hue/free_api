@@ -230,14 +230,11 @@ pub(crate) async fn evaluate_finish_diff<R: tauri::Runtime>(
     // 调用方已组装 summary + details 的完整交付正文，参与审查与复用指纹。
     finish_summary: Option<&str>,
     delivery_paths: &[String],
-    refresh: bool,
+    independent_required: bool,
 ) -> FinishReviewEvaluation {
     let (snapshot, selected) =
         task_review_snapshot(db, session_id, workspace, context, baseline, run_started_at, delivery_paths);
     let anomalies = sniff_task_file_anomalies(&selected.paths);
-    // 机械免审回执没有审查指纹。已有独立终审的任务继续按该决定处理新材料或重提，
-    // 即使最初促成派审的产物异常已经消失。
-    let independent_required = refresh || last_reviewed_hash.is_some_and(|hash| !hash.is_empty());
     if !independent_required {
         if let Some(result) = finish_review_bypass(
             context, session_id, run_started_at, triage, &anomalies,
@@ -295,7 +292,7 @@ pub(super) async fn evaluate_finish_diff_single<R: tauri::Runtime>(
     verification_lock: Option<std::sync::Arc<tokio::sync::Mutex<()>>>,
 ) -> ReviewResult {
     let interrupt_generation = *interrupt_rx.borrow();
-    let result = evaluate_finish_diff_once(
+    let mut result = evaluate_finish_diff_once(
         app, db, context, model_routing, step_id, workspace, baseline, run_started_at,
         session_id, interrupt_rx, last_reviewed_hash, last_review_result, stage_carry_over,
         host_verification, human_waivers, gate_notices, approved_target_files, triage,
@@ -310,15 +307,28 @@ pub(super) async fn evaluate_finish_diff_single<R: tauri::Runtime>(
     };
     match backup {
         Ok(Some((id, name))) => {
-            if crate::agent::review_control::ensure_allowed(db, session_id, &id).is_err() { return result; }
-            let _ = app.emit_agent_log(&session_id, format!("终审通道失败；仅尝试用户配置的备用 {name}，不放行交付。"));
-            evaluate_finish_diff_once(
+            if let Err(reason) = crate::agent::review_control::ensure_allowed(db, session_id, &id) {
+                result.summary.push_str(&format!("\n备用 Reviewer（{name}）未派发：{reason}"));
+                return result;
+            }
+            let _ = app.emit_agent_log(&session_id, format!(
+                "主 Reviewer（{}）未取得结论：{}。正在尝试已配置的备用 Reviewer（{name}）。",
+                result.model_id, result.summary,
+            ));
+            let mut backup_result = evaluate_finish_diff_once(
                 app, db, context, model_routing, step_id, workspace, baseline, run_started_at,
                 session_id, interrupt_rx, None, None, stage_carry_over, host_verification,
                 human_waivers, gate_notices, approved_target_files, triage, review_focus,
                 finish_summary, snapshot, mechanical_anomalies, Some(&id), log_suffix,
                 verification_lock.as_ref(),
-            ).await
+            ).await;
+            if backup_result.is_service_failure() {
+                backup_result.summary = format!(
+                    "主 Reviewer（{}）：{}\n备用 Reviewer（{name}）：{}",
+                    result.model_id, result.summary, backup_result.summary,
+                );
+            }
+            backup_result
         }
         Ok(None) => result,
         Err(e) => ReviewResult::failed_open(&format!("{}；备用不可用：{e}", result.summary), &result.model_id, &result.diff_hash),

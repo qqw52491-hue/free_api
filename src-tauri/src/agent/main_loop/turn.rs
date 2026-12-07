@@ -932,34 +932,66 @@ pub(super) async fn turn_main<'a, 'b>(
         }
         if finish_gate_requested && result.success && late_messages == 0 {
             let generation = *interrupt_rx.borrow();
-            let evaluation = crate::agent::finalization::evaluate_completion(
-                &app,
-                state.inner(),
-                &mut context,
-                &mut checkpoint,
-                &run_id,
-                &final_session_id,
-                step_id,
-                &workspace_dir,
-                &git_baseline,
-                task_started_at,
-                &model_routing,
-                &mut interrupt_rx,
-                &instruction,
-                if is_prepare_finish {
-                    crate::agent::finalization::CompletionMode::Prepare
-                } else {
-                    crate::agent::finalization::CompletionMode::Finish
-                },
-                is_explicit_workspace || auto_pilot,
-                review_contract_started_this_turn,
-            )
-            .await;
-            // 成功/失败两条审查返回路径都先尊重停止，不能只在审查服务失败时消费停止。
-            if let Some(reason) = take_pending_interrupt(&mut rx).or_else(|| {
-                crate::agent::finalization::interrupted_since(&interrupt_rx, generation)
-                    .then(|| "已收到停止或替换任务信号，交付未提交".to_string())
-            }) {
+            let mut rechecked_mechanical = false;
+            let (evaluation, stop_reason) = loop {
+                let mut evaluation = crate::agent::finalization::evaluate_completion(
+                    &app,
+                    state.inner(),
+                    &mut context,
+                    &mut checkpoint,
+                    &run_id,
+                    &final_session_id,
+                    step_id,
+                    &workspace_dir,
+                    &git_baseline,
+                    task_started_at,
+                    &model_routing,
+                    &mut interrupt_rx,
+                    &instruction,
+                    if is_prepare_finish {
+                        crate::agent::finalization::CompletionMode::Prepare
+                    } else {
+                        crate::agent::finalization::CompletionMode::Finish
+                    },
+                    is_explicit_workspace || auto_pilot,
+                    review_contract_started_this_turn,
+                )
+                .await;
+                // 先处理停止，再决定是否重新评估已机械放行的材料。
+                if let Some(reason) = take_pending_interrupt(&mut rx).or_else(|| {
+                    crate::agent::finalization::interrupted_since(&interrupt_rx, generation)
+                        .then(|| "已收到停止或替换任务信号，交付未提交".to_string())
+                }) {
+                    break (evaluation, Some(reason));
+                }
+                let receipt = &mut evaluation.receipt;
+                if receipt.is_ready() {
+                    let delivery_paths = crate::agent::reviewer_gatekeeper::delivery_file_paths(
+                        state.inner(), &final_session_id, &receipt.finish_payload,
+                    );
+                    let current_hash = crate::agent::reviewer_gatekeeper::task_review_snapshot(
+                        state.inner(), &final_session_id, &workspace_dir, &context,
+                        &git_baseline, task_started_at, &delivery_paths,
+                    ).0.hash;
+                    if receipt.scope_revision != context.resource_scope.revision
+                        || receipt.contract_fingerprint
+                            != crate::agent::finalization::contract_fingerprint(context.review_contract.as_ref())
+                    {
+                        receipt.blockers.push("验收后范围或契约已变化，本次未提交；请重新核验。".into());
+                    } else if !rechecked_mechanical && receipt.needs_mechanical_recheck(&current_hash) {
+                        rechecked_mechanical = true;
+                        continue;
+                    }
+                    if !receipt.diff_hash.starts_with("unsettled:") {
+                        receipt.note_later_material_change(&current_hash);
+                    }
+                }
+                if rechecked_mechanical {
+                    receipt.material_notices.push("机械校验后材料发生变化，已按新材料重新评估交付。".into());
+                }
+                break (evaluation, None);
+            };
+            if let Some(reason) = stop_reason {
                 finish_interrupted_run(
                     &app,
                     state.inner(),
@@ -975,31 +1007,7 @@ pub(super) async fn turn_main<'a, 'b>(
                 .await?;
                 return Ok(ControlFlow::Break(None));
             }
-            let mut receipt = evaluation.receipt;
-            if receipt.is_ready() {
-                let delivery_paths = crate::agent::reviewer_gatekeeper::delivery_file_paths(
-                    state.inner(), &final_session_id, &receipt.finish_payload,
-                );
-                let current_hash = crate::agent::reviewer_gatekeeper::task_review_snapshot(
-                    state.inner(), &final_session_id, &workspace_dir, &context,
-                    &git_baseline, task_started_at, &delivery_paths,
-                ).0.hash;
-                // 文件变化的意义由终审裁量；此处只披露审查后的窄窗变化。
-                // scope/契约和用户停止仍按既有事实边界处理。
-                if !receipt.diff_hash.starts_with("unsettled:") {
-                    receipt.note_later_material_change(&current_hash);
-                }
-                if receipt.scope_revision != context.resource_scope.revision
-                    || receipt.contract_fingerprint
-                        != crate::agent::finalization::contract_fingerprint(
-                            context.review_contract.as_ref(),
-                        )
-                {
-                    receipt
-                        .blockers
-                        .push("验收后范围或契约已变化，本次未提交；请重新核验。".into());
-                }
-            }
+            let receipt = evaluation.receipt;
             checkpoint.pending_finalization = Some(receipt.clone());
             if is_prepare_finish {
                 output_text = precheck::render_prepare_finish(&mut checkpoint, &context, &receipt);

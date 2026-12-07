@@ -13,6 +13,7 @@
 
 use crate::agent::checkpoint::AgentCheckpoint;
 use crate::agent::context::SandwichContext;
+use crate::agent::reviewer_gatekeeper::ReviewResult;
 use crate::db::DbState;
 use chrono::Utc;
 use rusqlite::params;
@@ -217,6 +218,14 @@ pub struct FinalizationReceipt {
 }
 
 impl FinalizationReceipt {
+    /// 已观测到的收口变化应按当前材料重新判断机械免审条件。
+    pub(crate) fn needs_mechanical_recheck(&self, current_hash: &str) -> bool {
+        self.diff_hash != current_hash
+            && !self.diff_hash.starts_with("unsettled:")
+            && matches!(&self.review, ReceiptReview::Passed { model_id, .. }
+                if model_id == ReviewResult::MECHANICAL_MODEL_ID)
+    }
+
     /// 结束后仍在变化时披露未知，不把未审版本标为可复用，也不合成质量缺陷。
     pub(crate) fn note_later_material_change(&mut self, current_hash: &str) {
         if self.diff_hash != current_hash {

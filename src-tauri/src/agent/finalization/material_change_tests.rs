@@ -1,10 +1,21 @@
 //! 合成运行产物经真实终审入口交给审查员，不依赖供应商或真实会话。
 use super::*;
 use crate::agent::child_reviewer::retirement_tests::MockReviewer;
+use std::cell::Cell;
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Arc,
 };
+
+tokio::task_local! {
+    static MATERIAL_AFTER_MECHANICAL_REVIEW: Cell<Option<&'static str>>;
+}
+
+pub(super) fn change_after_mechanical_review(workspace: &Path) {
+    if let Ok(Some(body)) = MATERIAL_AFTER_MECHANICAL_REVIEW.try_with(Cell::take) {
+        std::fs::write(workspace.join("runtime/status.json"), body).unwrap();
+    }
+}
 
 fn pass() -> Value {
     json!({"verdict":"passed","score":90,"summary":"变化与本次结论无关，可以交付",
@@ -254,6 +265,141 @@ async fn cleared_anomaly_keeps_review_of_new_material_and_its_blockers() {
             assert!(!retried.receipt.is_ready(), "{:?}", retried.receipt);
             assert!(retried.receipt.blockers.iter().any(|s| s.contains("报告断言与当前结果矛盾")));
             assert_eq!(scenario.mock.requests.lock().unwrap().len(), 2, "材料不变可沿用有效的阻塞结论");
+        }
+    }
+}
+
+#[tokio::test]
+async fn finish_receipt_reports_both_primary_and_backup_failures() {
+    let mut scenario = Scenario::new(vec![json!({"invalid":"missing verdict"})], false, None).await;
+    scenario.routing.reviewer_backup_model = "backup".into();
+    {
+        let conn = scenario.mock.db.0.lock().unwrap();
+        conn.execute("DELETE FROM models WHERE id='mock'", []).unwrap();
+        conn.execute(
+            "INSERT INTO models (id,platform_id,name,display_name,created_at) VALUES ('backup','mock','backup','backup','now')",
+            [],
+        ).unwrap();
+    }
+    let (_tx, mut rx) = watch::channel(0);
+    let evaluation = scenario.evaluate(&mut rx).await;
+    assert!(!evaluation.receipt.is_ready());
+    let review = evaluation.review_result.unwrap();
+    assert!(review.is_service_failure());
+    assert_eq!(review.model_id, "backup");
+    let diagnostic = evaluation.receipt.blockers.join("\n");
+    assert!(diagnostic.contains("主 Reviewer（mock）"), "{diagnostic}");
+    assert!(diagnostic.contains("加载 Reviewer 模型配置失败"), "{diagnostic}");
+    assert!(diagnostic.contains("备用 Reviewer（backup）"), "{diagnostic}");
+    assert!(diagnostic.contains("Reviewer 判决格式错误"), "{diagnostic}");
+}
+
+#[tokio::test]
+async fn reviewer_failure_with_no_findings_uses_current_material_on_resubmit() {
+    let mut scenario = Scenario::new(vec![pass()], false, None).await;
+    scenario.checkpoint.triage_verdict = Some(mechanical_triage());
+    let artifact = scenario.workspace.join("runtime/status.json");
+    std::fs::write(&artifact, "").unwrap();
+    scenario.mock.db.0.lock().unwrap().execute("DELETE FROM models WHERE id='mock'", []).unwrap();
+    let (_tx, mut rx) = watch::channel(0);
+
+    for _ in 0..2 {
+        let failed = scenario.evaluate(&mut rx).await;
+        let review = failed.review_result.as_ref().unwrap();
+        assert!(review.is_service_failure());
+        assert!(!review.diff_hash.is_empty());
+        assert!(!failed.receipt.is_ready());
+        assert!(scenario.checkpoint.last_final_review_blockers.is_empty());
+        scenario.checkpoint.pending_finalization = Some(failed.receipt);
+    }
+
+    std::fs::write(artifact, r#"{"count":1}"#).unwrap();
+    scenario.checkpoint.stage_review_final_only.push("阶段移交：核对状态报告".into());
+    let stage_review_required = scenario.evaluate(&mut rx).await;
+    assert!(stage_review_required.review_result.unwrap().is_service_failure());
+    assert!(!stage_review_required.receipt.is_ready());
+    scenario.checkpoint.pending_finalization = Some(stage_review_required.receipt);
+    scenario.checkpoint.stage_review_final_only.clear();
+
+    let resubmitted = scenario.evaluate(&mut rx).await;
+    assert!(resubmitted.receipt.is_ready(), "{:?}", resubmitted.receipt);
+    assert_eq!(resubmitted.review_result.unwrap().model_id, ReviewResult::MECHANICAL_MODEL_ID);
+    assert!(scenario.mock.requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn rejected_findings_survive_reviewer_outage_and_reach_the_next_review() {
+    use crate::agent::checkpoint::{load_checkpoint, save_checkpoint};
+
+    let mut scenario = Scenario::new(vec![reject_changed_material(), pass()], false, None).await;
+    scenario.checkpoint.triage_verdict = Some(mechanical_triage());
+    std::fs::write(scenario.workspace.join("runtime/status.json"), "").unwrap();
+    let (_tx, mut rx) = watch::channel(0);
+    let rejected = scenario.evaluate(&mut rx).await;
+    let findings = rejected.review_result.unwrap().blocking_issues;
+    assert_eq!(findings.len(), 1);
+    assert!(!rejected.receipt.is_ready());
+    scenario.checkpoint.pending_finalization = Some(rejected.receipt);
+
+    scenario.mock.db.0.lock().unwrap().execute("DELETE FROM models WHERE id='mock'", []).unwrap();
+    for _ in 0..2 {
+        let unavailable = scenario.evaluate(&mut rx).await;
+        assert!(unavailable.review_result.unwrap().is_service_failure());
+        assert!(!unavailable.receipt.is_ready());
+        assert!(unavailable.receipt.blockers.iter().any(|b| b.contains(&findings[0].issue)));
+        assert_eq!(scenario.checkpoint.last_final_review_blockers, findings);
+        scenario.checkpoint.pending_finalization = Some(unavailable.receipt);
+    }
+
+    let checkpoint_id = scenario.checkpoint.run_id.clone();
+    save_checkpoint(&scenario.mock.db, &mut scenario.checkpoint).unwrap();
+    scenario.checkpoint = load_checkpoint(&scenario.mock.db, &checkpoint_id).unwrap().unwrap();
+    scenario.checkpoint.stages.final_review = Some(false);
+    let disabled = scenario.evaluate(&mut rx).await;
+    assert!(!disabled.receipt.is_ready());
+    assert!(disabled.receipt.blockers.iter().any(|b| b.contains(&findings[0].issue)));
+    scenario.checkpoint.stages.final_review = None;
+
+    scenario.mock.db.0.lock().unwrap().execute(
+        "INSERT INTO models (id,platform_id,name,display_name,created_at) VALUES ('mock','mock','test-model','mock','now')",
+        [],
+    ).unwrap();
+    let reviewed = scenario.evaluate(&mut rx).await;
+    assert!(reviewed.receipt.is_ready(), "{:?}", reviewed.receipt);
+    assert!(scenario.checkpoint.last_final_review_blockers.is_empty());
+    let requests = scenario.mock.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert!(requests[1]["messages"].to_string().contains(&findings[0].issue));
+}
+
+#[tokio::test]
+async fn material_changed_after_mechanical_pass_rechecks_the_need_for_review() {
+    for committee in [false, true] {
+        for (new_content, anomaly) in [("", true), (r#"{"count":2}"#, false)] {
+            let mut scenario = Scenario::new(vec![reject_changed_material()], false, None).await;
+            scenario.checkpoint.triage_verdict = Some(mechanical_triage());
+            scenario.routing.stage_review_committee = committee;
+            let (_tx, mut rx) = watch::channel(0);
+            let evaluation = MATERIAL_AFTER_MECHANICAL_REVIEW.scope(
+                Cell::new(Some(new_content)),
+                scenario.evaluate(&mut rx),
+            ).await;
+            assert_eq!(evaluation.receipt.is_ready(), !anomaly, "{:?}", evaluation.receipt);
+            let requests = scenario.mock.requests.lock().unwrap();
+            assert_eq!(requests.len(), usize::from(anomaly));
+            if anomaly {
+                assert!(requests[0]["messages"].to_string().contains("0 字节空文件"));
+                assert!(evaluation.receipt.blockers.iter().any(|s| s.contains("报告断言与当前结果矛盾")));
+            } else {
+                assert_eq!(evaluation.review_result.unwrap().model_id, ReviewResult::MECHANICAL_MODEL_ID);
+                let latest = task_review_snapshot(
+                    &scenario.mock.db, &scenario.session, &scenario.workspace, &scenario.context,
+                    &scenario.baseline, scenario.start, &["runtime/status.json".into()],
+                ).0;
+                assert_eq!(evaluation.receipt.diff_hash, latest.hash);
+                assert!(!evaluation.receipt.needs_mechanical_recheck(&latest.hash));
+                assert!(evaluation.receipt.needs_mechanical_recheck("newer-material"));
+            }
         }
     }
 }

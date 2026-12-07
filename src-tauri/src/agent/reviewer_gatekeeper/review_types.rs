@@ -37,6 +37,8 @@ pub struct NitIssue {
 }
 
 impl ReviewResult {
+    pub(crate) const MECHANICAL_MODEL_ID: &'static str = "triage:mechanical_only";
+
     pub fn is_passed(&self) -> bool {
         !self.is_service_failure() && self.blocking_issues.is_empty()
     }
@@ -91,7 +93,7 @@ impl ReviewResult {
             nit_issues: Vec::new(),
             summary: summary.to_string(),
             duration_ms: 0,
-            model_id: "triage:mechanical_only".to_string(),
+            model_id: Self::MECHANICAL_MODEL_ID.to_string(),
             diff_hash: String::new(),
             missing_evidence: Vec::new(),
             role_outputs: Vec::new(),

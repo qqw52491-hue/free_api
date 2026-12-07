@@ -422,6 +422,12 @@ pub(crate) async fn evaluate_completion<R: tauri::Runtime>(
         }
     }
     notices.push(crate::agent::review_team::parent_workflow_context(checkpoint));
+    let previous_review = checkpoint.last_review_result.as_ref()
+        .filter(|review| !review.is_service_failure());
+    let previous_blockers = previous_review.map_or(
+        checkpoint.last_final_review_blockers.as_slice(),
+        |review| review.blocking_issues.as_slice(),
+    );
     if !review_enabled {
         if manual_review {
             review = ReceiptReview::TakenOverByUser;
@@ -432,9 +438,9 @@ pub(crate) async fn evaluate_completion<R: tauri::Runtime>(
         } else {
             review = ReceiptReview::NotRequired;
             material_notices.push("按本轮配置未新增独立终审；实际验证及已有阻塞继续保留。".into());
-            if let Some(previous) = checkpoint.last_review_result.as_ref().filter(|r| !r.is_service_failure()) {
-                blockers.extend(previous.blocking_issues.iter().map(|issue| format!("已有审查阻塞未核销：[{}] {}", issue.file, issue.issue)));
-            }
+            blockers.extend(previous_blockers.iter().map(|issue| {
+                format!("已有审查阻塞未核销：[{}] {}", issue.file, issue.issue)
+            }));
         }
         if !checkpoint.stage_review_final_only.is_empty() {
             material_notices.push(format!(
@@ -449,6 +455,15 @@ pub(crate) async fn evaluate_completion<R: tauri::Runtime>(
     if review_enabled && blockers.is_empty() && !interrupted_since(interrupt_rx, generation) {
         let evidence = (!host_evidence.is_empty()).then(|| host_evidence.join("\n\n"));
         let human_waivers = checkpoint.human_waiver_text();
+        if !previous_blockers.is_empty() {
+            let findings = previous_blockers.iter().map(|issue| {
+                format!("- [{}] {}。修复要求：{}", issue.file, issue.issue, issue.requirement)
+            }).collect::<Vec<_>>().join("\n");
+            notices.push(format!("【上次有效终审的阻塞意见】\n{findings}\n请结合当前材料核对这些问题是否已解决；仍成立的缺陷继续写入 blocking_issues。"));
+        }
+        // 指纹也可能来自技术失败。延续独立审查须有有效裁决或此前保留的阻塞。
+        let mut independent_required = !previous_blockers.is_empty()
+            || previous_review.is_some_and(|review| !review.diff_hash.is_empty());
         let mut completed_review = None;
         // 稳定材料仍只审一次。观察到变化时补充一次现有审查，不把哈希变化判作缺陷；
         // 持续变化只披露覆盖边界，不无限追加审查或要求执行模型盲目重交。
@@ -489,10 +504,14 @@ pub(crate) async fn evaluate_completion<R: tauri::Runtime>(
                     active_review_focus,
                     body.as_deref(),
                     &delivery_paths,
-                    refresh,
+                    independent_required,
                 ),
             )
             .await;
+            #[cfg(test)]
+            if !independent {
+                material_change_tests::change_after_mechanical_review(workspace);
+            }
             let after_review = task_review_snapshot(
                 db, session_id, workspace, context, baseline, run_started_at, &delivery_paths,
             )
@@ -502,18 +521,19 @@ pub(crate) async fn evaluate_completion<R: tauri::Runtime>(
                 // 已有具体 blocking 或宿主复验失败继续按原路径处理，不能借材料变化
                 // 重开一个空白审查环，把本轮真实失败的验证事实丢掉。
                 if !refresh
-                    && independent
                     && result.is_passed()
                     && !interrupted_since(interrupt_rx, generation)
                 {
+                    // 原先免审时按新材料重新判断；已经独立审过时延续同一审查方式。
+                    independent_required = independent;
                     let mut notice = after_review.change_notice_since(&reviewed);
                     notice.push_str(&format!(
-                        "\n此前审查针对变化前材料，其结论仅供重新判断参考：{}\n",
+                        "\n此前终审判断针对变化前材料，其结论仅供重新判断参考：{}\n",
                         serde_json::to_string(&result).unwrap_or_default()
                     ));
                     notices.push(notice);
                     material_notices.push(format!(
-                        "审查期间材料发生变化，已移交审查员复核；涉及路径：{}。",
+                        "终审期间材料发生变化，已按新材料重新评估是否需要独立审查。涉及路径：{}。",
                         if paths.is_empty() {
                             "未取得可归属路径".into()
                         } else {
@@ -537,10 +557,15 @@ pub(crate) async fn evaluate_completion<R: tauri::Runtime>(
             break;
         }
         let result = completed_review.expect("bounded review produces a result");
-        if !result.is_service_failure() {
+        if result.is_service_failure() {
+            blockers.extend(previous_blockers.iter().map(|issue| {
+                format!("已有审查阻塞未核销：[{}] {}", issue.file, issue.issue)
+            }));
+            if let Some(previous) = previous_review {
+                checkpoint.last_final_review_blockers.clone_from(&previous.blocking_issues);
+            }
+        } else {
             checkpoint.last_final_review_blockers.clone_from(&result.blocking_issues);
-        } else if let Some(previous) = checkpoint.last_review_result.as_ref().filter(|r| !r.is_service_failure()) {
-            checkpoint.last_final_review_blockers.clone_from(&previous.blocking_issues);
         }
         // 审查服务不可用只表示本次尚未取得结论：保留未就绪收据与人工处理出口，
         // 不把通道故障升级成父任务失败。多人部分不可用已由委员会按有效结论汇总。
