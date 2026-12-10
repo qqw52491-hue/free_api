@@ -534,7 +534,7 @@ pub async fn run_call_llm_and_run_tool_phases(
         context.last_execution_model = Some(routing.model_id.clone());
         context.last_execution_model_name = Some(request.model_name);
         context.last_request_usage = Some(request.usage);
-        context.last_final_review_prefix = request.final_review_prefix.map(std::sync::Arc::new);
+        context.last_parent_request_prefix = request.parent_request_prefix.map(std::sync::Arc::new);
         let model_tier = routing.tier.to_string();
         if crate::agent::child_reviewer::main_executor::load(state.inner(),run_id)?.is_some() {
             inst=crate::agent::child_reviewer::main_executor::restrict_instruction(inst);

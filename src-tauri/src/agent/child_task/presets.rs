@@ -83,6 +83,10 @@ pub(crate) fn inherit_resume(
             .transpose().map_err(|e| format!("已登记执行配置损坏：{e}"))?;
     }
     if let Some(mut execution) = inherited_execution {
+        // A follow-up has a new goal. Opt into direct entry for that dispatch separately.
+        if let Some(workflow) = execution.get_mut("workflow").and_then(Value::as_object_mut) {
+            workflow.remove("entry_triage");
+        }
         if let Some(overrides) = params.get("execution") {
             crate::agent::execution::runtime::ExecutionConfig::parse_declaration(&params)?;
             let overrides = overrides.as_object().ok_or("execution 参数错误：期望对象。")?;
@@ -131,7 +135,7 @@ mod tests {
         )));
         let execution = json!({
             "allowed_tools": ["local_file.read"],
-            "workflow": {"plan_mode": "plan_approval", "completion": "delivery"},
+            "workflow": {"plan_mode": "plan_approval", "completion": "delivery", "entry_triage":false},
             "stages": {"final_review": true},
         });
         let original = json!({"state":{"dispatch_input":{"params":{
@@ -144,10 +148,10 @@ mod tests {
         assert_eq!(inherit_resume(&db,"owner",json!({"child_run_id":"prior","message":"new attempt","model_id":"explicit-pro"})).unwrap()["model_id"],"explicit-pro");
         assert_eq!(inherited["role"], "investigator");
         assert_eq!(inherited["custom_inputs"]["scope"], "api");
-        assert_eq!(
-            inherited["execution"],
-            original["state"]["dispatch_input"]["params"]["execution"]
-        );
+        let expected = json!({"allowed_tools":["local_file.read"],
+            "workflow":{"plan_mode":"plan_approval","completion":"delivery"},
+            "stages":{"final_review":true}});
+        assert_eq!(inherited["execution"], expected);
         assert_eq!(inherit_resume(&db, "outsider", args.clone()).unwrap(), args);
         let mut partial = args.clone();
         partial["execution"] = json!({
@@ -161,6 +165,8 @@ mod tests {
             "workflow": {"plan_mode":"plan_approval","completion":"delivery"},
             "stages": {"stage_review":false,"final_review":true},
         }));
+        partial["execution"]["workflow"]["entry_triage"] = json!(false);
+        assert_eq!(inherit_resume(&db, "owner", partial.clone()).unwrap()["execution"]["workflow"]["entry_triage"], false);
         partial["execution"]["workflow"]["plan_mode"] = json!("auto");
         assert!(inherit_resume(&db, "owner", partial).unwrap_err().contains("人工批准"));
 
@@ -168,7 +174,7 @@ mod tests {
             "UPDATE agent_child_runs SET execution_checkpoint_json=NULL, execution_config_json=?1 WHERE id='prior'",
             [execution.to_string()],
         ).unwrap();
-        assert_eq!(inherit_resume(&db, "owner", args).unwrap()["execution"], execution);
+        assert_eq!(inherit_resume(&db, "owner", args).unwrap()["execution"], expected);
     }
     #[test]
     fn writer_is_shared_by_default_and_patch_production_requires_explicit_selection() {

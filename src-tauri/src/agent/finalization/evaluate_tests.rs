@@ -1013,6 +1013,77 @@ async fn disabled_final_review_still_executes_verification_for_full_delivery() {
 }
 
 #[tokio::test]
+async fn fixed_child_workflow_keeps_host_verification_and_independent_review() {
+    use crate::agent::child_reviewer::retirement_tests::MockReviewer;
+    use crate::agent::execution::runtime::{bind_registered_requirements, ExecutionConfig, Snapshot};
+
+    let mock = MockReviewer::new(vec![
+        json!({"verdict":"passed","score":90,"blocking_issues":[],"summary":"verified"}),
+        json!({"verdict":"rejected","score":20,"summary":"report is incomplete",
+            "blocking_issues":[{"file":"report.txt","issue":"missing section","requirement":"complete the report"}]}),
+    ]).await;
+    let app = tauri::test::mock_app();
+    let (_tx, mut rx) = watch::channel(0);
+    let mut routing = ModelRoutingConfig::default();
+    routing.role_models.insert("reviewer".into(), "mock".into());
+    let finish = serde_json::from_value(json!({"tool":"finish","params":{"summary":"report updated"}})).unwrap();
+
+    for (run_id, command, expected_requests, ready) in [
+        ("direct-pass", "test -f report.txt", 1, true),
+        ("direct-test-fails", "test -f absent.txt", 1, false),
+        ("direct-review-rejects", "test -f report.txt", 2, false),
+    ] {
+        let workspace = mock.root.join(run_id);
+        std::fs::create_dir(&workspace).unwrap();
+        let baseline = GitBaseline::capture(&workspace);
+        std::fs::write(workspace.join("report.txt"), "report").unwrap();
+        let session_id = format!("task-{run_id}");
+        let params = json!({"task":"update the report","test_command":command,"execution":{
+            "allowed_tools":["write_file","run_command"],
+            "workflow":{"completion":"delivery","entry_triage":false},
+            "stages":{"plan":false,"plan_review":false,"stage_review":true,"final_review":true}
+        }});
+        let config = ExecutionConfig::parse(&params, "task").unwrap();
+        mock.db.0.lock().unwrap().execute(
+            "INSERT INTO agent_child_runs(id,parent_run_id,parent_session_id,workspace_root,model_id,status,started_at,kind,execution_config_json) VALUES (?1,'parent','session',?2,'mock','running','now','task',?3)",
+            rusqlite::params![run_id, workspace.to_string_lossy(), serde_json::to_string(&config).unwrap()],
+        ).unwrap();
+        let mut snapshot = Snapshot::new(run_id, "task", json!({"dispatch_input":{"params":params}}));
+        snapshot.save(&mock.db).unwrap();
+
+        let mut c = context();
+        c.record_side_effect(1, "local_file".into(), "report.txt".into());
+        bind_registered_requirements(&mock.db, run_id, &mut c).unwrap();
+        let mut cp = AgentCheckpoint::new(run_id.into(), &c);
+        cp.stages = config.stages.for_child(false, None);
+        assert!(config.can_skip_entry_triage(&cp.stages, params["task"].as_str()));
+        assert!(cp.triage_verdict.is_none());
+
+        let evaluation = evaluate_completion(
+            app.handle(), &mock.db, &mut c, &mut cp, run_id, &session_id, 3, &workspace, &baseline,
+            Utc::now(), &routing, &mut rx, &finish, CompletionMode::Finish, false, false,
+        ).await;
+        let receipt = evaluation.receipt;
+        assert_eq!(receipt.is_ready(), ready, "{run_id}: {receipt:?}");
+        assert_eq!(mock.requests.lock().unwrap().len(), expected_requests, "{run_id}");
+        match run_id {
+            "direct-test-fails" => {
+                assert!(matches!(receipt.verification, ReceiptVerification::Failed { .. }));
+                assert!(matches!(receipt.review, ReceiptReview::Pending));
+            }
+            "direct-review-rejects" => {
+                assert!(matches!(receipt.verification, ReceiptVerification::Verified { .. }));
+                assert!(matches!(receipt.review, ReceiptReview::Failed { blocking_count: 1, .. }));
+            }
+            _ => {
+                assert!(matches!(receipt.verification, ReceiptVerification::Verified { .. }));
+                assert!(matches!(receipt.review, ReceiptReview::Passed { .. }));
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn user_takes_over_unavailable_final_review_on_resume_without_waiving_checks() {
     use crate::agent::checkpoint::{load_checkpoint, save_checkpoint, take_over_saved_final_review, AgentCheckpointSummary};
     use crate::agent::child_reviewer::retirement_tests::MockReviewer;

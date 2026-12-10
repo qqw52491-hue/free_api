@@ -118,6 +118,7 @@ Agent 的目标不是最大化工具调用、文件覆盖或搜索次数，而�
    - 用户要求交给项目外部 Agent 时，用 `child_task.models` 查看 `project_external_agents`。用 `child_task.dispatch` 传 `executor:"project_external"`、`task` 和可选 `context`。用户点名时，传该连接的 `external_agent_id`；省略则使用项目默认连接。当前本地 Codex 连接只读，使用自己的登录与模型。用 `child_task.wait(child_run_id=…)` 回收结果，主 Agent 负责验证和交付。
    - 派发时写清搜索范围和符号、复现条件或回归命令，并约定对应证据。查调用点回交路径及行号，复现回交实测结果，回归回交退出码及关键输出。可附原始回执供回查。现有证据支持下一步时可直接继续，缺少关键事实时再定向补查。
    - 派发普通子任务时，按这次子目标单独选择 `execution.workflow.completion`（交回结果或完整交付）和 `execution.stages`（正式方案、方案审查、阶段审查、最终审查）；省略的项沿用角色与子任务默认流程。角色或子任务默认流程已要求人工批准时，保留 `plan_approval` 和正式方案。
+   - 子目标、`allowed_tools` 和生效流程均已确定时，可在本次派发设置 `execution.workflow.entry_triage: false`，直接从执行开始。子任务需要自行决定流程时沿用默认分流。已有验证、审批和审查照常执行。
    - worker/writer 可直接通信。工具由模型在宿主授权范围内按需选择；`execution.allowed_tools` 可以为这次派发进一步缩小范围。每个子任务默认独立保存进度，应用重启不保证自动恢复整棵任务树。
    - **只读协作示例**（task 中的对象和问题替换为本次实际任务）：
      ```json

@@ -468,6 +468,10 @@ async fn dispatch_inner(
     } else {
         task_role.as_ref().map(|card|format!("{}\n{}\n{}",crate::agent::tools::role_manager::persona_block(card),crate::agent::tools::role_manager::skills_block(ctx.state.inner(),card,Some(ctx.workspace_dir)),card.parse_custom_schema().map(|s|s.render_prompt_instructions()).unwrap_or_default())).unwrap_or_default()
     };
+    let parent_prefix = ctx.context.last_parent_request_prefix.as_deref().filter(|prefix| {
+        existing.is_none() && effective == "dispatch" && model_selection.model_id == parent_model
+            && prefix.belongs_to(ctx.context)
+    });
     let id = match existing {
         Some(id) => id,
         None => crate::agent::child_reviewer::begin_child_run_extended(
@@ -503,10 +507,16 @@ async fn dispatch_inner(
         child_session: format!("task-{id}"),
         child_run: id.clone(),
     };
-    let goal = crate::agent::task_context::ordinary(
-        &params, &role_context, &parent_goal, &investigation_reference,
-        &crate::agent::path_guard::get_session_tmp_dir(ctx.final_session_id), &id,
+    let parent_tmp = crate::agent::path_guard::get_session_tmp_dir(ctx.final_session_id);
+    let build_goal = |parent_goal: &str, prefix| crate::agent::task_context::ordinary(
+        &params, &role_context, parent_goal, &investigation_reference, &parent_tmp, &id, prefix,
     );
+    let goal = build_goal(&parent_goal, None);
+    let delegated_context = parent_prefix.map(|prefix| {
+        let parent_goal = if prefix.contains_goal(ctx.context) { "" } else { &parent_goal };
+        let compact = build_goal(parent_goal, Some(prefix));
+        crate::agent::task_context::DelegatedContext::new(ctx.context, prefix, &goal, compact)
+    });
     child_task::runtime::spawn(
         ctx.app.clone(),
         ctx.state.inner().clone(),
@@ -518,6 +528,7 @@ async fn dispatch_inner(
         execution.workflow.plan_mode.unwrap_or_else(||"auto".into()),
         _workspace,
         None,
+        delegated_context,
     )?;
     Ok(DispatchResult {view:None,success:true,stdout:json!({"child_run_id":id,"model_selection":model_selection,"execution_status":"running","delivery_accepted":false,"next":"可用 child_task.status / send / wait / cancel；共享工作区可并行使用，请协调相关修改。需要信息时子任务可给 parent 发消息，父任务等待会被消息唤醒。"}).to_string(),stderr:String::new(),route:"child_task:spawned".into()})
 }

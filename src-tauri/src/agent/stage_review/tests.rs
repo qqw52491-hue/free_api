@@ -1044,10 +1044,15 @@
 
     #[test]
     fn audit_explicit_stage_review_independent_of_plan_review() {
-        let c=SandwichContext::new("sys".into(),"只读调查".into());
+        let mut c=SandwichContext::new("sys".into(),"更新报告".into());
         let (root,db)=mk_db("audit-explicit");let mut cp=approved_checkpoint();
         cp.stages.plan_review=Some(false);cp.stages.stage_review=Some(true);
+        assert!(cp.triage_verdict.is_none());
         assert!(should_fire(&cp,&db,&c,&instruction_with_todo_done(),&default_routing()).is_none());
+        for i in 0..stage_review_max_files() {
+            c.record_side_effect(i as usize, "edit_file".into(), format!("report-{i}.md"));
+        }
+        assert!(should_fire(&cp,&db,&c,&instruction_with_todo_done(),&default_routing()).is_some());
         cp.stages.stage_review=Some(false);
         assert!(should_fire(&cp,&db,&c,&instruction_with_todo_done(),&default_routing()).is_none());
         std::fs::remove_dir_all(root).unwrap();

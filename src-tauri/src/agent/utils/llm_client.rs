@@ -393,7 +393,7 @@ pub fn log_auxiliary_llm_exchange(
 pub(crate) struct InstructionRequest {
     pub model_name: String,
     pub usage: RequestUsageSnapshot,
-    pub final_review_prefix: Option<crate::agent::task_context::FinalReviewPrefix>,
+    pub parent_request_prefix: Option<crate::agent::task_context::ParentRequestPrefix>,
 }
 
 pub(crate) async fn call_llm(
@@ -466,8 +466,11 @@ pub(crate) async fn call_llm(
         .map(|m| json!({"role": m.role, "content": &m.content}))
         .collect();
     append_final_json_output_anchor(&mut api_values);
-    let inherited_review_prefix = messages.inherited_final_review_prefix.as_ref().is_some_and(|prefix| {
+    let inherited_prefix = messages.inherited_final_review_prefix.as_ref().is_some_and(|prefix| {
         prefix.prepend(&config, reasoning_effort, &mut api_values, &messages.user_goal, config.context_window as usize)
+    }) || messages.delegated_context.as_ref().is_some_and(|context| {
+        context.matches_scope(&messages.resource_scope)
+            && context.prepend(&config, reasoning_effort, &mut api_values, &messages.user_goal)
     });
     let original_context_len = api_values.len() - 1;
 
@@ -746,11 +749,13 @@ pub(crate) async fn call_llm(
                     );
                 }
                 let calibration_history_estimate =
-                    (uses_primary_prompt && !inherited_review_prefix).then_some(history_estimate_at_request);
-                let final_review_prefix = if uses_primary_prompt
-                    && (crate::agent::dispatcher::is_finish_instruction(&inst) || inst.prepare_finish.is_some())
+                    (uses_primary_prompt && !inherited_prefix).then_some(history_estimate_at_request);
+                let parent_request_prefix = if uses_primary_prompt
+                    && (crate::agent::dispatcher::is_finish_instruction(&inst)
+                        || inst.prepare_finish.is_some()
+                        || crate::agent::child_task::is_dispatch_instruction(&inst))
                 {
-                    crate::agent::task_context::FinalReviewPrefix::capture(
+                    crate::agent::task_context::ParentRequestPrefix::capture(
                         messages, &config, reasoning_effort, token_usage.prompt_tokens.max(0) as usize, api_values,
                     )
                 } else {
@@ -759,7 +764,7 @@ pub(crate) async fn call_llm(
                 let request = InstructionRequest {
                     model_name: config.model_name,
                     usage: RequestUsageSnapshot::new(&token_usage, usage_source),
-                    final_review_prefix,
+                    parent_request_prefix,
                 };
                 return Ok((
                     inst,

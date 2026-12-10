@@ -82,6 +82,7 @@ pub(crate) async fn run_agent_main_loop_in_workspace_inner(
     run_budget: Option<AgentRunBudget>,
     task_start_mode: Option<crate::agent::conversation::TaskStartMode>,
     delegation: Option<crate::agent::child_task::TaskBinding>,
+    delegated_context: Option<crate::agent::task_context::DelegatedContext>,
 ) -> Result<(), String> {
     if delegation.is_some() {
         // Children select their own execution models and personas.
@@ -446,23 +447,34 @@ pub(crate) async fn run_agent_main_loop_in_workspace_inner(
     } else {
         "\n\n## 通用会话模式 (无绑定工程)\n当前会话未选定具体工程项目。凡未明确要求存放于工程中的临时文件、数据导出或中间脚本，一律写入 `tmp/` 目录并通过 `artifact_manager` 登记交付，严禁直接散落在当前运行根目录下。交付门禁直接对账 tmp/ 产物与登记记录，严禁为迎合门禁把产物拷入当前目录。"
     };
+    let ordinary_system = |inherited: Option<&crate::agent::task_context::DelegatedContext>| {
+        let [base, rules, custom, skills, local, mcp, roles] = [
+            base_prompt.as_str(), workspace_skill_context.as_str(), custom_instruction_context.as_str(),
+            skill_catalog.as_str(), local_tools_menu.as_str(), mcp_tools_menu.as_str(), role_cards_menu.as_str(),
+        ].map(|section| match inherited {
+            Some(parent) => parent.without_repeated_system_text(section),
+            None => section,
+        });
+        let boundary = if inherited.is_some() {
+            std::borrow::Cow::Owned(project_resource_boundary.replace("你使用独立上下文", "你有独立的任务状态"))
+        } else {
+            std::borrow::Cow::Borrowed(project_resource_boundary)
+        };
+        format!("{base}{boundary}{rules}{custom}{skills}\n{local}\n{mcp}{roles}")
+    };
     let system_prompt = if let Some(review) = &initial_review {
         let mut prompt = crate::agent::task_context::review_entry(&review.messages, &workspace_skill_context, &custom_instruction_context,
             &initial_execution_config, crate::agent::review_tools::forensic_budget(),
             review.final_fingerprint.is_some() && !review.verify_obligations.is_empty());
         prompt.push_str(&review_mcp_menu);
         prompt
-    } else { format!(
-        "{}{}{}{}{}\n{}\n{}{}",
-        base_prompt,
-        project_resource_boundary,
-        workspace_skill_context,
-        custom_instruction_context,
-        skill_catalog,
-        local_tools_menu,
-        mcp_tools_menu,
-        role_cards_menu
-    ) };
+    } else {
+        ordinary_system(None)
+    };
+    let mut delegated_context = delegated_context.filter(|_| !is_resuming_existing && initial_review.is_none());
+    if let Some(parent) = delegated_context.as_mut() {
+        parent.compact_system(&system_prompt, ordinary_system(Some(parent)));
+    }
     println!(
         "--- 最终系统提示词 (级联菜单模式) ---\n{}\n------------------",
         system_prompt
@@ -515,6 +527,7 @@ pub(crate) async fn run_agent_main_loop_in_workspace_inner(
     let mut context = context::SandwichContext::new(system_prompt, goal.clone());
     context.inherited_final_review_prefix = initial_review.as_ref()
         .and_then(|review| review.parent_prefix.clone()).map(std::sync::Arc::new);
+    context.delegated_context = delegated_context.map(std::sync::Arc::new);
     if let Some(card) = model_routing
         .mobile_run
         .as_deref()
@@ -710,10 +723,11 @@ pub(crate) async fn run_agent_main_loop_in_workspace_inner(
         checkpoint.stages.validate_for_new_task(Some(mode.as_str()))?;
     }
     let review_program = crate::agent::child_reviewer::main_executor::load(state.inner(), &run_id)?;
+    let ordinary_child = delegation.is_some() && review_program.is_none();
     context.add_host_feedback(&if review_program.is_some() {
         "【当前审查职责】只读取证并交回审查结果；不能实施修改或再次委派。父任务流程配置见审查材料，内部防递归配置不改变父任务设置。".to_string()
     } else { checkpoint.stages.prompt() });
-    if delegation.is_some() && review_program.is_none() {
+    if ordinary_child {
         let depth = crate::agent::child_task::delegation_depth(&final_session_id)?;
         context.add_host_feedback(&format!("【普通任务委派层级】主 Agent 为第 0 层；当前为第 {depth} 层，上限为第 {} 层。达到上限后不可继续派普通子任务，但可自行工作、回传和使用既有正式审查。", crate::agent::child_task::MAX_DELEGATION_DEPTH));
     }
@@ -723,7 +737,7 @@ pub(crate) async fn run_agent_main_loop_in_workspace_inner(
         verdict.route="direct".into();verdict.stage_review_mode="none".into();verdict.final_review_mode="mechanical_only".into();
         checkpoint.triage_verdict=Some(verdict);
     }
-    if let Some(tools)=execution_config.allowed_tools {
+    if let Some(tools)=&execution_config.allowed_tools {
         context.add_host_feedback(&format!("【当前宿主执行配置】本子任务的业务工具仅允许：{}；控制与交付入口仍按宿主流程处理。",tools.join(", ")));
     }
     if execution_config.workflow.completion.as_deref()==Some("handoff") && checkpoint.stages.final_review != Some(true) {
@@ -787,8 +801,48 @@ pub(crate) async fn run_agent_main_loop_in_workspace_inner(
     // 🧭 任务入口 LLM 分流（Triage）：新 turn 起步时由 Pro 档做一次结构化复杂度判决，
     // 判决落 checkpoint 后各门禁按 route 分流；恢复中的 run 沿用既有判决，不重复烧 Token。
     // 任何失败都返回保守 fallback（等价维持旧行为），机械安全地板不被判决推翻。
-    if !is_resuming_existing && checkpoint.triage_verdict.is_none() {
-        let reviewer_names: Vec<String> =
+    let triage_pending = !is_resuming_existing && checkpoint.triage_verdict.is_none();
+    let dispatch_snapshot = if triage_pending && ordinary_child {
+        crate::agent::execution::runtime::Snapshot::load(state.inner(), &run_id, "task")
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
+    let dispatch_params = dispatch_snapshot.as_ref().map(|snapshot| &snapshot.state["dispatch_input"]["params"]);
+    let skip_triage = execution_config.can_skip_entry_triage(
+        &checkpoint.stages,
+        dispatch_params.and_then(|params| params["task"].as_str()),
+    );
+    if triage_pending && skip_triage {
+        let _ = app.emit_agent_log(&final_session_id, "🧭 子任务目标、工具权限和流程已确定，本次直接进入执行。".to_string());
+        crate::agent::telemetry::record_gate_fire(
+            state.inner(),
+            &crate::agent::telemetry::GateFireRecord {
+                run_id: &run_id,
+                session_id: &final_session_id,
+                step_id: 0,
+                gate: "triage",
+                route: "triage:skipped_fixed_workflow",
+            },
+        );
+    } else if triage_pending {
+        if ordinary_child && execution_config.workflow.entry_triage == Some(false) {
+            let _ = app.emit_agent_log(&final_session_id, "🧭 派发的目标、工具权限或固定环节尚未齐备，本次沿用入口分流。".to_string());
+        }
+        let delegated_material = dispatch_params.and_then(|params| {
+            crate::agent::task_context::ordinary_triage(
+                params,
+                &workspace_dir,
+                &crate::agent::workspace_access::permission_listing(Some(&final_session_id), &workspace_dir),
+                &execution_config,
+                &checkpoint.stages,
+            )
+        });
+        let reviewer_names: Vec<String> = if delegated_material.is_none()
+            || [checkpoint.stages.plan_review, checkpoint.stages.stage_review, checkpoint.stages.final_review]
+                .iter().any(|stage| *stage != Some(false))
+        {
             crate::agent::tools::role_manager::list_cards(state.inner(), false)
                 .unwrap_or_default()
                 .into_iter()
@@ -801,11 +855,10 @@ pub(crate) async fn run_agent_main_loop_in_workspace_inner(
                         )
                 })
                 .map(|c| c.name)
-                .collect();
-        let scope_manifest = context
-            .project_resource_manifest
-            .clone()
-            .unwrap_or_default();
+                .collect()
+        } else {
+            Vec::new()
+        };
         // Skill 路由输入 1：紧凑触发清单（name + when_to_use/摘要），
         // 不含手册正文——triage 只负责"选哪个"，加载由宿主执行。
         // 文件目录 ∪ DB 自定义 Skill 统一入索引，同名 DB 优先。
@@ -813,7 +866,7 @@ pub(crate) async fn run_agent_main_loop_in_workspace_inner(
         let skill_index_text = crate::agent::skill_context::skill_routing_index_for_dirs(state.inner(), &skill_dirs);
         // Skill 路由输入 2：有界的最近对话背景——"上一轮宣称修复 + 本轮用户
         // 反馈无效"这类证据只有带着历史才能看见，只传末尾几条并截断防膨胀。
-        let recent_context = {
+        let recent_context = delegated_material.is_none().then(|| {
             let tail: Vec<String> = context
                 .turns_history
                 .iter()
@@ -827,6 +880,14 @@ pub(crate) async fn run_agent_main_loop_in_workspace_inner(
                 })
                 .collect();
             tail.into_iter().rev().collect::<Vec<_>>().join("\n---\n")
+        });
+        let triage_input = match delegated_material.as_deref() {
+            Some(material) => crate::agent::triage::EntryTriage::Delegation(material),
+            None => crate::agent::triage::EntryTriage::Conversation {
+                goal: &goal,
+                scope_manifest: context.project_resource_manifest.as_deref().unwrap_or_default(),
+                recent_context: recent_context.as_deref().unwrap_or_default(),
+            },
         };
         if let Some(reason) = take_pending_interrupt(&mut rx) {
             finish_interrupted_run(
@@ -848,11 +909,9 @@ pub(crate) async fn run_agent_main_loop_in_workspace_inner(
             &app,
             state.inner(),
             &model_routing,
-            &goal,
-            &scope_manifest,
+            triage_input,
             &reviewer_names,
             &skill_index_text,
-            &recent_context,
             &final_session_id,
             &run_id,
             interrupt_rx.clone(),

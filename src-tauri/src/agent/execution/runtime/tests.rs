@@ -410,9 +410,49 @@ fn shared_main_protocol_uses_the_same_explicit_action_permissions() {
 }
 
 #[test]
+fn entry_triage_is_optional_only_for_fixed_registered_child_workflows() {
+    use crate::agent::stage_settings::StageSettings;
+
+    let params = json!({"execution":{
+        "allowed_tools":["read_file"],
+        "workflow":{"plan_mode":"plan_approval","completion":"delivery","entry_triage":false},
+        "stages":{"plan":true,"plan_review":true,"stage_review":true,"final_review":true}
+    }});
+    let config = ExecutionConfig::parse(&params, "task").unwrap();
+    let roundtrip: ExecutionConfig = serde_json::from_value(serde_json::to_value(&config).unwrap()).unwrap();
+    assert_eq!(roundtrip, config);
+    let task = Some("只读核对待审方案");
+    assert!(config.can_skip_entry_triage(&config.stages, task));
+    assert!(workflow_blocker(&config, false).is_some());
+    assert!(!config.permits("write_file"));
+    assert!(!config.can_skip_entry_triage(&config.stages, Some("  ")));
+    assert!(!config.can_skip_entry_triage(&config.stages, None));
+    assert!(!config.can_skip_entry_triage(&StageSettings { final_review: None, ..config.stages.clone() }, task));
+
+    let mut unfixed = config.clone();
+    unfixed.allowed_tools = None;
+    assert!(!unfixed.can_skip_entry_triage(&unfixed.stages, task));
+    for setting in [None, Some(true)] {
+        let mut automatic = config.clone();
+        automatic.workflow.entry_triage = setting;
+        assert!(!automatic.can_skip_entry_triage(&automatic.stages, task));
+    }
+    assert!(ExecutionConfig::parse(&json!({"execution":{"workflow":{"entry_triage":"false"}}}), "task").is_err());
+
+    let handoff = ExecutionConfig::parse(&json!({"execution":{
+        "allowed_tools":[], "workflow":{"completion":"handoff","entry_triage":false}
+    }}), "task").unwrap();
+    assert!(handoff.can_skip_entry_triage(&handoff.stages.for_child(true, None), task));
+}
+
+#[test]
 fn explicit_dispatch_test_is_bound_to_the_existing_verification_contract() {
     let db=fixture();
-    let mut snapshot=Snapshot::new("child","task",json!({"dispatch_input":{"params":{"test_command":"cargo test --lib"}}}));
+    let params = json!({"task":"运行已指定的验证", "test_command":"cargo test --lib",
+        "execution":{"allowed_tools":["run_command"],"workflow":{"completion":"handoff","entry_triage":false}}});
+    let execution = ExecutionConfig::parse(&params, "task").unwrap();
+    assert!(execution.can_skip_entry_triage(&execution.stages.for_child(true, None), params["task"].as_str()));
+    let mut snapshot=Snapshot::new("child","task",json!({"dispatch_input":{"params":params}}));
     snapshot.save(&db).unwrap();
     let mut context=crate::agent::context::SandwichContext::new("system".into(),"goal".into());
     bind_registered_requirements(&db,"child",&mut context).unwrap();

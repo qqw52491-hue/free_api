@@ -29,8 +29,23 @@ pub struct Workflow {
     /// Full target delivery uses the existing verification/review/receipt path.
     #[serde(default)]
     pub completion: Option<String>,
+    /// An explicit false requests direct entry for an already configured ordinary task.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry_triage: Option<bool>,
 }
 impl ExecutionConfig {
+    pub(crate) fn can_skip_entry_triage(
+        &self,
+        stages: &crate::agent::stage_settings::StageSettings,
+        task: Option<&str>,
+    ) -> bool {
+        self.workflow.entry_triage == Some(false)
+            && task.is_some_and(|goal| !goal.trim().is_empty())
+            && self.allowed_tools.is_some()
+            && [stages.plan, stages.plan_review, stages.stage_review, stages.final_review]
+                .iter().all(Option::is_some)
+    }
+
     /// Keep the narrower spelling when a whole tool meets an action ceiling.
     /// Only tool permissions are merged here; workflow and stages are untouched.
     pub(crate) fn restrict_tools(&mut self, ceiling: &Self) {

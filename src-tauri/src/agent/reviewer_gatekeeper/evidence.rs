@@ -4,7 +4,7 @@ use super::*;
 use chrono::Utc;
 use crate::agent::context::SandwichContext;
 use crate::agent::router::{AgentRouter, ModelRoutingConfig, roles};
-use crate::agent::task_context::FinalReviewPrefix;
+use crate::agent::task_context::ParentRequestPrefix;
 use crate::agent::tools::role_manager::resolve_enabled_card;
 use crate::db::DbState;
 use crate::llm::{self, ModelConfig};
@@ -170,7 +170,7 @@ pub(crate) fn collect_execution_review_evidence(
     session_id: &str,
     task_started_at: chrono::DateTime<Utc>,
     delivery_text: Option<&str>,
-    inherited: Option<&FinalReviewPrefix>,
+    inherited: Option<&ParentRequestPrefix>,
 ) -> ExecutionReviewEvidence {
     let mut evidence = collect_trace_digest(db, session_id, true, Some(task_started_at), delivery_text, inherited)
         .unwrap_or_default();
@@ -284,7 +284,7 @@ fn collect_trace_digest(
     execution_only: bool,
     since: Option<chrono::DateTime<Utc>>,
     delivery_text: Option<&str>,
-    inherited: Option<&FinalReviewPrefix>,
+    inherited: Option<&ParentRequestPrefix>,
 ) -> Option<ExecutionReviewEvidence> {
     // 分类依据是宿主保存的 tool/outcome，不根据输出正文里的词语猜测。
     // 先排除流程回执再取窗口，连续 finish 不会挤走取证/验证回执。
@@ -1230,7 +1230,7 @@ mod review_material_regressions {
         let mut model = ModelConfig::from_db_state(&mock.db, "mock").unwrap();
         model.provider_capabilities = r#"{"mid_conversation_system":true}"#.into();
         let context = SandwichContext::new("system".into(), "goal".into());
-        let prefix = FinalReviewPrefix::capture(&context, &model, "auto", 20_000, vec![
+        let prefix = ParentRequestPrefix::capture(&context, &model, "auto", 20_000, vec![
             json!({"role":"system","content":"parent"}),
             json!({"role":"user","content":format!("【执行输出 (v3)】\noutput_id: {id}\n{raw}")}),
             json!({"role":"user","content":format!("【执行输出 (v3)】\noutput_id: {read}\npart of another receipt")}),

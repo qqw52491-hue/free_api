@@ -1,4 +1,8 @@
-use crate::agent::context::{budget::conservative_token_estimate, SandwichContext};
+use crate::agent::context::{
+    budget::conservative_token_estimate,
+    resource_scope::{ResourceScopeBinding, ResourceScopeContract},
+    SandwichContext,
+};
 use crate::llm::ModelConfig;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -12,10 +16,9 @@ pub(crate) fn final_review_plan_state_notice(state: &Value) -> String {
     format!("{PLAN_STATE_HEADING}{state}{PLAN_STATE_NOTE}")
 }
 
-/// The text prefix actually sent for the parent's current finish instruction.
-/// A reviewer appends its own system and user messages after this prefix.
+/// Text from the actual provider request that produced a finish or delegation.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct FinalReviewPrefix {
+pub(crate) struct ParentRequestPrefix {
     route: String,
     pub(crate) effort: String,
     history_task_id: String,
@@ -41,7 +44,73 @@ struct CompactReviewSystem {
     text: String,
 }
 
-impl FinalReviewPrefix {
+/// A shared-workspace child receives an immutable snapshot of the dispatching
+/// request. Its own task state and saved dispatch input remain independent.
+#[derive(Clone, Debug)]
+pub(crate) struct DelegatedContext {
+    prefix: ParentRequestPrefix,
+    bindings: Vec<ResourceScopeBinding>,
+}
+
+impl DelegatedContext {
+    pub(crate) fn new(
+        parent: &SandwichContext,
+        prefix: &ParentRequestPrefix,
+        full_goal: &str,
+        compact_goal: String,
+    ) -> Self {
+        Self {
+            prefix: prefix.clone().with_compact_goal(full_goal, compact_goal),
+            bindings: parent.resource_scope.bindings.clone(),
+        }
+    }
+
+    pub(crate) fn matches_scope(&self, scope: &ResourceScopeContract) -> bool {
+        // Each execution binds its own resources. Compare the effective scope
+        // rather than the independently recorded timestamps and revisions.
+        self.bindings.len() == scope.bindings.len()
+            && self.bindings.iter().all(|parent| {
+                scope.bindings.iter().any(|child| {
+                    parent.kind == child.kind
+                        && parent.role == child.role
+                        && parent.locator == child.locator
+                        && parent.validation == child.validation
+                        && parent.lifecycle == child.lifecycle
+                })
+            })
+    }
+
+    pub(crate) fn without_repeated_system_text<'a>(&self, text: &'a str) -> &'a str {
+        if self.prefix.contains_system_text(text) {
+            ""
+        } else {
+            text
+        }
+    }
+
+    pub(crate) fn compact_system(&mut self, full: &str, compact: String) {
+        self.prefix.compact_system = ParentRequestPrefix::compact_system(full, compact);
+    }
+
+    pub(crate) fn prepend(
+        &self,
+        config: &ModelConfig,
+        effort: &str,
+        messages: &mut Vec<Value>,
+        goal: &str,
+    ) -> bool {
+        self.prefix.prepend_with(
+            config,
+            effort,
+            messages,
+            goal,
+            config.context_window as usize,
+            "【进入独立子任务】本请求在这条消息前已附父 Agent 实际收到的消息和工具回执。子任务可以直接查阅并引用前面已展示的事实与回执原文，按 output_id 标明来源，无需从派发方材料或工具再取一遍。前段的角色、派发指令、进度和审批属于父任务。现在只执行下面的子任务目标，工具、权限和交付要求以本条及后续子任务消息为准。",
+        )
+    }
+}
+
+impl ParentRequestPrefix {
     fn supported(config: &ModelConfig) -> bool {
         // Appending a system message must preserve its position and authority.
         // Asari is verified; other adapters can declare the same capability.
@@ -158,6 +227,20 @@ impl FinalReviewPrefix {
         })
     }
 
+    pub(crate) fn contains_material(&self, text: &str) -> bool {
+        !text.trim().is_empty()
+            && self.messages.iter().any(|message| {
+                message["role"] == "user"
+                    && message["content"].as_str().is_some_and(|content| {
+                        content.match_indices(text).any(|(start, _)| {
+                            (start == 0 || content.as_bytes()[start - 1] == b'\n')
+                                && (start + text.len() == content.len()
+                                    || content.as_bytes()[start + text.len()] == b'\n')
+                        })
+                    })
+            })
+    }
+
     pub(crate) fn compact_plan_notice(&self, notice: &str) -> Option<String> {
         let mut state: Value = serde_json::from_str(
             notice
@@ -238,14 +321,18 @@ impl FinalReviewPrefix {
     }
 
     pub(crate) fn with_compact_system(mut self, full: &str, text: String) -> Self {
-        if text.len() < full.len() {
-            self.compact_system = Some(CompactReviewSystem {
-                full_len: full.len(),
-                full_hash: format!("{:x}", Sha256::digest(full.as_bytes())),
-                text,
-            });
+        if let Some(compact) = Self::compact_system(full, text) {
+            self.compact_system = Some(compact);
         }
         self
+    }
+
+    fn compact_system(full: &str, text: String) -> Option<CompactReviewSystem> {
+        (text.len() < full.len()).then(|| CompactReviewSystem {
+            full_len: full.len(),
+            full_hash: format!("{:x}", Sha256::digest(full.as_bytes())),
+            text,
+        })
     }
 
     fn matches_request(&self, config: &ModelConfig, effort: &str) -> bool {
@@ -259,6 +346,19 @@ impl FinalReviewPrefix {
         messages: &mut Vec<Value>,
         opening_goal: &str,
         window: usize,
+    ) -> bool {
+        self.prepend_with(config, effort, messages, opening_goal, window,
+            "【进入独立终审】前面的主任务指令、计划和自评属于执行历史。现在按本条及后续审查要求独立只读核验本次提交。已看到的原始执行回执可以按 output_id 引用；仍需核对的原文和当前产物可用本角色的工具查证。")
+    }
+
+    fn prepend_with(
+        &self,
+        config: &ModelConfig,
+        effort: &str,
+        messages: &mut Vec<Value>,
+        opening_goal: &str,
+        window: usize,
+        guidance: &str,
     ) -> bool {
         if !self.matches_request(config, effort) {
             return false;
@@ -312,6 +412,7 @@ impl FinalReviewPrefix {
         if self
             .prompt_tokens
             .saturating_add(suffix_tokens)
+            .saturating_add(conservative_token_estimate(guidance))
             .saturating_add(output_tokens)
             > window
         {
@@ -325,9 +426,7 @@ impl FinalReviewPrefix {
         }
         if let Some(system) = messages.first_mut() {
             let instruction = system["content"].as_str().unwrap_or_default();
-            system["content"] = format!(
-                "【进入独立终审】前面的主任务指令、计划和自评属于执行历史。现在按本条及后续审查要求独立只读核验本次提交。已看到的原始执行回执可以按 output_id 引用；仍需核对的原文和当前产物可用本角色的工具查证。\n{instruction}"
-            ).into();
+            system["content"] = format!("{guidance}\n{instruction}").into();
         }
         messages.splice(..0, self.messages.iter().cloned());
         true
@@ -367,7 +466,7 @@ mod tests {
         let plan_summary = "这是主任务已经完整发出的长方案正文。".repeat(10);
         let current_check = "本次修订已换成新的实际验证命令。".repeat(4);
         let target_files = json!(["src/one.rs", "src/two.rs"]);
-        let prefix = FinalReviewPrefix::capture(&context, &config(), "auto", 1000, vec![
+        let prefix = ParentRequestPrefix::capture(&context, &config(), "auto", 1000, vec![
             json!({"role":"system","content":"system"}),
             json!({"role":"assistant","content":json!({"tool":"submit_plan","params":{
                 "plan_summary":plan_summary,"intended_verification":"旧验证方案","target_files":target_files
@@ -424,7 +523,7 @@ mod tests {
         let mut parent = original.clone();
         parent.push(json!({"role":"user","content":[{"type":"image_url"}]}));
         parent.push(json!({"role":"user","content":"after the image"}));
-        let prefix = FinalReviewPrefix::capture(&context, &config, "high", 100, parent).unwrap();
+        let prefix = ParentRequestPrefix::capture(&context, &config, "high", 100, parent).unwrap();
         let delivery = json!({"role":"user","content":"latest submission"});
         let mut review = vec![
             json!({"role":"system","content":"review contract"}),
@@ -445,7 +544,7 @@ mod tests {
     fn final_review_falls_back_for_another_route_or_task_or_insufficient_window() {
         let config = config();
         let mut context = SandwichContext::new("parent".into(), "goal".into());
-        let prefix = FinalReviewPrefix::capture(
+        let prefix = ParentRequestPrefix::capture(
             &context,
             &config,
             "high",

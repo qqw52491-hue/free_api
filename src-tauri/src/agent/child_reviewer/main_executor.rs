@@ -54,7 +54,7 @@ pub(crate) struct ReviewProgram {
     pub workspace: std::path::PathBuf,
     pub messages: Vec<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub parent_prefix: Option<crate::agent::task_context::FinalReviewPrefix>,
+    pub parent_prefix: Option<crate::agent::task_context::ParentRequestPrefix>,
     pub allowed_refs: Vec<String>,
     pub schema: Option<crate::agent::protocol::ContractSchema>,
     pub has_verify_obligation: Option<bool>,
@@ -283,6 +283,7 @@ pub(crate) fn start(
             model: model.to_owned(),
             progress,
         }),
+        None,
     )?;
     let id = id.to_string();
     let db = db.clone();
@@ -633,7 +634,7 @@ pub(crate) async fn run_final(
     workspace: &Path,
     config: &ModelConfig,
     messages: &[Value],
-    parent_prefix: Option<crate::agent::task_context::FinalReviewPrefix>,
+    parent_prefix: Option<crate::agent::task_context::ParentRequestPrefix>,
     fingerprint: &str,
     obligations: Vec<crate::agent::review_contract::ReviewObligation>,
     evidence_since: chrono::DateTime<chrono::Utc>,

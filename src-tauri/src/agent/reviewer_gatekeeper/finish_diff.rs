@@ -471,7 +471,7 @@ fn build_finish_review_system_prompt(
     forensic_budget: u32,
     verify_obligations_count: usize,
     persona_extra: &str,
-    inherited: Option<&crate::agent::task_context::FinalReviewPrefix>,
+    inherited: Option<&crate::agent::task_context::ParentRequestPrefix>,
 ) -> String {
     let tool_notice = |text: &'static str| {
         if inherited.is_some_and(|prefix| prefix.contains_system_text(text)) { "" } else { text }
@@ -629,7 +629,7 @@ async fn evaluate_finish_diff_once<R: tauri::Runtime>(
 
     // 执行轨迹摘要：审查者核对"声称做过的验证"是否真实执行（谎报检测），
     // 也兼作已知证据地图减少重复取证。
-    let inherited_candidate = context.last_final_review_prefix.as_deref()
+    let inherited_candidate = context.last_parent_request_prefix.as_deref()
         .filter(|prefix| prefix.belongs_to(context));
     let mut execution_evidence = collect_execution_review_evidence(
         db, session_id, run_started_at, delivery_text, inherited_candidate,
@@ -732,7 +732,7 @@ async fn evaluate_finish_diff_once<R: tauri::Runtime>(
     // 门禁适用域交接：机械门因证据域不存在而跳过的检查项绝不静默——
     // 终审是语义层，须直接核验这些项对应的语义证据（命令退出码、终端输出、
     // API 响应、系统状态），而不是依赖不存在的 diff 对账结果。
-    let render_gate_notices = |inherited: Option<&crate::agent::task_context::FinalReviewPrefix>| {
+    let render_gate_notices = |inherited: Option<&crate::agent::task_context::ParentRequestPrefix>| {
         let mut text = String::new();
         if gate_notices.is_empty() {
             return text;
@@ -863,7 +863,7 @@ async fn evaluate_finish_diff_once<R: tauri::Runtime>(
     // 否则审查者被邀请使用注定被拒的工具，白烧调用还可能触发 fail-open。
     let forensic_budget = crate::agent::review_tools::forensic_budget();
     let uses_main_executor = finish_review_uses_main_executor(app);
-    let render_system_prompt = |inherited: Option<&crate::agent::task_context::FinalReviewPrefix>| {
+    let render_system_prompt = |inherited: Option<&crate::agent::task_context::ParentRequestPrefix>| {
         let mut prompt = build_finish_review_system_prompt(
             uses_main_executor, forensic_budget, verify_obligations.len(), &persona_extra, inherited,
         );

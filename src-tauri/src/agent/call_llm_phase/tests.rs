@@ -148,7 +148,7 @@ async fn final_review_branches_from_the_actual_finish_request_on_the_same_route(
     let full_system = "独立终审的系统要求\n前缀中已经给过的工具说明";
     let compact_system = "独立终审的系统要求";
     let mut review = SandwichContext::new(format!("{full_system}\n本次实际允许的审查工具"), full_goal.into());
-    review.inherited_final_review_prefix = Some(Arc::new(request.final_review_prefix.unwrap()
+    review.inherited_final_review_prefix = Some(Arc::new(request.parent_request_prefix.unwrap()
         .with_compact_goal(full_goal, compact_goal.into())
         .with_compact_system(full_system, compact_system.into())));
     let app = tauri::test::mock_app();
@@ -171,6 +171,103 @@ async fn final_review_branches_from_the_actual_finish_request_on_the_same_route(
     assert_eq!(standalone[1]["content"], format!("【任务目标】\n{full_goal}"));
     assert_eq!(&shared[parent.len() + 2..], &standalone[2..]);
     assert_eq!(standalone[0]["content"], format!("{full_system}\n本次实际允许的审查工具"));
+}
+
+#[tokio::test]
+async fn ordinary_child_branches_from_the_actual_dispatch_and_keeps_full_fallback() {
+    use crate::agent::{execution::runtime::ExecutionConfig, router::ModelRoutingConfig,
+        task_context::{self, DelegatedContext}, triage::EntryTriage};
+
+    let repeated = "已完成的观察：evidence.txt 存在，后续核对不得遗失这条历史。";
+    let params = json!({
+        "task":"只核对子目标", "context":"新增派发说明", "context_excerpts":repeated,
+        "focus_paths":["evidence.txt"], "custom_inputs":{
+            "required":"新交付要求", "hard_constraints":"仅工作区只读", "verified_facts":"新增证据：第七行"
+        },
+        "test_command":"printf verify",
+        "execution":{"allowed_tools":["read_file"],"workflow":{"completion":"handoff"}},
+    });
+    let dispatch = json!({"tool":"child_task","params":params}).to_string();
+    let triage = json!({"route":"direct","reason":"子任务目标明确"}).to_string();
+    let fixture = Fixture::new(vec![
+        response(&dispatch, Some("stop")),
+        response(&triage, Some("stop")),
+        response(&read("evidence.txt"), Some("stop")),
+    ]).await;
+    {
+        let conn = fixture.data.db.0.lock().unwrap();
+        let capability = r#"{"mid_conversation_system":true}"#;
+        conn.execute("UPDATE models SET provider_capabilities=?1 WHERE id='mock'", [capability]).unwrap();
+        conn.execute("INSERT INTO models (id,platform_id,name,display_name,max_tokens,provider_capabilities,created_at) VALUES ('other','mock','fixture','other',8192,?1,'now')", [capability]).unwrap();
+    }
+    let (_, _, _, _, request) = fixture.run().await.unwrap();
+    let prefix = request.parent_request_prefix.unwrap();
+    let parent = SandwichContext::new("fixture system".into(), "只读核对已有证据".into());
+    assert!(prefix.contains_goal(&parent));
+    let make_goal = |parent_goal: &str, inherited| task_context::ordinary(
+        &params, "子任务独立角色契约", parent_goal, "", &fixture.data.root, "child", inherited,
+    );
+    let full_goal = make_goal(parent.effective_goal(), None);
+    let compact_goal = make_goal("", Some(&prefix));
+    let full_system = "fixture system\n本次子任务权限说明";
+    let mut inherited = DelegatedContext::new(&parent, &prefix, &full_goal, compact_goal);
+    inherited.compact_system(full_system, "本次子任务权限说明".into());
+    let mut child = SandwichContext::new(full_system.into(), full_goal.clone());
+    child.delegated_context = Some(Arc::new(inherited));
+
+    let app = tauri::test::mock_app();
+    app.manage(fixture.data.db.clone());
+    let (_sender, mut interrupt) = watch::channel(0);
+    let session = format!("test-child-branch-{}", uuid::Uuid::new_v4());
+    let execution = ExecutionConfig::parse(&params, "task").unwrap();
+    let stages = execution.stages.for_child(true, None);
+    let triage_material = task_context::ordinary_triage(
+        &params, &fixture.data.root, "- /extra [只读]", &execution, &stages,
+    ).unwrap();
+    let verdict = crate::agent::triage::run_triage(
+        app.handle(), &fixture.data.db, &ModelRoutingConfig { pro: "mock".into(), ..Default::default() },
+        EntryTriage::Delegation(&triage_material), &[], "", &session, "child", interrupt.clone(),
+    ).await;
+    assert_eq!(verdict.route, "direct");
+    for model in ["mock", "other", "mock"] {
+        call_llm(&child, &app.state::<DbState>(), model.into(), "flash", None, 1,
+            &session, None, false, 0, "auto", false, &mut interrupt).await.unwrap();
+        if model == "other" {
+            use crate::agent::context::resource_scope::{ResourceScopeRole, ResourceScopeSource};
+            child.resource_scope.bind_filesystem(
+                ResourceScopeRole::Primary, "/different-child-root", ResourceScopeSource::SessionSelected,
+            );
+        }
+    }
+
+    let requests = fixture.requests.lock().unwrap();
+    let actual_parent = requests[0]["messages"].as_array().unwrap();
+    let triage = requests[1]["messages"].as_array().unwrap();
+    assert_eq!(triage.len(), 2);
+    assert!(triage[0]["content"].as_str().unwrap().starts_with("你是普通子任务的入口分流器"));
+    let routing = triage[1]["content"].as_str().unwrap();
+    for needed in ["只核对子目标", "新增派发说明", "仅工作区只读", "read_file", "/extra [只读]", "已登记明确验证命令"] {
+        assert!(routing.contains(needed));
+    }
+    for evidence in [repeated, parent.effective_goal(), "新增证据：第七行", "子任务独立角色契约", "printf verify", "新交付要求"] {
+        assert!(!routing.contains(evidence));
+    }
+    let messages = requests[2]["messages"].as_array().unwrap();
+    assert_eq!(&messages[..actual_parent.len()], actual_parent);
+    let child_system = messages[actual_parent.len()]["content"].as_str().unwrap();
+    assert!(child_system.starts_with("【进入独立子任务】"));
+    let goal = messages[actual_parent.len() + 1]["content"].as_str().unwrap();
+    for needed in ["只核对子目标", "新增证据：第七行", "子任务独立角色契约", "printf verify", "新交付要求"] {
+        assert!(goal.contains(needed));
+    }
+    assert!(!goal.contains(repeated));
+    assert!(!goal.contains(parent.effective_goal()));
+    assert!(child_system.ends_with("本次子任务权限说明") && !child_system.contains("fixture system"));
+    for request in &requests[3..5] {
+        assert_eq!(request["messages"][0]["content"], full_system);
+        assert_eq!(request["messages"][1]["content"], format!("【任务目标】\n{full_goal}"));
+    }
+    let _ = std::fs::remove_file(format!("agent_logs/{session}__triage.json"));
 }
 
 #[tokio::test]

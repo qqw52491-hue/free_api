@@ -109,6 +109,17 @@ pub(crate) fn request_action(action: &str, params: &Value) -> String {
     effective.to_ascii_lowercase()
 }
 
+pub(crate) fn is_dispatch_instruction(instruction: &crate::agent::types::AgentInstruction) -> bool {
+    let tool = instruction.get_tool().to_ascii_lowercase();
+    let action = instruction.get_action().to_ascii_lowercase();
+    if tool == "child_task" || action == "child_task" {
+        request_action(&action, &instruction.get_params()) == "dispatch"
+    } else {
+        matches!(tool.as_str(), "child_worker" | "child_writer")
+            || matches!(action.as_str(), "child_worker" | "child_writer")
+    }
+}
+
 pub(crate) fn recover_finished(
     db: &DbState,
     parent: &str,

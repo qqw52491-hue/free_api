@@ -168,7 +168,7 @@ impl StageSettings {
         }
     }
 
-    fn values_text(&self) -> String {
+    pub(crate) fn values_text(&self) -> String {
         let label = |value| match value {
             Some(true) => "开启", Some(false) => "关闭", None => "自动",
         };

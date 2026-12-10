@@ -128,7 +128,7 @@ pub(crate) fn merge_execution_defaults_for_card(
                     // Null means no override at this layer, just like omission.
                     // Keep unknown fields for the typed parser to reject.
                     let nullable = if key == "workflow" {
-                        matches!(field.as_str(), "plan_mode" | "completion")
+                        matches!(field.as_str(), "plan_mode" | "completion" | "entry_triage")
                     } else {
                         matches!(field.as_str(), "plan" | "plan_review" | "stage_review" | "final_review")
                     };

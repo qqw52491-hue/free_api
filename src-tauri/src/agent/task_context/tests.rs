@@ -48,6 +48,7 @@ fn ordinary_material_is_not_repeated_by_role_and_specialization() {
         "ENTRY_REFERENCE",
         std::path::Path::new("/tmp/parent"),
         "child",
+        None,
     );
     assert_eq!(goal.matches("UNIQUE").count(), 1);
     assert!(goal.contains("cargo test target"));
@@ -66,6 +67,7 @@ fn ordinary_material_is_not_repeated_by_role_and_specialization() {
         "",
         std::path::Path::new("/tmp"),
         "child",
+        None,
     );
     assert_eq!(goal.matches("UNIQUE").count(), 1);
 }
@@ -202,6 +204,7 @@ fn ordinary_soft_budget_preserves_inputs_and_exposes_original_focus_handle() {
         "",
         std::path::Path::new("/tmp"),
         "real-child-id",
+        None,
     );
     assert!(output.chars().count() <= 16000);
     for marker in [
@@ -215,7 +218,7 @@ fn ordinary_soft_budget_preserves_inputs_and_exposes_original_focus_handle() {
         assert!(output.contains(marker));
     }
     let p = json!({"task":"GOAL","context":"C".repeat(18000),"custom_inputs":{"constraint":"REQUIRED"},"specialized_context":"F".repeat(40000)});
-    let output = ordinary(&p, "ROLE_REQUIRED", "", "", std::path::Path::new("/tmp"), "child");
+    let output = ordinary(&p, "ROLE_REQUIRED", "", "", std::path::Path::new("/tmp"), "child", None);
     assert!(output.contains(&"C".repeat(18000)));
     assert!(output.contains("REQUIRED"));
     assert!(output.contains("软预算披露"));

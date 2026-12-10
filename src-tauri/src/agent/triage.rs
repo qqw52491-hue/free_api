@@ -390,17 +390,42 @@ pub fn write_floor_violation(
     None
 }
 
-/// 任务入口分流判决：由 Pro 档模型产出结构化 TriageVerdict。
-/// 任何失败（模型缺失/调用失败/超时/JSON 解析失败）都返回保守 fallback，绝不中断主循环。
-pub async fn run_triage<R: tauri::Runtime>(
+pub(crate) enum EntryTriage<'a> {
+    Conversation {
+        goal: &'a str,
+        scope_manifest: &'a str,
+        recent_context: &'a str,
+    },
+    Delegation(&'a str),
+}
+
+const DELEGATION_TRIAGE_SYSTEM: &str = r#"你是普通子任务的入口分流器。只判断当前子目标。完整证据由执行器核对，按下面的资料和宿主配置建议流程。不因为这里没有附证据原文就判定需求有歧义。
+只返回一个 JSON 对象，字段如下：
+{
+  "quality_complexity":"low|medium|high",
+  "asset_risk":"none|reversible|destructive",
+  "coordination_scope":"isolated|multi_component|systemic",
+  "requirement_ambiguity":"low|high",
+  "route":"direct|outline_review|technical_plan|expert_panel|user_clarification",
+  "pre_review_roles":[], "stage_review_roles":[], "final_review_roles":[],
+  "stage_review_mode":"none|milestone",
+  "final_review_mode":"mechanical_only|artifact_quality|code_review|operational_verification|panel",
+  "evidence_policy":"none|source_refs|code_refs|operational_probes",
+  "confidence":0.85, "reason":"一句话说明",
+  "escalation_triggers":[], "investigation_questions":[], "required_evidence":[],
+  "skill_recommendations":[{"name":"目录中的名称","reason":"当前子目标为何需要它"}]
+}
+明确的小范围执行或只读核对选 direct；需要先定规格的长文或创意稿选 outline_review；跨模块改动、复杂调查或运行验证选 technical_plan；跨域高风险选 expert_panel。仅在缺失必须由用户提供的条件且无法安全推进时选 user_clarification。可返工的假设交执行器处理。按影响面和不可逆风险判断。
+方案、阶段和终审按各自配置执行。仅当中途核对有价值时建议 milestone。终审建议按实际交付选择；mechanical_only 仅核对可机械验证的条件，内容质量、代码和运行证据分别选择对应模式。只推荐候选列表里适用的角色。仅复杂方案路线可建议少量调查问题和证据类型，供定位使用。仅推荐目录中适用的 0–2 个 Skill，无则留空。"#;
+
+/// 入口分流失败沿用保守默认，由正常执行流程处理任务。
+pub(crate) async fn run_triage<R: tauri::Runtime>(
     app: &AppHandle<R>,
     db: &DbState,
     model_routing: &ModelRoutingConfig,
-    goal: &str,
-    scope_manifest: &str,
+    input: EntryTriage<'_>,
     reviewer_names: &[String],
     skill_index_text: &str,
-    recent_context: &str,
     session_id: &str,
     run_id: &str,
     mut interrupt_rx: watch::Receiver<u64>,
@@ -427,7 +452,9 @@ pub async fn run_triage<R: tauri::Runtime>(
         }),
     );
 
-    let system_prompt = r#"你是任务分流裁判（Triage）。任务开始前，你要对它做一次结构化复杂度分流判决。
+    let system_prompt = match &input {
+        EntryTriage::Delegation(_) => DELEGATION_TRIAGE_SYSTEM,
+        EntryTriage::Conversation { .. } => r#"你是任务分流裁判（Triage）。任务开始前，你要对它做一次结构化复杂度分流判决。
 你必须且仅输出一个合法的 JSON 对象，禁止输出任何 Markdown 标记、解释或多余文本：
 {
   "quality_complexity": "low|medium|high",
@@ -488,21 +515,27 @@ pub async fn run_triage<R: tauri::Runtime>(
 - coordination_scope 同理按"改动"计：理解过程横跨多文件不算 multi_component，
   只有改动本身落在多个组件上才算；
 - user_clarification 只用于必须由用户提供、无法自行取舍的信息（不可逆操作、付费/账号/密钥授权、用户私有素材缺失）；创意/风格/规格类的模糊需求属于可返工，一律走 technical_plan，把你的假设写进 reason；
-- 拿不准且做错代价高 → user_clarification；拿不准但方向可逆 → technical_plan。"#;
+- 拿不准且做错代价高 → user_clarification；拿不准但方向可逆 → technical_plan。"#,
+    };
 
     let reviewer_list = if reviewer_names.is_empty() {
         "（当前无可用审查角色）".to_string()
     } else {
         reviewer_names.join(", ")
     };
-    let user_prompt = format!(
+    let user_prompt = match input {
+        EntryTriage::Delegation(material) => format!(
+            "{material}\n【可选审查角色】{reviewer_list}\n【可选 Skill】\n{skill_index_text}\n请输出分流判决 JSON。",
+        ),
+        EntryTriage::Conversation { goal, scope_manifest, recent_context } => format!(
         "【任务目标】\n{}\n\n【可操作文件边界 / 作用域清单】\n{}\n\n【可派发的审查角色清单】\n{}\n\n【可选 Skill 目录】（name: 触发面；仅可从中选择）\n{}\n\n【最近对话背景】（供判断「修复被否定 / 任务延续」等证据；可为空）\n{}\n\n请输出分流判决 JSON。",
         goal,
         if scope_manifest.trim().is_empty() { "（无作用域信息）" } else { scope_manifest },
         reviewer_list,
         if skill_index_text.trim().is_empty() { "（无可选 Skill）" } else { skill_index_text },
         if recent_context.trim().is_empty() { "（无历史对话）" } else { recent_context },
-    );
+        ),
+    };
     let messages = vec![
         json!({ "role": "system", "content": system_prompt }),
         json!({ "role": "user", "content": user_prompt }),
@@ -1122,7 +1155,7 @@ mod live_triage_tests {
         for (i, (name, goal, recent, expect)) in cases.iter().enumerate() {
             let (_tx, rx) = watch::channel(0u64);
             let v = run_triage(
-                &app_handle, &db, &routing, goal, "", &[], &skill_index, recent,
+                &app_handle, &db, &routing, EntryTriage::Conversation {goal, scope_manifest: "", recent_context: recent}, &[], &skill_index,
                 &format!("triage-live-m{}", i), "triage-test", rx,
             )
             .await;
@@ -1200,7 +1233,7 @@ mod live_triage_tests {
             assert!(!goal.is_empty(), "{} 缺 problem_statement", file);
             let (_tx, rx) = watch::channel(0u64);
             let v = run_triage(
-                &app_handle, &db, &routing, &goal, "", &[], &skill_index, "",
+                &app_handle, &db, &routing, EntryTriage::Conversation {goal:&goal, scope_manifest: "", recent_context: ""}, &[], &skill_index,
                 &format!("triage-live-hd{}", i), "triage-test", rx,
             )
             .await;

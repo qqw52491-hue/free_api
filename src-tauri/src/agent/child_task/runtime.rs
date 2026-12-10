@@ -82,6 +82,7 @@ fn execute(
     workspace: PathBuf,
     auto: bool,
     mode: String,
+    delegated_context: Option<crate::agent::task_context::DelegatedContext>,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send>> {
     Box::pin(async move {
         let state = app.state::<DbState>();
@@ -112,6 +113,7 @@ fn execute(
                 budget,
                 None,
                 Some(binding),
+                delegated_context,
             ),
         )
         .await
@@ -274,6 +276,7 @@ pub(crate) fn spawn(
     mode: String,
     workspace_guard: Option<WorkspaceRunGuard>,
     review: Option<ReviewRelay>,
+    delegated_context: Option<crate::agent::task_context::DelegatedContext>,
 ) -> Result<(), String> {
     let guard = TaskGuard::enter(binding.clone());
     let (done_tx, done) = watch::channel(false);
@@ -374,6 +377,7 @@ pub(crate) fn spawn(
                 workspace,
                 auto,
                 mode,
+                delegated_context,
             ),
             &binding.child_session,
             cancel_rx,
