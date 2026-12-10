@@ -296,6 +296,35 @@ async fn finish_receipt_reports_both_primary_and_backup_failures() {
 }
 
 #[tokio::test]
+async fn available_backup_completes_the_same_finish_without_a_takeover() {
+    let mut scenario = Scenario::new(vec![json!({"invalid":"missing verdict"})], false, None).await;
+    let backup = MockReviewer::new(vec![pass()]).await;
+    let endpoint: String = backup.db.0.lock().unwrap().query_row(
+        "SELECT base_url FROM platforms WHERE id='mock'", [], |row| row.get(0),
+    ).unwrap();
+    {
+        let conn = scenario.mock.db.0.lock().unwrap();
+        conn.execute(
+            "INSERT INTO platforms (id,name,base_url,api_key,created_at) VALUES ('backup','backup',?1,'test-only','now')",
+            params![endpoint],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO models (id,platform_id,name,display_name,created_at) VALUES ('backup','backup','backup','backup','now')",
+            [],
+        ).unwrap();
+    }
+    scenario.routing.reviewer_backup_model = "backup".into();
+    let (_tx, mut rx) = watch::channel(0);
+    let evaluation = scenario.evaluate(&mut rx).await;
+    assert!(evaluation.receipt.is_ready(), "{:?}", evaluation.receipt);
+    assert_eq!(evaluation.review_result.as_ref().unwrap().model_id, "backup");
+    assert!(!scenario.mock.requests.lock().unwrap().is_empty());
+    assert!(!backup.requests.lock().unwrap().is_empty());
+    scenario.checkpoint.record_final_review_finish(scenario.context.effective_goal(), &evaluation.receipt, evaluation.review_result.as_ref());
+    assert!(scenario.checkpoint.final_review_followup(scenario.context.effective_goal()).is_none());
+}
+
+#[tokio::test]
 async fn reviewer_failure_with_no_findings_uses_current_material_on_resubmit() {
     let mut scenario = Scenario::new(vec![pass()], false, None).await;
     scenario.checkpoint.triage_verdict = Some(mechanical_triage());
@@ -506,7 +535,11 @@ async fn invalid_review_after_material_change_is_not_treated_as_approval() {
         .unwrap()
         .is_service_failure());
     assert!(scenario.checkpoint.pending_task_failure.is_none());
-    assert!(evaluation.receipt.blockers.iter().any(|message| message.contains("ask_human")));
+    scenario.checkpoint.record_final_review_finish(
+        scenario.context.effective_goal(), &evaluation.receipt, evaluation.review_result.as_ref(),
+    );
+    let next = scenario.checkpoint.final_review_followup(scenario.context.effective_goal()).unwrap();
+    assert_eq!(next.get_params()["kind"], "final_review_takeover");
 }
 
 #[tokio::test]

@@ -331,8 +331,19 @@ fn resumed_delivery_draft_returns_to_planning_when_the_formal_plan_is_missing() 
 
         // A prepared action can still resume directly when the saved plan satisfies the prerequisite.
         restored.submitted_plan = Some(serde_json::from_value(json!({"plan_summary":"范围和验收标准"})).unwrap());
+        restored.manual_final_review_at = Some("2026-12-10T00:00:00Z".into());
         restored.record_instruction(cp.prepared_instruction.clone().unwrap(), &resumed);
         assert_eq!(recovery_decision(&restored), RecoveryDecision::ResumeTool);
+
+        // A real new user requirement supersedes a saved delivery, including after takeover.
+        // Other prepared tools still follow the ordinary recovery rules.
+        crate::agent::conversation::append_live_goal(&mut resumed, "再补充一条验收要求");
+        assert_eq!(
+            restored.invalidate_delivery_after_supplement(&resumed),
+            decision == RecoveryDecision::ResumePlanning,
+        );
+        assert_eq!(recovery_decision(&restored), decision);
+        assert!(restored.manual_final_review_at.is_some());
     }
 }
 

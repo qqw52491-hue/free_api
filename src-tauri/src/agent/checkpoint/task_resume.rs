@@ -2,6 +2,20 @@
 use super::*;
 
 impl AgentCheckpoint {
+    /// A newly imported user requirement supersedes a delivery that has only been prepared.
+    pub(crate) fn invalidate_delivery_after_supplement(&mut self, context: &SandwichContext) -> bool {
+        self.pending_finalization = None;
+        self.clear_final_review_finish_draft();
+        let prepared_delivery = self.phase == AgentPhase::RunTool && self.pending.is_none()
+            && self.prepared_instruction.as_ref().is_some_and(|instruction| {
+                instruction.prepare_finish.is_some() || crate::agent::dispatcher::is_finish_instruction(instruction)
+            });
+        if prepared_delivery {
+            self.begin_planning(self.step_id, context);
+        }
+        prepared_delivery
+    }
+
     /// Restart may cancel the old run without advancing its checkpoint to Failed.
     /// Retire a saved wait only when every member belongs to an earlier run in
     /// this session and ended without leaving a receipt.

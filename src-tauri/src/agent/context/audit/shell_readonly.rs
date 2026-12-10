@@ -1195,14 +1195,12 @@ impl AuditLedger {
                             })
                     }) || {
                         // Windows 哑设备：`> nul`/`>NUL` 同 /dev/null
-                        rest.len() >= 3
-                            && rest[..3].eq_ignore_ascii_case("nul")
-                            && rest[3..].chars().next().map_or(true, |c| {
-                                !(c.is_ascii_alphanumeric()
-                                    || c == '_'
-                                    || c == '-'
-                                    || c == '.')
-                            })
+                        rest.split_at_checked(3).is_some_and(|(target, suffix)| {
+                            target.eq_ignore_ascii_case("nul")
+                                && suffix.chars().next().map_or(true, |c| {
+                                    !(c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.')
+                                })
+                        })
                     };
                     if !is_noop {
                         return true;

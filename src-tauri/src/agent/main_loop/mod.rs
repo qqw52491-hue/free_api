@@ -757,7 +757,7 @@ pub(crate) async fn run_agent_main_loop_in_workspace_inner(
     }
     for message in pending_live_goals {
         crate::agent::conversation::append_live_goal(&mut context, &message);
-        checkpoint.pending_finalization = None;
+        checkpoint.invalidate_delivery_after_supplement(&context);
     }
     if let Some(reference) = entry_history.legacy_reference {
         context.turns_history.insert(0, reference);

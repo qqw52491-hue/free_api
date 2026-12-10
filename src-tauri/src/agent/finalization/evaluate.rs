@@ -288,9 +288,19 @@ pub(crate) async fn evaluate_completion<R: tauri::Runtime>(
     };
     let contract_fp = contract_fingerprint(context.review_contract.as_ref());
     // 新增证据后应重新审查；索引无法读取时回到评估链并披露，不沿用未知版本的就绪收据。
-    if blockers.is_empty() && registered_evidence.is_ok() && child_state.is_ok() && parent_receipts.is_ok() && review_exclusions.is_ok() && !interrupted_since(interrupt_rx, generation) {
+    if registered_evidence.is_ok() && child_state.is_ok() && parent_receipts.is_ok() && review_exclusions.is_ok() && !interrupted_since(interrupt_rx, generation) {
         if let Some(cached) = checkpoint.pending_finalization.as_ref().filter(|r| {
-            r.is_ready()
+            let same_outcome = if r.is_ready() {
+                blockers.is_empty()
+            } else if !blockers.is_empty() {
+                r.blockers == blockers
+            } else {
+                // A resolved precheck or a job that has now ended must be evaluated again.
+                matches!(r.review, ReceiptReview::Failed { .. })
+                    || matches!(r.verification, ReceiptVerification::Failed { .. })
+            };
+            same_outcome
+                && r.finish_payload == request_payload
                 && r.is_fresh(&initial_hash, context.resource_scope.revision, &contract_fp)
                 && !r.acceptance_fingerprint.is_empty()
                 && r.acceptance_fingerprint == state_fp
@@ -307,7 +317,11 @@ pub(crate) async fn evaluate_completion<R: tauri::Runtime>(
                     session_id,
                     step_id: step_id as i64,
                     gate: "finalization",
-                    route: "finalization:receipt_reused",
+                    route: if receipt.is_ready() {
+                        "finalization:receipt_reused"
+                    } else {
+                        "finalization:blockers_reused"
+                    },
                 },
             );
             return CompletionEvaluation {
@@ -582,14 +596,7 @@ pub(crate) async fn evaluate_completion<R: tauri::Runtime>(
                 .is_some_and(|w| !w.trim().is_empty()),
         );
         if !review.is_accepted() {
-            let reviewer_was_excluded = result.verdict == "cancelled"
-                && crate::agent::review_control::excluded_models(db, session_id)
-                    .is_ok_and(|models| all_review_models_excluded(&result.model_id, &models));
-            blockers.push(review_failure_report(
-                &result,
-                checkpoint.reviewer_retry_count,
-                reviewer_was_excluded,
-            ));
+            blockers.push(review_failure_report(&result, checkpoint.reviewer_retry_count));
             if mode == CompletionMode::Finish && !result.is_service_failure() {
                 checkpoint.reviewer_retry_count =
                     checkpoint.reviewer_retry_count.saturating_add(1).min(3);
@@ -705,16 +712,9 @@ fn save_successful_obligation_receipt(
     true
 }
 
-fn all_review_models_excluded(model_ids: &str, excluded: &std::collections::BTreeSet<String>) -> bool {
-    model_ids.split(',').all(|id| !id.is_empty() && excluded.contains(id))
-}
-
-fn review_failure_report(result: &ReviewResult, retries: u32, reviewer_was_excluded: bool) -> String {
-    if reviewer_was_excluded {
-        return format!("本次终审已停止，交付尚未提交。\n诊断：{}\n再次调用 finish 会按更新后的排除名单选择审查模型。收到无可用审查模型的反馈后，再询问用户是否接管最终验收。", result.summary);
-    }
+fn review_failure_report(result: &ReviewResult, retries: u32) -> String {
     if result.is_service_failure() {
-        return format!("终审未完成，本次尚未取得有效结论，未提交交付。\n诊断：{}\n若用户愿意接管，调用 ask_human(kind: final_review_takeover) 展示接管卡片；用户点击确认后可直接继续。普通子 Agent 的审查意见不能代替正式终审。", result.summary);
+        return format!("终审未完成，本次尚未取得有效结论，未提交交付。\n诊断：{}\n宿主可为本任务提供一次人工接管确认；已有决定时，请按该决定处理。审查条件或证据没有变化时，重复提交会返回原卡点。普通子 Agent 的审查意见不能代替正式终审。", result.summary);
     }
     let issues = result
         .blocking_issues

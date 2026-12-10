@@ -308,8 +308,8 @@ pub(super) async fn turn_main<'a, 'b>(
             &final_session_id,
             &mut context,
         )?;
-        if imported_live > 0 {
-            checkpoint.pending_finalization = None;
+        if imported_live > 0 && checkpoint.invalidate_delivery_after_supplement(&context) {
+            recovered_instruction = None;
         }
 
         // 步边界状态刷新：收养旧 checkpoint 的手写名单（升级一次性迁移）
@@ -319,6 +319,12 @@ pub(super) async fn turn_main<'a, 'b>(
         checkpoint.refresh_consumed_flags(state.inner());
         let resume_instruction = if let Some(recovered) = recovered_instruction.take() {
             Some(recovered)
+        } else if let Some(instruction) = checkpoint.final_review_followup(context.effective_goal()) {
+            checkpoint.record_instruction(instruction.clone(), &context);
+            crate::agent::checkpoint::save_checkpoint_and_claim_chats(
+                state.inner(), &mut checkpoint, &run_id, &mut context,
+            )?;
+            Some(instruction)
         } else {
             crate::agent::plan_gate::automatic_plan_approval_instruction(&checkpoint, state.inner())?
         };
@@ -935,6 +941,7 @@ pub(super) async fn turn_main<'a, 'b>(
         if late_messages > 0 {
             // 事实边界：该请求生成后又收到用户消息，本次 finish 尚未考虑这些消息。
             checkpoint.pending_finalization = None;
+            checkpoint.clear_final_review_finish_draft();
             finish_challenged = is_finish;
             output_text = "已收到新的用户补充，本次交付尚未提交；请先处理补充内容后再交付。".into();
             context.add_host_feedback(&output_text);
@@ -1017,6 +1024,11 @@ pub(super) async fn turn_main<'a, 'b>(
                 return Ok(ControlFlow::Break(None));
             }
             let receipt = evaluation.receipt;
+            if is_finish {
+                checkpoint.record_final_review_finish(
+                    context.effective_goal(), &receipt, evaluation.review_result.as_ref(),
+                );
+            }
             checkpoint.pending_finalization = Some(receipt.clone());
             if is_prepare_finish {
                 output_text = precheck::render_prepare_finish(&mut checkpoint, &context, &receipt);

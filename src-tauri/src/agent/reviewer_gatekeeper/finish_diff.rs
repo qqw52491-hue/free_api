@@ -300,41 +300,50 @@ pub(super) async fn evaluate_finish_diff_single<R: tauri::Runtime>(
         review_focus, finish_summary, snapshot, mechanical_anomalies, None, log_suffix,
         verification_lock.as_ref(), &mut selected_role,
     ).await;
-    if !result.is_service_failure() || result.verdict == "cancelled" || *interrupt_rx.borrow() != interrupt_generation
-        || selected_role.as_ref().and_then(|card| card.locked_model()).is_some()
-        || crate::agent::review_control::ensure_allowed(db, session_id, &result.model_id).is_err() { return result; }
+    if !result.is_service_failure() || *interrupt_rx.borrow() != interrupt_generation
+        || selected_role.as_ref().and_then(|card| card.locked_model()).is_some() { return result; }
+    let excluded = crate::agent::review_control::excluded_models(db, session_id)
+        .is_ok_and(|models| models.contains(&result.model_id));
+    if result.verdict == "cancelled" && !excluded { return result; }
     let backup = match db.0.lock() {
         Ok(conn) => crate::agent::router::configured_reviewer_backup(&conn, &result.model_id, &model_routing.reviewer_backup_model),
         Err(e) => Err(e.to_string()),
     };
-    match backup {
-        Ok(Some((id, name))) => {
-            if let Err(reason) = crate::agent::review_control::ensure_allowed(db, session_id, &id) {
+    let backup = match backup {
+        Ok(Some((id, name))) => match crate::agent::review_control::ensure_allowed(db, session_id, &id) {
+            Ok(()) => Some((id, name)),
+            Err(reason) => {
                 result.summary.push_str(&format!("\n备用 Reviewer（{name}）未派发：{reason}"));
-                return result;
+                None
             }
-            let _ = app.emit_agent_log(&session_id, format!(
-                "主 Reviewer（{}）未取得结论：{}。正在尝试已配置的备用 Reviewer（{name}）。",
-                result.model_id, result.summary,
-            ));
-            let mut backup_result = evaluate_finish_diff_once(
-                app, db, context, model_routing, step_id, workspace, baseline, run_started_at,
-                session_id, interrupt_rx, None, None, stage_carry_over, host_verification,
-                human_waivers, gate_notices, approved_target_files, triage, review_focus,
-                finish_summary, snapshot, mechanical_anomalies, Some(&id), log_suffix,
-                verification_lock.as_ref(), &mut selected_role,
-            ).await;
-            if backup_result.is_service_failure() {
-                backup_result.summary = format!(
-                    "主 Reviewer（{}）：{}\n备用 Reviewer（{name}）：{}",
-                    result.model_id, result.summary, backup_result.summary,
-                );
-            }
-            backup_result
+        },
+        Ok(None) => None,
+        Err(error) => {
+            result.summary.push_str(&format!("\n备用 Reviewer 不可用：{error}"));
+            None
         }
-        Ok(None) => result,
-        Err(e) => ReviewResult::failed_open(&format!("{}；备用不可用：{e}", result.summary), &result.model_id, &result.diff_hash),
+    };
+    if backup.is_none() && !excluded { return result; }
+    if *interrupt_rx.borrow() != interrupt_generation { return result; }
+    let label = backup.as_ref().map_or_else(
+        || "按本任务排除名单重新选型".to_string(),
+        |(_, name)| format!("备用 Reviewer（{name}）"),
+    );
+    let _ = app.emit_agent_log(session_id, format!("Reviewer（{}）未取得结论，继续终审（{label}）。", result.model_id));
+    let mut alternate = evaluate_finish_diff_once(
+        app, db, context, model_routing, step_id, workspace, baseline, run_started_at,
+        session_id, interrupt_rx, None, None, stage_carry_over, host_verification,
+        human_waivers, gate_notices, approved_target_files, triage, review_focus,
+        finish_summary, snapshot, mechanical_anomalies, backup.as_ref().map(|(id, _)| id.as_str()), log_suffix,
+        verification_lock.as_ref(), &mut selected_role,
+    ).await;
+    if alternate.is_service_failure() {
+        alternate.summary = format!(
+            "主 Reviewer（{}）：{}\n{label}：{}",
+            result.model_id, result.summary, alternate.summary,
+        );
     }
+    alternate
 }
 
 fn finish_review_uses_main_executor<R: tauri::Runtime>(app: &AppHandle<R>) -> bool {

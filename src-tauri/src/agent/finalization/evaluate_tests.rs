@@ -482,7 +482,7 @@ async fn rejected_review_reuses_real_frozen_execution_but_changed_artifact_runs_
 }
 
 #[tokio::test]
-async fn failed_frozen_verification_is_never_reused_from_a_rejected_receipt() {
+async fn unchanged_verification_failure_stays_blocked_and_changed_material_is_rechecked() {
     use crate::agent::child_reviewer::retirement_tests::MockReviewer;
     let mock = MockReviewer::new(vec![]).await;
     let workspace = mock.root.join("workspace");
@@ -507,9 +507,12 @@ async fn failed_frozen_verification_is_never_reused_from_a_rejected_receipt() {
     let app = tauri::test::mock_app();
     let (_tx, mut rx) = watch::channel(0);
     let instruction: AgentInstruction = serde_json::from_value(json!({
-        "tool":"finish","command":{"summary":"自述已验证"}
+        "tool":"finish","command":{"summary":"自述已验证","files":["artifact.txt"]}
     })).unwrap();
-    for (step, count) in [(10, "x"), (11, "xx")] {
+    for (step, count) in [(10, "x"), (11, "x"), (12, "xx")] {
+        if step == 12 {
+            std::fs::write(workspace.join("artifact.txt"), b"changed artifact").unwrap();
+        }
         let evaluation = evaluate_completion(app.handle(), &mock.db, &mut c, &mut cp,
             "frozen-run", "frozen-session", step, &workspace, &baseline, start,
             &ModelRoutingConfig::default(), &mut rx, &instruction,
@@ -517,6 +520,10 @@ async fn failed_frozen_verification_is_never_reused_from_a_rejected_receipt() {
         assert!(!evaluation.receipt.is_ready());
         assert!(evaluation.receipt.frozen_verification_run.is_none(),
             "失败的冻结命令不应产生可复用的宿主通过收据");
+        assert!(matches!(evaluation.receipt.verification, ReceiptVerification::Failed { .. }));
+        if step == 11 {
+            assert_eq!(Some(&evaluation.receipt), cp.pending_finalization.as_ref());
+        }
         assert_eq!(std::fs::read_to_string(workspace.join("frozen-count")).unwrap(), count);
         cp.pending_finalization = Some(evaluation.receipt);
     }
@@ -1281,16 +1288,80 @@ fn prepare_payload_preserves_outputs_for_both_entry_shapes_without_state_updates
     assert_eq!(delivery_payload(&legacy), json!({"summary":"old"}));
 }
 #[test]
-fn cancelled_reviewer_feedback_reselects_before_offering_takeover() {
+fn unavailable_reviewer_feedback_does_not_ask_for_an_identical_finish() {
     let cancelled = super::ReviewResult::cancelled("人工排除", "stopped-model,another-model", "hash");
-    let exclusions = std::collections::BTreeSet::from(["stopped-model".into(), "another-model".into()]);
-    assert!(!super::all_review_models_excluded("stopped-model,available-model", &exclusions));
-    assert!(!super::all_review_models_excluded("", &exclusions));
-    let retry = super::review_failure_report(&cancelled, 0, super::all_review_models_excluded(&cancelled.model_id, &exclusions));
-    assert!(retry.contains("再次调用 finish"));
-    assert!(!retry.contains("ask_human(kind: final_review_takeover)"));
+    let retry = super::review_failure_report(&cancelled, 0);
+    assert!(retry.contains("一次人工接管"));
+    assert!(!retry.contains("再次调用 finish"));
     let unavailable = super::ReviewResult::failed_open(crate::agent::review_team::NO_REVIEW_MODEL, "none", "hash");
-    let takeover = super::review_failure_report(&unavailable, 0, false);
+    let takeover = super::review_failure_report(&unavailable, 0);
     assert!(takeover.contains(crate::agent::review_team::NO_REVIEW_MODEL));
-    assert!(takeover.contains("ask_human(kind: final_review_takeover)"));
+    assert!(takeover.contains("返回原卡点"));
+}
+
+#[tokio::test]
+async fn unchanged_review_failure_reuses_receipt_and_takeover_rechecks_original_draft() {
+    use crate::agent::child_reviewer::retirement_tests::MockReviewer;
+
+    let mock = MockReviewer::new(vec![json!({"invalid":"missing verdict"})]).await;
+    let workspace = mock.root.join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::write(workspace.join("report.md"), "原始材料").unwrap();
+    let baseline = GitBaseline::non_git();
+    let mut c = context();
+    c.record_side_effect(1, "local_file".into(), "report.md".into());
+    c.review_contract = Some(serde_json::from_value(json!({"scope_statement":"验证原稿",
+        "obligations":[{"id":"verify","question":"检查原始报告","status":"open",
+            "verify_command":"if test -f ../takeover-validation-fails; then printf actual-failure; exit 7; fi"}]
+    })).unwrap());
+    let mut cp = checkpoint(&c);
+    cp.stages.final_review = Some(true);
+    let mut routing = ModelRoutingConfig::default();
+    routing.role_models.insert("reviewer".into(), "mock".into());
+    let app = tauri::test::mock_app();
+    let (_tx, mut rx) = watch::channel(0);
+    let start = Utc::now() - chrono::Duration::seconds(1);
+    let payload = json!({"summary":"原始摘要","details":"# 原始交付\n\n原始正文","files":["report.md"]});
+    let instruction = AgentInstruction {
+        tool: Some("finish".into()),
+        params: Some(payload.clone()),
+        ..Default::default()
+    };
+    let outcome = evaluate_completion(app.handle(), &mock.db, &mut c, &mut cp, "takeover-run", "session",
+        10, &workspace, &baseline, start, &routing, &mut rx, &instruction, CompletionMode::Finish, false, false).await;
+    assert!(outcome.review_result.as_ref().unwrap().is_service_failure());
+    assert!(cp.final_review_followup(c.effective_goal()).is_none());
+    let original = outcome.receipt;
+    assert!(original.frozen_verification_run.is_some(), "第一次验收真实通过了验证");
+    cp.record_final_review_finish(c.effective_goal(), &original, outcome.review_result.as_ref());
+    cp.pending_finalization = Some(original.clone());
+    let reviewed = mock.requests.lock().unwrap().len();
+    assert!(reviewed > 0);
+
+    let retry = evaluate_completion(app.handle(), &mock.db, &mut c, &mut cp, "takeover-run", "session",
+        11, &workspace, &baseline, start, &routing, &mut rx, &instruction, CompletionMode::Finish, false, false).await;
+    assert_eq!(retry.receipt, original);
+    assert_eq!(mock.requests.lock().unwrap().len(), reviewed);
+    let ask = cp.final_review_followup(c.effective_goal()).unwrap();
+    assert_eq!(ask.get_params()["kind"], "final_review_takeover");
+    let form = cp.request_final_review_takeover().unwrap();
+    assert!(cp.final_review_followup(c.effective_goal()).is_none());
+    assert!(cp.request_final_review_takeover().is_err());
+    let id = form["request_id"].as_str().unwrap();
+    cp.apply_manual_final_review_reply(&format!(
+        "【终审接管】确认转人工验收。\n<!--final-review-takeover:{id}-->"
+    )).unwrap();
+    let replay = cp.final_review_followup(c.effective_goal()).unwrap();
+    assert_eq!(delivery_payload(&replay), payload);
+    std::fs::write(mock.root.join("takeover-validation-fails"), "changed environment").unwrap();
+    let after_takeover = evaluate_completion(app.handle(), &mock.db, &mut c, &mut cp, "takeover-run", "session",
+        12, &workspace, &baseline, start, &routing, &mut rx, &replay, CompletionMode::Finish, false, false).await;
+    assert_eq!(after_takeover.receipt.finish_payload, original.finish_payload);
+    assert!(matches!(after_takeover.receipt.review, ReceiptReview::TakenOverByUser));
+    assert!(matches!(after_takeover.receipt.verification, ReceiptVerification::Failed { .. }));
+    assert!(after_takeover.receipt.blockers.join("\n").contains("actual-failure"));
+    assert!(!after_takeover.receipt.is_ready());
+    cp.record_final_review_finish(c.effective_goal(), &after_takeover.receipt, after_takeover.review_result.as_ref());
+    assert!(cp.final_review_followup(c.effective_goal()).is_none(), "验证失败不自动再次提交");
+    assert_eq!(mock.requests.lock().unwrap().len(), reviewed);
 }

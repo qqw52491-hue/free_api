@@ -1,7 +1,15 @@
 use super::AgentCheckpoint;
-use crate::agent::reviewer_gatekeeper::BlockingIssue;
+use crate::agent::finalization::{FinalizationReceipt, ReceiptReview};
+use crate::agent::reviewer_gatekeeper::{BlockingIssue, ReviewResult};
+use crate::agent::types::AgentInstruction;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(super) struct FinalReviewFinishDraft {
+    goal: String,
+    payload: Value,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct ManualFinalReviewRequest {
@@ -29,7 +37,45 @@ impl AgentCheckpoint {
 
     pub(super) fn accept_final_review_takeover(&mut self) {
         self.manual_final_review_at = Some(chrono::Utc::now().to_rfc3339());
+        // Recheck acceptance and verification; the original draft is stored separately.
         self.pending_finalization = None;
+    }
+
+    pub(crate) fn record_final_review_finish(
+        &mut self, goal: &str, receipt: &FinalizationReceipt, review: Option<&ReviewResult>,
+    ) {
+        self.final_review_finish_draft = (matches!(receipt.review, ReceiptReview::Failed { .. })
+            && review.is_some_and(ReviewResult::is_service_failure))
+            .then(|| FinalReviewFinishDraft { goal: goal.to_owned(), payload: receipt.finish_payload.clone() });
+    }
+
+    pub(crate) fn clear_final_review_finish_draft(&mut self) {
+        self.final_review_finish_draft = None;
+    }
+
+    /// Only a blocked formal finish can schedule a handover or resume the original delivery.
+    pub(crate) fn final_review_followup(&self, goal: &str) -> Option<AgentInstruction> {
+        let draft = self.final_review_finish_draft.as_ref().filter(|draft| draft.goal == goal)?;
+        if self.manual_final_review_at.is_some() {
+            return Some(AgentInstruction {
+                tool: Some("finish".into()),
+                params: Some(draft.payload.clone()),
+                description: "继续提交人工接管前的交付草稿".into(),
+                ..Default::default()
+            });
+        }
+        if self.can_request_final_review_takeover()
+            && !self.final_review_takeover_offered
+            && self.pending_final_review_takeover.is_none()
+        {
+            return Some(AgentInstruction {
+                tool: Some("ask_human".into()),
+                params: Some(json!({"kind":"final_review_takeover"})),
+                description: "请用户决定是否接管终审".into(),
+                ..Default::default()
+            });
+        }
+        None
     }
 
     pub(crate) fn request_final_review_takeover(&mut self) -> Result<Value, String> {
@@ -39,7 +85,11 @@ impl AgentCheckpoint {
         if self.pending_final_review_takeover.is_some() {
             return Err("已有接管请求在等待用户决定。".into());
         }
+        if self.final_review_takeover_offered {
+            return Err("本任务已询问过终审接管。已有人工决定或未获确认，未重复发起。".into());
+        }
         self.pending_final_review_takeover = Some(uuid::Uuid::new_v4().to_string());
+        self.final_review_takeover_offered = true;
         Ok(self.manual_final_review_form().expect("new takeover request has a form"))
     }
 
@@ -157,15 +207,25 @@ mod tests {
         cp.last_review_result = Some(crate::agent::reviewer_gatekeeper::ReviewResult::failed_open("timeout", "mock", "diff"));
         cp.stages.stage_review = Some(true);
         cp.stages.final_review = Some(true);
+        let payload = json!({"summary":"原摘要","details":"原正文","role_output":{"key":"value"}});
+        cp.final_review_finish_draft = Some(FinalReviewFinishDraft {
+            goal: ctx.effective_goal().to_owned(),
+            payload: payload.clone(),
+        });
+        assert!(cp.final_review_followup("改成新目标").is_none());
+        let automatic = cp.final_review_followup(ctx.effective_goal()).unwrap();
+        assert_eq!(automatic.get_params()["kind"], "final_review_takeover");
         let form = cp.request_final_review_takeover().unwrap();
         assert_eq!(form["kind"], "final_review_takeover");
         cp.wait_for_human("接管本任务终审".into(), &ctx);
         let mut restored: AgentCheckpoint = serde_json::from_value(json!(cp)).unwrap();
-        assert_eq!(AgentCheckpointSummary::from_checkpoint(restored.clone()).form, Some(form));
-        restored.apply_manual_final_review_reply("同意").unwrap();
-        assert!(restored.manual_final_review_at.is_none());
+        assert_eq!(AgentCheckpointSummary::from_checkpoint(restored.clone()).form, Some(form.clone()));
+        let mut unconfirmed = restored.clone();
+        unconfirmed.apply_manual_final_review_reply("同意").unwrap();
+        assert!(unconfirmed.manual_final_review_at.is_none());
+        assert!(unconfirmed.request_final_review_takeover().is_err());
+        assert!(unconfirmed.final_review_followup(ctx.effective_goal()).is_none());
 
-        let form = restored.request_final_review_takeover().unwrap();
         let id = form["request_id"].as_str().unwrap();
         let reply = format!("【终审接管】确认转人工验收。\n<!--final-review-takeover:{id}-->");
         let mut resume_context = SandwichContext::new("system".into(), "resume".into());
@@ -173,10 +233,15 @@ mod tests {
         assert_eq!(recovery_decision(&restored), RecoveryDecision::ResumeWaiting);
         assert!(restored.apply_manual_final_review_reply(&reply).unwrap().contains("用户已接管终审"));
         assert!(restored.manual_final_review_at.is_some());
+        let replay = restored.final_review_followup(resume_context.effective_goal()).unwrap();
+        assert_eq!(replay.get_tool(), "finish");
+        assert_eq!(crate::agent::finalization::delivery_payload(&replay), payload);
         assert_eq!(restored.stages, cp.stages);
         assert!(restored.last_review_result.as_ref().unwrap().is_service_failure());
         assert!(restored.apply_manual_final_review_reply(&reply).is_none());
         assert!(restored.request_final_review_takeover().is_err());
+        restored.clear_final_review_finish_draft();
+        assert!(restored.final_review_followup(resume_context.effective_goal()).is_none());
     }
 
     #[test]

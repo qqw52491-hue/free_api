@@ -237,7 +237,7 @@ async fn real_silent_child_is_cancelled_without_waiting_for_its_provider() {
 }
 
 #[tokio::test]
-async fn real_silent_finish_stops_independently_and_next_review_uses_backup() {
+async fn real_silent_finish_stops_independently_and_same_finish_uses_backup() {
     use crate::agent::{reviewer_gatekeeper::*, router::ModelRoutingConfig};
     use tauri::Listener;
     let mock = crate::agent::child_reviewer::retirement_tests::MockReviewer::silent().await;
@@ -290,19 +290,11 @@ async fn real_silent_finish_stops_independently_and_next_review_uses_backup() {
     };
     let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async { tokio::join!(review, cancel) }).await.unwrap();
     let result = result.result;
-    assert_eq!(result.verdict, "cancelled");
-    assert!(!result.is_passed());
+    assert!(result.is_passed(), "{result:?}");
+    assert_eq!(result.model_id, "backup");
     assert_eq!(*parent.borrow(), 0);
-    assert_eq!(mock.requests.lock().unwrap().len(), 1, "人工停止不触发备用重派");
+    assert_eq!(mock.requests.lock().unwrap().len(), 1, "本次提交不会再请求已排除的主审");
     assert!(events.lock().unwrap().iter().any(|event| event["phase"] == "cancelled"));
-    assert!(backup.requests.lock().unwrap().is_empty(), "停止当前审查不自动启动下一次");
-    let again = tokio::time::timeout(std::time::Duration::from_secs(5),
-        evaluate_finish_diff(app.handle(), &mock.db, &context, &routing, 2, &mock.root, &baseline,
-            chrono::Utc::now(), &session, &mut rx, None, None, &[], None, None, &[], None, Some(&triage),
-            None, Some("再次核对报告"), &[], false)).await.unwrap().result;
-    assert!(again.is_passed(), "{again:?}");
-    assert_eq!(again.model_id, "backup");
     assert_eq!(backup.requests.lock().unwrap().len(), 1);
     assert!(backup.requests.lock().unwrap()[0].to_string().contains("PRESERVE_QUALITY_SPECIALIST_ON_REVIEW_MODEL_CHANGE"));
-    assert_eq!(mock.requests.lock().unwrap().len(), 1, "再次终审不调用已排除的模型");
 }

@@ -59,6 +59,21 @@
     }
 
     #[test]
+    fn shell_redirect_classification_handles_utf8_without_changing_nul_detection() {
+        for (command, writes) in [
+            ("printf > 1 条", true),
+            ("echo hello > 报告.txt", true),
+            ("echo hello > NUL", false),
+            ("echo hello > nul.txt", true),
+        ] {
+            assert_eq!(AuditLedger::has_write_redirect(command), writes, "{command}");
+            assert_eq!(crate::agent::dispatcher::has_file_write_redirection(command), writes, "{command}");
+            let params = serde_json::json!({"command": command});
+            assert_eq!(AuditLedger::is_readonly_shell_command(&params), !writes, "{command}");
+        }
+    }
+
+    #[test]
     fn sed_readonly_variants_are_classified_correctly() {
         let ro = |cmd: &str| {
             AuditLedger::is_readonly_shell_command(&serde_json::json!({ "command": cmd }))

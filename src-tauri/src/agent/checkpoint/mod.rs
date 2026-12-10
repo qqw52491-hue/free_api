@@ -99,6 +99,10 @@ pub struct AgentCheckpoint {
     pub(crate) pending_manual_final_review: Option<manual_final_review::ManualFinalReviewRequest>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) pending_final_review_takeover: Option<String>,
+    #[serde(default)]
+    final_review_takeover_offered: bool,
+    #[serde(default)]
+    final_review_finish_draft: Option<manual_final_review::FinalReviewFinishDraft>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) manual_final_review_decisions: Vec<manual_final_review::ManualFinalReviewDecision>,
     /// prepare_finish 沉淀的终态收据：diff/scope/契约未变时 finish 直接复用其结论，
@@ -444,6 +448,8 @@ impl AgentCheckpoint {
             manual_final_review_at: None,
             pending_manual_final_review: None,
             pending_final_review_takeover: None,
+            final_review_takeover_offered: false,
+            final_review_finish_draft: None,
             manual_final_review_decisions: Vec::new(),
             pending_finalization: None,
             pending_task_failure: None,
