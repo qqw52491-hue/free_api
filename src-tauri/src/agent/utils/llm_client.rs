@@ -17,7 +17,7 @@ use tokio::sync::watch;
 
 // 将格式约束放在每次模型调用的最后一条消息，避免长系统契约被模型的临时计划文本淹没。
 // 它不改变工具参数、会话工作区或任务目标，仅要求最终外层输出可被宿主解析。
-const FINAL_JSON_OUTPUT_ANCHOR: &str = "【本轮最终输出】现在直接输出一个合法 JSON 对象。首字符必须是 `{`；JSON 外不得添加说明文字，也不得用代码围栏包裹整个对象。summary、details 等面向用户的字符串正文可以使用 Markdown（标题、加粗、列表、代码块等）；字符串中的换行、双引号与反斜杠须按 JSON 规则转义。";
+pub(crate) const FINAL_JSON_OUTPUT_ANCHOR: &str = "【本轮最终输出】现在直接输出一个合法 JSON 对象。首字符必须是 `{`；JSON 外不得添加说明文字，也不得用代码围栏包裹整个对象。summary、details 等面向用户的字符串正文可以使用 Markdown（标题、加粗、列表、代码块等）；字符串中的换行、双引号与反斜杠须按 JSON 规则转义。";
 const MISSING_TOOL_WITH_PARAMS: &str =
     "指令可执行性校验失败: 已收到顶层 params 对象，缺少可执行入口（tool/action）。";
 
@@ -469,8 +469,7 @@ pub(crate) async fn call_llm(
     let inherited_prefix = messages.inherited_final_review_prefix.as_ref().is_some_and(|prefix| {
         prefix.prepend(&config, reasoning_effort, &mut api_values, &messages.user_goal, config.context_window as usize)
     }) || messages.delegated_context.as_ref().is_some_and(|context| {
-        context.matches_scope(&messages.resource_scope)
-            && context.prepend(&config, reasoning_effort, &mut api_values, &messages.user_goal)
+        context.prepend(&config, reasoning_effort, &mut api_values, messages)
     });
     let original_context_len = api_values.len() - 1;
 

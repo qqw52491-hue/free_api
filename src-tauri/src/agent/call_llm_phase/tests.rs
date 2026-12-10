@@ -263,9 +263,13 @@ async fn ordinary_child_branches_from_the_actual_dispatch_and_keeps_full_fallbac
     assert!(!goal.contains(repeated));
     assert!(!goal.contains(parent.effective_goal()));
     assert!(child_system.ends_with("本次子任务权限说明") && !child_system.contains("fixture system"));
+    assert!(!messages[actual_parent.len()..].iter().any(|message| message["content"].as_str()
+        .is_some_and(|content| content.starts_with("【宿主当前日期】"))));
+    assert_eq!(messages.last().unwrap()["content"], "【本轮最终输出】仅按当前子任务和权限输出一个合法的指令 JSON 对象。");
     for request in &requests[3..5] {
         assert_eq!(request["messages"][0]["content"], full_system);
         assert_eq!(request["messages"][1]["content"], format!("【任务目标】\n{full_goal}"));
+        assert_eq!(request["messages"].as_array().unwrap().last().unwrap()["content"], crate::agent::utils::llm_client::FINAL_JSON_OUTPUT_ANCHOR);
     }
     let _ = std::fs::remove_file(format!("agent_logs/{session}__triage.json"));
 }

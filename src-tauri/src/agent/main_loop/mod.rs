@@ -448,13 +448,17 @@ pub(crate) async fn run_agent_main_loop_in_workspace_inner(
         "\n\n## 通用会话模式 (无绑定工程)\n当前会话未选定具体工程项目。凡未明确要求存放于工程中的临时文件、数据导出或中间脚本，一律写入 `tmp/` 目录并通过 `artifact_manager` 登记交付，严禁直接散落在当前运行根目录下。交付门禁直接对账 tmp/ 产物与登记记录，严禁为迎合门禁把产物拷入当前目录。"
     };
     let ordinary_system = |inherited: Option<&crate::agent::task_context::DelegatedContext>| {
-        let [base, rules, custom, skills, local, mcp, roles] = [
+        let [base, rules, custom, skills, mcp, roles] = [
             base_prompt.as_str(), workspace_skill_context.as_str(), custom_instruction_context.as_str(),
-            skill_catalog.as_str(), local_tools_menu.as_str(), mcp_tools_menu.as_str(), role_cards_menu.as_str(),
+            skill_catalog.as_str(), mcp_tools_menu.as_str(), role_cards_menu.as_str(),
         ].map(|section| match inherited {
             Some(parent) => parent.without_repeated_system_text(section),
             None => section,
         });
+        let local = match inherited {
+            Some(parent) if initial_execution_config.allowed_tools.is_none() => parent.without_repeated_system_text(&local_tools_menu),
+            _ => &local_tools_menu,
+        };
         let boundary = if inherited.is_some() {
             std::borrow::Cow::Owned(project_resource_boundary.replace("你使用独立上下文", "你有独立的任务状态"))
         } else {
@@ -655,10 +659,18 @@ pub(crate) async fn run_agent_main_loop_in_workspace_inner(
             context.queue_claim_chat_id(msg_id);
         }
     }
+    let dispatch_snapshot = if !is_resuming_existing && delegation.is_some() && initial_review.is_none() {
+        crate::agent::execution::runtime::Snapshot::load(state.inner(), &run_id, "task")
+            .ok().flatten()
+    } else {
+        None
+    };
+    let dispatch_params = dispatch_snapshot.as_ref().map(|snapshot| &snapshot.state["dispatch_input"]["params"]);
+    let dispatch_goal = dispatch_params.and_then(|params| params["task"].as_str()).filter(|goal| !goal.trim().is_empty());
     // 审查任务在首次模型调用前注入轻量项目地图。它只包含目录、入口和 Git 元数据，
     // 不读取源码正文；恢复中的运行沿用 checkpoint，避免反复追加同一张地图。
     if !is_resuming_existing && is_explicit_workspace {
-        if let Some(review_map) = crate::agent::project_map::review_bootstrap(&goal, &workspace_dir)
+        if let Some(review_map) = crate::agent::project_map::review_bootstrap(dispatch_goal.unwrap_or(&goal), &workspace_dir)
         {
             context.turns_history.push(context::types::ChatMessage {
                 role: "user".to_string(),
@@ -737,7 +749,7 @@ pub(crate) async fn run_agent_main_loop_in_workspace_inner(
         verdict.route="direct".into();verdict.stage_review_mode="none".into();verdict.final_review_mode="mechanical_only".into();
         checkpoint.triage_verdict=Some(verdict);
     }
-    if let Some(tools)=&execution_config.allowed_tools {
+    if let Some(tools) = execution_config.allowed_tools.as_ref().filter(|_| !ordinary_child) {
         context.add_host_feedback(&format!("【当前宿主执行配置】本子任务的业务工具仅允许：{}；控制与交付入口仍按宿主流程处理。",tools.join(", ")));
     }
     if execution_config.workflow.completion.as_deref()==Some("handoff") && checkpoint.stages.final_review != Some(true) {
@@ -802,18 +814,7 @@ pub(crate) async fn run_agent_main_loop_in_workspace_inner(
     // 判决落 checkpoint 后各门禁按 route 分流；恢复中的 run 沿用既有判决，不重复烧 Token。
     // 任何失败都返回保守 fallback（等价维持旧行为），机械安全地板不被判决推翻。
     let triage_pending = !is_resuming_existing && checkpoint.triage_verdict.is_none();
-    let dispatch_snapshot = if triage_pending && ordinary_child {
-        crate::agent::execution::runtime::Snapshot::load(state.inner(), &run_id, "task")
-            .ok()
-            .flatten()
-    } else {
-        None
-    };
-    let dispatch_params = dispatch_snapshot.as_ref().map(|snapshot| &snapshot.state["dispatch_input"]["params"]);
-    let skip_triage = execution_config.can_skip_entry_triage(
-        &checkpoint.stages,
-        dispatch_params.and_then(|params| params["task"].as_str()),
-    );
+    let skip_triage = execution_config.can_skip_entry_triage(&checkpoint.stages, dispatch_goal);
     if triage_pending && skip_triage {
         let _ = app.emit_agent_log(&final_session_id, "🧭 子任务目标、工具权限和流程已确定，本次直接进入执行。".to_string());
         crate::agent::telemetry::record_gate_fire(

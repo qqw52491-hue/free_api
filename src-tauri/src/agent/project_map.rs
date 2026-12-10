@@ -55,8 +55,30 @@ const ENTRY_CANDIDATES: &[&str] = &[
 ];
 
 pub fn detect_review_mode(goal: &str) -> Option<ReviewMode> {
-    let normalized = goal.to_lowercase();
-    let has = |words: &[&str]| words.iter().any(|word| normalized.contains(word));
+    // An error code can be a field to report on its own. Explicit repair or
+    // investigation still matches the surrounding task words.
+    let investigate_error_code =
+        goal.contains("错误码") && (goal.contains("排查") || goal.contains("定位"));
+    let normalized = goal.to_lowercase().replace("错误码", " ");
+    // Keep path-like identifiers intact when matching English task words.
+    // "fixture-evidence.txt", "audit-01" and "src/fix" are references.
+    let terms: Vec<_> = normalized
+        .split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '.' | '/' | '\\' | '_' | '-'))
+        .map(|term| term.trim_end_matches('.'))
+        .filter(|term| !term.is_empty())
+        .collect();
+    let has = |words: &[&str]| words.iter().any(|word| {
+        if word.is_ascii() {
+            if word.contains(' ') {
+                // The only current phrase is two adjacent English words.
+                terms.windows(2).any(|pair| word.split_once(' ') == Some((pair[0], pair[1])))
+            } else {
+                terms.contains(word)
+            }
+        } else {
+            normalized.contains(word)
+        }
+    });
 
     if has(&[
         "diff",
@@ -77,12 +99,14 @@ pub fn detect_review_mode(goal: &str) -> Option<ReviewMode> {
         "编写",
         "添加",
         "fix",
+        "fixing",
         "implement",
+        "implementing",
         "feature",
     ]) {
         // 实现/修复类开发任务：同样需要符号地图做精准定位（Aider repo-map 的轻量形态）
         Some(ReviewMode::Implementation)
-    } else if has(&[
+    } else if investigate_error_code || has(&[
         "报错",
         "错误",
         "异常",
@@ -350,6 +374,12 @@ mod tests {
             Some(ReviewMode::Incident)
         );
         assert_eq!(detect_review_mode("写一段欢迎文案"), None);
+        assert_eq!(detect_review_mode("核对 audit-01，缺失时只读 fixture-evidence.txt"), None);
+        assert_eq!(detect_review_mode("列出 src/fix 或 error.log 的大小"), None);
+        assert_eq!(detect_review_mode("核对回执，交回 candidate 的错误码"), None);
+        assert_eq!(detect_review_mode("排查错误码 RC-19"), Some(ReviewMode::Incident));
+        assert_eq!(detect_review_mode("Review the pull request."), Some(ReviewMode::DiffReview));
+        assert_eq!(detect_review_mode("Fix src/main.rs."), Some(ReviewMode::Implementation));
     }
 
     #[test]

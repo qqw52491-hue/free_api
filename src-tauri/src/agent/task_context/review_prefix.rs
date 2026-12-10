@@ -1,8 +1,10 @@
 use crate::agent::context::{
     budget::conservative_token_estimate,
+    render::ContextRenderer,
     resource_scope::{ResourceScopeBinding, ResourceScopeContract},
     SandwichContext,
 };
+use crate::agent::utils::llm_client::FINAL_JSON_OUTPUT_ANCHOR;
 use crate::llm::ModelConfig;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -50,6 +52,7 @@ struct CompactReviewSystem {
 pub(crate) struct DelegatedContext {
     prefix: ParentRequestPrefix,
     bindings: Vec<ResourceScopeBinding>,
+    parent_path_manifest: Option<String>,
 }
 
 impl DelegatedContext {
@@ -62,10 +65,23 @@ impl DelegatedContext {
         Self {
             prefix: prefix.clone().with_compact_goal(full_goal, compact_goal),
             bindings: parent.resource_scope.bindings.clone(),
+            parent_path_manifest: parent
+                .project_resource_manifest
+                .as_deref()
+                .map(str::trim_end)
+                .filter(|manifest| {
+                    !manifest.is_empty() && prefix.messages.get(1).is_some_and(|message| {
+                        message["role"] == "user" && message["content"].as_str().is_some_and(|text| {
+                            text.starts_with("【任务目标】\n")
+                                && text.strip_suffix(manifest).is_some_and(|head| head.ends_with("\n\n"))
+                        })
+                    })
+                })
+                .map(str::to_owned),
         }
     }
 
-    pub(crate) fn matches_scope(&self, scope: &ResourceScopeContract) -> bool {
+    fn matches_scope(&self, scope: &ResourceScopeContract) -> bool {
         // Each execution binds its own resources. Compare the effective scope
         // rather than the independently recorded timestamps and revisions.
         self.bindings.len() == scope.bindings.len()
@@ -97,17 +113,78 @@ impl DelegatedContext {
         config: &ModelConfig,
         effort: &str,
         messages: &mut Vec<Value>,
-        goal: &str,
+        child: &SandwichContext,
     ) -> bool {
-        self.prefix.prepend_with(
+        if !self.matches_scope(&child.resource_scope) || !self.prefix.matches_request(config, effort) {
+            return false;
+        }
+        // Try reductions on a separate request. A route or window fallback must
+        // still have the standalone instructions and the child's own paths.
+        let mut compact = messages.clone();
+        if let (Some(parent_manifest), Some(child_manifest), Some(first_user)) = (
+            self.parent_path_manifest.as_deref(),
+            child.project_resource_manifest.as_deref(),
+            compact.get_mut(1).filter(|m| m["role"] == "user"),
+        ) {
+            let child_manifest = child_manifest.trim_end();
+            let goal_heading = format!("【任务目标】\n{}\n\n", child.user_goal);
+            if first_user["content"].as_str().and_then(|text| text.strip_prefix(&goal_heading))
+                == Some(child_manifest)
+            {
+                if let Some(manifest) = compact_path_manifest(parent_manifest, child_manifest) {
+                    first_user["content"] = format!("{goal_heading}{manifest}").into();
+                }
+            }
+        }
+        if let [.., decision, anchor] = compact.as_slice() {
+            let tail = &compact[compact.len() - 2..];
+            if decision["role"] == "user" && decision["content"] == ContextRenderer::render_decision_instruction(None)
+                && anchor["role"] == "user" && anchor["content"] == FINAL_JSON_OUTPUT_ANCHOR
+                && self.prefix.messages.windows(2).any(|pair| pair == tail)
+            {
+                compact.pop();
+                compact.last_mut().unwrap()["content"] = "【本轮最终输出】仅按当前子任务和权限输出一个合法的指令 JSON 对象。".into();
+            }
+        }
+        let prepended = self.prefix.prepend_with(
             config,
             effort,
-            messages,
-            goal,
+            &mut compact,
+            &child.user_goal,
             config.context_window as usize,
             "【进入独立子任务】本请求在这条消息前已附父 Agent 实际收到的消息和工具回执。子任务可以直接查阅并引用前面已展示的事实与回执原文，按 output_id 标明来源，无需从派发方材料或工具再取一遍。前段的角色、派发指令、进度和审批属于父任务。现在只执行下面的子任务目标，工具、权限和交付要求以本条及后续子任务消息为准。",
-        )
+        );
+        if prepended {
+            *messages = compact;
+        }
+        prepended
     }
+}
+
+fn compact_path_manifest(parent: &str, child: &str) -> Option<String> {
+    // Only prose from the shared path protocol can be reused. Current root,
+    // session tmp, resource records and grants stay in the child's message.
+    const SHARED_PATH_RULES: &[&str] = &[
+        "- 相对路径默认基于此目录",
+        "- 门禁与台账规则:",
+        "- 默认物理执行目录",
+        "- 快捷路由:",
+        "- 临时与未明确路径产物隔离:",
+        "- 临时产物与草稿隔离:",
+        "- 交付门禁直接认 tmp/",
+        "- 草稿免审:",
+        "• 物理牢笼约束:",
+    ];
+    let mut compact = child.lines().filter(|line| {
+        let text = line.trim_start();
+        !SHARED_PATH_RULES.iter().any(|rule| text.starts_with(rule))
+            || !parent.lines().any(|prior| prior == *line)
+    }).collect::<Vec<_>>().join("\n");
+    if compact.len() == child.len() {
+        return None;
+    }
+    compact.push_str("\n\n共用路径规则见父任务。");
+    (compact.len() < child.len()).then_some(compact)
 }
 
 impl ParentRequestPrefix {
@@ -347,6 +424,9 @@ impl ParentRequestPrefix {
         opening_goal: &str,
         window: usize,
     ) -> bool {
+        if !self.matches_request(config, effort) {
+            return false;
+        }
         self.prepend_with(config, effort, messages, opening_goal, window,
             "【进入独立终审】前面的主任务指令、计划和自评属于执行历史。现在按本条及后续审查要求独立只读核验本次提交。已看到的原始执行回执可以按 output_id 引用；仍需核对的原文和当前产物可用本角色的工具查证。")
     }
@@ -360,9 +440,6 @@ impl ParentRequestPrefix {
         window: usize,
         guidance: &str,
     ) -> bool {
-        if !self.matches_request(config, effort) {
-            return false;
-        }
         // Replace the opening goal only for the exact final review it was built
         // for. Standalone requests and goals reconstructed during resume keep it.
         let compact_message = self.compact_goal.as_ref().and_then(|compact| {
@@ -436,6 +513,43 @@ impl ParentRequestPrefix {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inherited_paths_keep_the_child_tmp_and_grants_and_require_sent_parent_rules() {
+        let config = config();
+        let shared = "- 快捷路由: 文件工具把 tmp/ 相对路径映射到本会话专属临时目录。";
+        let child_only = "- 草稿免审: 保留当前任务独立的临时产物规则。";
+        let mut parent = SandwichContext::new("system".into(), "父目标".into());
+        parent.project_resource_manifest = Some(format!("【当前会话可操作文件边界与作用域】\n• 主目录：/work\n• 临时目录：/tmp/parent\n{shared}"));
+        let mut child = SandwichContext::new("child system".into(), "子任务，验收须运行 check。".into());
+        child.project_resource_manifest = Some(format!("【当前会话可操作文件边界与作用域】\n• 主目录：/work\n• 临时目录：/tmp/child\n{shared}\n{child_only}\n\n## 附加目录权限\n- /work/data [只读]"));
+        let wire = |context: &SandwichContext| {
+            context.assemble_messages().into_iter()
+                .map(|m| serde_json::json!({"role":m.role,"content":m.content}))
+                .collect::<Vec<_>>()
+        };
+        for sent in [true, false] {
+            let mut parent_messages = wire(&parent);
+            if !sent {
+                parent_messages[1]["content"] = "【任务目标】\n父目标".into();
+            }
+            let prefix = ParentRequestPrefix::capture(&parent, &config, "auto", 100, parent_messages.clone()).unwrap();
+            let context = DelegatedContext::new(&parent, &prefix, &child.user_goal, child.user_goal.clone());
+            let standalone = wire(&child);
+            let mut inherited = standalone.clone();
+            assert!(context.prepend(&config, "auto", &mut inherited, &child));
+            assert_eq!(&inherited[..parent_messages.len()], parent_messages.as_slice());
+            let goal = inherited[parent_messages.len() + 1]["content"].as_str().unwrap();
+            assert_eq!(goal.contains(shared), !sent);
+            for detail in ["/tmp/child", "/work/data [只读]", child_only, "验收须运行 check"] {
+                assert!(goal.contains(detail), "{goal}");
+            }
+            assert!(!goal.contains("/tmp/parent"));
+            let mut fallback = standalone.clone();
+            assert!(!context.prepend(&config, "high", &mut fallback, &child));
+            assert_eq!(fallback, standalone);
+        }
+    }
     use serde_json::json;
 
     fn config() -> ModelConfig {
