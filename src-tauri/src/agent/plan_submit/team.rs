@@ -102,7 +102,7 @@ pub(super) async fn dispatch_plan_team(
     let mut labels = Vec::new();
     let mut notices = Vec::new();
     let batch = snapshots[0].batch_id.clone().unwrap_or_default();
-    for snapshot in snapshots {
+    for mut snapshot in snapshots {
         let label = snapshot
             .params
             .get("role_label")
@@ -132,6 +132,8 @@ pub(super) async fn dispatch_plan_team(
                 )
                 .await
         };
+        // Do not retain the live parent request in dispatch/failover snapshots.
+        snapshot.plan_reuse = None;
         match spawned {
             Ok(id) => {
                 if ids.is_empty() {

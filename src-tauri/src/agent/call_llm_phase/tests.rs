@@ -174,6 +174,101 @@ async fn final_review_branches_from_the_actual_finish_request_on_the_same_route(
 }
 
 #[tokio::test]
+async fn plan_review_cache_uses_the_actual_submit_plan_prefix_and_keeps_full_fallback() {
+    use crate::agent::context::resource_scope::{ResourceScopeContract, ResourceScopeSource};
+    use crate::agent::task_context::{review_goal, PlanReviewReuse};
+
+    let proposal = json!({"submit_plan":{
+        "plan_summary":"方案改动与验证", "target_files":["evidence.txt"]
+    }}).to_string();
+    let review = json!({"tool":"finish","params":{"summary":"reviewed"}}).to_string();
+    let fixture = Fixture::new(vec![response(&proposal, Some("stop")), response(&review, Some("stop"))]).await;
+    {
+        let conn = fixture.data.db.0.lock().unwrap();
+        let capability = r#"{"mid_conversation_system":true}"#;
+        conn.execute("UPDATE models SET provider_capabilities=?1 WHERE id='mock'", [capability]).unwrap();
+        conn.execute("INSERT INTO models (id,platform_id,name,display_name,max_tokens,provider_capabilities,created_at) VALUES ('other','mock','different','other',8192,?1,'now')", [capability]).unwrap();
+    }
+    let app = tauri::test::mock_app();
+    app.manage(fixture.data.db.clone());
+    let session = uuid::Uuid::new_v4().to_string();
+    let root = &fixture.data.root;
+    let receipt = "核对 evidence.txt 的原始工具正文，已随父请求发出。".repeat(12);
+    let mut parent = SandwichContext::new("父执行契约".into(), "先查证，再提交方案".into());
+    parent.resource_scope = ResourceScopeContract::bind_primary_filesystem(
+        &root.to_string_lossy(), ResourceScopeSource::SessionSelected);
+    parent.turns_history.push(ChatMessage {
+        role: "user".into(),
+        content: json!(format!("【执行输出】\noutput_id: receipt-1\n{receipt}")),
+    });
+    let (_tx, mut interrupt) = watch::channel(0);
+    let (inst, _, _, _, actual_request) = call_llm(
+        &parent, &app.state::<DbState>(), "mock".into(), "flash", None, 1,
+        &session, None, false, 0, "auto", false, &mut interrupt,
+    ).await.unwrap();
+    assert!(inst.submit_plan.is_some());
+    let prefix = actual_request.parent_request_prefix.expect("正式方案请求应捕获前缀");
+    assert!(prefix.for_plan(&parent, &session, root));
+    assert!(!prefix.for_plan(&parent, "another-session", root));
+    assert!(prefix.contains_receipt("receipt-1", &receipt));
+    assert!(!prefix.contains_receipt("receipt-2", &receipt));
+    assert!(!prefix.contains_receipt("receipt-1", "正文已变"));
+
+    let messages = [
+        json!({"role":"system","content":"独立只读审查契约"}),
+        json!({"role":"user","content":format!("新方案和验收要求\n{receipt}\n新证据仍须保留")}),
+    ];
+    let reuse = PlanReviewReuse {
+        prefix, full_digest: receipt.clone(), compact_digest: "output_id: receipt-1".into(),
+    };
+    let good = crate::llm::ModelConfig::from_db_state(&fixture.data.db, "mock").unwrap();
+    let other = crate::llm::ModelConfig::from_db_state(&fixture.data.db, "other").unwrap();
+    let mut changed = good.clone();
+    changed.max_tokens = good.max_tokens + 8_192;
+    let mut changed_scope = parent.clone();
+    changed_scope.resource_scope.revision += 1;
+    assert!(!reuse.prefix.for_plan(&changed_scope, &session, root));
+    assert!(reuse.for_member(&session, root, &changed, "auto", &messages).is_none());
+    assert!(reuse.for_member(&session, root, &other, "auto", &messages).is_none());
+    assert!(reuse.for_member(&session, &root.join("missing"), &good, "auto", &messages).is_none());
+
+    let mut reviewer = SandwichContext::new("独立只读审查契约".into(), review_goal(&messages));
+    reviewer.inherited_final_review_prefix = reuse.for_member(&session, root, &good, "auto", &messages).map(Arc::new);
+    let active = reviewer.inherited_final_review_prefix.as_ref().unwrap();
+    let backup = vec![json!({"role":"system","content":"独立契约"}),
+        json!({"role":"user","content":format!("【任务目标】\n{}", reviewer.user_goal)})];
+    let mut budget_fallback = backup.clone();
+    assert!(!active.prepend(&good, "auto", &mut budget_fallback, &reviewer.user_goal, 1));
+    assert_eq!(budget_fallback, backup);
+    crate::agent::workspace_access::bind_conversation(&session, root, vec![
+        crate::agent::workspace_access::ProjectDirectory {
+            path: root.to_string_lossy().into_owned(),
+            access: crate::agent::workspace_access::DirectoryAccess::ReadOnly,
+        },
+    ]);
+    let mut scope_fallback = backup.clone();
+    assert!(!active.prepend(&good, "auto", &mut scope_fallback, &reviewer.user_goal, 100_000));
+    assert_eq!(scope_fallback, backup);
+    crate::agent::workspace_access::revoke_session(&session);
+    for model in ["mock", "other"] {
+        call_llm(&reviewer, &app.state::<DbState>(), model.into(), "flash", None, 1,
+            "plan-review", None, false, 0, "auto", false, &mut interrupt).await.unwrap();
+    }
+    let requests = fixture.requests.lock().unwrap();
+    let prior = requests[0]["messages"].as_array().unwrap();
+    let shared = requests[1]["messages"].as_array().unwrap();
+    assert_eq!(&shared[..prior.len()], prior);
+    let contract = shared[prior.len()]["content"].as_str().unwrap();
+    assert!(contract.contains("进入独立方案审查") && contract.contains("独立只读审查契约"));
+    let delta = shared[prior.len() + 1]["content"].as_str().unwrap();
+    assert!(delta.contains("新方案和验收要求") && delta.contains("新证据仍须保留"));
+    assert!(delta.contains("output_id: receipt-1") && !delta.contains(&receipt));
+    let cold = requests[2]["messages"].as_array().unwrap();
+    assert_eq!(cold[0]["content"], "独立只读审查契约");
+    assert!(cold[1]["content"].as_str().unwrap().contains(&receipt));
+}
+
+#[tokio::test]
 async fn ordinary_child_branches_from_the_actual_dispatch_and_keeps_full_fallback() {
     use crate::agent::{execution::runtime::ExecutionConfig, router::ModelRoutingConfig,
         task_context::{self, DelegatedContext}, triage::EntryTriage};

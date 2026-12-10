@@ -110,6 +110,8 @@ pub struct PlanReviewerDispatchSnapshot {
     /// 同批联合会审归组 id，落库到 agent_child_runs.batch_id
     #[serde(default)]
     pub batch_id: Option<String>,
+    #[serde(skip)]
+    pub(crate) plan_reuse: Option<std::sync::Arc<crate::agent::task_context::PlanReviewReuse>>,
 }
 
 impl PlanReviewerDispatchSnapshot {
@@ -117,7 +119,7 @@ impl PlanReviewerDispatchSnapshot {
         Self { model: env.model_id.clone(), tier: env.model_tier.clone(), effort: env.reasoning_effort.clone(),
             persona: env.persona.clone(), params: env.input_payload.clone(), custom_schema: env.custom_schema.clone(),
             focus_domains: env.focus_domains.clone(), specialized_context: env.specialized_context.clone(),
-            purpose: env.purpose.clone(), batch_id: env.batch_id.clone() }
+            purpose: env.purpose.clone(), batch_id: env.batch_id.clone(), plan_reuse: None }
     }
 
     pub fn new(
@@ -138,6 +140,7 @@ impl PlanReviewerDispatchSnapshot {
             specialized_context: None,
             purpose: None,
             batch_id: None,
+            plan_reuse: None,
         }
     }
 
@@ -228,7 +231,8 @@ impl PlanReviewerDispatchSnapshot {
 
         envelope.focus_domains = self.focus_domains.clone();
         envelope.specialized_context = self.specialized_context.clone();
-        envelope.dispatch(app, db, workspace_root, interrupt_rx).await
+        let reuse = retry_of.is_none().then(|| self.plan_reuse.as_deref()).flatten();
+        envelope.dispatch_with_plan_reuse(app, db, workspace_root, interrupt_rx, reuse).await
     }
 }
 

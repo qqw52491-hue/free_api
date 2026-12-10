@@ -530,7 +530,9 @@ pub(crate) async fn run_agent_main_loop_in_workspace_inner(
     }
     let mut context = context::SandwichContext::new(system_prompt, goal.clone());
     context.inherited_final_review_prefix = initial_review.as_ref()
-        .and_then(|review| review.parent_prefix.clone()).map(std::sync::Arc::new);
+        .and_then(|review| review.parent_prefix.clone())
+        .filter(|prefix| !is_resuming_existing || !prefix.is_plan_scope())
+        .map(std::sync::Arc::new);
     context.delegated_context = delegated_context.map(std::sync::Arc::new);
     if let Some(card) = model_routing
         .mobile_run

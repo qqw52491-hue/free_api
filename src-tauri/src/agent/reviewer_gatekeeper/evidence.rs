@@ -703,41 +703,50 @@ pub(crate) fn collect_investigation_digest(
     run_id: &str,
     anchors: &[String],
     budget_chars: usize,
-) -> Option<String> {
-    let raws: Vec<String> = {
-        let conn = db.0.lock().ok()?;
-        let since: String = conn
-            .query_row(
-                "SELECT started_at FROM agent_run_traces WHERE id = ?1",
-                rusqlite::params![run_id],
-                |r| r.get(0),
-            )
-            .unwrap_or_default();
+    inherited: Option<&ParentRequestPrefix>,
+) -> Option<(String, String)> {
+    let raws: Vec<(String, String)> = {
+        let conn = db.reader().ok()?;
         let mut stmt = conn
             .prepare(
-                "SELECT raw_output FROM agent_step_logs WHERE session_id = ?1 AND created_at >= ?2 \
-                 ORDER BY rowid DESC LIMIT 40",
+                "SELECT l.output_id, l.raw_output FROM agent_step_logs l WHERE l.session_id = ?1 \
+                 AND l.created_at >= COALESCE((SELECT started_at FROM agent_run_traces WHERE id = ?2),'') \
+                 ORDER BY l.rowid DESC LIMIT 40",
             )
             .ok()?;
-        let rows = stmt
-            .query_map(rusqlite::params![session_id, since], |r| r.get::<_, String>(0))
-            .ok()?;
-        let v: Vec<String> = rows.flatten().collect();
-        v
+        let rows = stmt.query_map(rusqlite::params![session_id, run_id], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        }).ok()?;
+        rows.flatten().collect()
     };
-    let texts: Vec<String> = raws
-        .iter()
-        .filter_map(|r| crate::agent::run_trace::resolve_raw_output(r))
+    let resolved: Vec<(String, String)> = raws.into_iter()
+        .filter_map(|(id, raw)| Some((id, crate::agent::run_trace::resolve_raw_output(&raw)?)))
         .collect();
-    build_investigation_digest(&texts, anchors, budget_chars)
+    let texts: Vec<&str> = resolved.iter().map(|(_, body)| body.as_str()).collect();
+    build_investigation_digest_pair(&texts, anchors, budget_chars, |idx| {
+        let (id, text) = &resolved[idx];
+        let parent = inherited?;
+        (!id.is_empty() && parent.contains_receipt(id, text)).then(|| id.as_str())
+    })
 }
 
-/// 纯函数：texts 为最新在前的步骤输出原文。命中锚点的优先，其次越新越优先；最多 6 步、总量不超 budget。
+#[cfg(test)]
 pub(crate) fn build_investigation_digest(
     texts_newest_first: &[String],
     anchors: &[String],
     budget_chars: usize,
 ) -> Option<String> {
+    let texts: Vec<&str> = texts_newest_first.iter().map(String::as_str).collect();
+    build_investigation_digest_pair(&texts, anchors, budget_chars, |_| None).map(|(full, _)| full)
+}
+
+/// Both versions select the same receipts using the full-text budget.
+fn build_investigation_digest_pair<'a>(
+    texts_newest_first: &[&str],
+    anchors: &[String],
+    budget_chars: usize,
+    covered_id: impl Fn(usize) -> Option<&'a str>,
+) -> Option<(String, String)> {
     const MAX_STEPS: usize = 10;
     const PER_STEP_CHARS: usize = 2000;
     const STDOUT_MARK: &str = "--- STDOUT ---";
@@ -819,10 +828,22 @@ pub(crate) fn build_investigation_digest(
         return None;
     }
     chosen.sort_by(|a, b| b.1.cmp(&a.1)); // idx 越大越旧 → 恢复时间升序
-    Some(format!(
-        "\n\n【🔎 执行者排查阶段已取得的工具输出（宿主原样摘录，非执行者转述；下列内容已有证据，无需重复取证）】\n{}",
-        chosen.into_iter().map(|c| c.2).collect::<Vec<_>>().join("\n")
-    ))
+    let heading = "\n\n【🔎 执行者排查阶段已取得的工具输出（宿主原样摘录，非执行者转述；下列内容已有证据，无需重复取证）】\n";
+    let render = |compact: bool| {
+        let lines = chosen.iter().map(|(_, idx, excerpt)| {
+            if compact {
+                if let Some(id) = covered_id(*idx) {
+                    let reference = format!("- output_id: {id}（原文见父请求前缀，亦可按 ID 回查）");
+                    if reference.len() < excerpt.len() {
+                        return reference;
+                    }
+                }
+            }
+            excerpt.clone()
+        }).collect::<Vec<_>>();
+        format!("{heading}{}", lines.join("\n"))
+    };
+    Some((render(false), render(true)))
 }
 
 #[cfg(test)]
@@ -842,6 +863,19 @@ mod investigation_digest_tests {
         assert!(a.contains(&"attachNormalizedResult".to_string()));
         assert!(!a.iter().any(|s| s.starts_with("b6c28fde")), "UUID 不应作为锚点");
         assert!(!a.contains(&"x".to_string()));
+    }
+
+    #[test]
+    fn compact_plan_digest_keeps_uncovered_output_and_same_selection() {
+        let existing = format!("$ cat notes.txt\n--- STDOUT ---\n{}", "notes.txt 原有证据。".repeat(18));
+        let fresh = format!("$ cat checks.txt\n--- STDOUT ---\n{}", "checks.txt 本轮新增验证。".repeat(18));
+        let (full, compact) = build_investigation_digest_pair(
+            &[&fresh, &existing], &[], 4_000, |idx| (idx == 1).then_some("original-id"),
+        ).unwrap();
+        assert!(full.contains("原有证据") && full.contains("本轮新增验证"));
+        assert!(compact.contains("output_id: original-id") && !compact.contains("原有证据"));
+        assert!(compact.contains("本轮新增验证"));
+        assert!(compact.len() < full.len());
     }
 
     #[test]

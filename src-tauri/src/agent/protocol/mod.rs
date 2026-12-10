@@ -707,6 +707,17 @@ impl DispatchEnvelope {
         workspace_root: &std::path::Path,
         interrupt_rx: tokio::sync::watch::Receiver<u64>,
     ) -> Result<String, String> {
+        self.dispatch_with_plan_reuse(app, db, workspace_root, interrupt_rx, None).await
+    }
+
+    pub(crate) async fn dispatch_with_plan_reuse(
+        &self,
+        app: Option<tauri::AppHandle>,
+        db: &crate::db::DbState,
+        workspace_root: &std::path::Path,
+        interrupt_rx: tokio::sync::watch::Receiver<u64>,
+        plan_reuse: Option<&crate::agent::task_context::PlanReviewReuse>,
+    ) -> Result<String, String> {
         let final_persona = if !self.custom_schema.is_empty() {
             let instructions = self.custom_schema.render_prompt_instructions();
             if self.persona.is_empty() {
@@ -744,7 +755,7 @@ impl DispatchEnvelope {
                 } else {
                     Some(self.custom_schema.clone())
                 };
-                crate::agent::child_reviewer::spawn_child_reviewer(
+                crate::agent::child_reviewer::spawn_child_reviewer_with_plan_reuse(
                     app,
                     db,
                     &self.parent_run_id,
@@ -758,6 +769,7 @@ impl DispatchEnvelope {
                     schema_opt,
                     interrupt_rx,
                     &identity,
+                    plan_reuse,
                 )
                 .await
             }

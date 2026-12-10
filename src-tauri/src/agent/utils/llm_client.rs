@@ -752,11 +752,16 @@ pub(crate) async fn call_llm(
                 let parent_request_prefix = if uses_primary_prompt
                     && (crate::agent::dispatcher::is_finish_instruction(&inst)
                         || inst.prepare_finish.is_some()
+                        || (inst.submit_plan.is_some() && !inherited_prefix)
                         || crate::agent::child_task::is_dispatch_instruction(&inst))
                 {
                     crate::agent::task_context::ParentRequestPrefix::capture(
                         messages, &config, reasoning_effort, token_usage.prompt_tokens.max(0) as usize, api_values,
-                    )
+                    ).map(|prefix| if inst.submit_plan.is_some() {
+                        prefix.record_plan_scope(messages, session_id)
+                    } else {
+                        prefix
+                    })
                 } else {
                     None
                 };

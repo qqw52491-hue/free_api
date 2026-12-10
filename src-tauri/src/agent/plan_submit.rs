@@ -351,8 +351,10 @@ pub async fn handle_submit_plan(
         (None, false) => Some(write_context),
         (None, true) => None,
     };
-    // ---- 排查阶段已取得的工具输出摘录：审查者无需重新取证执行者已查过的内容 ----
-    let specialized_context = {
+    // Keep the original dispatch input for incompatible members and resume.
+    let parent_prefix = context.last_parent_request_prefix.as_deref()
+        .filter(|prefix| prefix.for_plan(context, final_session_id, workspace_dir));
+    let (specialized_context, plan_reuse) = {
         let anchor_text = format!(
             "{}\n{}\n{}",
             submission.plan_summary,
@@ -370,6 +372,7 @@ pub async fn handle_submit_plan(
             parent_run_id,
             &anchors,
             16_000,
+            parent_prefix,
         );
         // 模型自选的引用（文件:行号）由宿主展开为原文，优先于猜测式的排查摘录
         let refs_text = crate::agent::reviewer_gatekeeper::resolve_evidence_refs(
@@ -379,16 +382,23 @@ pub async fn handle_submit_plan(
             &anchors,
             8_000,
         );
-        let extra = format!(
-            "{}{}",
-            refs_text.unwrap_or_default(),
-            digest.unwrap_or_default()
-        );
-        match (specialized_context, extra.trim().is_empty()) {
-            (Some(s), false) => Some(format!("{}{}", s, extra)),
+        let (full_digest, compact_digest) = digest.unwrap_or_default();
+        let refs_text = refs_text.unwrap_or_default();
+        let extra = format!("{refs_text}{full_digest}");
+        let trim_digest = specialized_context.is_none() && refs_text.is_empty();
+        let reuse = parent_prefix.map(|prefix| std::sync::Arc::new(
+            crate::agent::task_context::PlanReviewReuse {
+                prefix: prefix.clone(),
+                full_digest: if trim_digest { full_digest.trim_start().into() } else { full_digest },
+                compact_digest: if trim_digest { compact_digest.trim_start().into() } else { compact_digest },
+            }
+        ));
+        let context = match (specialized_context, extra.trim().is_empty()) {
+            (Some(s), false) => Some(format!("{s}{extra}")),
             (None, false) => Some(extra.trim_start().to_string()),
             (s, true) => s,
-        }
+        };
+        (context, reuse)
     };
     if let Some(spec) = specialized_context {
         effective_params["specialized_context"] = json!(spec);
@@ -405,6 +415,7 @@ pub async fn handle_submit_plan(
     )
     .with_purpose("plan_review")
     .with_batch_id(format!("batch-{}", uuid::Uuid::new_v4()));
+    snapshot.plan_reuse = plan_reuse;
     if let Some(schema) = card.parse_custom_schema() {
         snapshot = snapshot.with_custom_schema(schema);
     }

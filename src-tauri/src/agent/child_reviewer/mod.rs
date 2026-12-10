@@ -218,6 +218,26 @@ pub async fn spawn_child_reviewer(
     parent_session_id: &str,
     workspace_root: &Path,
     model_id: &str,
+    model_tier: &str,
+    reasoning_effort: &str,
+    params: &Value,
+    persona: &str,
+    custom_schema: Option<crate::agent::protocol::ContractSchema>,
+    interrupt_rx: watch::Receiver<u64>,
+    identity: &ChildRunIdentity,
+) -> Result<String, String> {
+    spawn_child_reviewer_with_plan_reuse(app, db, parent_run_id, parent_session_id, workspace_root,
+        model_id, model_tier, reasoning_effort, params, persona, custom_schema, interrupt_rx,
+        identity, None).await
+}
+
+pub(crate) async fn spawn_child_reviewer_with_plan_reuse(
+    app: Option<AppHandle>,
+    db: &DbState,
+    parent_run_id: &str,
+    parent_session_id: &str,
+    workspace_root: &Path,
+    model_id: &str,
     _model_tier: &str,
     reasoning_effort: &str,
     params: &Value,
@@ -225,6 +245,7 @@ pub async fn spawn_child_reviewer(
     custom_schema: Option<crate::agent::protocol::ContractSchema>,
     mut interrupt_rx: watch::Receiver<u64>,
     identity: &ChildRunIdentity,
+    plan_reuse: Option<&crate::agent::task_context::PlanReviewReuse>,
 ) -> Result<String, String> {
     crate::agent::review_control::ensure_allowed(db, parent_session_id, model_id)?;
     // 旧 checkpoint/failover 快照仍可携带已退出的 refs 和材料，只清理本次调用副本。
@@ -509,8 +530,19 @@ pub async fn spawn_child_reviewer(
     }
 
     if let Some(handle) = app.as_ref() {
+        // The desktop executor uses the normal model configuration (the reduced
+        // max_tokens above applies only to the legacy headless adapter).
+        let parent_prefix = if is_plan_review && identity.purpose.as_deref() == Some("plan_review") {
+            plan_reuse.and_then(|reuse| {
+                let wire_config = ModelConfig::from_db_state(db, model_id).ok()?;
+                reuse.for_member(parent_session_id, workspace_root, &wire_config,
+                    reasoning_effort.as_str(), &messages)
+            })
+        } else {
+            None
+        };
         let program = main_executor::ReviewProgram {
-            parent_prefix: None,
+            parent_prefix,
             parent_session: parent_session_id.into(), workspace: workspace_root.into(),
             messages: messages.clone(), allowed_refs: if ad_hoc { vec![] } else { allowed_refs.clone() }, schema: custom_schema.clone(),
             has_verify_obligation: Some(has_verify_obligation), role: param_role.clone(), role_label: param_role_label.clone(),

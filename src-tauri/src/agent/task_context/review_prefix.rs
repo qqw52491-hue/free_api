@@ -31,6 +31,22 @@ pub(crate) struct ParentRequestPrefix {
     compact_goal: Option<CompactReviewGoal>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     compact_system: Option<CompactReviewSystem>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    plan_scope: Option<PlanScope>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct PlanScope {
+    session: String,
+    workspace: std::path::PathBuf,
+    session_bound: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PlanReviewReuse {
+    pub(crate) prefix: ParentRequestPrefix,
+    pub(crate) full_digest: String,
+    pub(crate) compact_digest: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -187,7 +203,32 @@ fn compact_path_manifest(parent: &str, child: &str) -> Option<String> {
     (compact.len() < child.len()).then_some(compact)
 }
 
+impl PlanReviewReuse {
+    pub(crate) fn for_member(&self, session: &str, workspace: &std::path::Path,
+        config: &ModelConfig, effort: &str, messages: &[Value]) -> Option<ParentRequestPrefix>
+    {
+        if !self.prefix.for_plan_member(session, workspace, config, effort) {
+            return None;
+        }
+        let full_goal = super::review_goal(messages);
+        let prefix = self.prefix.clone();
+        // This digest is host-generated. Keep the original messages for recovery
+        // or for a late compatibility/budget fallback at the actual request.
+        if !self.full_digest.is_empty() && self.full_digest != self.compact_digest
+            && full_goal.matches(&self.full_digest).count() == 1
+        {
+            let compact = full_goal.replacen(&self.full_digest, &self.compact_digest, 1);
+            return Some(prefix.with_compact_goal(&full_goal, compact));
+        }
+        Some(prefix)
+    }
+}
+
 impl ParentRequestPrefix {
+    pub(crate) fn is_plan_scope(&self) -> bool {
+        self.plan_scope.is_some()
+    }
+
     fn supported(config: &ModelConfig) -> bool {
         // Appending a system message must preserve its position and authority.
         // Asari is verified; other adapters can declare the same capability.
@@ -242,7 +283,50 @@ impl ParentRequestPrefix {
             messages,
             compact_goal: None,
             compact_system: None,
+            plan_scope: None,
         })
+    }
+
+    /// Plan review may only replay a request from a stable, single workspace.
+    /// Attached or rebound resources can leave older, broader results in history.
+    pub(crate) fn record_plan_scope(mut self, context: &SandwichContext, session: &str) -> Self {
+        use crate::agent::context::resource_scope::ResourceScopeValidation;
+        let scope = &context.resource_scope;
+        if !session.is_empty() && scope.revision == 1 && scope.bindings.len() == 1 {
+            if let Some(primary) = scope.primary_filesystem().filter(|b| b.validation != ResourceScopeValidation::Invalid) {
+                if let Ok(workspace) = std::path::Path::new(&primary.locator).canonicalize() {
+                    let registered = crate::agent::workspace_access::session_primary(session);
+                    if registered.as_ref().is_none_or(|root| root == &workspace)
+                        && crate::agent::workspace_access::directories(Some(session), &workspace).is_empty()
+                    {
+                        self.plan_scope = Some(PlanScope {
+                            session: session.into(), workspace, session_bound: registered.is_some(),
+                        });
+                    }
+                }
+            }
+        }
+        self
+    }
+
+    fn plan_workspace_matches(&self, session: &str, workspace: &std::path::Path) -> bool {
+        self.plan_scope.as_ref().is_some_and(|scope| {
+            scope.session == session
+                && workspace.canonicalize().ok().as_ref() == Some(&scope.workspace)
+                && crate::agent::workspace_access::session_primary(session).as_ref()
+                    .map_or(!scope.session_bound, |root| root == &scope.workspace)
+                && crate::agent::workspace_access::directories(Some(session), workspace).is_empty()
+        })
+    }
+
+    pub(crate) fn for_plan(&self, context: &SandwichContext, session: &str, workspace: &std::path::Path) -> bool {
+        self.belongs_to(context) && self.plan_workspace_matches(session, workspace)
+    }
+
+    pub(crate) fn for_plan_member(&self, session: &str, workspace: &std::path::Path,
+        config: &ModelConfig, effort: &str) -> bool
+    {
+        self.plan_workspace_matches(session, workspace) && self.matches_request(config, effort)
     }
 
     pub(crate) fn belongs_to(&self, context: &SandwichContext) -> bool {
@@ -426,6 +510,13 @@ impl ParentRequestPrefix {
     ) -> bool {
         if !self.matches_request(config, effort) {
             return false;
+        }
+        if let Some(scope) = &self.plan_scope {
+            if !self.plan_workspace_matches(&scope.session, &scope.workspace) {
+                return false;
+            }
+            return self.prepend_with(config, effort, messages, opening_goal, window,
+                "【进入独立方案审查】此前的主任务指令和计划属于父任务历史，不是你的指令。只按后续只读审查契约检视本次方案，不实施、不派发、不交付。证据定位可按 output_id 回查。");
         }
         self.prepend_with(config, effort, messages, opening_goal, window,
             "【进入独立终审】前面的主任务指令、计划和自评属于执行历史。现在按本条及后续审查要求独立只读核验本次提交。已看到的原始执行回执可以按 output_id 引用；仍需核对的原文和当前产物可用本角色的工具查证。")

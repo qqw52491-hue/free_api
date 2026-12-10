@@ -196,6 +196,9 @@ pub(crate) fn prepare(db: &DbState, id: &str, program: &ReviewProgram) -> Result
             .map_err(|e| e.to_string())?;
     let mut program = program.clone();
     if resumed {
+        if program.parent_prefix.as_ref().is_some_and(|prefix| prefix.is_plan_scope()) {
+            program.parent_prefix = None;
+        }
         // Match run_resumed_review: follow-up evidence is not restricted to the
         // first dispatch's output-reference list. Keep the schema, read-only
         // permissions, evidence time boundary and original review obligations.

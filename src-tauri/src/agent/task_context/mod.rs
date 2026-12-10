@@ -8,6 +8,6 @@ pub(crate) mod visibility;
 pub(crate) use budget::section;
 pub(crate) use dispatch::{ordinary, ordinary_triage};
 pub(crate) use review::{review_entry, review_goal, review_system, stage};
-pub(crate) use review_prefix::{final_review_plan_state_notice, DelegatedContext, ParentRequestPrefix};
+pub(crate) use review_prefix::{final_review_plan_state_notice, DelegatedContext, ParentRequestPrefix, PlanReviewReuse};
 #[cfg(test)]
 mod tests;
