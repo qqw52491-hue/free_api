@@ -179,6 +179,10 @@ impl ContextRenderer {
         };
         let ancestor_pending = gate.ancestor_plan_pending.is_some();
 
+        if gate.formal_plan_missing && gate.mode != "plan_approval" {
+            return format!("【正式方案待提交】可以先按需做只读取证。证据够形成方案时就提交，别等到准备交付（prepare_finish / finish）；只读任务也适用，target_files 可为 []，写清范围、做法、验收标准和未覆盖项。{SUBMIT_PLAN_HINT} 如已派发方案审查，用 wait_jobs 收回意见再推进。\n\n");
+        }
+
         // 1. 已批准放行分支 (Approved)
         if gate.phase == "approved" {
             let waiver_hint = if gate.human_waived {
@@ -201,9 +205,9 @@ impl ContextRenderer {
         // 2. 方案审批模式分支 (plan_approval)
         if gate.mode == "plan_approval" {
             let guidance = if gate.phase == "awaiting_approval" {
-                "方案已呈报，等待人类在界面批准；期间不要调用写工具。"
+                "方案已呈报，等待人类在界面批准；获批后再写入或交付。"
             } else {
-                "方案与方案审查同时启用时，先用 submit_plan，收齐审查结论后由宿主呈报人工审批。仅走人工审批时，用 ask_human(kind: plan_approval) 呈报。获批后再写入。"
+                "可以先做只读取证。形成方案后立即呈报，获批后再写入或交付，只读任务也适用。方案审查同时启用时，先用 submit_plan，收齐审查结论后由宿主呈报人工审批；仅走人工审批时，可用 ask_human(kind: plan_approval) 呈报。"
             };
             return format!(
                 "【方案门禁状态】🛡️ 方案审批 (plan_approval)\n指引: {}\n\n",
@@ -211,8 +215,8 @@ impl ContextRenderer {
             );
         }
 
-        if gate.mode == "auto" && gate.plan_required {
-            return format!("【方案讨论】入口分流或当前配置要求先形成正式方案，适用于复杂调查、测试和实施任务。按需取证后，{SUBMIT_PLAN_HINT} 审查按固定环节配置派发；已派发时用 wait_jobs 收回意见并回应、修订。只读任务 target_files 可为 []，方案讲清范围、做法、验证标准和未覆盖项。普通待办不等于正式方案；无写入也不能省略已选择的讨论。初判不合适时通过 request_retriage 或人工仲裁调整，不静默跳过。\n\n");
+        if gate.mode == "auto" && gate.plan_required && gate.reviewer_dispatched {
+            return "【方案审查】审查按已选择的流程执行。用 wait_jobs 收回已派发的意见，处理需要回应或修订的事项后再推进。初判不合适时可用 request_retriage 或人工仲裁。\n\n".to_string();
         }
 
         // 3. 全自动模式分支 (auto)

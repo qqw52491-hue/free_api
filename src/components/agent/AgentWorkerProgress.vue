@@ -164,6 +164,7 @@
 import { computed, inject, nextTick, ref, watch } from 'vue';
 import type { AgentWorkerItem, AgentWorkerStep } from './types';
 import { workerStepInvocation } from './workerUtils';
+import { deliveryLabel } from './deliveryDisplay';
 import { isReviewTerminal, type ReviewProgressItem } from './reviewProgress';
 import { reviewDiagnosis, reviewStatusLabel } from './reviewDiagnostics';
 import { stopReviewKey } from './reviewCancellation';
@@ -196,7 +197,9 @@ function stepStatusLabel(status: AgentWorkerStep['status']) {
 }
 const workerActionRows = computed(() => workerSteps.value.map(step => {
     const invocation = workerStepInvocation(step);
-    return { step, invocation, explanation: step.description || (step.title !== invocation ? step.title : '') || '' };
+    const scope = props.review || props.worker?.role === 'reviewer' ? 'review' : 'child';
+    const explanation = deliveryLabel(step, scope) || step.description || (step.title !== invocation ? step.title : '');
+    return { step, invocation, explanation };
 }));
 // Only real thinking, never raw structured output; keep the default DOM bounded.
 const workerThoughtPreview = computed(() => (props.worker?.thought || (props.worker?.livePreview?.streamType === 'thinking' ? props.worker.livePreview.text : '')).slice(-4000));

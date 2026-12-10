@@ -223,6 +223,7 @@
                         >
                             <AgentStepRow
                                 :step="st"
+                                :delivery-scope="workerDeliveryScope"
                                 @open-diff="$emit('open-diff', $event)"
                                 @select="toggleStepExpand(st.stepNumber)"
                             />
@@ -233,7 +234,7 @@
                                     <div class="inline-detail-header">
                                         <div class="inline-title-meta">
                                             <span class="inline-step-num">步骤 #{{ st.stepNumber }}</span>
-                                            <strong class="inline-step-title">{{ st.title }}</strong>
+                                            <strong class="inline-step-title">{{ deliveryLabel(st, workerDeliveryScope) || st.title }}</strong>
                                             <span v-if="st.durationMs" class="inline-step-dur">⏱ {{ (st.durationMs / 1000).toFixed(2) }}s</span>
                                         </div>
                                         <button
@@ -314,6 +315,7 @@ import { extractSubagentsFromStep, formatFinding } from "./workerUtils";
 import { isWorkerStep } from "./workerAssociation";
 import ExtraContractDeck from "./ExtraContractDeck.vue";
 import AgentStepRow from "./AgentStepRow.vue";
+import { deliveryLabel, type DeliveryScope } from "./deliveryDisplay";
 import AgentTeamTopology from "./AgentTeamTopology.vue";
 
 function computeScorecardAverage(sc?: ReviewScorecard): number {
@@ -454,6 +456,7 @@ watch(
 const selectedWorker = computed(() => displayedWorkers.value.find(worker => worker.id === activeTab.value) ?? null);
 const selectedExternalWait = computed(() => isViewingHistoryStep.value ? undefined : selectedWorker.value?.externalWaitReason);
 const activeWorkerSteps = computed<AgentWorkerStep[]>(() => selectedWorker.value?.steps ?? []);
+const workerDeliveryScope = computed<DeliveryScope>(() => selectedWorker.value?.role === "reviewer" ? "review" : "child");
 
 const expandAllSteps = ref(false);
 

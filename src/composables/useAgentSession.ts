@@ -10,6 +10,7 @@ import { legacyPipelineArtifactReferences, mergeRunArtifacts, registeredStepArti
 import { finishSummaryText } from "../utils/agentCompletionText";
 import { activeReviewAnchor, applyReviewProgress, type ReviewProgressItem } from "../components/agent/reviewProgress";
 import { historicalReviewer, updateReviewWorkerSteps } from "../components/agent/reviewWorkerSteps";
+import { isFinishStep, markCommittedDelivery } from "../components/agent/deliveryDisplay";
 
 export interface AgentHistoryTurn {
     id: string;
@@ -836,7 +837,7 @@ export function useAgentSession(sessionId: string, options?: UseAgentSessionOpti
         if (!isRunning.value || completionMessage.value) return false;
         const lastStep = steps.value[steps.value.length - 1];
         return streamingSummary.value.length > 0 || Boolean(
-            lastStep?.tool === "finish" && !["failed", "challenged"].includes(lastStep.status)
+            lastStep && isFinishStep(lastStep) && !["failed", "challenged"].includes(lastStep.status)
         );
     });
     const finalArtifacts = computed<ArtifactDescriptor[]>(() => {
@@ -939,6 +940,7 @@ export function useAgentSession(sessionId: string, options?: UseAgentSessionOpti
                 timestamp: numberOrUndefined(step.timestamp) ?? startedAt,
             };
         });
+        if (trace.status === "succeeded" && Object.keys(completion).length) markCommittedDelivery(steps.at(-1));
         return {
             id: runId,
             goal,
@@ -1533,6 +1535,16 @@ export function useAgentSession(sessionId: string, options?: UseAgentSessionOpti
                 finishOutput.value = { summary: output };
             }
         }
+        const finalStep = currentSteps.at(-1);
+        const committedStepId = numberOrUndefined(payload.step_id);
+        // The commit can reach the UI before its tool event on a separate channel.
+        if (finishOutput.value && committedStepId !== undefined && finalStep?.stepId === committedStepId
+            && isFinishStep(finalStep) && (finalStep.status === "pending" || finalStep.status === "running")) {
+            finalStep.status = "succeeded";
+        }
+        if (finishOutput.value && (committedStepId === undefined || finalStep?.stepId === committedStepId)) {
+            markCommittedDelivery(finalStep);
+        }
         streamingSummary.value = "";
         scheduleResourceRefresh();
         setRunState(succeeded ? "succeeded" : "failed", message);
@@ -2085,7 +2097,7 @@ export function useAgentSession(sessionId: string, options?: UseAgentSessionOpti
             if (!sessionTitle.value && stepItem.planTitle && stepItem.planTitle !== "执行任务" && stepItem.planTitle !== "分析项目环境") {
                 sessionTitle.value = stepItem.planTitle;
             }
-            if (tool !== "finish") {
+            if (!isFinishStep(stepItem)) {
                 streamingSummary.value = "";
             }
             syncWorkersFromStep(stepItem);
@@ -2107,7 +2119,7 @@ export function useAgentSession(sessionId: string, options?: UseAgentSessionOpti
         if (eventType === "step_start") {
             const stepId = numberOrUndefined(payload.step_id) ?? 0;
             const existing = getLatestStep(stepId);
-            if (existing) {
+            if (existing?.status === "pending") {
                 existing.status = "running";
                 if (payload.description) existing.description = toText(payload.description);
             }
@@ -2121,7 +2133,10 @@ export function useAgentSession(sessionId: string, options?: UseAgentSessionOpti
             const existing = getLatestStep(stepId);
             if (existing) {
                 if (payload.output_id) existing.outputId = toText(payload.output_id);
-                existing.status = "succeeded";
+                // A step can finish recording output while its delivery is still rejected.
+                existing.status = payload.status === "finish_challenged" || existing.status === "challenged"
+                    ? "challenged" : "succeeded";
+                if (existing.status === "challenged" && isFinishStep(existing)) streamingSummary.value = "";
                 if (payload.finding) existing.finding = toText(payload.finding);
                 if (payload.finding_kind || payload.findingKind) existing.findingKind = (payload.finding_kind || payload.findingKind) as any;
                 if (payload.metrics || payload.token_usage) {

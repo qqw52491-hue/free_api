@@ -156,6 +156,7 @@ export function stepFingerprint(step: AgentStepItem): string {
     return [
         step.id,
         step.status,
+        step.deliveryCommitted,
         step.tool,
         step.action,
         cheapLen(step.params),

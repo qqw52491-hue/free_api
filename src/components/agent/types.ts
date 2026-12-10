@@ -247,6 +247,8 @@ export interface AgentStepItem {
     action: string;
     source: "内部" | "MCP";
     status: AgentToolStatus;
+    /** Confirmed by a successful run completion or its persisted terminal record. */
+    deliveryCommitted?: boolean;
     durationMs?: number;
     params?: unknown;
     result?: unknown;

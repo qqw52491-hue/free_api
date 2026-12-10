@@ -5,7 +5,10 @@ const path = require('node:path');
 const vm = require('node:vm');
 const ts = require('typescript');
 const vue = require('vue');
-const {session, emit} = require('./test-agent-task-resume.cjs');
+const {session, emit, load} = require('./test-agent-task-resume.cjs');
+const {deliveryLabel} = load(path.resolve(__dirname, '../src/components/agent/deliveryDisplay.ts'));
+const {formatStepOperation} = load(path.resolve(__dirname, '../src/components/agent/diff/toolOperation.ts'));
+const {updateReviewWorkerSteps} = load(path.resolve(__dirname, '../src/components/agent/reviewWorkerSteps.ts'));
 const component = fs.readFileSync(path.resolve(__dirname, '../src/components/agent/AgentChatStream.vue'), 'utf8');
 const source = component.split('<script setup lang="ts">')[1].split('</script>')[0];
 // Compile the actual pending-status element rather than inventing a parallel view model.
@@ -109,6 +112,12 @@ async function main() {
     assert.equal(pendingView(s).type,vue.Comment);
     assert.equal(entries().length,0,'rejection never retracts a previously published final response');
     assert.equal(s.steps.value.at(-1).status,'challenged');
+    progress({type:'step_start',step_id:7});
+    assert.equal(s.steps.value.at(-1).status,'challenged','a delayed start cannot reopen a rejected attempt');
+    progress({type:'step_done',step_id:7,output:'交付未提交，请先 submit_plan'});
+    assert.equal(s.steps.value.at(-1).status,'challenged','legacy completion of step recording must preserve rejection');
+    progress({type:'step_done',step_id:7,status:'finish_challenged',output:'交付未提交，请先 submit_plan'});
+    assert.equal(formatStepOperation(s.steps.value.at(-1)).badgeLabel,'交付被拦','recording an attempt must preserve its rejected status');
     assert.equal(s.steps.value.at(-1).rawParams.summary,long,'attempted draft remains inspectable in tool details');
     stopSummary(); stopPending();
 
@@ -119,15 +128,52 @@ async function main() {
     assert.equal(entries().length,0,'finalizing is not the completion event');
     tool({event_type:'succeeded',step_id:8,tool:'finish',success:true,result:'submitted'});
     assert.equal(entries().length,0,'a tool event alone cannot publish the final response');
-    progress({type:'complete',success:true,message:'任务已通过验收并提交',finish:{summary:'修正后交付',details:'完整验收后说明',artifacts:['tmp/result.md']}});
+    assert.equal(formatStepOperation(s.steps.value.at(-1)).badgeLabel,'提交交付');
+    progress({type:'complete',step_id:8,success:true,message:'任务已通过验收并提交',finish:{summary:'修正后交付',details:'完整验收后说明',artifacts:['tmp/result.md']}});
+    assert.equal(formatStepOperation(s.steps.value.at(-1)).badgeLabel,'终态交付');
+    assert.equal(formatStepOperation(s.steps.value.find(step => step.stepId === 7)).badgeLabel,'交付被拦');
     assert.equal(s.finalSummary.value,'修正后交付\n\n完整验收后说明');
     assert.equal(s.completionPending.value,false);
     assert.equal(entries().length,1);
     assert.equal(entries()[0].summary,s.finalSummary.value);
     assert.equal(entries()[0].failed,false);
     assert.equal(entries()[0].artifacts.length,1);
+    progress({type:'complete',step_id:8,success:true,finish:{summary:'同一提交的重复通知'}});
+    assert.equal(entries().length,1);
+    assert.equal(s.steps.value.filter(step => deliveryLabel(step) === '终态交付').length,1);
     draft('迟到的草稿');
     assert.equal(s.finalSummary.value,'修正后交付\n\n完整验收后说明');
+
+    s = await start(); entries = timeline(s);
+    progress({type:'step_new',step:{id:9,tool:'core',action:'finish',command:{summary:'成功提交'}}});
+    progress({type:'complete',step_id:9,success:true,finish:{summary:'成功提交'}});
+    tool({event_type:'succeeded',step_id:9,tool:'core',action:'finish',success:true});
+    assert.equal(deliveryLabel(s.steps.value.at(-1)),'终态交付','the commit can arrive before the tool event');
+    assert.equal(entries().length,1);
+
+    s = await session('succeeded', {traces: [{
+        id:'saved-delivery',goal:'跨模块只读调查',status:'succeeded',started_at:'2026-10-13T08:00:00Z',
+        completed_at:'2026-10-13T08:01:00Z',completion:{summary:'审查后交付'},
+        steps:[{id:28,tool:'finish',status:'finish_challenged'},{id:29,tool:'submit_plan',status:'succeeded'},
+            {id:31,tool:'prepare_finish',status:'succeeded'},{id:32,tool:'core',action:'finish',status:'succeeded'}],
+    }, {
+        id:'saved-cancel',goal:'停止在提交前',status:'cancelled',steps:[{id:1,tool:'finish',status:'succeeded'}],
+    }]});
+    const delivered = s.historyTurns.value.find(turn => turn.id === 'saved-delivery');
+    const cancelled = s.historyTurns.value.find(turn => turn.id === 'saved-cancel');
+    assert.deepEqual(delivered.steps.slice(2).map(delivery => formatStepOperation(delivery).badgeLabel),['交付预检','终态交付']);
+    assert.equal(deliveryLabel(delivered.steps[0]),'交付被拦');
+    assert.equal(delivered.steps.filter(step => deliveryLabel(step) === '终态交付').length,1);
+    assert.equal(deliveryLabel(cancelled.steps[0]),'提交交付');
+    assert.equal(deliveryLabel(delivered.steps.at(-1),'child'),'子任务交接');
+    assert.equal(deliveryLabel(delivered.steps.at(-1),'review'),'审查结果');
+    assert.equal(deliveryLabel({tool:'artifact_delivery',status:'succeeded'}),undefined);
+    let reviewSteps = updateReviewWorkerSteps([], {type:'step_new',step:{id:1,tool:'finish'}});
+    reviewSteps = updateReviewWorkerSteps(reviewSteps,{type:'step_done',step_id:1,status:'finish_challenged'});
+    assert.equal(deliveryLabel(reviewSteps.at(-1),'review'),'审查结果未提交');
+    reviewSteps = updateReviewWorkerSteps(reviewSteps,{type:'step_new',step:{id:2,tool:'finish'}});
+    reviewSteps = updateReviewWorkerSteps(reviewSteps,{type:'returned',execution_status:'succeeded'});
+    assert.equal(deliveryLabel(reviewSteps.at(-1),'review'),'审查结果');
 
     s = await start(); entries = timeline(s); draft(long);
     progress({type:'fatal_error',message:'审查通道失败，任务未完成',finish:{summary:long}});
@@ -195,6 +241,8 @@ async function main() {
     progress({type:'complete',success:true,finish:{summary:'已提交'}});
     const historyTurns = [{id:'saved-run',goal:s.currentGoal.value,status:'succeeded'}];
     assert.equal(timeline(s, {historyTurns, liveRunId:'saved-run'})().length,0);
+    s.isRunning.value = true;
+    assert.equal(timeline(s, {historyTurns, liveRunId:'saved-run'})().length,0,'a matching terminal history wins during a status race');
     assert.equal(timeline(s, {historyTurns, liveRunId:'different-run'})().length,1);
     console.log('PASS: streamed draft isolation, stable pending status, rejection, confirmed success, failure/cancel, legacy completion, artifact-only guard, persisted dedup; real event/computed/timeline paths');
 }

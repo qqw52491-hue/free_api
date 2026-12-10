@@ -1,6 +1,7 @@
 import type { AgentStepItem } from "../types";
 import { cleanFilePath, stepFingerprint } from "./diffTypes";
 import { computeLineDiffStats } from "./diffCore";
+import { deliveryLabel } from "../deliveryDisplay";
 
 export interface StepOperationDisplay {
     badgeIcon: string;
@@ -445,14 +446,14 @@ export function computeFormatStepOperation(step: AgentStepItem): StepOperationDi
         };
     }
 
-    // 8.2 任务终态交付
-    if (t === "finish" || t.includes("finish") || t.includes("deliver")) {
+    const delivery = deliveryLabel(step);
+    if (delivery) {
         let summary = String(p.summary || p.final_summary || p.message || "").trim();
         summary = summary.replace(/^(终态交付|完成交付|任务交付|最终交付|交付)[：:\s]*/i, "").trim();
         return {
             badgeIcon: "🏁",
-            badgeLabel: "终态交付",
-            actionText: summary ? (summary.length > 50 ? summary.slice(0, 48) + "…" : summary) : "提交最终交付物与总结",
+            badgeLabel: delivery,
+            actionText: summary ? (summary.length > 50 ? summary.slice(0, 48) + "…" : summary) : delivery,
             hasDiff: false,
         };
     }

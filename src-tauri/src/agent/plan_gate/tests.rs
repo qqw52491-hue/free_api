@@ -1180,12 +1180,26 @@
         let mut verdict = crate::agent::triage::TriageVerdict::fallback("offline");
         cp.triage_verdict = Some(verdict.clone());
         assert!(!plan_discussion_required(&cp), "fallback is not a complex verdict");
+        let guidance = |cp: &AgentCheckpoint| {
+            let mut request = context.clone();
+            sync_plan_gate_projection(cp, &mut request, &db, "owner");
+            request.assemble_messages().into_iter().filter_map(|message| {
+                message.content.as_str().map(str::to_owned)
+            }).collect::<Vec<_>>().join("\n")
+        };
+        assert!(!guidance(&cp).contains("正式方案待提交"));
         verdict.fallback = None;
         cp.triage_verdict = Some(verdict.clone());
         assert!(plan_discussion_required(&cp));
         assert!(configured_plan_missing(&cp));
-        let gate = cp.plan_gate_projection();
-        assert!(crate::agent::context::render::ContextRenderer::render_plan_gate(Some(&gate)).contains("submit_plan"));
+        let entry = guidance(&cp);
+        for hint in ["正式方案待提交", "submit_plan", "prepare_finish / finish", "target_files 可为 []"] {
+            assert!(entry.contains(hint), "首次规划应看到 {hint}: {entry}");
+        }
+        // Auto 的默认 Approved 只代表模式放行，不能隐藏未保存的正式方案。
+        cp.plan_phase = PlanPhase::Approved;
+        assert!(guidance(&cp).contains("正式方案待提交"));
+        cp.plan_phase = PlanPhase::Exploring;
         let blocked = check_pre_write_gatekeeper(&mut cp, &context, &db, "parent", 10, false).unwrap();
         assert_eq!(blocked.route, "plan_gatekeeper:configured_plan_required");
         // A read-only plan is valid; saving it alone is not review approval.
@@ -1193,6 +1207,7 @@
         assert!(validate_plan_submission(&plan, true).unwrap().0.is_empty());
         cp.submitted_plan = Some(plan);
         assert!(!configured_plan_missing(&cp));
+        assert!(!guidance(&cp).contains("正式方案待提交"));
         assert!(check_pre_write_gatekeeper(&mut cp, &context, &db, "parent", 11, false).is_some());
         cp.plan_phase = PlanPhase::Approved;
         assert!(check_pre_write_gatekeeper(&mut cp, &context, &db, "parent", 12, false).is_none());

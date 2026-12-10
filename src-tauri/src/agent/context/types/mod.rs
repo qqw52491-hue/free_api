@@ -90,6 +90,9 @@ pub struct PlanGateProjection {
     /// Auto+direct 为 false——轻任务的探索期不算规划相位。
     #[serde(default)]
     pub plan_required: bool,
+    /// 正式方案尚未保存或经人工批准，复用交付层的判定。
+    #[serde(default)]
+    pub formal_plan_missing: bool,
     /// 方案在无任何成功审查结论时被放行（人工批准/仲裁兜底）。
     /// 交付层据此强制披露「未经独立审查」，不许静默交付。
     #[serde(default)]
@@ -429,8 +432,8 @@ pub struct SandwichContext {
     pub run_prompt_tokens: u64,
     #[serde(default)]
     pub run_completion_tokens: u64,
-    /// 低水位批量脱水的滞后重扫阈值（历史估算 tokens）：上次扫描无可脱
-    /// 对象时记录"再累积多少历史才允许重扫"，避免每步空扫。0 = 立即可触发。
+    /// 低水位批量节选的重扫阈值（本地历史估算 tokens）。检查或节选后，
+    /// 历史需要再增长一批才能重扫。0 表示当前只受历史预算低水位限制。
     #[serde(default)]
     pub dehydration_rearm_tokens: usize,
     /// 连续批量派发未成功计数（仅用于建议）

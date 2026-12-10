@@ -641,6 +641,7 @@ impl AgentCheckpoint {
                     self.plan_mode,
                     PlanExecutionMode::CrossReview | PlanExecutionMode::PlanApproval
                 )),
+            formal_plan_missing: crate::agent::plan_gate::configured_plan_missing(self),
             reviewer_dispatched: self.plan_reviewer_retry_count > 0,
             reviewer_consumed: self.plan_reviewer_consumed,
             reviewer_budget_used: self.plan_reviewer_retry_count,

@@ -202,11 +202,12 @@ pub(crate) async fn evaluate_completion<R: tauri::Runtime>(
         db, session_id, workspace, context, baseline, run_started_at, &delivery_paths).0.hash;
     if let Err(error)=crate::agent::execution::runtime::validate_output(db,run_id,&request_payload) {blockers.push(format!("角色交付契约未通过：{error}"));}
     let registered_evidence = crate::agent::evidence_store::review_digest(db, session_id, run_started_at);
-    if crate::agent::plan_gate::configured_plan_missing(checkpoint) {
+    let formal_plan_missing = crate::agent::plan_gate::configured_plan_missing(checkpoint);
+    if formal_plan_missing {
         blockers.push(if checkpoint.plan_mode == crate::agent::checkpoint::PlanExecutionMode::PlanApproval {
             "当前配置要求正式方案，请先 submit_plan 提交；宿主自动调用 ask_human 呈报并取得人工批准。".into()
         } else {
-            "当前配置要求正式方案，尚未保存方案。".into()
+            "当前配置要求正式方案；请先 submit_plan 保存方案。".into()
         });
     }
     // A selected discussion is a workflow fact, independent of writing files.
@@ -217,7 +218,9 @@ pub(crate) async fn evaluate_completion<R: tauri::Runtime>(
         if let Some(pending) = crate::agent::plan_gate::check_pre_write_gatekeeper(
             checkpoint, context, db, run_id, step_id, false,
         ) {
-            blockers.push(pending.stderr);
+            if !formal_plan_missing || pending.route != "plan_gatekeeper:configured_plan_required" {
+                blockers.push(pending.stderr);
+            }
         }
     }
     if crate::agent::plan_gate::reviewed_human_plan(checkpoint)

@@ -726,11 +726,19 @@ pub fn recovery_decision(checkpoint: &AgentCheckpoint) -> RecoveryDecision {
         }
         Some(RecoveryPolicy::Probeable) => RecoveryDecision::ProbePending,
         Some(RecoveryPolicy::HumanReview) => RecoveryDecision::RequireHumanReview,
-        None if checkpoint.phase == AgentPhase::RunTool
-            && checkpoint.prepared_instruction.is_some() =>
-        {
-            RecoveryDecision::ResumeTool
-        }
+        None if checkpoint.phase == AgentPhase::RunTool => match checkpoint.prepared_instruction.as_ref() {
+            // A draft delivery with an unmet plan prerequisite cannot commit.
+            // Let the next planning request see the current requirement before retrying it.
+            Some(instruction)
+                if (instruction.prepare_finish.is_some()
+                    || crate::agent::dispatcher::is_finish_instruction(instruction))
+                    && crate::agent::plan_gate::configured_plan_missing(checkpoint) =>
+            {
+                RecoveryDecision::ResumePlanning
+            }
+            Some(_) => RecoveryDecision::ResumeTool,
+            None => RecoveryDecision::ResumePlanning,
+        },
         None if checkpoint.phase == AgentPhase::WaitUser => RecoveryDecision::ResumeWaiting,
         None => RecoveryDecision::ResumePlanning,
     }

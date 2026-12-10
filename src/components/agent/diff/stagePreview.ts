@@ -3,6 +3,7 @@ import { cleanFilePath, isWaitJobsTool } from "./diffTypes";
 import { isInterceptedStep } from "./diffCore";
 import { formatStepOperation } from "./toolOperation";
 import { parseStepFileChanges } from "./stepFileParser";
+import { deliveryLabel } from "../deliveryDisplay";
 
 /**
  * 格式化阶段标题：统一规范化为 "阶段 N · 标题内容"
@@ -138,6 +139,15 @@ export function formatCompletedStepDigest(step: AgentStepItem): {
 } {
     const duration = step.durationMs ? formatStageDuration(step.durationMs) : undefined;
     const tool = (step.tool || step.action || "").toLowerCase();
+    const delivery = deliveryLabel(step);
+    if (delivery) {
+        return {
+            icon: step.status === "challenged" || step.status === "failed" ? "⚠️" : "🏁",
+            text: delivery,
+            duration,
+            fullThought: step.thought,
+        };
+    }
 
     // 0. 门禁拦截
     if (isInterceptedStep(step)) {
@@ -316,18 +326,6 @@ export function formatCompletedStepDigest(step: AgentStepItem): {
         return {
             icon: "👤",
             text: q ? `请求人工确认: ${q.slice(0, 35)}` : "呈报了人工问询/方案审批",
-            duration,
-            fullThought: step.thought,
-        };
-    }
-
-    // 5.2 终态交付收尾
-    if (tool === "finish" || tool.includes("finish")) {
-        const p = (step.params || step.rawParams) as any;
-        const s = p && typeof p === "object" ? String(p.summary || p.final_summary || "") : "";
-        return {
-            icon: "🎉",
-            text: s ? `达成终态交付: ${s.slice(0, 35)}` : "达成全流程终态交付",
             duration,
             fullThought: step.thought,
         };
@@ -594,6 +592,7 @@ export function getRunningStagePreview(
         }
         const fileName = targetFile.split("/").pop() || targetFile;
         const liveOp = formatStepOperation(runningStep);
+        const delivery = deliveryLabel(runningStep);
 
         if (
             liveOp.badgeLabel === "修改" ||
@@ -629,9 +628,9 @@ export function getRunningStagePreview(
             line3Icon = "👤";
             line3Text = "正在等待人工输入与方案裁决 …";
             line3Kind = "other";
-        } else if (tool === "finish" || tool.includes("finish")) {
-            line3Icon = "🎉";
-            line3Text = "正在完成任务终态交付与产物归档 …";
+        } else if (delivery) {
+            line3Icon = "🏁";
+            line3Text = `正在${delivery} …`;
             line3Kind = "other";
         } else if (tool.includes("resume_child")) {
             line3Icon = "🔄";

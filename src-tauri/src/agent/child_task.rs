@@ -372,7 +372,7 @@ pub(crate) fn relay_progress(id: &str, payload: Value) -> Option<Value> {
         return None;
     }
     Some(
-        json!({"type":"child_task_progress","child_run_id":id,"event":{"type":kind,"step_id":payload.get("step_id"),"output_id":payload.get("output_id"),"tool":payload.get("tool"),"action":payload.get("action"),"description":payload.get("description"),"message":payload.get("message"),"form":payload.get("form"),"child_session_id":format!("task-{id}")}}),
+        json!({"type":"child_task_progress","child_run_id":id,"event":{"type":kind,"step_id":payload.get("step_id"),"status":payload.get("status"),"output_id":payload.get("output_id"),"tool":payload.get("tool"),"action":payload.get("action"),"description":payload.get("description"),"message":payload.get("message"),"form":payload.get("form"),"child_session_id":format!("task-{id}")}}),
     )
 }
 

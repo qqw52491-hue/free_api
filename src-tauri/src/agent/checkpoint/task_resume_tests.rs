@@ -294,6 +294,49 @@ fn cancelled_unconsumed_stage_wait_refunds_only_the_unfinished_round() {
 }
 
 #[test]
+fn resumed_delivery_draft_returns_to_planning_when_the_formal_plan_is_missing() {
+    let db = DbState(std::sync::Arc::new(std::sync::Mutex::new(
+        crate::db::init_db(&":memory:".into()).unwrap(),
+    )));
+    for (session, draft, decision) in [
+        ("finish-draft", json!({"tool":"finish","params":{"summary":"调查完成"}}), RecoveryDecision::ResumePlanning),
+        ("prepare-draft", json!({"prepare_finish":{"summary":"调查完成"}}), RecoveryDecision::ResumePlanning),
+        ("read-draft", json!({"tool":"local_file","action":"read","params":{"path":"src/a.rs"}}), RecoveryDecision::ResumeTool),
+    ] {
+        let context = SandwichContext::new("system".into(), "跨模块只读调查".into());
+        let mut cp = AgentCheckpoint::new(session.into(), &context);
+        cp.set_execution_mode(PlanExecutionMode::Auto);
+        let mut verdict = crate::agent::triage::TriageVerdict::fallback("fixture");
+        verdict.fallback = None;
+        verdict.route = "technical_plan".into();
+        cp.triage_verdict = Some(verdict);
+        cp.record_instruction(serde_json::from_value(draft).unwrap(), &context);
+        save_checkpoint(&db, &mut cp).unwrap();
+
+        let mut restored = load_checkpoint(&db, session).unwrap().unwrap();
+        let mut resumed = SandwichContext::new("system".into(), "继续".into());
+        restored.restore_task_for_entry(&mut resumed, "继续");
+        assert_eq!(restored.phase, AgentPhase::RunTool);
+        assert_eq!(recovery_decision(&restored), decision);
+        crate::agent::plan_gate::sync_plan_gate_projection(&restored, &mut resumed, &db, session);
+        if decision == RecoveryDecision::ResumePlanning {
+            restored.begin_planning(restored.step_id, &resumed);
+            assert!(restored.prepared_instruction.is_none());
+            assert!(resumed.assemble_messages().iter().any(|message| {
+                message.content.as_str().is_some_and(|text| {
+                    text.contains("正式方案待提交") && text.contains("prepare_finish / finish")
+                })
+            }));
+        }
+
+        // A prepared action can still resume directly when the saved plan satisfies the prerequisite.
+        restored.submitted_plan = Some(serde_json::from_value(json!({"plan_summary":"范围和验收标准"})).unwrap());
+        restored.record_instruction(cp.prepared_instruction.clone().unwrap(), &resumed);
+        assert_eq!(recovery_decision(&restored), RecoveryDecision::ResumeTool);
+    }
+}
+
+#[test]
 fn resumed_running_checkpoint_retires_only_an_interrupted_foreign_run_plan_wait() {
     let db = crate::db::DbState(std::sync::Arc::new(std::sync::Mutex::new(
         rusqlite::Connection::open_in_memory().unwrap(),

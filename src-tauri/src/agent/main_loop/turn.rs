@@ -874,6 +874,7 @@ pub(super) async fn turn_main<'a, 'b>(
         if instruction.clear_history.unwrap_or(false) {
             println!("🧹 AI 主动触发了历史清理 (clear_history: true)!");
             context.turns_history.clear();
+            context.dehydration_rearm_tokens = 0;
         }
 
         // --- 核心增强：Token 优化与冷存储检索 ---
@@ -1419,6 +1420,7 @@ pub(super) async fn turn_main<'a, 'b>(
                 json!({
                     "run_id": &run_id,
                     "type": "complete",
+                    "step_id": step_id,
                     "message": complete_msg,
                     "success": true,
                     "output": output_text,      // 原始 JSON 字符串（兼容旧逻辑）
@@ -1459,6 +1461,7 @@ pub(super) async fn turn_main<'a, 'b>(
             json!({
                 "run_id": &run_id,
                 "type": if result.success { "step_done" } else { "step_error" },
+                "status": outcome_str,
                 "step_id": step_id,
                 "description": instruction.description,
                 "output_id": output_id,

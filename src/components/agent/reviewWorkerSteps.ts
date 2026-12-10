@@ -1,5 +1,6 @@
 import { asRecord, numberOrUndefined, toText } from "./format";
 import type { AgentStepItem, AgentWorkerItem, AgentWorkerStep } from "./types";
+import { isFinishStep } from "./deliveryDisplay";
 
 export function reviewWorkerStep(value: unknown, fallbackStatus: AgentWorkerStep["status"]): AgentWorkerStep | undefined {
     const raw = asRecord(value);
@@ -15,8 +16,9 @@ export function reviewWorkerStep(value: unknown, fallbackStatus: AgentWorkerStep
         tool,
         action: toText(raw.action) || tool,
         description: description || undefined,
-        status: status === "succeeded" || status === "failed" || status === "running" || status === "pending"
-            ? status : fallbackStatus,
+        status: status === "finish_challenged" ? "challenged"
+            : status === "succeeded" || status === "failed" || status === "running" || status === "pending" || status === "challenged"
+                ? status : fallbackStatus,
         params: raw.params,
         durationMs: raw.duration_ms == null ? undefined : numberOrUndefined(raw.duration_ms),
     };
@@ -25,8 +27,9 @@ export function reviewWorkerStep(value: unknown, fallbackStatus: AgentWorkerStep
 export function updateReviewWorkerSteps(previous: AgentWorkerStep[], event: Record<string, unknown>): AgentWorkerStep[] {
     const type = event.type;
     if (type === "returned" && previous.some(step => step.status === "running" || step.status === "pending")) {
+        const last = previous.at(-1);
         return previous.map(step => step.status === "running" || step.status === "pending"
-            ? { ...step, status: "challenged" }
+            ? { ...step, status: step === last && isFinishStep(step) && event.execution_status === "succeeded" ? "succeeded" : "challenged" }
             : step);
     }
     if (type === "step_new") {
@@ -45,7 +48,8 @@ export function updateReviewWorkerSteps(previous: AgentWorkerStep[], event: Reco
     const current = previous[index];
     if (!current || (current.status !== "pending" && current.status !== "running") ||
         (type === "step_start" && current.status !== "pending")) return previous;
-    const status = type === "step_start" ? "running" : type === "step_done" ? "succeeded" : "failed";
+    const status = event.status === "finish_challenged" ? "challenged"
+        : type === "step_start" ? "running" : type === "step_done" ? "succeeded" : "failed";
     const durationMs = event.duration_ms == null ? current.durationMs : numberOrUndefined(event.duration_ms) ?? current.durationMs;
     const outputId = toText(event.output_id) || current.outputId;
     return previous.map((step, i) => i === index ? { ...step, status, durationMs, outputId } : step);

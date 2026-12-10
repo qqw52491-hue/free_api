@@ -82,11 +82,13 @@
 import { computed } from "vue";
 import { stopSelectionClick } from "../../utils/selection";
 import type { AgentStepItem, AgentWorkerStep } from "./types";
+import { deliveryLabel, type DeliveryScope } from "./deliveryDisplay";
 import FileIcon from "./FileIcon.vue";
 
 const props = withDefaults(
     defineProps<{
         step: AgentStepItem | AgentWorkerStep;
+        deliveryScope?: DeliveryScope;
         compact?: boolean;
     }>(),
     {
@@ -139,9 +141,13 @@ const stepData = computed(() => {
     let isIntercepted = !!s.isIntercepted;
     let explanation = s.explanation || s.description || s.title || "";
     let tooltip = "";
+    const delivery = deliveryLabel(props.step, props.deliveryScope);
 
     // 1. 判断动作分类
-    if (s.badgeLabel === "隔离") {
+    if (delivery) {
+        tagLabel = delivery;
+        isIntercepted ||= s.status === "challenged";
+    } else if (s.badgeLabel === "隔离") {
         actionKind = "general";
         tagLabel = "🛡️ 隔离";
     } else if (s.badgeLabel === "审查") {
@@ -218,7 +224,7 @@ const stepData = computed(() => {
     if (!displayTitle && fileName) {
         displayTitle = fileName;
     }
-    if (!displayTitle && s.title) {
+    if (!displayTitle && s.title && !delivery) {
         displayTitle = s.title;
     }
     const genericTitles = new Set([

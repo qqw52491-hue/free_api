@@ -402,12 +402,12 @@
                                             </svg>
                                             <span>{{ item.action.subagentTag?.replace(/^🤖\s*/, '') || '子智能体' }}</span>
                                         </span>
-                                        <span v-else-if="item.action.actionKind === 'deliver'" class="action-tag action-tag-deliver">
+                                        <span v-else-if="item.action.actionKind === 'deliver'" class="action-tag" :class="item.action.isMilestone ? 'action-tag-deliver' : 'action-tag-general'">
                                             <svg class="action-tag-icon" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                                                 <path d="M22 11.08V12a10 10 0 1 1-5.93-9.14" />
-                                                <polyline points="22 4 12 14.01 9 11.01" />
+                                                <polyline v-if="item.action.isMilestone" points="22 4 12 14.01 9 11.01" />
                                             </svg>
-                                            <span>终态交付</span>
+                                            <span>{{ item.action.capsuleTitle }}</span>
                                         </span>
                                         <span v-else-if="item.action.actionKind === 'edit'" class="action-tag action-tag-edit">
                                             <svg class="action-tag-icon" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -561,7 +561,7 @@
                                         <!-- 1.6 Diff 增删行微标 (如 +22 -163) -->
                                         <span v-if="(item.action.additions || 0) > 0" class="chip-diff-add">+{{ item.action.additions }}</span>
                                         <span v-if="(item.action.deletions || 0) > 0" class="chip-diff-del">−{{ item.action.deletions }}</span>
-                                        <span v-if="item.action.isIntercepted" class="chip-intercepted">{{ item.action.actionKind === 'subagent' ? '未闭合' : '已拦截' }}</span>
+                                        <span v-if="item.action.isIntercepted && item.action.actionKind !== 'deliver'" class="chip-intercepted">{{ item.action.actionKind === 'subagent' ? '未闭合' : '已拦截' }}</span>
                                     </span>
 
                                     <!-- 1.7 说明文字 -->
@@ -1457,6 +1457,7 @@ import { extractSubagentsFromStep } from "./workerUtils";
 import { historicalWorkerSnapshot, type ChildTaskSnapshot } from "./delegatedTaskState";
 import { getWorkerLiveLine } from "./liveThoughtPreview";
 import { timelineRepeat } from "./timelineRepeats";
+import { deliveryLabel } from "./deliveryDisplay";
 
 const attachmentParseCache = new Map<string, { cleanText: string; attachments: ParsedAttachment[] }>();
 let attachmentCacheChars = 0;
@@ -1600,8 +1601,7 @@ const savedHumanReplySteps = computed(() => new Map(props.historyTurns.map(
 
 const showLiveTimeline = computed(() => {
     const run = props.historyTurns.find(item => item.id === props.liveRunId);
-    return props.isRunning || !props.liveRunId || !run
-        || !["succeeded", "failed", "cancelled"].includes(run.status);
+    return !run || !["succeeded", "failed", "cancelled"].includes(run.status);
 });
 const liveHumanMessageIds = computed(() => new Set(
     showLiveTimeline.value ? props.humanInterventions.flatMap(item => item.messageId ? [item.messageId] : []) : [],
@@ -2828,6 +2828,22 @@ function computeAmbientAction(step: AgentStepItem): AmbientActionDisplay {
     const kind = step.findingKind;
     const toolLower = (step.tool || '').toLowerCase();
     const actionLower = (step.action || '').toLowerCase();
+    const delivery = deliveryLabel(step);
+    if (delivery) {
+        const blocked = step.status === 'challenged';
+        const failed = step.status === 'failed';
+        const receipt = typeof step.result === 'string' ? step.result.trim() : '';
+        const detail = ((blocked || failed) && receipt) || (desc !== '执行操作' && desc) || op.actionText;
+        return {
+            actionKind: 'deliver',
+            capsuleTitle: delivery,
+            explanation: detail === delivery ? '' : detail,
+            isIntercepted: blocked,
+            isWarning: blocked || failed,
+            isMilestone: delivery === '终态交付',
+            tooltip: ((blocked || failed) && receipt) || delivery,
+        };
+    }
 
     // 1. 风险阻碍预警 (仅保留真正异常与阻塞情况的醒目预警；常规阶段结论统领于顶层叙事段落中，不生成冗余动作条)
     if (kind === 'warning' || kind === 'blocker') {
@@ -2933,8 +2949,6 @@ function computeAmbientAction(step: AgentStepItem): AmbientActionDisplay {
             actualKind = 'read';
         } else if (toolLower.includes('write') || toolLower.includes('create') || op.badgeLabel === '写入') {
             actualKind = 'write';
-        } else if (toolLower === 'finish' || toolLower.includes('finish') || toolLower.includes('deliver') || op.badgeLabel === '终态交付' || op.badgeLabel === '交付') {
-            actualKind = 'deliver';
         } else if (toolLower.includes('get_step_output') || op.badgeLabel === '输出取回') {
             actualKind = 'recall';
         } else if (toolLower.includes('artifact') || op.badgeLabel === '交付产物') {
@@ -3258,36 +3272,6 @@ function computeAmbientAction(step: AgentStepItem): AmbientActionDisplay {
             isWarning: false,
             isMilestone: false,
             tooltip: op.actionText || '模型配置管理',
-        };
-    }
-
-    // 8.9 任务终态交付 (Deliver / Finish)
-    if (toolLower === 'finish' || toolLower.includes('finish') || toolLower.includes('deliver') || op.badgeLabel === '终态交付' || op.badgeLabel === '交付') {
-        const p: any = step.params || step.rawParams;
-        let summary = '';
-        if (p && typeof p === 'object') {
-            summary = String(p.summary || p.final_summary || p.message || '').trim();
-        } else if (typeof p === 'string') {
-            try {
-                const parsed = JSON.parse(p);
-                summary = String(parsed.summary || parsed.final_summary || parsed.message || '').trim();
-            } catch {
-                summary = p.trim();
-            }
-        }
-        let cleanText = summary || desc || op.actionText || '完成任务交付';
-        cleanText = cleanText.replace(/^[💡🎯📌🚀⚠️⚡✏️💭❌🏁🎉]\s*/, '').trim();
-        // 彻底清除冗余的 "交付："、"终态交付：" 等前缀，因为左侧标签已标明终态交付
-        cleanText = cleanText.replace(/^(终态交付|完成交付|任务交付|最终交付|交付)[：:\s]*/i, '').trim();
-        cleanText = cleanText.replace(/^["'“”](.*)["'“”]$/, '$1').trim();
-
-        return {
-            actionKind: 'deliver',
-            capsuleTitle: '', // 留空，避免在标签后面重复渲染
-            explanation: cleanText,
-            isWarning: false,
-            isMilestone: true,
-            tooltip: '完成最终交付物',
         };
     }
 
@@ -3949,14 +3933,14 @@ function completionArtifacts(value: unknown): AgentArtifactInput[] {
 const liveFinalReviewIds = computed(() => props.reviewProgress.flatMap(review => review.childRunId || []).join(" "));
 // 历史步骤全部已出现在同一运行的实时视图时，才隐藏该回合。
 function isHistoryTurnCoveredByLive(turn: HistoryTurn): boolean {
-    if (!props.isRunning || !props.activeRunId || turn.id !== props.activeRunId) return false;
+    if (!showLiveTimeline.value || !props.isRunning || !props.activeRunId || turn.id !== props.activeRunId) return false;
     if (!props.steps.length) return false;
     if (turn.messages.some(message => message.role === "user") || turn.reviewers?.length || turn.summary || turn.artifacts.length) return false;
     return historyStepsNotCoveredByLive(turn).length === 0;
 }
 
 function historyStepsNotCoveredByLive(turn: HistoryTurn): AgentStepItem[] {
-    if (!props.isRunning || !props.activeRunId || turn.id !== props.activeRunId) return turn.steps;
+    if (!showLiveTimeline.value || !props.isRunning || !props.activeRunId || turn.id !== props.activeRunId) return turn.steps;
     const liveCounts = new Map<string, number>();
     const historyCounts = new Map<string, number>();
     for (const step of props.steps) if (step.outputId) liveCounts.set(step.outputId, (liveCounts.get(step.outputId) || 0) + 1);
@@ -3974,7 +3958,7 @@ const historyTimelineEntries = computed<TimelineEntry[]>(() => {
     const activeReviewIds = liveFinalReviewIds.value.split(" ");
 
     for (const turn of [...turnsToRender].sort((a, b) => a.startedAt - b.startedAt)) {
-        const hasLiveGoal = props.isRunning && props.activeRunId === turn.id && Boolean(props.currentGoal);
+        const hasLiveGoal = showLiveTimeline.value && props.isRunning && props.activeRunId === turn.id && Boolean(props.currentGoal);
         if (!hasLiveGoal) timeline.push({ id: `history-user-${turn.id}`, type: "user", timestamp: turn.startedAt, content: turn.goal });
         // 过滤掉最终已由 completion 展示的助手消息，只保留人工干预记录
         const humanMessages = turn.messages.filter(m => m.role === "user" && !liveHumanMessageIds.value.has(m.id));
@@ -4076,7 +4060,7 @@ const liveTimelineEntries = computed<TimelineEntry[]>(currentTimeline);
 const baseTimelineEntries = computed<TimelineEntry[]>(() => {
     const history = historyTimelineEntries.value;
     const live = liveTimelineEntries.value;
-    if (!props.isRunning || !props.activeRunId) return [...history, ...live];
+    if (!showLiveTimeline.value || !props.isRunning || !props.activeRunId) return [...history, ...live];
     const prefix = `history-${props.activeRunId}-`;
     const belongsToCurrent = (entry: TimelineEntry) => entry.id.startsWith(prefix)
         || entry.id.startsWith(`history-message-${props.activeRunId}-`)

@@ -63,6 +63,9 @@ pub struct DurableAgentContext {
     pub last_reported_prompt_tokens: Option<usize>,
     #[serde(default)]
     pub last_reported_history_estimate_tokens: Option<usize>,
+    /// 重扫旧回执所需的本地历史估算量，随历史一起续接。
+    #[serde(default)]
+    pub dehydration_rearm_tokens: usize,
     #[serde(default)]
     pub last_persisted_summary: Option<String>,
     #[serde(default)]
@@ -120,6 +123,7 @@ impl DurableAgentContext {
                 .or_else(|| Some(context.system_prompt.clone())),
             last_reported_prompt_tokens: context.last_reported_prompt_tokens,
             last_reported_history_estimate_tokens: context.last_reported_history_estimate_tokens,
+            dehydration_rearm_tokens: context.dehydration_rearm_tokens,
             last_persisted_summary: context.last_persisted_summary.clone(),
             persisted_summary_revision: context.persisted_summary_revision,
             evidence_ledger: context.evidence_ledger.clone(),
@@ -162,6 +166,7 @@ impl DurableAgentContext {
         context.active_tool = self.active_tool.clone();
         context.last_reported_prompt_tokens = self.last_reported_prompt_tokens;
         context.last_reported_history_estimate_tokens = self.last_reported_history_estimate_tokens;
+        context.dehydration_rearm_tokens = self.dehydration_rearm_tokens;
         context.last_persisted_summary = self.last_persisted_summary.clone();
         context.persisted_summary_revision = self.persisted_summary_revision;
         context.evidence_ledger = self.evidence_ledger.clone();
@@ -229,6 +234,7 @@ impl DurableAgentContext {
         }
         let chat_tail = std::mem::take(&mut context.turns_history);
         context.turns_history = self.turns_history.clone();
+        context.dehydration_rearm_tokens = self.dehydration_rearm_tokens;
         // 同会话新任务继承历史附件观察，身份映射到新任务；不再次发送旧原图。
         let old_prefix = format!("{}:", self.history_task_id);
         for (key, record) in &self.image_observations {

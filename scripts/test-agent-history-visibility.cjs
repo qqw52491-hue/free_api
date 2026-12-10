@@ -10,7 +10,8 @@ const partial = ast.statements.find(n => ts.isFunctionDeclaration(n) && n.name?.
 assert(partial);
 const code = ts.transpileModule(partial.getText(ast) + '\n' + node.getText(ast) + '\n({isHistoryTurnCoveredByLive, historyStepsNotCoveredByLive});', {compilerOptions:{module:ts.ModuleKind.CommonJS}}).outputText;
 const props = {isRunning:true,activeRunId:'new',steps:[]};
-const {isHistoryTurnCoveredByLive: f, historyStepsNotCoveredByLive: remaining} = vm.runInNewContext(code,{props});
+const showLiveTimeline = {value:true};
+const {isHistoryTurnCoveredByLive: f, historyStepsNotCoveredByLive: remaining} = vm.runInNewContext(code,{props,showLiveTimeline});
 
 // The same projection renders live and saved batches, using each step's original ID.
 const {load} = require('./test-agent-task-resume.cjs');
@@ -94,6 +95,10 @@ const old = {id:'old',messages:[],artifacts:[],steps:[{id:'history-new-step-1-0'
 const current = {id:'new',messages:[],artifacts:[],steps:[{id:'history-new-step-1-0',outputId:'receipt-1'}]};
 assert.equal(f(old),false); assert.equal(f(current),false);
 props.steps=[{id:'step-1',outputId:'receipt-1'}]; assert.equal(f(old),false); assert.equal(f(current),true);
+showLiveTimeline.value=false;
+assert.equal(f(current),false);
+assert.deepEqual(remaining(current),current.steps,'the persisted terminal timeline must keep all steps when live is suppressed');
+showLiveTimeline.value=true;
 props.activeRunId=null; assert.equal(f(current),false);
 props.activeRunId='new'; current.steps.push({id:'2',outputId:'receipt-2'}); assert.equal(f(current),false); assert.equal(remaining(current).length, 1); assert.equal(remaining(current)[0].id, '2');
 props.steps.push({id:'retry',outputId:'receipt-1'}); assert.equal(remaining(current).length, 2);

@@ -278,11 +278,8 @@ impl SandwichContext {
         )
     }
 
-    /// 低水位批量脱水：大窗口模型下 85% 高水位（deep_coding ≈255k）日常任务
-    /// 不可达，旧输出会被逐步全量携带。历史估算超过脱水水位时仅执行一次性
-    /// 批量脱水：保护近期输出、不清读取台账（output_id 句柄仍可回查）、
-    /// 不动手册/纪元标记——前缀缓存只在事件点断裂一次，摊薄到后续全部步数。
-    /// 扫无可脱对象时滞后重扫（dehydration_rearm_tokens），避免每步空转。
+    /// 历史超过预算低水位且旧回执能腾出足够空间时，批量写入节选。
+    /// 回执原文和读取台账保留，近期输出继续原样提供给模型。
     fn maybe_dehydrate_low_watermark(&mut self, budget: &ContextBudget, current_tokens: usize) {
         // 与上方高水位同源的真实校准：本地保守估算会高估 CJK/JSON/代码，
         // 用最近一次服务端回传的完整 prompt 反推历史真实占用。
@@ -296,12 +293,12 @@ impl SandwichContext {
                 .saturating_add(current_tokens.saturating_sub(history_at_request)),
             _ => current_tokens,
         };
-        let watermark = ContextBudget::dehydration_watermark_tokens();
-        if history_volume <= watermark || history_volume < self.dehydration_rearm_tokens {
+        let watermark = budget.dehydration_watermark_tokens();
+        // 滞后步距和节选收益都用本地估算，避免供应商回传的上一轮基线跳动提前触发重扫。
+        if history_volume <= watermark || current_tokens < self.dehydration_rearm_tokens {
             return;
         }
-        // 固定尾窗保护区：比例的 recent_protected（deep_coding ≈75k）在 45k
-        // 历史下会吞掉全部消息导致空转；低水位路径用固定小额覆盖即时消费窗口。
+        // 提前节选保留固定尾窗，近期并行读还要保护紧接它的上一份观察。
         let mut protected_from_back = 0usize;
         let mut back_tokens = 0usize;
         let projected_history =
@@ -334,33 +331,49 @@ impl SandwichContext {
             .turns_history
             .len()
             .saturating_sub(protected_from_back);
-        let mut dehydrated_count = 0usize;
-        for msg in self.turns_history.iter_mut().take(dehydrate_limit) {
-            let before = match &msg.content {
-                serde_json::Value::String(s) => s.len(),
-                other => other.to_string().len(),
+        let mut replacements = Vec::new();
+        let mut saved_tokens = 0;
+        for (index, msg) in self.turns_history.iter().take(dehydrate_limit).enumerate() {
+            let Some(original) = msg.content.as_str().filter(|_| msg.role == "user") else {
+                continue;
             };
-            *msg = crate::agent::context::assembler::dehydrate_historical_turn(msg);
-            let after_len = match &msg.content {
-                serde_json::Value::String(s) => s.len(),
-                other => other.to_string().len(),
+            let excerpt = crate::agent::context::assembler::dehydrate_historical_turn(msg);
+            let Some(shortened) = excerpt.content.as_str().filter(|text| *text != original) else {
+                continue;
             };
-            if after_len != before {
-                dehydrated_count += 1;
+            let saving = conservative_token_estimate(original)
+                .saturating_sub(conservative_token_estimate(shortened));
+            if saving > 0 {
+                saved_tokens += saving;
+                replacements.push((index, excerpt));
             }
         }
-        let after = self.history_estimated_tokens();
-        if dehydrated_count > 0 && after < current_tokens.saturating_sub(2_000) {
-            println!(
-                "🧊 [Dehydration·低水位] 历史 ~{} tokens 触线（水位 {}）：保护区外 {} 条老输出就地脱水 → ~{} tokens（缓存仅本步断裂一次，台账保留可句柄回查）",
-                current_tokens, watermark, dehydrated_count, after
-            );
-            self.dehydration_rearm_tokens = watermark;
-        } else {
-            // 扫无可脱：滞后重扫，避免每步空转
-            self.dehydration_rearm_tokens = history_volume
-                .saturating_add(ContextBudget::DEHYDRATION_REARM_DELTA_TOKENS);
+        // 候选不足时保留历史字节原样，避免只缩一小段也使后续缓存失效。
+        if saved_tokens < ContextBudget::DEHYDRATION_MIN_BATCH_SAVINGS_TOKENS {
+            self.defer_dehydration_until_history_grows(current_tokens);
+            return;
         }
+        let dehydrated_count = replacements.len();
+        for (index, excerpt) in replacements {
+            self.turns_history[index] = excerpt;
+        }
+        let after = self.history_estimated_tokens();
+        self.defer_dehydration_until_history_grows(after);
+        println!(
+            "🧊 [Dehydration·低水位] 水位 {} tokens，节选 {} 条旧回执：历史估算 {} → {} tokens，可按 output_id 回查",
+            watermark, dehydrated_count, current_tokens, after
+        );
+    }
+
+    fn defer_dehydration_until_history_grows(&mut self, estimated_tokens: usize) {
+        self.dehydration_rearm_tokens = estimated_tokens
+            .saturating_add(ContextBudget::DEHYDRATION_REARM_DELTA_TOKENS);
+    }
+
+    fn invalidate_history_calibration(&mut self) {
+        // 缩短历史后，旧请求用量不再能作为高水位基线。下一次完整模型请求会重新校准。
+        self.last_reported_prompt_tokens = None;
+        self.last_reported_history_estimate_tokens = None;
     }
 
     /// 工业级自适应前缀压缩引擎 (Prompt-Cache Friendly Compaction)
@@ -412,8 +425,7 @@ impl SandwichContext {
         self.read_ledger.clear();
 
         // ── 0. 先做一次性脱水定型：把保护区之外的历史消息就地替换为证据句柄 ──
-        // 这是旧输出"变成存根"的唯一时机：只在 compaction 事件内发生，
-        // 平时组装严格 append-only，前缀缓存不会因脱水边界滑动而每轮断裂。
+        // 高水位保护优先，直接处理旧输出，不受提前节选的批量阈值和滞后步距限制。
         let recent_protected_tokens = (budget.max_allowed_history_tokens as f64
             * ContextBudget::RECENT_PROTECTED_RATIO) as usize;
         let mut protected_from_back = 0;
@@ -437,6 +449,10 @@ impl SandwichContext {
         }
         let tokens_after_dehydrate = self.history_estimated_tokens();
         if tokens_after_dehydrate <= budget.high_watermark_tokens {
+            if tokens_after_dehydrate != current_tokens {
+                self.invalidate_history_calibration();
+            }
+            self.defer_dehydration_until_history_grows(tokens_after_dehydrate);
             println!(
                 "🧊 [Dehydration] 保护区外 {} 条历史消息已一次性脱水定型（~{} → ~{} tokens），无需归档压缩",
                 dehydrate_limit, current_tokens, tokens_after_dehydrate
@@ -485,6 +501,7 @@ impl SandwichContext {
 
         // 单次 drain：O(n) 一次完成，头部一次性切除
         let to_compact: Vec<ChatMessage> = self.turns_history.drain(0..compact_count).collect();
+        self.invalidate_history_calibration();
 
         // 压缩只能归档历史，不能把历史目标重新写回当前任务。
         // 保留压缩前的锚点供摘要请求使用；仅在归档边界刷新后续 M1。
@@ -571,6 +588,7 @@ impl SandwichContext {
         // 🌟 纪元换代：将 epoch 基线刷新为当前最新的 system_prompt，
         // 后续轮次以全新 M0 为锚点，先前在历史中追加的"规约更新事件"已被归档压缩收敛。
         self.epoch_system_prompt = Some(self.system_prompt.clone());
+        self.defer_dehydration_until_history_grows(after_tokens);
 
         println!(
             "✅ [Compaction Engine] 压缩完成：历史 Tokens 从 {} 降至 {} (低水位目标: {})",

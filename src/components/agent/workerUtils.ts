@@ -125,12 +125,12 @@ export function inferStepIntent(tool: string, rawTarget: string, explicitIntent?
         return { title: "反应式挂起等待后台协同结论", cleanTarget: clean };
     }
 
-    // 8. 人工交互与终态交付
+    // 8. 人工交互与结果提交
     if (t.includes("ask_human") || t.includes("human")) {
         return { title: clean ? `请求人工裁决: ${clean.slice(0, 35)}` : "向用户呈报方案审批与问询", cleanTarget: clean };
     }
-    if (t === "finish" || t.includes("finish")) {
-        return { title: "达成任务终态交付与产物归档", cleanTarget: clean };
+    if (t === "finish") {
+        return { title: "提交执行结果", cleanTarget: clean };
     }
 
     // 9. 追问子任务 (resume_child)
