@@ -738,6 +738,7 @@ fn execute_edit(
         "kind": "diff",
         "path": resolved.display_path,
         "resolved_path": resolved.canonical_path.to_string_lossy(),
+        "is_tmp": resolved.is_session_tmp,
         "start_line": start_line,
         "end_line": end_line,
         "removed_lines": removed.iter().take(DIFF_VIEW_MAX_LINES).collect::<Vec<_>>(),
