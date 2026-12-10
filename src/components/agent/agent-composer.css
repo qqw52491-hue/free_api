@@ -3097,6 +3097,61 @@ textarea::placeholder {
     font-weight: 500;
 }
 
+.resume-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    white-space: nowrap;
+}
+
+.resume-review-picker {
+    position: relative;
+}
+
+.resume-review-button {
+    height: 28px;
+    padding: 0 6px;
+    border: 0;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--theme-text-secondary, #a1a1aa);
+    font-size: 11.5px;
+    cursor: pointer;
+}
+
+.resume-review-trigger {
+    min-width: 26px;
+    font-size: 16px;
+    line-height: 1;
+}
+
+.resume-review-takeover {
+    color: var(--theme-status-warning, #fbbf24);
+}
+
+.resume-review-button:hover:not(:disabled),
+.resume-review-button[aria-expanded="true"] {
+    background: rgba(var(--theme-foreground-rgb), 0.08);
+}
+
+.resume-review-button:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+}
+
+.resume-review-menu {
+    position: absolute;
+    right: 0;
+    bottom: calc(100% + 6px);
+    width: max-content;
+    transform-origin: bottom right;
+}
+
+.resume-review-menu .plan-menu-item {
+    color: var(--theme-text-primary, #f3f4f6);
+    font-size: 12px;
+}
+
 /* 单层边框 + 收窄居中（覆盖上方双层样式） */
 .manus-composer {
     max-width: 820px;

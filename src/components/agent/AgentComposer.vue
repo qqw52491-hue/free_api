@@ -1107,15 +1107,49 @@
                     <button v-if="isRunning || stopRequested" class="stop-control" type="button" :disabled="stopRequested" @click="$emit('stop')">{{ stopRequested ? '停止中' : '停止' }}</button>
                     
                     <!-- 任务意图是结构化选择，不通过“继续”等自然语言猜测。 -->
-                    <button
-                        v-if="!isRunning && canResumeTask"
-                        type="button"
-                        class="mode-switch-pill"
-                        :title="stoppedTaskMode === 'resume' ? '保留原目标、方案和审查状态；点击改为新任务' : '开始新任务，重新分流；点击改为继续原任务'"
-                        @click.stop="stoppedTaskMode = stoppedTaskMode === 'resume' ? 'new' : 'resume'"
-                    >
-                        {{ stoppedTaskMode === 'resume' ? '↪ 继续原任务' : '＋ 新任务' }}
-                    </button>
+                    <div v-if="taskStartMode" class="resume-actions">
+                        <button
+                            type="button"
+                            class="mode-switch-pill"
+                            :title="stoppedTaskMode === 'resume' ? '保留原目标、方案和审查状态；点击改为新任务' : '开始新任务，重新分流；点击改为继续原任务'"
+                            @click.stop="stoppedTaskMode = stoppedTaskMode === 'resume' ? 'new' : 'resume'"
+                        >
+                            {{ stoppedTaskMode === 'resume' ? '↪ 继续原任务' : '＋ 新任务' }}
+                        </button>
+                        <div v-if="canDisableSavedStageReview" ref="resumeReviewMenuRef" class="resume-review-picker">
+                            <button
+                                type="button"
+                                class="resume-review-button resume-review-trigger"
+                                title="续跑审查选项"
+                                aria-label="续跑审查选项"
+                                :aria-expanded="resumeReviewMenuOpen"
+                                :disabled="savingReviewChange"
+                                @click.stop="resumeReviewMenuOpen = !resumeReviewMenuOpen"
+                            >
+                                <span aria-hidden="true">···</span>
+                            </button>
+                            <div v-if="resumeReviewMenuOpen" class="plan-dropdown-menu resume-review-menu" @click.stop>
+                                <button
+                                    type="button"
+                                    class="plan-menu-item"
+                                    :disabled="savingReviewChange"
+                                    @click="resumeReviewMenuOpen = false; emit('disable-saved-stage-review')"
+                                >
+                                    关闭本任务阶段审查
+                                </button>
+                            </div>
+                        </div>
+                        <button
+                            v-if="taskStartMode === 'resume' && !stopRequested && taskWorkflowSnapshot?.can_take_over_final_review"
+                            type="button"
+                            class="resume-review-button resume-review-takeover"
+                            :disabled="savingReviewChange"
+                            title="AI 终审未取得结论"
+                            @click.stop="emit('take-over-saved-final-review')"
+                        >
+                            转人工验收
+                        </button>
+                    </div>
 
                     <!-- 运行中模式切换：立即打断 vs 排队执行 -->
                     <button
@@ -1212,6 +1246,7 @@ const props = defineProps<{
     canStart: boolean;
     canResumeTask?: boolean;
     taskWorkflowSnapshot?: TaskWorkflowSnapshot | null;
+    savingReviewChange?: boolean;
     pauseReason: string;
     humanForm: AgentHumanForm | null;
     allModels: AgentModelOption[];
@@ -1235,6 +1270,8 @@ const emit = defineEmits<{
     submit: [payload?: { text: string; attachments: ParsedAttachment[]; mode?: "interrupt" | "queue" | "new"; taskStartMode?: "resume" | "new"; humanWaitKey?: string | null; onRejected?: () => void }];
     "cancel-queue": [index: number];
     stop: [];
+    "disable-saved-stage-review": [];
+    "take-over-saved-final-review": [];
     "open-settings": [];
     "open-roles": [];
     "refresh-models": [];
@@ -1246,6 +1283,12 @@ watch(() => [props.sessionId, props.canResumeTask], () => { stoppedTaskMode.valu
 const taskStartMode = computed<"resume" | "new" | undefined>(() =>
     props.isRunning ? undefined : props.canResumeTask ? stoppedTaskMode.value : undefined,
 );
+const resumeReviewMenuOpen = ref(false);
+const resumeReviewMenuRef = ref<HTMLElement | null>(null);
+const canDisableSavedStageReview = computed(() =>
+    taskStartMode.value === "resume" && !props.stopRequested && !!props.taskWorkflowSnapshot?.can_disable_stage_review,
+);
+watch([() => props.sessionId, canDisableSavedStageReview], () => { resumeReviewMenuOpen.value = false; });
 const workflowLocked = computed(() => props.isRunning || taskStartMode.value === "resume");
 const workflowSnapshotText = computed(() => {
     const cp = props.taskWorkflowSnapshot;
@@ -2290,6 +2333,9 @@ function selectCardLevel(level: StateCardLevel) {
 
 function handleClickOutside(e: MouseEvent) {
     const target = e.target as Node;
+    if (resumeReviewMenuOpen.value && !resumeReviewMenuRef.value?.contains(target)) {
+        resumeReviewMenuOpen.value = false;
+    }
     // 如果点击的是被 Teleport 挂载到 body 上的模型下拉选择浮层，不要关闭外部的模型配置弹窗
     if (target instanceof Element && (target.closest('.model-dropdown-popover') || target.closest('.is-teleported'))) {
         return;
@@ -2307,6 +2353,10 @@ function handleClickOutside(e: MouseEvent) {
 
 function handleKeyDown(e: KeyboardEvent) {
     if (e.key === "Escape") {
+        if (resumeReviewMenuOpen.value) {
+            resumeReviewMenuOpen.value = false;
+            resumeReviewMenuRef.value?.querySelector("button")?.focus();
+        }
         if (modelMenuOpen.value) modelMenuOpen.value = false;
         if (budgetMenuOpen.value) budgetMenuOpen.value = false;
         if (planMenuOpen.value) planMenuOpen.value = false;

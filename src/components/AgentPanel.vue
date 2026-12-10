@@ -200,17 +200,6 @@
                         @fork="handleFork"
                     />
                 </div>
-                <div v-if="session.canResumeTask.value && (session.taskWorkflowSnapshot.value?.can_take_over_final_review || session.taskWorkflowSnapshot.value?.manual_final_review_at)" class="manual-final-review">
-                    <span v-if="session.taskWorkflowSnapshot.value.manual_final_review_at">已转人工验收。可续跑原任务，核对已有结果。</span>
-                    <template v-else>
-                        <span>终审未取得结论。你可以接管本任务的最终验收。</span>
-                        <button type="button" :disabled="savingReviewChange || session.stopRequested.value" @click="confirmSavedReviewChange('take_over_saved_final_review')">转人工验收</button>
-                    </template>
-                </div>
-                <div v-if="session.canResumeTask.value && session.taskWorkflowSnapshot.value?.can_disable_stage_review" class="manual-final-review">
-                    <span>该设置只影响当前任务接下来自动派发的阶段审查。</span>
-                    <button type="button" :disabled="savingReviewChange || session.stopRequested.value" @click="confirmSavedReviewChange('disable_saved_stage_review')">关闭本任务阶段审查</button>
-                </div>
                 <AgentComposer
                     ref="composerRef"
                     :draft="composerDraft"
@@ -223,6 +212,7 @@
                     :can-start="session.canStart.value"
                     :can-resume-task="session.canResumeTask.value"
                     :task-workflow-snapshot="session.taskWorkflowSnapshot.value"
+                    :saving-review-change="savingReviewChange"
                     :pauseReason="session.pauseReason.value"
                     :humanForm="session.humanForm.value"
                     :all-models="allModels"
@@ -247,6 +237,8 @@
                     @submit="submitComposer"
                     @cancel-queue="session.removeQueuedGoal"
                     @stop="session.requestStop"
+                    @disable-saved-stage-review="confirmSavedReviewChange('disable_saved_stage_review')"
+                    @take-over-saved-final-review="confirmSavedReviewChange('take_over_saved_final_review')"
                 >
                     <template #deck>
                         <AgentDelegatedTasks :session-id="session.activeSessionId.value" :active="session.isRunning.value" :all-models="allModels" @inspect-worker="handleInspectWorker" />
@@ -1162,26 +1154,6 @@ defineExpose({
     flex-direction: column;
     overflow: hidden;
     background: var(--theme-bg-base, #141416);
-}
-
-.manual-final-review {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-    padding: 8px 16px;
-    border-top: 1px solid var(--theme-border-default, #34343a);
-    color: var(--theme-status-warning, #fbbf24);
-    font-size: 12px;
-}
-
-.manual-final-review button {
-    padding: 4px 8px;
-    border: 1px solid currentColor;
-    border-radius: 5px;
-    background: transparent;
-    color: inherit;
 }
 
 /* 💬 全宽主对话流列 */
