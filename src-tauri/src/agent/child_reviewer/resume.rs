@@ -301,6 +301,19 @@ pub(crate) async fn run_resumed_review(
         }
         let elapsed = started.elapsed().as_millis() as u64;
         let raw = &response.full_response;
+        let metadata = extract_json_object(raw)
+            .and_then(|json| serde_json::from_str::<Value>(json).ok())
+            .and_then(|value| crate::agent::utils::llm_client::review_request_metadata(
+                value["tool"].as_str()?, config, &messages, &response,
+            ));
+        if let Some(metadata) = metadata.filter(|_| attempt < MAX_REVIEW_OUTPUT_ATTEMPTS) {
+            crate::agent::utils::llm_client::log_auxiliary_llm_exchange(
+                session_id, log_suffix, attempt as usize, config, &messages, Some(&response), "success", None,
+            );
+            messages.push(json!({"role":"assistant", "content":raw}));
+            messages.push(json!({"role":"user", "content":metadata}));
+            return Ok(std::ops::ControlFlow::Continue((snapshot, messages, interrupt_rx, completion_tokens, prompt_tokens, attempt + 1)));
+        }
         let delivery = build_review_delivery(raw, ReviewDeliveryContext {
             child_run_id: &child_id,
             allowed_refs: &[],

@@ -1,4 +1,49 @@
 use super::*;
+
+#[test]
+fn plan_selection_preserves_the_role_with_a_backup_unless_it_is_locked() {
+    use crate::agent::review_team::tests::{save_review_exclusions, seed_cards, seed_review_model, TestDb};
+    let fixture = TestDb::new();
+    seed_cards(&fixture.db, 2);
+    seed_review_model(&fixture.db, "mock", "test-excluded", true);
+    seed_review_model(&fixture.db, "alternate", "test-alternate", true);
+    seed_review_model(&fixture.db, "backup", "test-backup", true);
+    crate::agent::tools::role_manager::upsert_card(
+        &fixture.db, &json!({"name":"review_1","model_id":"alternate"}),
+    ).unwrap();
+    let context = crate::agent::context::SandwichContext::new("sys".into(), "goal".into());
+    let mut routing = crate::agent::router::ModelRoutingConfig {
+        reviewer_backup_model: "backup".into(), ..Default::default()
+    };
+    let candidates = ["review_0".into(), "review_1".into()];
+    let select = |routing: &crate::agent::router::ModelRoutingConfig| super::super::select_plan_reviewer(
+        &fixture.db, "session", &context, routing, "mock", &candidates, &[], &json!({}),
+    );
+    save_review_exclusions(&fixture.db, "session", &["mock"]);
+    let (card, model, _, _) = select(&routing).unwrap();
+    assert_eq!((card.name.as_str(), model.as_str()), ("review_0", "backup"));
+    routing.reviewer_backup_model.clear();
+    let (card, model, _, _) = select(&routing).unwrap();
+    assert_eq!((card.name.as_str(), model.as_str()), ("review_0", "alternate"));
+    routing.reviewer_backup_model = "backup".into();
+
+    crate::agent::tools::role_manager::upsert_card(
+        &fixture.db, &json!({"name":"review_0","model_id":"mock","model_locked":true}),
+    ).unwrap();
+    let (card, model, _, _) = select(&routing).unwrap();
+    assert_eq!((card.name.as_str(), model.as_str()), ("review_1", "alternate"));
+
+    save_review_exclusions(&fixture.db, "session", &["mock", "alternate"]);
+    let (card, model, _, _) = select(&routing).unwrap();
+    assert_eq!((card.name.as_str(), model.as_str()), ("review_1", "backup"));
+    routing.disabled_role_cards.push("reviewer:tech_lead".into());
+    let (_, model, _, _) = super::super::select_plan_reviewer(
+        &fixture.db, "session", &context, &routing, "mock", &[], &[], &json!({}),
+    ).unwrap();
+    assert_eq!(model, "backup");
+    routing.reviewer_backup_model = "mock".into();
+    assert!(matches!(select(&routing), Err(error) if error == crate::agent::review_team::NO_REVIEW_MODEL));
+}
 use crate::agent::child_reviewer::retirement_tests::MockReviewer;
 
 fn pass() -> serde_json::Value {
@@ -33,7 +78,7 @@ async fn plan_team_spawns_three_one_batch_and_keeps_independent_blocker_and_orig
     .with_purpose("plan_review")
     .with_batch_id("panel-batch");
     let snapshots =
-        prepare_snapshots(&mock.db, &mock.root, &config, &routing, primary, &cards).await;
+        prepare_snapshots(&mock.db, &mock.root, primary, &cards, |_| Some(routing.model_id.clone())).await;
     let submission =
         serde_json::from_value(json!({"plan_summary":"原始提交方案，核查新旧接口与真实调用方"}))
             .unwrap();
@@ -185,7 +230,7 @@ async fn plan_review_members_keep_their_own_tool_limits() {
     let config = crate::agent::router::ModelRoutingConfig::default();
     let routing = crate::agent::router::AgentRouter::route_for_role(&context, &config, 1, "reviewer");
     let primary = PlanReviewerDispatchSnapshot::new("mock", "flash", "auto", "", json!({"question":"review"}));
-    let snapshots = prepare_snapshots(&fixture.db, &fixture.root, &config, &routing, primary, &cards).await;
+    let snapshots = prepare_snapshots(&fixture.db, &fixture.root, primary, &cards, |_| Some(routing.model_id.clone())).await;
     assert_eq!(snapshots[0].params["execution"]["allowed_tools"], json!(["read_file"]));
     assert_eq!(snapshots[1].params["execution"]["allowed_tools"], json!(["list_dir"]));
 }
@@ -212,10 +257,9 @@ async fn unit_plan_team_snapshots_share_batch_and_cannot_overwrite_each_others_p
     let snapshots = prepare_snapshots(
         &fixture.db,
         &fixture.root,
-        &config,
-        &routing,
         primary,
         &cards,
+        |_| Some(routing.model_id.clone()),
     )
     .await;
     assert_eq!(snapshots.len(), 3);

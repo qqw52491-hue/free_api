@@ -255,7 +255,7 @@ pub(crate) async fn evaluate_finish_diff<R: tauri::Runtime>(
             app, db, context, model_routing, step_id, workspace, baseline, run_started_at,
             session_id, interrupt_rx, last_reviewed_hash, last_review_result, stage_carry_over,
             host_verification, human_waivers, gate_notices, approved_target_files, triage,
-            review_focus, finish_summary, &snapshot, &anomalies, "finish-review", None,
+            review_focus, finish_summary, &snapshot, &anomalies, "finish-review", None, None,
         ).await
     };
     FinishReviewEvaluation { result, snapshot, independent: true }
@@ -290,6 +290,7 @@ pub(super) async fn evaluate_finish_diff_single<R: tauri::Runtime>(
     mechanical_anomalies: &[String],
     log_suffix: &str,
     verification_lock: Option<std::sync::Arc<tokio::sync::Mutex<()>>>,
+    mut selected_role: Option<crate::agent::tools::role_manager::RoleCard>,
 ) -> ReviewResult {
     let interrupt_generation = *interrupt_rx.borrow();
     let mut result = evaluate_finish_diff_once(
@@ -297,9 +298,10 @@ pub(super) async fn evaluate_finish_diff_single<R: tauri::Runtime>(
         session_id, interrupt_rx, last_reviewed_hash, last_review_result, stage_carry_over,
         host_verification, human_waivers, gate_notices, approved_target_files, triage,
         review_focus, finish_summary, snapshot, mechanical_anomalies, None, log_suffix,
-        verification_lock.as_ref(),
+        verification_lock.as_ref(), &mut selected_role,
     ).await;
     if !result.is_service_failure() || result.verdict == "cancelled" || *interrupt_rx.borrow() != interrupt_generation
+        || selected_role.as_ref().and_then(|card| card.locked_model()).is_some()
         || crate::agent::review_control::ensure_allowed(db, session_id, &result.model_id).is_err() { return result; }
     let backup = match db.0.lock() {
         Ok(conn) => crate::agent::router::configured_reviewer_backup(&conn, &result.model_id, &model_routing.reviewer_backup_model),
@@ -320,7 +322,7 @@ pub(super) async fn evaluate_finish_diff_single<R: tauri::Runtime>(
                 session_id, interrupt_rx, None, None, stage_carry_over, host_verification,
                 human_waivers, gate_notices, approved_target_files, triage, review_focus,
                 finish_summary, snapshot, mechanical_anomalies, Some(&id), log_suffix,
-                verification_lock.as_ref(),
+                verification_lock.as_ref(), &mut selected_role,
             ).await;
             if backup_result.is_service_failure() {
                 backup_result.summary = format!(
@@ -351,7 +353,7 @@ fn build_finish_review_tools_section(
         return if uses_main_executor {
             "【取证已关闭】本通道未配置取证预算：仅评估给定材料，证据不足时在 summary/missing_evidence 中说明缺口，禁止输出取证 tool 请求，请直接用 {\"tool\":\"finish\",\"params\":{...}} 提交最终判决。".to_string()
         } else {
-            "【取证已关闭】本通道未配置取证预算：仅评估给定材料，证据不足时在 summary 中说明缺口，禁止输出 tool 请求。".to_string()
+            "【取证已关闭】本通道未配置取证预算：仅评估给定材料，证据不足时在 summary 中说明缺口，禁止输出取证 tool 请求。".to_string()
         };
     }
 
@@ -464,8 +466,12 @@ fn build_finish_review_system_prompt(
     verify_obligations_count: usize,
     persona_extra: &str,
 ) -> String {
-    let tools_section =
-        build_finish_review_tools_section(forensic_budget, verify_obligations_count, uses_main_executor);
+    let tools_section = format!(
+        "{}\n{}\n{}",
+        build_finish_review_tools_section(forensic_budget, verify_obligations_count, uses_main_executor),
+        crate::llm::CURRENT_MODEL_TOOL_PROMPT,
+        crate::agent::types::CONTEXT_USAGE_TOOL_PROMPT,
+    );
     let output_contract = build_finish_review_output_contract(uses_main_executor);
     format!(
         r#"你是任务交付质量审查专家（Reviewer）。
@@ -541,6 +547,7 @@ async fn evaluate_finish_diff_once<R: tauri::Runtime>(
     model_override: Option<&str>,
     log_suffix: &str,
     verification_lock: Option<&std::sync::Arc<tokio::sync::Mutex<()>>>,
+    selected_role: &mut Option<crate::agent::tools::role_manager::RoleCard>,
 ) -> ReviewResult {
     let started_at = std::time::Instant::now();
 
@@ -633,12 +640,14 @@ async fn evaluate_finish_diff_once<R: tauri::Runtime>(
     } else {
         with_execution_evidence_fingerprint(&review_fingerprint, Some(&serde_json::to_string(stage_carry_over).unwrap_or_default()))
     };
-    let excluded = crate::agent::review_control::excluded_models(db, session_id).unwrap_or_default();
-    let review_fingerprint = if excluded.is_empty() { review_fingerprint } else {
-        with_execution_evidence_fingerprint(&review_fingerprint, Some(&serde_json::to_string(&excluded).unwrap_or_default()))
+    use crate::agent::review_team::{self, ReviewModels, NO_REVIEW_MODEL};
+    let models = match ReviewModels::load(db, session_id, &model_routing.disabled_role_cards) {
+        Ok(models) => models,
+        Err(error) => return ReviewResult::failed_open(&error, "none", &review_fingerprint),
     };
     let review_policy = crate::agent::review_team::final_review_policy_fingerprint(
         db, model_routing, triage.map(|verdict| verdict.final_review_roles.as_slice()).unwrap_or(&[]),
+        models.exclusions(),
     );
     let review_fingerprint = with_execution_evidence_fingerprint(&review_fingerprint, Some(&review_policy));
     let review_fingerprint = match review_focus {
@@ -752,18 +761,47 @@ async fn evaluate_finish_diff_once<R: tauri::Runtime>(
             }
         }
     }
-    let resolved_card = crate::agent::review_team::final_review_primary(
-        db, triage.map(|v| v.final_review_roles.as_slice()).unwrap_or(&[]),
-        &model_routing.disabled_role_cards,
-    );
-    let reviewer_role = resolved_card.as_ref().map(|c| c.name.clone());
-    let reviewer_label = resolved_card.as_ref().map(|c| c.label.clone()).unwrap_or_else(|| "基础审查员".into());
-    let mut role_schema = resolved_card.as_ref().and_then(|card| card.parse_custom_schema());
+    let recommended = triage.map(|v| v.final_review_roles.as_slice()).unwrap_or(&[]);
+    let disabled = &model_routing.disabled_role_cards;
+    let base_model = AgentRouter::route_for_role(context, model_routing, step_id, roles::REVIEWER).model_id;
+    let default_model = match models.final_default_model(db, model_routing, &base_model) {
+        Ok(model) => model,
+        Err(error) => return ReviewResult::failed_open(&error, "none", &review_fingerprint),
+    };
+    let choose_model = |card: Option<&crate::agent::tools::role_manager::RoleCard>| -> Option<String> {
+        if let Some(id) = model_override {
+            let matches_lock = card.and_then(|card| card.locked_model()).is_none_or(|locked| locked == id);
+            return (matches_lock && models.allows(id)).then(|| id.to_owned());
+        }
+        models.model_for_role(card, &default_model, model_routing).map(str::to_owned)
+    };
+    if selected_role.is_none() {
+        let eligible = |card: &crate::agent::tools::role_manager::RoleCard| choose_model(Some(card)).is_some();
+        *selected_role = review_team::final_review_primary_where(db, recommended, disabled, &eligible)
+            .or_else(|| {
+                if !models.has_exclusions() {
+                    return None;
+                }
+                review_team::select_review_cards(db, context, &[], disabled, false,
+                    |card| eligible(card) && review_team::review_inputs_available(card))
+                    .into_iter().next()
+            }).or_else(|| {
+                review_team::final_review_primary(db, recommended, disabled)
+                    .filter(|card| card.locked_model().is_some())
+            });
+    }
+    let resolved_card = selected_role.as_ref();
+    let Some(model_id) = choose_model(resolved_card) else {
+        return ReviewResult::failed_open(NO_REVIEW_MODEL, "none", &review_fingerprint);
+    };
+    let reviewer_role = resolved_card.map(|c| c.name.clone());
+    let reviewer_label = resolved_card.map(|c| c.label.clone()).unwrap_or_else(|| "基础审查员".into());
+    let mut role_schema = resolved_card.and_then(|card| card.parse_custom_schema());
     if let Some(schema) = role_schema.as_mut() {
         crate::agent::child_reviewer::retire_consumer_schema(schema);
     }
     let role_schema = role_schema.filter(|schema| !schema.is_empty());
-    let role_execution = match resolved_card.as_ref() {
+    let role_execution = match resolved_card {
         Some(card) => match crate::agent::tools::role_manager::merge_execution_defaults_for_card(&json!({}), Some("reviewer"), card)
             .and_then(|params| crate::agent::execution::runtime::ExecutionConfig::parse(&params, "reviewer")) {
                 Ok(config) => Some(config),
@@ -771,25 +809,10 @@ async fn evaluate_finish_diff_once<R: tauri::Runtime>(
             },
         None => None,
     };
-    let (mut model_id, persona_extra) = if let Some(card) = resolved_card.as_ref() {
-        if card.allows_kind("reviewer") {
-            let mid = if !card.model_id.trim().is_empty() {
-                card.model_id.trim().to_string()
-            } else {
-                AgentRouter::route_for_role(context, model_routing, step_id, roles::REVIEWER).model_id
-            };
-            (mid, crate::agent::tools::role_manager::persona_block(card)
-                + &crate::agent::tools::role_manager::skills_block(db, card, Some(workspace)))
-        } else {
-            let decision = AgentRouter::route_for_role(context, model_routing, step_id, roles::REVIEWER);
-            (decision.model_id, String::new())
-        }
-    } else {
-        let decision = AgentRouter::route_for_role(context, model_routing, step_id, roles::REVIEWER);
-        (decision.model_id, String::new())
-    };
-
-    if let Some(id) = model_override { model_id = id.to_string(); }
+    let persona_extra = resolved_card.map_or_else(String::new, |card| {
+        crate::agent::tools::role_manager::persona_block(card)
+            + &crate::agent::tools::role_manager::skills_block(db, card, Some(workspace))
+    });
 
     if let Err(note) = crate::agent::review_control::ensure_allowed(db, session_id, &model_id) {
         return ReviewResult::cancelled(&note, &model_id, &review_fingerprint);
@@ -1105,8 +1128,12 @@ async fn evaluate_finish_diff_once<R: tauri::Runtime>(
                 );
             }
             let req = as_value.unwrap();
-            if tool_steps_used < forensic_budget {
-                let tool_name = req.get("tool").and_then(|t| t.as_str()).unwrap_or("").to_string();
+            let tool_name = req.get("tool").and_then(|t| t.as_str()).unwrap_or("").to_string();
+            let metadata = crate::agent::utils::llm_client::review_request_metadata(
+                &tool_name, &model_config, &messages, &output,
+            );
+            let metadata_query = metadata.is_some();
+            if tool_steps_used < forensic_budget || (metadata_query && tool_steps_used == 0) {
                 // 仅显示受限工具名，不广播原始参数、源码、模型思考或工具返回。
                 let display_tool: String = tool_name.chars().take(60).collect();
                 progress.phase("tool", &format!("正在取证：{}（第 {}/{} 步）", display_tool, tool_steps_used + 1, forensic_budget));
@@ -1115,6 +1142,8 @@ async fn evaluate_finish_diff_once<R: tauri::Runtime>(
                 let allowed = final_review_tool_allowed(role_execution.as_ref(), &tool_name, &req);
                 let observation = if !allowed {
                     format!("执行配置未允许工具 {tool_name}；本次未执行。")
+                } else if let Some(metadata) = metadata {
+                    metadata
                 } else if matches!(tool_name.as_str(), "read_step_output" | "get_step_output") {
                     read_review_step_output(db, session_id, &req, run_started_at)
                         .unwrap_or_else(|e| format!("取证请求被拒绝: {e}"))
@@ -1215,10 +1244,10 @@ async fn evaluate_finish_diff_once<R: tauri::Runtime>(
                 messages.push(json!({"role": "assistant", "content": raw}));
                 messages.push(json!({
                     "role": "user",
-                    "content": format!(
+                    "content": if metadata_query { observation } else { format!(
                         "【取证结果 step {}/{}】\n{}\n\n继续研判：证据足够则输出判决 JSON；仍不足且预算未尽可再次请求取证。",
                         tool_steps_used, forensic_budget, observation
-                    ),
+                    ) },
                 }));
                 continue;
             }
@@ -1434,7 +1463,7 @@ mod finish_review_regression_tests {
             app.handle(), &mock.db, &context, &ModelRoutingConfig::default(), 1,
             &workspace, &baseline, start, &sid, &mut rx,
             None, None, &[], None, None, &[], None, None, None,
-            Some("核对附加工程文件"), &snapshot, &[], Some("mock"), "finish-review", None,
+            Some("核对附加工程文件"), &snapshot, &[], Some("mock"), "finish-review", None, &mut None,
         ).await;
         assert!(result.is_passed(), "{result:?}");
         let requests = mock.requests.lock().unwrap();
@@ -1589,6 +1618,7 @@ mod finish_review_regression_tests {
         let policy = crate::agent::review_team::final_review_policy_fingerprint(
             &mock.db, &ModelRoutingConfig::default(),
             triage.map(|verdict| verdict.final_review_roles.as_slice()).unwrap_or(&[]),
+            &Default::default(),
         );
         let fingerprint = with_execution_evidence_fingerprint(&fingerprint, Some(&policy));
         let result = evaluate_finish_diff_once(
@@ -1617,10 +1647,36 @@ mod finish_review_regression_tests {
             Some("mock"),
             "finish-review",
             None,
+            &mut None,
         )
         .await;
         let recorded = events.lock().unwrap().clone();
         (result, session_id, recorded)
+    }
+
+    #[tokio::test]
+    async fn finish_reviewer_reads_its_own_request_model_and_usage() {
+        let mock = MockReviewer::new(vec![
+            json!({"tool":"current_model","params":{}}),
+            json!({"tool":"context_usage","params":{}}),
+            json!({"verdict":"passed","score":90,"summary":"核验通过","blocking_issues":[],"nit_issues":[]}),
+        ]).await;
+        let window = 64_000;
+        mock.db.0.lock().unwrap().execute("UPDATE models SET context_window=?1 WHERE id='mock'", [window]).unwrap();
+        let (result, _) = run_finish(&mock).await;
+        assert!(result.is_passed(), "{result:?}");
+        let requests = mock.requests.lock().unwrap();
+        assert_eq!(requests.len(), 3);
+        assert!(requests[0]["messages"][0]["content"].as_str().unwrap().contains(crate::llm::CURRENT_MODEL_TOOL_PROMPT));
+        assert!(requests[0]["messages"][0]["content"].as_str().unwrap().contains(crate::agent::types::CONTEXT_USAGE_TOOL_PROMPT));
+        let observation = requests[1]["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap();
+        assert_eq!(serde_json::from_str::<serde_json::Value>(observation).unwrap(),
+            json!({"model_id":"mock","model_name":requests[0]["model"]}));
+        let observation = requests[2]["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap();
+        let usage: serde_json::Value = serde_json::from_str(observation).unwrap();
+        assert_eq!(usage["usage_source"], "estimated");
+        assert_eq!(usage["context_window"], window);
+        assert!(usage["usage_percent"].as_f64().unwrap() > 0.0);
     }
 
     #[tokio::test]

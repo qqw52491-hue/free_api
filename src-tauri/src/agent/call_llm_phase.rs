@@ -433,7 +433,7 @@ pub async fn run_call_llm_and_run_tool_phases(
         // 组装发出（成败同义——载荷已消费），此处清空。派发臂本次推入的新图
         // 在本行之后才进队列，不受影响，留给下一次调用。
         context.pending_view_images.clear();
-        let (mut inst, token_usage, thinking_text, history_estimate_at_request) = match llm_call_result
+        let (mut inst, token_usage, thinking_text, history_estimate_at_request, request) = match llm_call_result
         {
             Err(e) if e.message() == crate::llm::STREAM_INTERRUPTED_ERROR => {
                 let reason = take_pending_interrupt(rx)
@@ -532,6 +532,8 @@ pub async fn run_call_llm_and_run_tool_phases(
         };
 
         context.last_execution_model = Some(routing.model_id.clone());
+        context.last_execution_model_name = Some(request.model_name);
+        context.last_request_usage = Some(request.usage);
         let model_tier = routing.tier.to_string();
         if crate::agent::child_reviewer::main_executor::load(state.inner(),run_id)?.is_some() {
             inst=crate::agent::child_reviewer::main_executor::restrict_instruction(inst);

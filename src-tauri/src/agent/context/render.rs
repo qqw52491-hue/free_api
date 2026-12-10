@@ -441,41 +441,6 @@ impl ContextRenderer {
         }
     }
 
-    /// 运行遥测投影：当前步号与本 run 累计 token 消耗——宿主 100% 可核实
-    /// 的机械事实。只报数，不带任何「该收敛/该停止」类暗示；节奏判断归模型。
-    /// 步号口径与取证台账/避坑台账/run_trace 的 step id 一致。
-    pub fn render_run_telemetry(
-        step_id: usize,
-        run_prompt_tokens: u64,
-        run_completion_tokens: u64,
-        last_context_tokens: Option<usize>,
-        context_window: usize,
-    ) -> String {
-        // 首步之前（尚无一次完整 LLM 往返）无遥测可报，不渲染空卡
-        if run_prompt_tokens == 0 && step_id == 0 {
-            return String::new();
-        }
-        // 口径说明（不写给模型，只留注释）：累计数按主循环每次实际 LLM 调用
-        // 落账；上下文规模取上一次完整请求回传的 prompt_tokens（是「上次」
-        // 而非「本次」——本次请求尚未发出，无从先知）。
-        let mut line = format!(
-            "【运行遥测】step={} | 主循环累计 prompt={} / completion={} tokens",
-            step_id, run_prompt_tokens, run_completion_tokens
-        );
-        if let Some(ctx_tokens) = last_context_tokens {
-            line.push_str(&format!(" | 上次请求 prompt={}", ctx_tokens));
-            if context_window > 0 {
-                line.push_str(&format!(
-                    " / 窗口 {} ({:.0}%)",
-                    context_window,
-                    ctx_tokens as f64 * 100.0 / context_window as f64
-                ));
-            }
-        }
-        line.push_str("\n\n");
-        line
-    }
-
     pub fn render_decision_instruction(compact_tools: Option<&str>) -> String {
         Self::render_decision_instruction_at(compact_tools, chrono::Local::now().fixed_offset())
     }

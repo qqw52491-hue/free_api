@@ -12,6 +12,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use tauri::State;
 use tokio::sync::watch;
 
+pub(crate) const CURRENT_MODEL_TOOL_PROMPT: &str = r#"需要确认自己刚才一轮使用的模型时，单独调用 {"tool":"current_model","params":{}}。宿主返回本轮请求的 model_id 和 model_name。"#;
+
+pub(crate) fn current_model_receipt(model_id: Option<&str>, model_name: Option<&str>) -> String {
+    json!({ "model_id": model_id, "model_name": model_name }).to_string()
+}
+
 /// 全局多 Key 负载均衡轮询计数器（每次新请求顺序轮换起始 Key，把高并发打散到各个 Key，避免单一 Key 触发 RPM/并发限流）
 static GLOBAL_KEY_REQUEST_ROTATOR: AtomicUsize = AtomicUsize::new(0);
 
@@ -45,6 +51,10 @@ pub struct ModelConfig {
 }
 
 impl ModelConfig {
+    pub(crate) fn current_model_receipt(&self) -> String {
+        current_model_receipt(Some(self.model_id.as_str()), Some(self.model_name.as_str()))
+    }
+
     /// 从数据库查询模型+平台信息，自动检测本地模型类型
     pub fn from_db(state: &State<'_, DbState>, model_id: &str) -> Result<Self, String> {
         Self::from_db_state(state.inner(), model_id)

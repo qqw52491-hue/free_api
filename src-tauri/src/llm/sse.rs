@@ -43,6 +43,30 @@ pub struct RawUsage {
     pub prompt_tokens: i64,
     pub completion_tokens: i64,
     pub cached_tokens: i64,
+    pub(crate) prompt_reported: bool,
+    pub(crate) completion_reported: bool,
+    pub(crate) cached_reported: bool,
+}
+
+impl RawUsage {
+    pub(crate) fn has_reported_totals(&self) -> bool {
+        self.prompt_reported && self.completion_reported
+    }
+
+    fn merge_reported(&mut self, update: Self) {
+        if update.prompt_reported {
+            self.prompt_tokens = update.prompt_tokens;
+            self.prompt_reported = true;
+        }
+        if update.completion_reported {
+            self.completion_tokens = update.completion_tokens;
+            self.completion_reported = true;
+        }
+        if update.cached_reported {
+            self.cached_tokens = update.cached_tokens;
+            self.cached_reported = true;
+        }
+    }
 }
 
 pub struct StreamResult {
@@ -93,12 +117,12 @@ fn parse_usage(json: &serde_json::Value) -> Option<RawUsage> {
         .get("prompt_tokens")
         .or_else(|| usage.get("input_tokens"))
         .and_then(|v| v.as_i64())
-        .unwrap_or(0);
+        .filter(|n| *n >= 0);
     let completion = usage
         .get("completion_tokens")
         .or_else(|| usage.get("output_tokens"))
         .and_then(|v| v.as_i64())
-        .unwrap_or(0);
+        .filter(|n| *n >= 0);
 
     // 多平台前缀缓存命中 Token 提取：
     // 1. OpenAI / OpenRouter: prompt_tokens_details.cached_tokens
@@ -124,13 +148,16 @@ fn parse_usage(json: &serde_json::Value) -> Option<RawUsage> {
                 .get("cached_content_token_count")
                 .and_then(|v| v.as_i64())
         })
-        .unwrap_or(0);
+        .filter(|n| *n >= 0);
 
-    if prompt > 0 || completion > 0 || cached > 0 {
+    if prompt.is_some() || completion.is_some() || cached.is_some() {
         Some(RawUsage {
-            prompt_tokens: prompt,
-            completion_tokens: completion,
-            cached_tokens: cached,
+            prompt_tokens: prompt.unwrap_or(0),
+            completion_tokens: completion.unwrap_or(0),
+            cached_tokens: cached.unwrap_or(0),
+            prompt_reported: prompt.is_some(),
+            completion_reported: completion.is_some(),
+            cached_reported: cached.is_some(),
         })
     } else {
         None
@@ -189,8 +216,8 @@ pub(crate) fn process_sse_line<F: FnMut(StreamEvent) -> bool>(
                 }
             }
 
-            if usage.is_some() {
-                *usage_data = usage;
+            if let Some(update) = usage {
+                usage_data.get_or_insert_with(RawUsage::default).merge_reported(update);
             }
         }
     }
@@ -199,6 +226,27 @@ pub(crate) fn process_sse_line<F: FnMut(StreamEvent) -> bool>(
 
 #[cfg(test)]
 mod response_end_tests {
+    #[test]
+    fn streamed_usage_merges_input_and_output_without_losing_reported_zero() {
+        let mut thinking = String::new();
+        let mut content = String::new();
+        let mut usage = None;
+        let mut reason = None;
+        let mut started = None;
+        for frame in [
+            r#"data: {"usage":{"input_tokens":123,"cache_read_input_tokens":96}}"#,
+            r#"data: {"usage":{"output_tokens":12}}"#,
+            r#"data: {"usage":{"output_tokens":0}}"#,
+        ] {
+            assert!(super::process_sse_line(
+                frame, &mut thinking, &mut content, &mut usage, &mut reason, &mut started, &mut |_| true,
+            ));
+        }
+        let usage = usage.unwrap();
+        assert!(usage.has_reported_totals());
+        assert_eq!((usage.prompt_tokens, usage.completion_tokens, usage.cached_tokens), (123, 0, 96));
+    }
+
     #[test]
     fn video_run_finish_reason_survives_usage_only_chunk() {
         let mut thinking = String::new();

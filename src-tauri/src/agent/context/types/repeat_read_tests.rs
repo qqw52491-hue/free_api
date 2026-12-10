@@ -263,18 +263,19 @@
     }
 
     #[test]
-    fn run_telemetry_renders_facts_only() {
-        use crate::agent::context::render::ContextRenderer;
-        // 首步之前无遥测
-        assert!(ContextRenderer::render_run_telemetry(0, 0, 0, None, 0).is_empty());
-        let out = ContextRenderer::render_run_telemetry(12, 1_234_567, 45_678, Some(67_890), 1_000_000);
-        assert!(out.contains("step=12"));
-        assert!(out.contains("1234567"));
-        assert!(out.contains("45678"));
-        assert!(out.contains("67890"));
-        assert!(out.contains("(7%)"));
-        // 不含任何节奏暗示词
-        for banned in ["收敛", "停止", "上限", "尽快", "太多"] {
-            assert!(!out.contains(banned), "遥测卡不得含认知暗示词 {}: {}", banned, out);
-        }
+    fn full_state_card_retains_the_step_without_injecting_usage() {
+        use crate::agent::types::{RequestUsageSnapshot, TokenUsage, UsageSource};
+        let mut context = SandwichContext::new("system".into(), "goal".into());
+        context.current_step_id = 12;
+        context.run_prompt_tokens = 1_234_567;
+        context.last_reported_prompt_tokens = Some(67_890);
+        context.last_request_usage = Some(RequestUsageSnapshot::new(
+            &TokenUsage::new(67_890, 456, 0, 1_000_000, 0, 0, 0.0),
+            UsageSource::Provider,
+        ));
+        let messages = serde_json::to_string(&context.assemble_messages()).unwrap();
+        assert!(messages.contains("【当前步骤】step=12"));
+        assert!(!messages.contains("1234567"));
+        assert!(!messages.contains("67890"));
+        assert!(!messages.contains("【运行遥测】"));
     }

@@ -118,6 +118,32 @@ pub(super) enum ArmOutcome {
     Done(DispatchResult),
 }
 
+pub(super) fn current_model_result(context: &crate::agent::context::SandwichContext) -> DispatchResult {
+    DispatchResult {
+        view: None,
+        success: true,
+        stdout: crate::llm::current_model_receipt(
+            context.last_execution_model.as_deref(), context.last_execution_model_name.as_deref(),
+        ),
+        stderr: String::new(),
+        route: "runtime:current_model".into(),
+    }
+}
+
+pub(super) fn request_metadata_result(tool: &str, context: &crate::agent::context::SandwichContext) -> Option<DispatchResult> {
+    match tool.to_ascii_lowercase().as_str() {
+        "current_model" => Some(current_model_result(context)),
+        "context_usage" => Some(DispatchResult {
+            view: None,
+            success: true,
+            stdout: json!(context.last_request_usage).to_string(),
+            stderr: String::new(),
+            route: "runtime:context_usage".into(),
+        }),
+        _ => None,
+    }
+}
+
 /// 执行持久化状态机的 RunTool 阶段。
 ///
 /// 调用前为未知或可能有副作用的操作创建 pending checkpoint；人工等待也以
@@ -176,6 +202,9 @@ pub async fn run_tool_phase(
                 &final_session_id,
                 json!({"run_id": parent_run_id, "type": "step_start", "step_id": step_id, "description": &inst.description}),
             ).map_err(|e| e.to_string())?;
+            if let Some(result) = request_metadata_result(&instruction_tool, context) {
+                return Ok(result);
+            }
             return Ok(crate::agent::child_reviewer::main_executor::tool(state.inner(),parent_run_id,&program,inst,registry_state.inner(),interrupt_rx).await);
         }
     }
@@ -587,7 +616,9 @@ pub async fn run_tool_phase(
         interrupt_rx,
     };
 
-    let dispatch_result = if inst.get_tool().eq_ignore_ascii_case("child_task")
+    let dispatch_result = if let Some(result) = request_metadata_result(&instruction_tool, ctx.context) {
+        result
+    } else if inst.get_tool().eq_ignore_ascii_case("child_task")
         || inst.get_action().eq_ignore_ascii_case("child_task")
     {
         dispatch_child_task::dispatch_child_task(&mut ctx, inst).await?

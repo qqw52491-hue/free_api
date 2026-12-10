@@ -1209,3 +1209,17 @@ fn prepare_payload_preserves_outputs_for_both_entry_shapes_without_state_updates
     let legacy: AgentInstruction = serde_json::from_value(json!({"prepare_finish":{"summary":"old"}})).unwrap();
     assert_eq!(delivery_payload(&legacy), json!({"summary":"old"}));
 }
+#[test]
+fn cancelled_reviewer_feedback_reselects_before_offering_takeover() {
+    let cancelled = super::ReviewResult::cancelled("人工排除", "stopped-model,another-model", "hash");
+    let exclusions = std::collections::BTreeSet::from(["stopped-model".into(), "another-model".into()]);
+    assert!(!super::all_review_models_excluded("stopped-model,available-model", &exclusions));
+    assert!(!super::all_review_models_excluded("", &exclusions));
+    let retry = super::review_failure_report(&cancelled, 0, super::all_review_models_excluded(&cancelled.model_id, &exclusions));
+    assert!(retry.contains("再次调用 finish"));
+    assert!(!retry.contains("ask_human(kind: final_review_takeover)"));
+    let unavailable = super::ReviewResult::failed_open(crate::agent::review_team::NO_REVIEW_MODEL, "none", "hash");
+    let takeover = super::review_failure_report(&unavailable, 0, false);
+    assert!(takeover.contains(crate::agent::review_team::NO_REVIEW_MODEL));
+    assert!(takeover.contains("ask_human(kind: final_review_takeover)"));
+}

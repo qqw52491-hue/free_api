@@ -237,10 +237,13 @@ async fn real_silent_child_is_cancelled_without_waiting_for_its_provider() {
 }
 
 #[tokio::test]
-async fn real_silent_finish_stops_independently_and_is_not_redispatched_to_backup() {
+async fn real_silent_finish_stops_independently_and_next_review_uses_backup() {
     use crate::agent::{reviewer_gatekeeper::*, router::ModelRoutingConfig};
     use tauri::Listener;
     let mock = crate::agent::child_reviewer::retirement_tests::MockReviewer::silent().await;
+    let backup = crate::agent::child_reviewer::retirement_tests::MockReviewer::new(vec![
+        json!({"verdict":"passed","score":90,"summary":"备用审查完成","blocking_issues":[],"nit_issues":[]}),
+    ]).await;
     let session = uuid::Uuid::new_v4().to_string();
     let mut context = SandwichContext::new("sys".into(), "生成并核对报告".into());
     let baseline = GitBaseline::capture(&mock.root);
@@ -251,7 +254,15 @@ async fn real_silent_finish_stops_independently_and_is_not_redispatched_to_backu
     let mut routing = ModelRoutingConfig::default();
     routing.role_models.insert("reviewer".into(), "mock".into());
     routing.reviewer_backup_model = "backup".into();
-    mock.db.0.lock().unwrap().execute("INSERT INTO models (id,platform_id,name,display_name,created_at) VALUES ('backup','mock','backup','backup','now')", []).unwrap();
+    let backup_url: String = backup.db.0.lock().unwrap()
+        .query_row("SELECT base_url FROM platforms WHERE id='mock'", [], |row| row.get(0)).unwrap();
+    {
+        let conn = mock.db.0.lock().unwrap();
+        conn.execute("INSERT INTO platforms (id,name,base_url,api_key,created_at)
+            VALUES ('backup','backup',?1,'test-only','now')", [backup_url]).unwrap();
+        conn.execute("INSERT INTO models (id,platform_id,name,display_name,created_at)
+            VALUES ('backup','backup','backup','backup','now')", []).unwrap();
+    }
     let app = tauri::test::mock_app();
     let events = std::sync::Arc::new(Mutex::new(Vec::<Value>::new()));
     let out = events.clone();
@@ -261,6 +272,11 @@ async fn real_silent_finish_stops_independently_and_is_not_redispatched_to_backu
     let (parent, mut rx) = watch::channel(0);
     let mut triage = crate::agent::triage::TriageVerdict::fallback("fixture");
     triage.final_review_mode = "artifact_quality".into();
+    triage.final_review_roles = vec!["quality_specialist".into()];
+    crate::agent::tools::role_manager::upsert_card(&mock.db, &json!({
+        "name":"quality_specialist","allowed_kinds":"reviewer","model_id":"mock",
+        "persona_prompt":"PRESERVE_QUALITY_SPECIALIST_ON_REVIEW_MODEL_CHANGE"
+    })).unwrap();
     let review = evaluate_finish_diff(app.handle(), &mock.db, &context, &routing, 1, &mock.root, &baseline,
         chrono::Utc::now(), &session, &mut rx, None, None, &[], None, None, &[], None, Some(&triage), None, Some("本轮报告"), &[], false);
     let cancel = async {
@@ -279,8 +295,14 @@ async fn real_silent_finish_stops_independently_and_is_not_redispatched_to_backu
     assert_eq!(*parent.borrow(), 0);
     assert_eq!(mock.requests.lock().unwrap().len(), 1, "人工停止不触发备用重派");
     assert!(events.lock().unwrap().iter().any(|event| event["phase"] == "cancelled"));
-    let again = evaluate_finish_diff(app.handle(), &mock.db, &context, &routing, 2, &mock.root, &baseline,
-        chrono::Utc::now(), &session, &mut rx, None, None, &[], None, None, &[], None, Some(&triage), None, Some("再次核对报告"), &[], false).await.result;
-    assert_eq!(again.verdict, "cancelled");
+    assert!(backup.requests.lock().unwrap().is_empty(), "停止当前审查不自动启动下一次");
+    let again = tokio::time::timeout(std::time::Duration::from_secs(5),
+        evaluate_finish_diff(app.handle(), &mock.db, &context, &routing, 2, &mock.root, &baseline,
+            chrono::Utc::now(), &session, &mut rx, None, None, &[], None, None, &[], None, Some(&triage),
+            None, Some("再次核对报告"), &[], false)).await.unwrap().result;
+    assert!(again.is_passed(), "{again:?}");
+    assert_eq!(again.model_id, "backup");
+    assert_eq!(backup.requests.lock().unwrap().len(), 1);
+    assert!(backup.requests.lock().unwrap()[0].to_string().contains("PRESERVE_QUALITY_SPECIALIST_ON_REVIEW_MODEL_CHANGE"));
     assert_eq!(mock.requests.lock().unwrap().len(), 1, "再次终审不调用已排除的模型");
 }

@@ -99,7 +99,7 @@ fn visible_tools_use_runtime_aliases_without_granting_dispatch() {
     assert!(visibility::tool(&config, "local_file"));
     assert!(!visibility::tool(&config, "child_task"));
     assert!(!config.permits("local_file.write"));
-    assert_eq!(visibility::reviewer_index(&config, 0, false), "finish");
+    assert_eq!(visibility::reviewer_index(&config, 0, false), "finish, current_model, context_usage");
     let index = visibility::reviewer_index(&config, 30, true);
     assert!(index.contains("read_file"));
     assert!(!index.contains("verify"));
@@ -171,7 +171,7 @@ fn review_entry_keeps_project_rules_and_uses_effective_permissions() {
     let index = visibility::reviewer_index(&config, 30, false);
     assert!(menu.contains(&index));
     let no_budget = visibility::reviewer_menu(&config, 0, false);
-    assert!(no_budget.contains("】finish\n"));
+    assert!(no_budget.contains("】finish, current_model, context_usage\n"));
     assert!(!no_budget.contains("{\"parallel\":"));
 }
 #[test]

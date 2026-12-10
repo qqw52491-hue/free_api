@@ -148,24 +148,6 @@ pub async fn handle_submit_plan(
     if review_policy["requested"] != review_policy["effective"] {
         context.add_host_feedback(&format!("【审查配置】请求值与生效值见 {}。空值或非法值不覆盖，免审/减审申请不自动放宽已有配置；按生效值和固定开关执行，确需放宽时交人工决定。", review_policy));
     }
-    // 优先使用入口推荐中获授权的角色；不可用时沿用 Tech Lead/基础卡策略，不绕过排除或停用。
-    let recommended = checkpoint.triage_verdict.as_ref()
-        .map(|v| v.pre_review_roles.as_slice()).unwrap_or(&[]);
-    let card = match crate::agent::review_team::recommended_primary(
-        db, recommended, &model_routing.disabled_role_cards,
-    ).map(Ok).unwrap_or_else(|| crate::agent::tools::role_manager::resolve_plan_reviewer_card(
-        db, &model_routing.disabled_role_cards,
-    )) {
-        Ok(card) => card,
-        Err(error) => {
-            let notice = format!("方案审查角色未启动：{error}");
-            if record_human_review_dispatch_failure(checkpoint, submission, step_id, vec![notice.clone()]) {
-                return reject(format!("{notice}；方案已保存但未经审查，可重试或请求人工仲裁。"), "submit_plan:dispatch_failed");
-            }
-            return reject(format!("【⚠️ submit_plan 已拒绝】{error}"), "plan_liveness:submit_plan_role_unavailable");
-        },
-    };
-
     // ---- 组装 Tech Lead 评审证据包 ----
     // 契约约束：child_reviewer.question 拒绝一切控制字符（含 \n），必须单行；
     // 多行证据包走 evidence_excerpt（仅长度校验，允许换行）。
@@ -301,6 +283,24 @@ pub async fn handle_submit_plan(
         "revision_reason": submission.revision_reason.trim(),
         "superseded_plan_summary": superseded_summary,
     });
+    let routing = crate::agent::router::AgentRouter::route_for_role(
+        context, model_routing, step_id, crate::agent::router::roles::REVIEWER,
+    );
+    let (card, reviewer_model, default_model, models) = match select_plan_reviewer(
+        db, final_session_id, context, model_routing, &routing.model_id,
+        checkpoint.triage_verdict.as_ref().map(|v| v.pre_review_roles.as_slice()).unwrap_or(&[]),
+        &target_files, &custom_inputs,
+    ) {
+        Ok(selection) => selection,
+        Err(error) => {
+            let notice = format!("方案审查未启动：{error}");
+            let saved = record_human_review_dispatch_failure(checkpoint, submission, step_id, vec![notice.clone()]);
+            return reject(format!("{notice}；{}",
+                if saved { "方案已保存但未经审查，可重试或请求人工仲裁。" }
+                else { "本次未批准方案；若无法派发审查，可请求人工方案审批。" }),
+                "submit_plan:dispatch_failed");
+        }
+    };
     // ---- 角色卡 input_schema 必填校验（输入侧硬约束，与输出侧 custom_schema 对称）----
     if let Err(err) =
         crate::agent::tools::role_manager::validate_dispatch_inputs(&card, Some(&custom_inputs))
@@ -339,6 +339,7 @@ pub async fn handle_submit_plan(
     let mut effective_params = json!({
         "role": card.name,
         "role_label": card.label,
+        "host_role_model_locked": card.locked_model().is_some(),
         "question": question,
         "evidence_excerpt": evidence_excerpt,
         "evidence_refs": evidence_refs,
@@ -399,34 +400,6 @@ pub async fn handle_submit_plan(
         effective_params["specialized_context"] = json!(spec);
     }
 
-    // ---- 路由与异构优选（与 child_reviewer 常规派发同一条路径）----
-    let routing = crate::agent::router::AgentRouter::route_for_role(
-        context,
-        model_routing,
-        step_id,
-        crate::agent::router::roles::REVIEWER,
-    );
-    let has_explicit_reviewer_slot = model_routing
-        .role_models
-        .get(crate::agent::router::roles::REVIEWER)
-        .map(|s| !s.trim().is_empty())
-        .unwrap_or(false);
-    let mut reviewer_model = if card.model_id.is_empty() {
-        routing.model_id.clone()
-    } else {
-        card.model_id.clone()
-    };
-    if model_routing.auto_cross_family_reviewer
-        && card.model_id.is_empty()
-        && reviewer_model == routing.model_id
-        && !has_explicit_reviewer_slot
-    {
-        let (preferred, _note) = crate::agent::router::prefer_cross_family_reviewer(
-            &*db.0.lock().unwrap(),
-            &reviewer_model,
-        );
-        reviewer_model = preferred;
-    }
     let persona = crate::agent::tools::role_manager::persona_block(&card)
         + &crate::agent::tools::role_manager::skills_block(db, &card, Some(workspace_dir));
     let mut snapshot = crate::agent::child_reviewer::PlanReviewerDispatchSnapshot::new(
@@ -450,18 +423,61 @@ pub async fn handle_submit_plan(
 
     let cards = crate::agent::review_team::review_team_where(
         db, context, &target_files, &model_routing.disabled_role_cards,
-        model_routing.stage_review_committee, Some(card),
-        |candidate| crate::agent::tools::role_manager::validate_dispatch_inputs(
-            candidate, effective_params.get("custom_inputs"),
-        ).is_ok(),
+        model_routing.stage_review_committee, Some(card.clone()),
+        |candidate| candidate.name == card.name || (
+            models.model_for_role(Some(candidate), &default_model, model_routing).is_some()
+                && crate::agent::tools::role_manager::validate_dispatch_inputs(
+                    candidate, effective_params.get("custom_inputs"),
+                ).is_ok()
+        ),
     );
     let snapshots = team::prepare_snapshots(
-        db, workspace_dir, model_routing, &routing, snapshot, &cards,
+        db, workspace_dir, snapshot, &cards,
+        |card| models.model_for_role(Some(card), &default_model, model_routing).map(str::to_owned),
     ).await;
     team::dispatch_plan_team(Some(app.clone()), db, parent_run_id, final_session_id,
         workspace_dir, checkpoint, submission, step_id, discussion_round, is_revision,
         model_routing.stage_review_committee, snapshots, interrupt_rx).await
 
+}
+
+pub(crate) fn select_plan_reviewer(
+    db: &DbState,
+    session: &str,
+    context: &crate::agent::context::SandwichContext,
+    routing: &crate::agent::router::ModelRoutingConfig,
+    base_model: &str,
+    recommended: &[String],
+    paths: &[String],
+    inputs: &serde_json::Value,
+) -> Result<(crate::agent::tools::role_manager::RoleCard, String, String, crate::agent::review_team::ReviewModels), String> {
+    use crate::agent::review_team::{self, ReviewModels, NO_REVIEW_MODEL};
+    use crate::agent::tools::role_manager::{resolve_plan_reviewer_card, validate_dispatch_inputs};
+
+    let models = ReviewModels::load(db, session, &routing.disabled_role_cards)?;
+    let (default_model, _) = models.default_model(db, routing, base_model)?;
+    let disabled = &routing.disabled_role_cards;
+    if !models.has_exclusions() {
+        let primary = review_team::recommended_primary(db, recommended, disabled)
+            .map(Ok).unwrap_or_else(|| resolve_plan_reviewer_card(db, disabled))?;
+        if let Some(model) = models.model_for_role(Some(&primary), &default_model, routing).map(str::to_owned) {
+            return Ok((primary, model, default_model, models));
+        }
+    }
+    let accepts_inputs = |card: &crate::agent::tools::role_manager::RoleCard| {
+        validate_dispatch_inputs(card, Some(inputs)).is_ok()
+    };
+    let eligible = |card: &crate::agent::tools::role_manager::RoleCard| {
+        models.model_for_role(Some(card), &default_model, routing).is_some() && accepts_inputs(card)
+    };
+    let card = review_team::recommended_primary_where(db, recommended, disabled, &eligible)
+        .or_else(|| resolve_plan_reviewer_card(db, disabled).ok().filter(&eligible))
+        .or_else(|| review_team::select_review_cards(db, context, paths, disabled, false, eligible)
+            .into_iter().next());
+    let card = card.ok_or(NO_REVIEW_MODEL)?;
+    let model = models.model_for_role(Some(&card), &default_model, routing)
+        .ok_or(NO_REVIEW_MODEL)?.to_owned();
+    Ok((card, model, default_model, models))
 }
 
 /// 仅组合审批保存未启动的方案：这是失败事实而非虚构批次或自动批准。

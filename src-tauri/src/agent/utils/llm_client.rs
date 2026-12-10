@@ -2,7 +2,7 @@ use crate::agent::events::EngineEmit;
 use crate::{
     agent::{
         context::{ChatMessage, SandwichContext},
-        types::{AgentInstruction, StepExecutionError, TokenUsage},
+        types::{AgentInstruction, RequestUsageSnapshot, StepExecutionError, TokenUsage, UsageSource},
         utils::{
             extract_json_from_text, normalize_raw_instruction_value, streaming_finish_preview,
             repair_json,
@@ -305,6 +305,45 @@ pub fn log_llm_exchange_to_file(
     }
 }
 
+fn usage_for_request(
+    model_config: &ModelConfig,
+    api_messages: &[serde_json::Value],
+    result: &llm::StreamResult,
+) -> (TokenUsage, UsageSource) {
+    let (prompt, completion, cached, source) = match result.usage.filter(|usage| usage.has_reported_totals()) {
+        Some(raw) => (raw.prompt_tokens, raw.completion_tokens, raw.cached_tokens, UsageSource::Provider),
+        None => {
+            let (prompt, completion) = llm::estimate_usage(
+                api_messages, result.full_response.len(), model_config.context_window,
+            );
+            (prompt, completion, 0, UsageSource::Estimated)
+        }
+    };
+    (
+        TokenUsage::new(
+            prompt, completion, cached, model_config.context_window, result.ttft_ms,
+            result.total_duration_ms, result.tokens_per_second,
+        ),
+        source,
+    )
+}
+
+pub(crate) fn review_request_metadata(
+    tool: &str,
+    config: &ModelConfig,
+    messages: &[serde_json::Value],
+    result: &llm::StreamResult,
+) -> Option<String> {
+    match tool {
+        "current_model" => Some(config.current_model_receipt()),
+        "context_usage" => {
+            let (usage, source) = usage_for_request(config, messages, result);
+            Some(json!(RequestUsageSnapshot::new(&usage, source)).to_string())
+        }
+        _ => None,
+    }
+}
+
 /// 辅助 LLM 调用（子 Agent / 门禁审查）归档：写入 `<session>__<suffix>.json`
 /// 独立文件，与主会话归档同 schema，供卡带提取（真实审查员牌）与停摆排查使用。
 ///
@@ -323,33 +362,7 @@ pub fn log_auxiliary_llm_exchange(
     status: &str,
     error: Option<&str>,
 ) {
-    let usage = result.map(|res| match res.usage {
-        Some(raw) => TokenUsage::new(
-            raw.prompt_tokens,
-            raw.completion_tokens,
-            raw.cached_tokens,
-            model_config.context_window,
-            res.ttft_ms,
-            res.total_duration_ms,
-            res.tokens_per_second,
-        ),
-        None => {
-            let (est_p, est_c) = llm::estimate_usage(
-                api_messages,
-                res.full_response.len(),
-                model_config.context_window,
-            );
-            TokenUsage::new(
-                est_p,
-                est_c,
-                0,
-                model_config.context_window,
-                res.ttft_ms,
-                res.total_duration_ms,
-                res.tokens_per_second,
-            )
-        }
-    });
+    let usage = result.map(|res| usage_for_request(model_config, api_messages, res).0);
     log_llm_exchange_to_file(
         &format!("{}__{}", parent_session_id, log_suffix),
         call_index,
@@ -365,7 +378,13 @@ pub fn log_auxiliary_llm_exchange(
     );
 }
 
-pub async fn call_llm(
+#[derive(Debug)]
+pub(crate) struct InstructionRequest {
+    pub model_name: String,
+    pub usage: RequestUsageSnapshot,
+}
+
+pub(crate) async fn call_llm(
     messages: &SandwichContext,
     state: &State<'_, DbState>,
     model_id: String,
@@ -379,7 +398,7 @@ pub async fn call_llm(
     reasoning_effort: &str,
     _can_early_challenge_finish: bool,
     interrupt_rx: &mut watch::Receiver<u64>,
-) -> Result<(AgentInstruction, TokenUsage, String, Option<usize>), StepExecutionError> {
+) -> Result<(AgentInstruction, TokenUsage, String, Option<usize>, InstructionRequest), StepExecutionError> {
     // 1. 从数据库解析模型配置
     let config = ModelConfig::from_db(state, &model_id)?;
     config.log_platform_info();
@@ -628,38 +647,10 @@ pub async fn call_llm(
 
 
         // 6. Token 用量与速度指标统计（usage 来源区分：provider 真实值 / estimated 估算）
-        let (token_usage, usage_source) = match result.usage {
-            Some(raw) => (
-                TokenUsage::new(
-                    raw.prompt_tokens,
-                    raw.completion_tokens,
-                    raw.cached_tokens,
-                    config.context_window,
-                    result.ttft_ms,
-                    result.total_duration_ms,
-                    result.tokens_per_second,
-                ),
-                "provider",
-            ),
-            None => {
-                let (est_p, est_c) = llm::estimate_usage(
-                    &api_values,
-                    result.full_response.len(),
-                    config.context_window,
-                );
-                let usage = TokenUsage::new(
-                    est_p,
-                    est_c,
-                    0,
-                    config.context_window,
-                    result.ttft_ms,
-                    result.total_duration_ms,
-                    result.tokens_per_second,
-                );
-                println!("⚠️ API 未返回 usage，使用估算值: {}", usage.summary());
-                (usage, "estimated")
-            }
-        };
+        let (token_usage, usage_source) = usage_for_request(&config, &api_values, &result);
+        if matches!(usage_source, UsageSource::Estimated) {
+            println!("⚠️ API 未返回完整 usage，使用估算值: {}", token_usage.summary());
+        }
 
         println!("{}", token_usage.summary());
         if let Some(app_handle) = app {
@@ -710,7 +701,7 @@ pub async fn call_llm(
                         } else {
                             "regeneration_retry"
                         },
-                        usage_source,
+                        usage_source: usage_source.as_str(),
                         outcome: "instruction_ready",
                         request_try: current_try as i64,
                         transport_attempt_count: result.attempt_count as i64,
@@ -741,11 +732,16 @@ pub async fn call_llm(
                 }
                 let calibration_history_estimate =
                     uses_primary_prompt.then_some(history_estimate_at_request);
+                let request = InstructionRequest {
+                    model_name: config.model_name,
+                    usage: RequestUsageSnapshot::new(&token_usage, usage_source),
+                };
                 return Ok((
                     inst,
                     token_usage,
                     result.thinking_text,
                     calibration_history_estimate,
+                    request,
                 ));
             }
             Err(e) => {
@@ -765,7 +761,7 @@ pub async fn call_llm(
                         } else {
                             "regeneration_retry"
                         },
-                        usage_source,
+                        usage_source: usage_source.as_str(),
                         outcome,
                         request_try: current_try as i64,
                         transport_attempt_count: result.attempt_count as i64,

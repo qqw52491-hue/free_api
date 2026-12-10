@@ -271,11 +271,10 @@ async fn cleared_anomaly_keeps_review_of_new_material_and_its_blockers() {
 
 #[tokio::test]
 async fn finish_receipt_reports_both_primary_and_backup_failures() {
-    let mut scenario = Scenario::new(vec![json!({"invalid":"missing verdict"})], false, None).await;
+    let mut scenario = Scenario::new(vec![json!({"invalid":"missing verdict"}); 2], false, None).await;
     scenario.routing.reviewer_backup_model = "backup".into();
     {
         let conn = scenario.mock.db.0.lock().unwrap();
-        conn.execute("DELETE FROM models WHERE id='mock'", []).unwrap();
         conn.execute(
             "INSERT INTO models (id,platform_id,name,display_name,created_at) VALUES ('backup','mock','backup','backup','now')",
             [],
@@ -289,9 +288,11 @@ async fn finish_receipt_reports_both_primary_and_backup_failures() {
     assert_eq!(review.model_id, "backup");
     let diagnostic = evaluation.receipt.blockers.join("\n");
     assert!(diagnostic.contains("主 Reviewer（mock）"), "{diagnostic}");
-    assert!(diagnostic.contains("加载 Reviewer 模型配置失败"), "{diagnostic}");
     assert!(diagnostic.contains("备用 Reviewer（backup）"), "{diagnostic}");
     assert!(diagnostic.contains("Reviewer 判决格式错误"), "{diagnostic}");
+    let requests = scenario.mock.requests.lock().unwrap();
+    assert_eq!(requests.first().unwrap()["model"], "test-model");
+    assert_eq!(requests.last().unwrap()["model"], "backup");
 }
 
 #[tokio::test]

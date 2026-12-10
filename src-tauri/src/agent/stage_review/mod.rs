@@ -192,8 +192,11 @@ fn resolve_adaptive_reviewer_cards(
     disabled_cards: &[String],
     is_committee: bool,
     recommended: &[String],
+    allowed: impl Fn(&crate::agent::tools::role_manager::RoleCard) -> bool,
 ) -> Vec<crate::agent::tools::role_manager::RoleCard> {
-    use crate::agent::review_team::review_inputs_available;
+    let review_inputs_available = |card: &crate::agent::tools::role_manager::RoleCard| {
+        allowed(card) && crate::agent::review_team::review_inputs_available(card)
+    };
     if let Some(primary) =
         crate::agent::review_team::recommended_primary_where(db, recommended, disabled_cards, review_inputs_available)
     {
@@ -223,6 +226,7 @@ fn select_stage_cards(
     context: &SandwichContext,
     checkpoint: &AgentCheckpoint,
     model_routing: &ModelRoutingConfig,
+    allowed: impl Fn(&crate::agent::tools::role_manager::RoleCard) -> bool,
 ) -> Option<Vec<crate::agent::tools::role_manager::RoleCard>> {
     if checkpoint.stages.stage_review == Some(false) {
         return None;
@@ -275,6 +279,7 @@ fn select_stage_cards(
                 .as_ref()
                 .map(|v| v.stage_review_roles.as_slice())
                 .unwrap_or(&[]),
+            allowed,
         )
     };
 
@@ -336,7 +341,14 @@ pub async fn dispatch(
     step_id: usize,
     interrupt_rx: watch::Receiver<u64>,
 ) -> Result<(), String> {
-    let Some(role_cards) = select_stage_cards(db, context, checkpoint, model_routing) else {
+    use crate::agent::review_team::{ReviewModels, NO_REVIEW_MODEL};
+    let routing = AgentRouter::route_for_role(
+        context, model_routing, step_id, router::roles::REVIEWER,
+    );
+    let models = ReviewModels::load(db, session_id, &model_routing.disabled_role_cards)?;
+    let (default_model, cross_family_note) = models.default_model(db, model_routing, &routing.model_id)?;
+    let Some(role_cards) = select_stage_cards(db, context, checkpoint, model_routing,
+        |card| models.model_for_role(Some(card), &default_model, model_routing).is_some()) else {
         return Ok(());
     };
     let (role_cards, notices) = stage_cards_with_available_inputs(
@@ -345,12 +357,16 @@ pub async fn dispatch(
     for notice in notices {
         let _ = app.emit_agent_log(&session_id, notice);
     }
-    let routing = AgentRouter::route_for_role(
-        context,
-        model_routing,
-        step_id,
-        router::roles::REVIEWER,
-    );
+    let role_models = role_cards.iter().map(|card| {
+        models.model_for_role(Some(card), &default_model, model_routing).ok_or(NO_REVIEW_MODEL)
+    }).collect::<Result<Vec<_>, _>>()?;
+    let base_reviewer = if role_cards.is_empty() {
+        let model = models.model_for_role(None, &default_model, model_routing).ok_or(NO_REVIEW_MODEL)?;
+        crate::agent::review_control::ensure_allowed(db, session_id, model)?;
+        Some(model)
+    } else {
+        None
+    };
 
     // 新一轮阶段审查重置拦截状态（final_only 跨阶段累加 carry-over 到收尾审查，不可清空）
     checkpoint.clear_stage_review_blockers();
@@ -369,24 +385,7 @@ pub async fn dispatch(
         extras.push(write_context.clone());
     }
 
-    if role_cards.is_empty() {
-        // 无挂载专家卡：走系统默认的跨家族异构对抗模型兜底
-        let (model_to_use, cross_family_note) = {
-            let conn = db.0.lock().map_err(|e| e.to_string())?;
-            let has_explicit_reviewer_slot = model_routing
-                .role_models
-                .get(router::roles::REVIEWER)
-                .map(|s| !s.trim().is_empty())
-                .unwrap_or(false);
-
-            if has_explicit_reviewer_slot || !model_routing.auto_cross_family_reviewer {
-                (routing.model_id.clone(), None)
-            } else {
-                router::prefer_cross_family_reviewer(&conn, &routing.model_id)
-            }
-        };
-        crate::agent::review_control::ensure_allowed(db, session_id, &model_to_use)?;
-
+    if let Some(model_to_use) = base_reviewer {
         let evidence = build_stage_evidence(context, workspace, None, &extras);
         let question = "阶段级写入审查：审查当前阶段变更是否满足阶段目标且无 blocking 缺陷".to_string();
         let params = json!({
@@ -403,7 +402,7 @@ pub async fn dispatch(
         let envelope = crate::agent::protocol::DispatchEnvelope::reviewer(
             parent_run_id,
             session_id,
-            &model_to_use,
+            model_to_use,
             params,
         )
         .with_task_id(format!("stage_review_{}", checkpoint.step_id))
@@ -418,7 +417,8 @@ pub async fn dispatch(
 
         record_stage_dispatch(checkpoint, context, &stage_batch_id, &child_run_id, &envelope);
 
-        let note_text = cross_family_note.map(|n| format!(":{}", n)).unwrap_or_default();
+        let note_text = cross_family_note.filter(|_| model_to_use == default_model)
+            .map(|note| format!("：{note}")).unwrap_or_default();
         let _ = app.emit_agent_log(
             &session_id,
             format!("📋 阶段审查已派发 ({}){}", child_run_id, note_text),
@@ -431,31 +431,7 @@ pub async fn dispatch(
     let stage_batch_id = format!("stage-batch-{}-{}", checkpoint.step_id, uuid::Uuid::new_v4());
     let mut dispatched_run_ids = Vec::new();
     let mut launch_failures = Vec::new();
-    for card in &role_cards {
-        let model_to_use = {
-            let conn = db.0.lock().map_err(|e| e.to_string())?;
-            let has_explicit_reviewer_slot = model_routing
-                .role_models
-                .get(router::roles::REVIEWER)
-                .map(|s| !s.trim().is_empty())
-                .unwrap_or(false);
-
-            // 优先级：角色卡自带 model_id > 会话级 reviewer 算力槽 > 跨家族优选（与派发审查/探针一致）
-            if !card.model_id.is_empty() {
-                card.model_id.clone()
-            } else if has_explicit_reviewer_slot {
-                routing.model_id.clone()
-            } else if model_routing.auto_cross_family_reviewer {
-                router::prefer_cross_family_reviewer(&conn, &routing.model_id).0
-            } else {
-                routing.model_id.clone()
-            }
-        };
-        if let Err(note) = crate::agent::review_control::ensure_allowed(db, session_id, &model_to_use) {
-            let _ = app.emit_agent_log(&session_id, format!("{}：{note}", card.label));
-            continue;
-        }
-
+    for (card, model_to_use) in role_cards.iter().zip(role_models) {
         let focus_context = {
             let domains = card.parse_focus_domains();
             if !domains.is_empty() {
@@ -479,6 +455,7 @@ pub async fn dispatch(
         let params = json!({
             "role": card.name,
             "role_label": card.label,
+            "host_role_model_locked": card.locked_model().is_some(),
             "model": &model_to_use,
             "question": question,
             "evidence_excerpt": evidence,
@@ -497,7 +474,7 @@ pub async fn dispatch(
         let mut envelope = crate::agent::protocol::DispatchEnvelope::reviewer(
             parent_run_id,
             session_id,
-            &model_to_use,
+            model_to_use,
             params,
         )
         .with_task_id(format!("stage_review_{}_{}", checkpoint.step_id, card.name))

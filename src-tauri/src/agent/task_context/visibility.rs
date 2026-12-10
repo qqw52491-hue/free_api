@@ -28,9 +28,9 @@ pub(crate) fn restricted_menu(config: &ExecutionConfig) -> String {
 }
 
 /// Metadata for the review adapter's supported tools; runtime still authorizes
-/// each call. Zero budget exposes only result submission.
+/// each call. Self model metadata is available alongside result submission.
 fn reviewer_tools(config: &ExecutionConfig, budget: u32, verify: bool) -> Vec<&'static str> {
-    let mut names = vec!["finish"];
+    let mut names = vec!["finish", "current_model", "context_usage"];
     if budget > 0 {
         names.extend([
             "read_file",
@@ -79,7 +79,7 @@ pub(crate) fn reviewer_menu(config: &ExecutionConfig, budget: u32, verify: bool)
     if names.contains(&"read_child_result") {
         menu.push_str("\n用 read_child_result(child_run_id, offset?, limit?) 查看有权访问的子执行交付；有下一页时用 next_offset 续查。");
     }
-    if names.iter().any(|name| !matches!(*name, "finish" | "verify")) {
+    if names.iter().any(|name| !matches!(*name, "finish" | "verify" | "current_model" | "context_usage")) {
         menu.push_str("\n可自行将互不依赖的取证调用放进同一个 {\"parallel\":[{\"tool\":\"工具名\",\"params\":{...}},...]}；每个分支单独校验和计入取证预算。verify 和 finish 单独调用。");
     }
     menu

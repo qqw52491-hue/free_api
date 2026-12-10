@@ -59,6 +59,7 @@ pub(crate) async fn handler_role_cards(
                 "name": card.name,
                 "label": card.label,
                 "model_id": card.model_id,
+                "model_locked": card.model_locked,
                 "scope_hints": card.scope_hints,
                 "enabled": card.enabled,
             })

@@ -8,10 +8,9 @@ mod tests;
 pub(super) async fn prepare_snapshots(
     db: &DbState,
     workspace: &Path,
-    routing_config: &crate::agent::router::ModelRoutingConfig,
-    routing: &crate::agent::router::RoutingDecision,
     mut primary: PlanReviewerDispatchSnapshot,
     cards: &[RoleCard],
+    select_model: impl Fn(&RoleCard) -> Option<String>,
 ) -> Vec<PlanReviewerDispatchSnapshot> {
     let declared_execution = primary.params.get("execution").cloned();
     if let Some(card) = cards.first() {
@@ -23,29 +22,14 @@ pub(super) async fn prepare_snapshots(
     primary.params["model"] = json!(primary.model);
     let mut snapshots = vec![primary.clone()];
     for card in cards.iter().skip(1) {
+        let Some(model) = select_model(card) else { continue; };
         let mut snapshot = primary.clone();
-        snapshot.model = if card.model_id.trim().is_empty() {
-            routing.model_id.clone()
-        } else {
-            card.model_id.clone()
-        };
-        if routing_config.auto_cross_family_reviewer
-            && card.model_id.trim().is_empty()
-            && routing_config
-                .role_models
-                .get("reviewer")
-                .is_none_or(|s| s.trim().is_empty())
-        {
-            snapshot.model = crate::agent::router::prefer_cross_family_reviewer(
-                &*db.0.lock().unwrap(),
-                &snapshot.model,
-            )
-            .0;
-        }
+        snapshot.model = model;
         snapshot.persona = crate::agent::tools::role_manager::persona_block(card)
             + &crate::agent::tools::role_manager::skills_block(db, card, Some(workspace));
         snapshot.params["role"] = json!(card.name);
         snapshot.params["role_label"] = json!(card.label);
+        snapshot.params["host_role_model_locked"] = json!(card.locked_model().is_some());
         snapshot.params["model"] = json!(snapshot.model);
         if let Some(params) = snapshot.params.as_object_mut() {
             match &declared_execution {

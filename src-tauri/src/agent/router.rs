@@ -147,6 +147,14 @@ pub fn prefer_cross_family_reviewer(
     conn: &rusqlite::Connection,
     current_model: &str,
 ) -> (String, Option<String>) {
+    prefer_available_cross_family_reviewer(conn, current_model, |_| true)
+}
+
+pub(crate) fn prefer_available_cross_family_reviewer(
+    conn: &rusqlite::Connection,
+    current_model: &str,
+    available: impl Fn(&str) -> bool,
+) -> (String, Option<String>) {
     // 家族判定必须用模型【名称】——传入的 current_model 与候选均为 UUID，
     // 对 UUID 判家族恒为 "other"（模型 ID 不代表家族）。
     // 查名失败时回退用原值判（兼容直接传模型名的调用方）。
@@ -172,7 +180,7 @@ pub fn prefer_cross_family_reviewer(
     let failed = recently_failed_models(conn);
     let alternative = models.iter().find(|(id, name)| {
         let family = model_family(name);
-        family != current_family && family != "other" && !failed.contains(id)
+        family != current_family && family != "other" && !failed.contains(id) && available(id)
     });
     match alternative {
         Some((m, m_name)) => (

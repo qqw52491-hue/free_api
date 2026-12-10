@@ -50,6 +50,16 @@ pub(super) async fn dispatch_child_reviewer(
             purpose = Some(requested);
         }
         let ad_hoc = purpose == Some("ad_hoc");
+        if !ad_hoc && items.iter().any(|item| item.get("model_id").is_some()) {
+            return Ok(ArmOutcome::Early(DispatchResult {
+                view: None, stdout: String::new(), success: false,
+                stderr: "正式方案审查由宿主选用允许的模型；model_id 仅用于主动专项审查。本次未派发。".into(),
+                route: "child_reviewer:invalid_model_override".into(),
+            }));
+        }
+        let review_models = crate::agent::review_team::ReviewModels::load(
+            ctx.state.inner(), ctx.final_session_id, &ctx.model_routing.disabled_role_cards,
+        )?;
         // 记录派发前的消费状态：若本次派发一个任务都没起来，需原样回滚，避免白耗一轮审查预算。
         let pre_dispatch_consumed = ctx.checkpoint.plan_reviewer_consumed;
         // 方案审查轮数上限只约束批准前的方案审查讨论；
@@ -109,13 +119,7 @@ pub(super) async fn dispatch_child_reviewer(
         );
         let model_tier = routing.tier.to_string();
         let reasoning_effort = ctx.model_routing.reasoning_effort_for(&routing.tier).to_string();
-        // 优先级：角色卡自带 model_id > 会话级 reviewer 算力槽（role_models.reviewer）> 路由默认。
-        // 与探针/写入一致：角色卡明确选了模型就按卡走，槽只管没有角色卡模型的派发。
-        let explicit_reviewer_slot = ctx.model_routing
-            .role_models
-            .get(crate::agent::router::roles::REVIEWER)
-            .map(|s| !s.trim().is_empty())
-            .unwrap_or(false);
+        let slot_model = ctx.model_routing.role_override("reviewer").map(|slot| slot.model_id);
         let total = items.len();
         let is_batch = total > 1;
         // 同批联合会审归组：全部成员共享 batch_id，台账可按批联查
@@ -150,15 +154,14 @@ pub(super) async fn dispatch_child_reviewer(
                 dispatch_input_incomplete = true;
                 continue;
             }
-            let mut reviewer_persona = String::new();
-            let mut reviewer_model = routing.model_id.clone();
+            let mut reviewer_persona;
             let mut effective_params = child_params.clone();
             if let Some(obj) = effective_params.as_object_mut() {
                 obj.remove("max_concurrency");
             }
 
             let mut reviewer_custom_schema = None;
-            let mut card_model_bound = false;
+            let selected_card;
             if let Some(role_name) = child_params.get("role").and_then(|v| v.as_str()) {
                 if crate::agent::tools::role_manager::is_card_disabled_for(&ctx.model_routing.disabled_role_cards, role_name, "reviewer") {
                     item_reports.push(format!(
@@ -184,10 +187,6 @@ pub(super) async fn dispatch_child_reviewer(
                         effective_params["role_label"] = json!(card.label);
                         if let Some(schema) = card.parse_custom_schema() {
                             reviewer_custom_schema = Some(schema);
-                        }
-                        if !card.model_id.is_empty() {
-                            reviewer_model = card.model_id.clone();
-                            card_model_bound = true;
                         }
                         if card.max_concurrency > 0 {
                             effective_params["max_concurrency"] = json!(card.max_concurrency.min(crate::agent::child_reviewer::MAX_TOTAL_CHILDREN_PER_RUN as i64));
@@ -232,6 +231,7 @@ pub(super) async fn dispatch_child_reviewer(
                         if let Some(merged) = merged_inputs {
                             effective_params["custom_inputs"] = merged;
                         }
+                        selected_card = card;
                     }
                     None => {
                         item_reports.push(format!(
@@ -294,13 +294,10 @@ pub(super) async fn dispatch_child_reviewer(
                     if let Some(schema) = card.parse_custom_schema() {
                         reviewer_custom_schema = Some(schema);
                     }
-                    if !card.model_id.is_empty() {
-                        reviewer_model = card.model_id.clone();
-                        card_model_bound = true;
-                    }
                     if card.max_concurrency > 0 {
                         effective_params["max_concurrency"] = json!(card.max_concurrency.min(crate::agent::child_reviewer::MAX_TOTAL_CHILDREN_PER_RUN as i64));
                     }
+                    selected_card = card;
                 } else {
                     item_reports.push(format!("[{}/{}] ❌ 系统基础 reviewer 尚未初始化，请重启应用。", item_num, total));
                     fail_count += 1;
@@ -312,12 +309,10 @@ pub(super) async fn dispatch_child_reviewer(
                 ctx.final_session_id,
                 "child_reviewer:cross_family_check",
             );
-            if ctx.model_routing.auto_cross_family_reviewer
-                && !card_model_bound
-                && reviewer_model == routing.model_id
-                && !explicit_reviewer_slot
-            {
-                // 未被角色卡钉死且未被会话显式指定时应用配置级异构优选；说明写进派发报告，人工可见
+            let parent_model = ctx.context.last_execution_model.as_deref().unwrap_or(&routing.model_id);
+            let mut default_model = parent_model.to_owned();
+            if ctx.model_routing.auto_cross_family_reviewer && slot_model.is_none()
+                && effective_params.get("model_id").is_none() && selected_card.model_id.is_empty() {
                 // 有界锁：实弹中派发曾在 DB 取用处冻死（无界 lock 在持锁者冻结时焊死 tokio 任务）
                 let conn = ctx
                     .state
@@ -325,12 +320,13 @@ pub(super) async fn dispatch_child_reviewer(
                     .writer_bounded(std::time::Duration::from_secs(15))
                     .await
                     .map_err(|e| format!("派发审查官时获取写锁失败: {e}"))?;
-                let (preferred, note) = crate::agent::router::prefer_cross_family_reviewer(
+                let (preferred, note) = crate::agent::router::prefer_available_cross_family_reviewer(
                     &conn,
-                    &reviewer_model,
+                    parent_model,
+                    |id| review_models.allows(id),
                 );
                 drop(conn);
-                reviewer_model = preferred;
+                default_model = preferred;
                 if let Some(note) = note {
                     item_reports.push(format!("[{}/{}]{}", item_num, total, note));
                 }
@@ -354,16 +350,42 @@ pub(super) async fn dispatch_child_reviewer(
                 ctx.workspace_dir,
             );
 
-            let slot_bound=ctx.model_routing.role_override("reviewer").is_some();
-            let parent_model=ctx.context.last_execution_model.as_deref().unwrap_or(&routing.model_id);
-            let locked=if card_model_bound {Some((reviewer_model.as_str(),"role_card"))} else if slot_bound {Some((reviewer_model.as_str(),"role_slot"))} else {None};
-            let configured_cross_family=ctx.model_routing.auto_cross_family_reviewer && locked.is_none() && effective_params.get("model_id").is_none();
-            let parent_model=if configured_cross_family {reviewer_model.as_str()}else{parent_model};
-            let selection=crate::agent::child_task::models::select(&effective_params,parent_model,locked)
-                .and_then(|selection|{crate::agent::child_task::models::validate(ctx.state.inner(),&selection)?;Ok(selection)});
+            let selection=crate::agent::child_task::models::select_for_role(
+                &effective_params, &default_model, Some(&selected_card), slot_model.as_deref(),
+            );
             let mut selection=match selection {Ok(s)=>s,Err(e)=>{item_reports.push(format!("[{}/{}] {e}",item_num,total));fail_count+=1;continue;}};
-            if configured_cross_family {selection.source="configured_cross_family".into();}
-            reviewer_model=selection.model_id.clone();
+            if selection.source == "parent_execution" && default_model != parent_model {
+                selection.source = "configured_cross_family".into();
+            }
+            if !review_models.allows(&selection.model_id) {
+                if selection.source == "dispatch_override" {
+                    item_reports.push(format!("[{item_num}/{total}] 审查模型 {} 未启用或已被本任务排除；本次未派发。请选择其他已启用模型。", selection.model_id));
+                    fail_count += 1;
+                    continue;
+                }
+                let (review_default, _) = review_models.default_model(ctx.state.inner(), ctx.model_routing, &routing.model_id)?;
+                match review_models.model_for_role(Some(&selected_card), &review_default, ctx.model_routing) {
+                    Some(replacement) => {
+                        let _ = ctx.app.emit_agent_log(ctx.final_session_id,
+                            format!("当前审查模型不可用，角色 {} 改用模型 {replacement}。", selected_card.name));
+                        selection.model_id = replacement.to_owned();
+                        selection.source = "review_model_fallback".into();
+                    }
+                    None => {
+                        let follow_up = if ad_hoc { "" } else { " 可请求人工方案审批。" };
+                        item_reports.push(format!("[{item_num}/{total}] {}{follow_up}", crate::agent::review_team::NO_REVIEW_MODEL));
+                        fail_count += 1;
+                        continue;
+                    }
+                }
+            }
+            if let Err(error) = crate::agent::child_task::models::validate(ctx.state.inner(), &selection) {
+                item_reports.push(format!("[{item_num}/{total}] {error}"));
+                fail_count += 1;
+                continue;
+            }
+            let reviewer_model = selection.model_id.clone();
+            effective_params["host_role_model_locked"] = json!(selected_card.locked_model().is_some());
             effective_params["model_selection"]=json!(selection);
 
             if ad_hoc {

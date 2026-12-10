@@ -360,6 +360,45 @@ impl<'de> Deserialize<'de> for MemoryItem {
 }
 
 // ==================== Token 用量统计 ====================
+pub(crate) const CONTEXT_USAGE_TOOL_PROMPT: &str = r#"需要核对自己刚完成的模型请求用量时，单独调用 {"tool":"context_usage","params":{}}。占比按（输入 + 输出）/ 配置窗口计算；usage_source 为 provider（供应商回传）或 estimated（本地估算）。缺少请求记录时返回 null。"#;
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum UsageSource {
+    Provider,
+    Estimated,
+}
+
+impl UsageSource {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Provider => "provider",
+            Self::Estimated => "estimated",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub(crate) struct RequestUsageSnapshot {
+    pub prompt_tokens: i64,
+    pub completion_tokens: i64,
+    pub context_window: i64,
+    pub usage_percent: f64,
+    pub usage_source: UsageSource,
+}
+
+impl RequestUsageSnapshot {
+    pub(crate) fn new(usage: &TokenUsage, usage_source: UsageSource) -> Self {
+        Self {
+            prompt_tokens: usage.prompt_tokens,
+            completion_tokens: usage.completion_tokens,
+            context_window: usage.context_window,
+            usage_percent: usage.usage_percent,
+            usage_source,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct TokenUsage {
     pub prompt_tokens: i64,

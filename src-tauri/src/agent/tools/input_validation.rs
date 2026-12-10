@@ -221,6 +221,9 @@ fn validate_child_item_with_role(db: &DbState, tool: &str, params: &Value, valid
     crate::agent::execution::runtime::ExecutionConfig::parse(params, if tool=="child_task" {"task"}else{tool})?;
     optional(tool, params, "role", "string")?;
     optional(tool, params, "custom_inputs", "object")?;
+    if tool == "child_reviewer" {
+        crate::agent::child_task::models::requested(params)?;
+    }
     if tool == "child_writer" {
         optional(tool, params, "test_command", "string")?;
     }
@@ -528,8 +531,8 @@ mod tests {
     #[test]
     fn role_writer_defaults_still_apply_before_required_request_checks() {
         let db = empty_db();
-        db.0.lock().unwrap().execute_batch("CREATE TABLE agent_role_cards(id TEXT, name TEXT, label TEXT, model_id TEXT, persona_prompt TEXT, scope_hints TEXT, default_test_command TEXT, enabled INTEGER, allowed_kinds TEXT, hard_scope TEXT, max_concurrency INTEGER, custom_schema TEXT, focus_domains TEXT, input_schema TEXT, allowed_skills TEXT, allowed_mcp TEXT, execution_defaults TEXT NOT NULL DEFAULT '');").unwrap();
-        db.0.lock().unwrap().execute_batch("INSERT INTO agent_role_cards VALUES ('id','writer_role','Writer','','','src/a.rs','cargo check',1,'writer','',0,'','','','','','');").unwrap();
+        db.0.lock().unwrap().execute_batch("CREATE TABLE agent_role_cards(id TEXT, name TEXT, label TEXT, model_id TEXT, persona_prompt TEXT, scope_hints TEXT, default_test_command TEXT, enabled INTEGER, allowed_kinds TEXT, hard_scope TEXT, max_concurrency INTEGER, custom_schema TEXT, focus_domains TEXT, input_schema TEXT, allowed_skills TEXT, allowed_mcp TEXT, execution_defaults TEXT NOT NULL DEFAULT '', model_locked INTEGER NOT NULL DEFAULT 0);").unwrap();
+        db.0.lock().unwrap().execute_batch("INSERT INTO agent_role_cards VALUES ('id','writer_role','Writer','','','src/a.rs','cargo check',1,'writer','',0,'','','','','','',0);").unwrap();
         let inst: AgentInstruction = serde_json::from_value(
             json!({"tool":"child_writer","command":{"role":"writer_role","task":"fix"}}),
         )

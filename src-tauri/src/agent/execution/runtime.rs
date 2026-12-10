@@ -119,6 +119,8 @@ impl ExecutionConfig {
         matches!(
             tool,
             "finish"
+                | "current_model"
+                | "context_usage"
                 | "submit_plan"
                 | "prepare_finish"
                 | "request_retriage"

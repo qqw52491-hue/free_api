@@ -1,18 +1,112 @@
 //! 审查人数与专家选择共用现有规则，不推断任务质量或新增审查触发条件。
 use crate::agent::{context::SandwichContext, tools::role_manager::RoleCard};
 use crate::db::DbState;
+use std::collections::BTreeSet;
+
 pub(crate) const MAX_REVIEWERS: usize = 3;
+pub(crate) const NO_REVIEW_MODEL: &str = "当前环节没有可用的审查模型，请检查模型配置、锁定及本任务排除。";
 #[cfg(test)]
 pub(crate) mod tests;
+
+/// A task's exclusions apply only to reviewer routing. Dispatch still checks
+/// the latest saved exclusions in case the user stops a reviewer during selection.
+pub(crate) struct ReviewModels {
+    excluded: BTreeSet<String>,
+    enabled: BTreeSet<String>,
+    configured_alternates: BTreeSet<String>,
+}
+
+fn enabled_review_models(db: &DbState) -> Result<BTreeSet<String>, String> {
+    let conn = db.0.lock().map_err(|error| error.to_string())?;
+    let mut stmt = conn.prepare(
+        "SELECT m.id FROM models m JOIN platforms p ON p.id = m.platform_id
+         WHERE m.enabled = 1 AND trim(m.name) <> '' AND trim(p.base_url) <> ''",
+    ).map_err(|error| error.to_string())?;
+    let rows = stmt.query_map([], |row| row.get(0)).map_err(|error| error.to_string())?;
+    rows.collect::<rusqlite::Result<BTreeSet<String>>>().map_err(|error| error.to_string())
+}
+
+impl ReviewModels {
+    pub(crate) fn load(db: &DbState, session: &str, disabled_roles: &[String]) -> Result<Self, String> {
+        let excluded = crate::agent::review_control::excluded_models(db, session)?;
+        let enabled = enabled_review_models(db)?;
+        let configured_alternates = if excluded.is_empty() {
+            BTreeSet::new()
+        } else {
+            crate::agent::tools::role_manager::list_cards(db, false)?.into_iter()
+                .filter(|card| available_reviewer(card, disabled_roles))
+                .map(|card| card.model_id)
+                .filter(|id| enabled.contains(id) && !excluded.contains(id))
+                .collect()
+        };
+        Ok(Self { excluded, enabled, configured_alternates })
+    }
+
+    pub(crate) fn has_exclusions(&self) -> bool {
+        !self.excluded.is_empty()
+    }
+
+    pub(crate) fn exclusions(&self) -> &BTreeSet<String> {
+        &self.excluded
+    }
+
+    pub(crate) fn allows(&self, model: &str) -> bool {
+        !self.excluded.contains(model) && self.enabled.contains(model)
+    }
+
+    pub(crate) fn default_model(
+        &self,
+        db: &DbState,
+        routing: &crate::agent::router::ModelRoutingConfig,
+        model: &str,
+    ) -> Result<(String, Option<String>), String> {
+        if !routing.auto_cross_family_reviewer
+            || routing.role_models.get("reviewer").is_some_and(|id| !id.trim().is_empty())
+        {
+            return Ok((model.to_owned(), None));
+        }
+        let conn = db.0.lock().map_err(|error| error.to_string())?;
+        Ok(crate::agent::router::prefer_available_cross_family_reviewer(&conn, model, |id| self.allows(id)))
+    }
+
+    pub(crate) fn backup<'a>(&self, routing: &'a crate::agent::router::ModelRoutingConfig) -> Option<&'a str> {
+        let id = routing.reviewer_backup_model.trim();
+        self.allows(id).then_some(id)
+    }
+
+    pub(crate) fn final_default_model(
+        &self, db: &DbState, routing: &crate::agent::router::ModelRoutingConfig, model: &str,
+    ) -> Result<String, String> {
+        if self.allows(model) {
+            return Ok(model.to_owned());
+        }
+        self.default_model(db, routing, model).map(|(model, _)| model)
+    }
+    pub(crate) fn model_for_role<'a>(
+        &'a self,
+        card: Option<&'a RoleCard>,
+        default_model: &'a str,
+        routing: &'a crate::agent::router::ModelRoutingConfig,
+    ) -> Option<&'a str> {
+        if let Some(locked) = card.and_then(RoleCard::locked_model) {
+            return self.allows(locked).then_some(locked);
+        }
+        card.map(|card| card.model_id.as_str()).filter(|id| self.allows(id))
+            .or_else(|| self.allows(default_model).then_some(default_model))
+            .or_else(|| self.backup(routing))
+            .or_else(|| self.configured_alternates.first().map(String::as_str))
+    }
+}
 
 pub(crate) fn final_review_policy_fingerprint(
     db: &DbState,
     routing: &crate::agent::router::ModelRoutingConfig,
     recommended: &[String],
+    excluded: &BTreeSet<String>,
 ) -> String {
     use sha2::{Digest, Sha256};
     let card = final_review_primary(db, recommended, &routing.disabled_role_cards);
-    let cards = routing.stage_review_committee.then(|| {
+    let cards = (routing.stage_review_committee || !excluded.is_empty()).then(|| {
         crate::agent::tools::role_manager::list_cards(db, false).ok().map(|cards| {
             cards.into_iter().filter(|candidate| {
                 available_reviewer(candidate, &routing.disabled_role_cards)
@@ -20,15 +114,28 @@ pub(crate) fn final_review_policy_fingerprint(
             }).collect::<Vec<_>>()
         })
     }).flatten();
+    let mut policy = serde_json::json!({"committee":routing.stage_review_committee,"primary":card,"cards":cards,
+        "reviewer":routing.role_models.get("reviewer"),
+        "fallback_models":[routing.pro,routing.flash,routing.vision],
+        "backup":routing.reviewer_backup_model,
+        "cross_family":routing.auto_cross_family_reviewer});
+    if !excluded.is_empty() {
+        policy["excluded"] = serde_json::json!(excluded);
+    }
+    if let Ok(enabled) = enabled_review_models(db) {
+        let candidates = [routing.pro.as_str(), routing.flash.as_str(), routing.vision.as_str(),
+            routing.reviewer_backup_model.as_str(), routing.role_models.get("reviewer").map_or("", String::as_str)]
+            .into_iter()
+            .chain(card.iter().map(|card| card.model_id.as_str()))
+            .chain(cards.iter().flatten().map(|card| card.model_id.as_str()));
+        let unavailable: BTreeSet<_> = candidates
+            .filter(|id| !id.trim().is_empty() && !enabled.contains(*id)).collect();
+        policy["unavailable_models"] = serde_json::json!(unavailable);
+    }
     format!(
         "{:x}",
         Sha256::digest(
-            crate::agent::context::determinism::canonical_json(serde_json::json!({"committee":routing.stage_review_committee,"primary":card,"cards":cards,
-                "reviewer":routing.role_models.get("reviewer"),
-                "fallback_models":[routing.pro,routing.flash,routing.vision],
-                "backup":routing.reviewer_backup_model,
-                "cross_family":routing.auto_cross_family_reviewer}))
-            .as_bytes()
+            crate::agent::context::determinism::canonical_json(policy).as_bytes()
         )
     )
 }
@@ -43,8 +150,17 @@ pub(crate) fn review_inputs_available(card: &RoleCard) -> bool {
 }
 
 pub(crate) fn final_review_primary(db: &DbState, names: &[String], disabled: &[String]) -> Option<RoleCard> {
+    final_review_primary_where(db, names, disabled, |_| true)
+}
+
+pub(crate) fn final_review_primary_where(
+    db: &DbState,
+    names: &[String],
+    disabled: &[String],
+    eligible: impl Fn(&RoleCard) -> bool,
+) -> Option<RoleCard> {
     names.iter().map(String::as_str).chain(std::iter::once("reviewer"))
-        .find_map(|name| find_reviewer(db, name, disabled).filter(review_inputs_available))
+        .find_map(|name| find_reviewer(db, name, disabled).filter(|card| review_inputs_available(card) && eligible(card)))
 }
 
 pub(crate) fn select_review_cards(

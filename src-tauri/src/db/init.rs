@@ -583,6 +583,7 @@ pub fn init_db(path: &PathBuf) -> Result<Connection> {
         );",
     )?;
     let _ = conn.execute("ALTER TABLE agent_role_cards ADD COLUMN execution_defaults TEXT NOT NULL DEFAULT ''", []);
+    let _ = conn.execute("ALTER TABLE agent_role_cards ADD COLUMN model_locked INTEGER NOT NULL DEFAULT 0", []);
     let _ = conn.execute("ALTER TABLE agent_child_runs ADD COLUMN execution_config_json TEXT", []);
     let _ = conn.execute("ALTER TABLE agent_child_runs ADD COLUMN execution_checkpoint_json TEXT", []);
     let _ = conn.execute("ALTER TABLE agent_child_runs ADD COLUMN execution_version INTEGER NOT NULL DEFAULT 0", []);

@@ -68,6 +68,7 @@ impl Fixture {
             crate::agent::types::TokenUsage,
             String,
             Option<usize>,
+            crate::agent::utils::llm_client::InstructionRequest,
         ),
         crate::agent::types::StepExecutionError,
     > {
@@ -84,6 +85,7 @@ impl Fixture {
             crate::agent::types::TokenUsage,
             String,
             Option<usize>,
+            crate::agent::utils::llm_client::InstructionRequest,
         ),
         crate::agent::types::StepExecutionError,
     > {
@@ -130,6 +132,78 @@ fn reasoning_only() -> Value {
 }
 
 #[tokio::test]
+async fn current_model_reports_the_request_name_after_the_registry_changes() {
+    let instruction = json!({"tool":"current_model","params":{}}).to_string();
+    let fixture = Fixture::new(vec![response(&instruction, Some("stop"))]).await;
+    let (instruction, _, _, _, request) = fixture.run().await.unwrap();
+    let model_name = request.model_name;
+    assert_eq!(instruction.get_tool(), "current_model");
+    assert_eq!(fixture.requests.lock().unwrap()[0]["model"], model_name);
+    fixture.data.db.0.lock().unwrap().execute(
+        "UPDATE models SET name='renamed-after-request' WHERE id='mock'", [],
+    ).unwrap();
+    let mut context = SandwichContext::new("system".into(), "goal".into());
+    context.last_execution_model = Some("mock".into());
+    context.last_execution_model_name = Some(model_name.clone());
+    let checkpoint = crate::agent::checkpoint::AgentCheckpoint::new("model-query".into(), &context);
+    let mut restored = SandwichContext::new("system".into(), "goal".into());
+    checkpoint.data.restore_into(&mut restored);
+    let result = crate::agent::loop_runner::current_model_result(&restored);
+    assert!(result.success);
+    assert_eq!(serde_json::from_str::<Value>(&result.stdout).unwrap(),
+        json!({"model_id":"mock","model_name":model_name}));
+    let mut old = serde_json::to_value(&checkpoint.data).unwrap();
+    old.as_object_mut().unwrap().remove("last_execution_model_name");
+    let old_checkpoint: crate::agent::checkpoint::DurableAgentContext = serde_json::from_value(old).unwrap();
+    old_checkpoint.restore_into(&mut restored);
+    assert_eq!(serde_json::from_str::<Value>(&crate::agent::loop_runner::current_model_result(&restored).stdout).unwrap(),
+        json!({"model_id":"mock","model_name":null}));
+}
+
+#[tokio::test]
+async fn context_usage_reports_the_last_completed_request_with_its_source() {
+    let instruction = json!({"tool":"context_usage","params":{}}).to_string();
+    for (source, partial_usage) in [("provider", false), ("estimated", false), ("estimated", true)] {
+        let mut reply = response(&instruction, Some("stop"));
+        if partial_usage {
+            reply["usage"].as_object_mut().unwrap().remove("prompt_tokens");
+        } else if source == "estimated" {
+            reply.as_object_mut().unwrap().remove("usage");
+        }
+        let fixture = Fixture::new(vec![reply]).await;
+        let (instruction, usage, _, _, request) = fixture.run().await.unwrap();
+        let mut context = SandwichContext::new("system".into(), "goal".into());
+        context.last_request_usage = Some(request.usage);
+        let checkpoint = crate::agent::checkpoint::AgentCheckpoint::new("usage-query".into(), &context);
+        let saved = serde_json::to_value(&checkpoint.data).unwrap();
+        let old: crate::agent::checkpoint::DurableAgentContext = serde_json::from_value(saved.clone()).unwrap();
+        let mut restored = SandwichContext::new("system".into(), "goal".into());
+        old.restore_into(&mut restored);
+        let result = crate::agent::loop_runner::request_metadata_result(&instruction.get_tool(), &restored).unwrap();
+        assert!(result.success);
+        let mut receipt: Value = serde_json::from_str(&result.stdout).unwrap();
+        let actual_percent = receipt.as_object_mut().unwrap().remove("usage_percent").unwrap();
+        assert!((actual_percent.as_f64().unwrap() - usage.usage_percent).abs() < 1e-9);
+        assert_eq!(receipt, json!({
+            "prompt_tokens": usage.prompt_tokens,
+            "completion_tokens": usage.completion_tokens,
+            "context_window": usage.context_window,
+            "usage_source": source,
+        }));
+        if source == "provider" {
+            assert_eq!((usage.prompt_tokens, usage.completion_tokens), (100, 10));
+        } else {
+            assert!(usage.prompt_tokens > 0 && usage.completion_tokens > 0);
+        }
+        let mut old = saved;
+        old.as_object_mut().unwrap().remove("last_request_usage");
+        let old: crate::agent::checkpoint::DurableAgentContext = serde_json::from_value(old).unwrap();
+        old.restore_into(&mut restored);
+        assert_eq!(crate::agent::loop_runner::request_metadata_result("context_usage", &restored).unwrap().stdout, "null");
+    }
+}
+
+#[tokio::test]
 async fn human_reply_decision_uses_the_normal_model_request_and_actual_host_application() {
     use crate::agent::checkpoint::AgentCheckpoint;
     let mut context = SandwichContext::new("fixture system".into(), "理解用户回复并继续任务".into());
@@ -145,7 +219,7 @@ async fn human_reply_decision_uses_the_normal_model_request_and_actual_host_appl
     let app = tauri::test::mock_app();
     app.manage(f.data.db.clone());
     let (_sender, mut interrupt) = watch::channel(0);
-    let (inst, _, _, _) = call_llm(&context, &app.state::<DbState>(), "mock".into(), "flash", None, 1, "reply-model", None, false, 0, "auto", false, &mut interrupt).await.unwrap();
+    let (inst, _, _, _, _) = call_llm(&context, &app.state::<DbState>(), "mock".into(), "flash", None, 1, "reply-model", None, false, 0, "auto", false, &mut interrupt).await.unwrap();
     cp.apply_human_reply_decision(&f.data.db, &mut context, inst.human_reply_decision.as_ref().unwrap()).unwrap();
     assert!(cp.git_destructive_approved_scopes.is_empty());
     let result = run_agent_step(&f.data.db, "reply-model", &inst, &PluginRegistry::new(), Some(&f.data.root));
@@ -200,7 +274,7 @@ async fn empty_responses_retry_the_same_request_and_dispatch_on_the_fifth_attemp
     let mut responses = vec![response("", Some("stop")); 4];
     responses.push(response(&read("evidence.txt"), Some("stop")));
     let f = Fixture::new(responses).await;
-    let (instruction, _, _, _) = f.run().await.unwrap();
+    let (instruction, _, _, _, _) = f.run().await.unwrap();
     let result = run_agent_step(
         &f.data.db, "fixture", &instruction, &PluginRegistry::new(), Some(&f.data.root),
     );
@@ -261,7 +335,7 @@ async fn reasoning_only_correction_regenerates_once_from_original_context() {
     ])
     .await;
 
-    let (instruction, _, _, calibration) = f.run().await.unwrap();
+    let (instruction, _, _, calibration, _) = f.run().await.unwrap();
     assert!(calibration.is_none());
     let result = run_agent_step(
         &f.data.db,
@@ -312,7 +386,7 @@ async fn generation_correction_preserves_history_and_dispatches_the_complete_ins
         response(&read("evidence.txt"), Some("stop")),
     ])
     .await;
-    let (instruction, _, _, _) = f.run().await.unwrap();
+    let (instruction, _, _, _, _) = f.run().await.unwrap();
     let result = run_agent_step(
         &f.data.db,
         "fixture",

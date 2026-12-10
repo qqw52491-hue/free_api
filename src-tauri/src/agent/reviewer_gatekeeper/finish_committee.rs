@@ -30,9 +30,23 @@ pub(super) async fn evaluate_committee<R: tauri::Runtime>(
     snapshot: &ReviewMaterialSnapshot,
     mechanical_anomalies: &[String],
 ) -> ReviewResult {
-    let primary = crate::agent::review_team::final_review_primary(
+    use crate::agent::review_team::{self, ReviewModels};
+    let models = match ReviewModels::load(db, session_id, &model_routing.disabled_role_cards) {
+        Ok(models) => models,
+        Err(error) => return ReviewResult::failed_open(&error, "none", &snapshot.hash),
+    };
+    let base_model = AgentRouter::route_for_role(context, model_routing, step_id, roles::REVIEWER).model_id;
+    let default_model = match models.final_default_model(db, model_routing, &base_model) {
+        Ok(model) => model,
+        Err(error) => return ReviewResult::failed_open(&error, "none", &snapshot.hash),
+    };
+    let eligible = |card: &crate::agent::tools::role_manager::RoleCard| {
+        models.model_for_role(Some(card), &default_model, model_routing).is_some()
+            && review_team::review_inputs_available(card)
+    };
+    let primary = review_team::final_review_primary_where(
         db, triage.map(|v| v.final_review_roles.as_slice()).unwrap_or(&[]),
-        &model_routing.disabled_role_cards,
+        &model_routing.disabled_role_cards, &eligible,
     );
     let cards = crate::agent::review_team::review_team_where(
         db,
@@ -41,7 +55,7 @@ pub(super) async fn evaluate_committee<R: tauri::Runtime>(
         &model_routing.disabled_role_cards,
         true,
         primary,
-        crate::agent::review_team::review_inputs_available,
+        eligible,
     );
     if cards.is_empty() {
         let mut result = evaluate_finish_diff_single(
@@ -69,12 +83,15 @@ pub(super) async fn evaluate_committee<R: tauri::Runtime>(
             mechanical_anomalies,
             "finish-review",
             None,
+            None,
         )
         .await;
-        result.summary = format!(
-            "已选择多人终审，但无可用专家卡，实际按基础单人审查处理；{}",
-            result.summary
-        );
+        let summary = if result.is_service_failure() {
+            "已选择多人终审，未取得有效专家或基础审查结论"
+        } else {
+            "已选择多人终审，但无可用专家卡，实际按基础单人审查处理"
+        };
+        result.summary = format!("{summary}；{}", result.summary);
         return result;
     }
     let interrupt_generation = *interrupt_rx.borrow();
@@ -118,6 +135,7 @@ pub(super) async fn evaluate_committee<R: tauri::Runtime>(
                 mechanical_anomalies,
                 &suffix,
                 Some(verification_lock),
+                Some(card.clone()),
             )
             .await;
             (label, result)
@@ -157,6 +175,8 @@ fn aggregate_committee_results(results: Vec<(String, ReviewResult)>) -> ReviewRe
         "rejected"
     } else if valid > 0 {
         "passed"
+    } else if count > 0 && cancelled == count {
+        "cancelled"
     } else if failed > 0 {
         "failed_open"
     } else {

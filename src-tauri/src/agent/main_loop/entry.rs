@@ -242,14 +242,25 @@ pub(crate) async fn try_plan_reviewer_failover(
     let Some(failed_id) = failed_run_id else { return Ok(None) };
     let mut dispatch = checkpoint.reviewer_dispatches.get(failed_id).cloned()
         .ok_or_else(|| format!("审查 {failed_id} 缺少原始派发快照，不能猜测或借用别人的审查题目"))?;
+    if dispatch.params["host_role_model_locked"] == true {
+        return Ok(None);
+    }
+    if let Some(role) = dispatch.params["role"].as_str() {
+        if crate::agent::tools::role_manager::resolve_enabled_card(state, role)?
+            .as_ref().and_then(|card| card.locked_model()).is_some() {
+            return Ok(None);
+        }
+    }
     let selected = {
         let conn = state.0.lock().map_err(|e| e.to_string())?;
         crate::agent::router::configured_reviewer_backup(&conn, &dispatch.model, backup_model)?
     };
-    let Some((model, name)) = selected else { return Ok(None) };
+    let Some((model, _)) = selected else { return Ok(None) };
+    crate::agent::review_control::ensure_allowed(state, session_id, &model)?;
     dispatch.model = model;
     if let Some(obj) = dispatch.params.as_object_mut() {
-        obj.insert("role_label".into(), json!(format!("🛡️ 用户配置的备用审查官 ({name})")));
+        obj.insert("model".into(), json!(dispatch.model));
+        obj.insert("model_selection".into(), json!({"model_id": dispatch.model, "source": "reviewer_backup"}));
     }
     // 继承 task_id/attempt/batch，spawn 内认养已经存在的更晚 attempt，崩溃重投不重复派发。
     let new_id = dispatch.spawn(app.cloned(), state, run_id, session_id, workspace_dir,

@@ -1,5 +1,6 @@
 //! Explicit dispatch selection, independent of task role, complexity and retries.
 use crate::{agent::router::ModelRoutingConfig, db::DbState};
+use crate::agent::tools::role_manager::RoleCard;
 use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -63,6 +64,24 @@ pub(crate) fn validate(db: &DbState, selection: &Selection) -> Result<(), String
         .map_err(|e| format!("派发模型 {} 配置不可用；未启动：{e}", selection.model_id))
 }
 
+pub(crate) fn select_for_role(
+    params: &Value,
+    parent: &str,
+    card: Option<&RoleCard>,
+    slot: Option<&str>,
+) -> Result<Selection, String> {
+    let locked = card.and_then(RoleCard::locked_model).map(|id| (id, "role_lock"));
+    let preferred = card.map(|card| card.model_id.as_str()).filter(|id| !id.trim().is_empty())
+        .map(|id| (id, "role_default"))
+        .or_else(|| slot.filter(|id| !id.trim().is_empty()).map(|id| (id, "role_slot")));
+    let (fallback, source) = preferred.unwrap_or((parent, "parent_execution"));
+    let mut selection = select(params, fallback, locked)?;
+    if selection.source == "parent_execution" {
+        selection.source = source.into();
+    }
+    Ok(selection)
+}
+
 /// IDs and display metadata only: no provider credentials enter task context.
 pub(crate) fn catalog(db: &DbState, offset: u64, flash_model_id: &str) -> Result<Value, String> {
     let conn = db.0.lock().map_err(|e| e.to_string())?;
@@ -118,6 +137,21 @@ pub(crate) fn pin(routing: &mut ModelRoutingConfig, model: &str) {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn dispatch_model_overrides_an_unlocked_role_and_slot() {
+        let mut card = RoleCard { model_id: "role-default".into(), ..Default::default() };
+        let select = |params: &Value, card: &RoleCard| {
+            select_for_role(params, "parent", Some(card), Some("slot"))
+        };
+        assert_eq!(select(&json!({}), &card).unwrap().model_id, "role-default");
+        assert_eq!(select(&json!({"model_id":"chosen"}), &card).unwrap().model_id, "chosen");
+        assert_eq!(select(&json!({"model_id":"chosen"}), &RoleCard::default()).unwrap().model_id, "chosen");
+        card.model_locked = true;
+        assert!(select(&json!({"model_id":"chosen"}), &card).is_err());
+        assert_eq!(select(&json!({"model_id":"role-default"}), &card).unwrap().source, "role_lock");
+    }
+
     #[test]
     fn inheritance_override_and_human_configuration_have_one_priority() {
         assert_eq!(

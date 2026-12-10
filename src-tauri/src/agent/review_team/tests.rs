@@ -20,6 +20,49 @@ impl Drop for TestDb {
 }
 use serde_json::json;
 
+pub(crate) fn seed_review_model(db: &DbState, id: &str, name: &str, enabled: bool) {
+    let conn = db.0.lock().unwrap();
+    conn.execute("INSERT OR IGNORE INTO platforms (id,name,base_url,api_key,created_at)
+        VALUES ('mock','mock','http://127.0.0.1:1/v1','','now')", []).unwrap();
+    conn.execute("INSERT INTO models (id,platform_id,name,display_name,created_at,enabled)
+        VALUES (?1,'mock',?2,?2,'now',?3)", rusqlite::params![id, name, enabled]).unwrap();
+}
+
+pub(crate) fn save_review_exclusions(db: &DbState, session: &str, models: &[&str]) {
+    let context = SandwichContext::new("sys".into(), "goal".into());
+    let mut checkpoint = crate::agent::checkpoint::load_checkpoint(db, session).unwrap()
+        .unwrap_or_else(|| crate::agent::checkpoint::AgentCheckpoint::new(session.into(), &context));
+    checkpoint.data.history_task_id = "fixture-task".into();
+    checkpoint.excluded_review_models = models.iter().map(|model| (*model).to_owned()).collect();
+    crate::agent::checkpoint::save_checkpoint(db, &mut checkpoint).unwrap();
+}
+
+#[test]
+fn task_review_exclusions_filter_cross_family_and_backup_without_changing_main_routing() {
+    use crate::agent::router::{AgentRouter, ModelRoutingConfig};
+    let fixture = TestDb::new();
+    for (id, name, enabled) in [
+        ("main", "gpt-main", true), ("blocked-alt", "claude-slow", true),
+        ("alternate", "claude-fast", true), ("disabled", "gemini-disabled", false),
+    ] {
+        seed_review_model(&fixture.db, id, name, enabled);
+    }
+    save_review_exclusions(&fixture.db, "stopped", &["main", "blocked-alt"]);
+    let models = ReviewModels::load(&fixture.db, "stopped", &[]).unwrap();
+    let mut routing = ModelRoutingConfig {
+        pro: "main".into(), flash: "main".into(), auto_cross_family_reviewer: true,
+        reviewer_backup_model: "blocked-alt".into(), ..Default::default()
+    };
+    assert_eq!(models.default_model(&fixture.db, &routing, "main").unwrap().0, "alternate");
+    assert_eq!(models.backup(&routing), None);
+    routing.reviewer_backup_model = "disabled".into();
+    assert_eq!(models.backup(&routing), None);
+    routing.reviewer_backup_model = "alternate".into();
+    assert_eq!(models.backup(&routing), Some("alternate"));
+    assert_eq!(AgentRouter::route(&SandwichContext::new("sys".into(), "goal".into()), &routing).model_id, "main");
+    assert!(ReviewModels::load(&fixture.db, "new-task", &[]).unwrap().allows("main"));
+}
+
 pub(crate) fn seed_cards(db: &DbState, count: usize) -> Vec<RoleCard> {
     db.0.lock()
         .unwrap()
@@ -73,15 +116,15 @@ async fn single_final_review_fingerprint_changes_with_its_selected_role() {
     seed_cards(&fixture.db, 2);
     let config = crate::agent::router::ModelRoutingConfig::default();
     let roles = vec!["review_0".to_string()];
-    let before = final_review_policy_fingerprint(&fixture.db, &config, &roles);
+    let before = final_review_policy_fingerprint(&fixture.db, &config, &roles, &Default::default());
     crate::agent::tools::role_manager::upsert_card(&fixture.db, &json!({
         "name":"review_1", "persona_prompt":"unrelated change"
     })).unwrap();
-    assert_eq!(before, final_review_policy_fingerprint(&fixture.db, &config, &roles));
+    assert_eq!(before, final_review_policy_fingerprint(&fixture.db, &config, &roles, &Default::default()));
     crate::agent::tools::role_manager::upsert_card(&fixture.db, &json!({
         "name":"review_0", "persona_prompt":"changed review instructions"
     })).unwrap();
-    assert_ne!(before, final_review_policy_fingerprint(&fixture.db, &config, &roles));
+    assert_ne!(before, final_review_policy_fingerprint(&fixture.db, &config, &roles, &Default::default()));
 }
 
 #[test]
@@ -101,20 +144,20 @@ async fn review_policy_fingerprint_tracks_people_and_role_changes_without_changi
     let mock = TestDb::new();
     seed_cards(&mock.db, 3);
     let mut config = crate::agent::router::ModelRoutingConfig::default();
-    let single = final_review_policy_fingerprint(&mock.db, &config, &[]);
+    let single = final_review_policy_fingerprint(&mock.db, &config, &[], &Default::default());
     config.stage_review_committee = true;
-    let before = final_review_policy_fingerprint(&mock.db, &config, &[]);
+    let before = final_review_policy_fingerprint(&mock.db, &config, &[], &Default::default());
     assert_ne!(before, single);
-    assert_eq!(before, final_review_policy_fingerprint(&mock.db, &config, &[]));
+    assert_eq!(before, final_review_policy_fingerprint(&mock.db, &config, &[], &Default::default()));
     config.disabled_role_cards.push("review_1".into());
-    assert_ne!(before, final_review_policy_fingerprint(&mock.db, &config, &[]));
+    assert_ne!(before, final_review_policy_fingerprint(&mock.db, &config, &[], &Default::default()));
     config.disabled_role_cards.clear();
     crate::agent::tools::role_manager::upsert_card(
         &mock.db,
         &json!({"name":"review_0","label":"changed"}),
     )
     .unwrap();
-    assert_ne!(before, final_review_policy_fingerprint(&mock.db, &config, &[]));
+    assert_ne!(before, final_review_policy_fingerprint(&mock.db, &config, &[], &Default::default()));
 }
 
 #[test]
@@ -148,11 +191,11 @@ fn final_committee_policy_tracks_the_recommended_primary() {
     let config = crate::agent::router::ModelRoutingConfig {
         stage_review_committee: true, ..Default::default()
     };
-    let original = final_review_policy_fingerprint(&fixture.db, &config, &["review_0".into()]);
-    let changed = final_review_policy_fingerprint(&fixture.db, &config, &["review_3".into()]);
+    let original = final_review_policy_fingerprint(&fixture.db, &config, &["review_0".into()], &Default::default());
+    let changed = final_review_policy_fingerprint(&fixture.db, &config, &["review_3".into()], &Default::default());
     assert_ne!(original, changed);
     assert_eq!(changed, final_review_policy_fingerprint(
-        &fixture.db, &config, &["missing".into(), "review_3".into(), "review_0".into()],
+        &fixture.db, &config, &["missing".into(), "review_3".into(), "review_0".into()], &Default::default(),
     ));
 }
 

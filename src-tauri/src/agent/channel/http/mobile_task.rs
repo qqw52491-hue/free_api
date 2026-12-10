@@ -723,7 +723,7 @@ mod tests {
         let state = app.state::<DbState>();
         let model = AgentRouter::route_for_step(&resumed, &launch.routing, 4);
         let (_tx, mut rx) = tokio::sync::watch::channel(0);
-        let (instruction, _, _, _) = crate::agent::utils::llm_client::call_llm(
+        let (instruction, _, _, _, _) = crate::agent::utils::llm_client::call_llm(
             &resumed, &state, model.model_id, "Pro", None, 4, &receipt.session_id,
             Some(&receipt.run_id), false, 1, "auto", false, &mut rx,
         ).await.unwrap();

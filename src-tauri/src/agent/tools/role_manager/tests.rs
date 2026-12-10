@@ -10,6 +10,24 @@
     }
 
     #[test]
+    fn role_model_is_a_default_until_the_user_locks_it() {
+        let db = setup_db();
+        let fields = json!({"name":"specialist","model_id":"old-default","persona_prompt":"review contract"});
+        assert!(!upsert_card(&db, &fields).unwrap().model_locked);
+        let locked = json!({"name":"specialist","model_id":"old-default","model_locked":true,"persona_prompt":"review contract"});
+        assert!(!dispatch(&db, "upsert", &locked).success);
+        assert_eq!(upsert_card(&db, &locked).unwrap().locked_model(), Some("old-default"));
+        assert!(!dispatch(&db, "upsert", &json!({"name":"specialist","model_id":"other"})).success);
+        assert!(!dispatch(&db, "delete", &json!({"name":"specialist"})).success);
+        let saved = resolve_enabled_card(&db, "specialist").unwrap().unwrap();
+        assert_eq!(saved.locked_model(), Some("old-default"));
+        assert_eq!(saved.persona_prompt, "review contract");
+        let unlocked = upsert_card(&db, &json!({"name":"specialist","model_id":"old-default","model_locked":false})).unwrap();
+        assert!(!unlocked.model_locked);
+        assert!(dispatch(&db, "upsert", &json!({"name":"specialist","model_id":"other"})).success);
+    }
+
+    #[test]
     fn card_crud_round_trip_and_caps() {
         let db = setup_db();
         let created = upsert_card(&db, &json!({
@@ -160,7 +178,7 @@ fn explicit_tech_lead_choice_is_not_bypassed() {
         let card = RoleCard {
  execution_defaults: String::new(),
             id: "x".into(), name: "frontend_designer".into(), label: "前端".into(),
-            model_id: "gemini".into(), persona_prompt: "审美优先".into(),
+            model_id: "gemini".into(), model_locked: false, persona_prompt: "审美优先".into(),
             scope_hints: "src/components, src/assets".into(),
             default_test_command: "npm run build".into(),
             allowed_kinds: "writer".into(),
@@ -449,7 +467,7 @@ fn skills_block_whitelist_injects_listed_docs_only() {
         ..RoleCard {
             execution_defaults: String::new(),
             id: "x".into(), name: "n".into(), label: "l".into(),
-            model_id: String::new(), persona_prompt: String::new(),
+            model_id: String::new(), model_locked: false, persona_prompt: String::new(),
             scope_hints: String::new(), default_test_command: String::new(),
             allowed_kinds: String::new(),
             max_concurrency: 0, enabled: true,
@@ -478,7 +496,7 @@ fn skills_block_whitelist_injects_listed_docs_only() {
     let empty = skills_block(&db, &RoleCard {
  execution_defaults: String::new(),
         id: "y".into(), name: "n2".into(), label: "l".into(),
-        model_id: String::new(), persona_prompt: String::new(),
+        model_id: String::new(), model_locked: false, persona_prompt: String::new(),
         scope_hints: String::new(), default_test_command: String::new(),
         allowed_kinds: String::new(),
         max_concurrency: 0, enabled: true,

@@ -226,14 +226,18 @@
         </label>
 
         <div class="field">
-          <span class="field-label">角色指定模型（可选）</span>
+          <span class="field-label">角色默认模型（可选）</span>
           <ModelSelectDropdown
             v-model="form.model_id"
             :models="models"
             placeholder="不指定，沿用任务模型选择"
             size="md"
           />
-          <span class="field-hint">通用子任务不必选择角色或在这里设置模型；未指定时通常继承父任务当前模型，已有人工角色槽位等配置仍按原规则优先。</span>
+          <label v-if="form.model_id">
+            <input v-model="form.model_locked" type="checkbox" />
+            锁定此模型
+          </label>
+          <span class="field-hint">默认模型可在派发时覆盖。锁定后，此角色只能使用所选模型。</span>
         </div>
 
         <label class="field">
@@ -575,7 +579,7 @@
           <div class="role-meta-row">
             <div class="meta-tag model-tag" :title="getModelName(card.model_id)">
               <span class="tag-icon">🧠</span>
-              <span class="tag-text">{{ getModelName(card.model_id) }}</span>
+              <span class="tag-text">{{ card.model_id ? (card.model_locked ? '已锁定 · ' : '默认 · ') : '' }}{{ getModelName(card.model_id) }}</span>
             </div>
             <div v-if="card.default_test_command" class="meta-tag cmd-tag">
               <span class="tag-icon">🧪</span>
@@ -619,6 +623,8 @@
             <template v-if="card.is_system">
               <ModelSelectDropdown :model-value="card.model_id" :models="models" placeholder="按任务模型路由"
                 @update:model-value="saveBasicModel(card, $event)" />
+              <button v-if="card.model_id" class="btn btn-xs ghost" :aria-pressed="!!card.model_locked"
+                @click="saveBasicModel(card, card.model_id, !card.model_locked)">{{ card.model_locked ? '解除锁定' : '锁定模型' }}</button>
               <button v-if="card.model_id" class="btn btn-xs ghost" @click="saveBasicModel(card, '')">恢复任务模型路由</button>
             </template>
             <button v-else class="btn btn-xs ghost" @click="editCard(card)">
@@ -649,6 +655,7 @@ interface RoleCard {
   name: string;
   label: string;
   model_id: string;
+  model_locked?: boolean;
   persona_prompt: string;
   scope_hints: string;
   default_test_command: string;
@@ -829,6 +836,7 @@ const form = reactive({
   name: '',
   label: '',
   model_id: '',
+  model_locked: false,
   persona_prompt: '',
   scope_hints: '',
   default_test_command: '',
@@ -1097,6 +1105,7 @@ function startCreate() {
     name: '',
     label: '',
     model_id: '',
+    model_locked: false,
     persona_prompt: '',
     scope_hints: '',
     default_test_command: '',
@@ -1124,6 +1133,7 @@ function applyPreset(tpl: typeof presetTemplates[0]) {
   form.name = tpl.name;
   form.label = tpl.label;
   form.model_id = '';
+  form.model_locked = false;
   form.scope_hints = tpl.scope_hints;
   form.persona_prompt = tpl.persona_prompt;
   form.default_test_command = tpl.default_test_command;
@@ -1207,6 +1217,7 @@ function editCard(card: RoleCard) {
     execution_defaults: card.execution_defaults || '',
     label: card.label,
     model_id: card.model_id || '',
+    model_locked: !!card.model_locked,
     persona_prompt: card.persona_prompt,
     scope_hints: card.scope_hints || '',
     default_test_command: card.default_test_command || '',
@@ -1490,6 +1501,7 @@ async function saveRoleCard() {
         name: form.name.trim(),
         label: form.label.trim(),
         model_id: form.model_id || '',
+        model_locked: !!form.model_id && form.model_locked,
         persona_prompt: form.persona_prompt.trim(),
         scope_hints: form.scope_hints.trim(),
         default_test_command: form.default_test_command.trim(),
@@ -1521,9 +1533,9 @@ async function saveRoleCard() {
   }
 }
 
-async function saveBasicModel(card: RoleCard, modelId: string) {
+async function saveBasicModel(card: RoleCard, modelId: string, locked = !!card.model_locked) {
   try {
-    await invoke('upsert_role_card', { card: { name: card.name, model_id: modelId } });
+    await invoke('upsert_role_card', { card: { name: card.name, model_id: modelId, model_locked: !!modelId && locked } });
     await loadCards();
   } catch (err: any) {
     alert(`模型设置失败: ${err?.message || err}`);

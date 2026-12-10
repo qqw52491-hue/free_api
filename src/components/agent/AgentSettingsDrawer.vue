@@ -74,19 +74,21 @@
                 </section>
                 <section class="role-cards-section">
                     <div class="section-heading"><h3>专精角色池</h3><small>{{ roleCards.length ? `${roleCards.length} 张角色卡` : '未创建' }}</small></div>
-                    <p class="section-description">角色卡 = 人设提示词 + 钉死模型 + 作用域。Agent 派发子任务时按角色标识挂载；上限 16 张；三个系统基础卡常驻，专业卡可自由管理。</p>
+                    <p class="section-description">派发时可按角色挂载人设和任务要求。角色默认模型可覆盖，也可以手动锁定。</p>
                     <div v-if="roleCardsLoading" class="mcp-empty">正在读取角色池…</div>
                     <div v-else-if="roleCards.length" class="role-card-list">
                         <article v-for="card in roleCards" :key="card.id" class="role-card-item" :class="{ disabled: !card.enabled }">
                             <div class="role-card-main">
                                 <strong>{{ card.label || card.name }} <small>[{{ card.name }}]{{ card.is_system ? ' · 常驻基础卡' : '' }}</small></strong>
-                                <small>{{ roleModelLabel(card.model_id) }} · {{ card.is_system ? '常驻' : card.enabled ? '启用' : '已禁用' }}<template v-if="card.default_test_command"> · {{ card.default_test_command }}</template></small>
+                                <small>{{ roleModelLabel(card) }} · {{ card.is_system ? '常驻' : card.enabled ? '启用' : '已禁用' }}<template v-if="card.default_test_command"> · {{ card.default_test_command }}</template></small>
                                 <p v-if="card.persona_prompt">{{ card.persona_prompt.length > 90 ? card.persona_prompt.slice(0, 90) + '…' : card.persona_prompt }}</p>
                             </div>
                             <div class="role-card-actions">
                                 <template v-if="card.is_system">
                                     <ModelSelectDropdown :model-value="card.model_id" :models="roleModelOptions" size="sm"
                                         placeholder="跟随档位路由" @update:model-value="saveBasicRoleModel(card, $event)" />
+                                    <button v-if="card.model_id" type="button" :aria-pressed="!!card.model_locked"
+                                        @click="saveBasicRoleModel(card, card.model_id, !card.model_locked)">{{ card.model_locked ? '解除锁定' : '锁定模型' }}</button>
                                     <button v-if="card.model_id" type="button" @click="saveBasicRoleModel(card, '')">跟随路由</button>
                                 </template>
                                 <button v-else type="button" @click="editRoleCard(card)">编辑</button>
@@ -101,7 +103,7 @@
                         <label>角色标识 (ASCII)*<input v-model="roleForm.name" :disabled="!!roleForm.editingId" placeholder="frontend_designer" /></label>
                         <label>显示名<input v-model="roleForm.label" placeholder="前端审美大师" /></label>
                         <div class="role-form-field">
-                            <span class="role-field-label">钉死模型（留空跟随档位路由）</span>
+                            <span class="role-field-label">角色默认模型（留空跟随档位路由）</span>
                             <ModelSelectDropdown
                                 :model-value="roleForm.model_id"
                                 :models="roleModelOptions || []"
@@ -109,6 +111,9 @@
                                 size="sm"
                                 @update:model-value="roleForm.model_id = $event"
                             />
+                            <label v-if="roleForm.model_id" class="context-toggle">
+                                <input v-model="roleForm.model_locked" type="checkbox" /> 锁定此模型
+                            </label>
                         </div>
                         <label>人设提示词*<textarea v-model="roleForm.persona_prompt" rows="4" placeholder="专精 Tailwind、暗黑玻璃拟态、微交互与响应式排版……"></textarea></label>
                         <label>适用场景提示（可选）<input v-model="roleForm.scope_hints" placeholder="例如：前端交互、响应式布局和组件样式调整" /></label>
@@ -223,6 +228,7 @@ interface RoleCard {
     name: string;
     label: string;
     model_id: string;
+    model_locked?: boolean;
     persona_prompt: string;
     scope_hints: string;
     default_test_command: string;
@@ -236,13 +242,13 @@ const roleFormOpen = ref(false);
 const roleSaving = ref(false);
 const roleFormError = ref("");
 const roleModelOptions = ref<RoleModelOption[]>([]);
-const emptyRoleForm = { id: "", name: "", label: "", model_id: "", persona_prompt: "", scope_hints: "", default_test_command: "", editingId: "" };
+const emptyRoleForm = { id: "", name: "", label: "", model_id: "", model_locked: false, persona_prompt: "", scope_hints: "", default_test_command: "", editingId: "" };
 const roleForm = ref({ ...emptyRoleForm });
 
-function roleModelLabel(modelId: string): string {
-    if (!modelId) return "跟随档位路由";
-    const found = roleModelOptions.value.find((m) => m.id === modelId);
-    return found ? `钉死: ${found.display_name || found.name}` : "钉死专属模型";
+function roleModelLabel(card: RoleCard): string {
+    if (!card.model_id) return "跟随档位路由";
+    const found = roleModelOptions.value.find((m) => m.id === card.model_id);
+    return `${card.model_locked ? "已锁定" : "默认"} · ${found?.display_name || found?.name || card.model_id}`;
 }
 
 async function loadRoleCards() {
@@ -269,7 +275,7 @@ function openRoleFormDefaults() {
 
 function editRoleCard(card: RoleCard) {
     if (card.is_system) return;
-    roleForm.value = { ...card, editingId: card.id };
+    roleForm.value = { ...card, model_locked: !!card.model_locked, editingId: card.id };
     roleFormError.value = "";
     roleFormOpen.value = true;
 }
@@ -278,7 +284,7 @@ async function saveRoleCard() {
     roleSaving.value = true;
     roleFormError.value = "";
     try {
-        await invoke("upsert_role_card", { card: { ...roleForm.value, id: roleForm.value.editingId || undefined } });
+        await invoke("upsert_role_card", { card: { ...roleForm.value, model_locked: !!roleForm.value.model_id && roleForm.value.model_locked, id: roleForm.value.editingId || undefined } });
         roleFormOpen.value = false;
         openRoleFormDefaults();
         await loadRoleCards();
@@ -289,9 +295,9 @@ async function saveRoleCard() {
     }
 }
 
-async function saveBasicRoleModel(card: RoleCard, modelId: string) {
+async function saveBasicRoleModel(card: RoleCard, modelId: string, locked = !!card.model_locked) {
     try {
-        await invoke("upsert_role_card", { card: { name: card.name, model_id: modelId } });
+        await invoke("upsert_role_card", { card: { name: card.name, model_id: modelId, model_locked: !!modelId && locked } });
         await loadRoleCards();
     } catch (error) {
         alert(`模型设置失败: ${String(error)}`);

@@ -602,6 +602,38 @@ async fn ad_hoc_review_receives_context_and_returns_new_reference() {
 }
 
 #[tokio::test]
+async fn child_reviewer_reads_its_own_request_model_and_usage() {
+    let usage_query = json!({"tool":"context_usage","params":{}});
+    let mock = MockReviewer::new(vec![
+        json!({"tool":"current_model","params":{}}),
+        usage_query.clone(),
+        json!({"findings":[],"confidence":"confirmed","evidence_refs":[],"missing_evidence":[]}),
+    ]).await;
+    let window = 64_000;
+    mock.db.0.lock().unwrap().execute("UPDATE models SET context_window=?1 WHERE id='mock'", [window]).unwrap();
+    let snapshot = PlanReviewerDispatchSnapshot::new("mock", "flash", "auto", "基础审查员",
+        json!({"question":"核对报告","evidence_excerpt":"报告正文和复核记录"}));
+    let (_tx, rx) = watch::channel(0);
+    let id = snapshot.spawn(None, &mock.db, "model-query-run", "model-query-session", &mock.root, rx, None).await.unwrap();
+    assert_eq!(mock.wait_terminal(&id).await.0, "succeeded");
+    let requests = mock.requests.lock().unwrap();
+    assert_eq!(requests.len(), 3);
+    let observation = requests[1]["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap();
+    assert_eq!(serde_json::from_str::<Value>(observation).unwrap(),
+        json!({"model_id":"mock","model_name":requests[0]["model"]}));
+    let observation = requests[2]["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap();
+    let mut usage: Value = serde_json::from_str(observation).unwrap();
+    let (prompt, completion) = crate::llm::estimate_usage(
+        requests[1]["messages"].as_array().unwrap(), usage_query.to_string().len(), window,
+    );
+    let actual_percent = usage.as_object_mut().unwrap().remove("usage_percent").unwrap();
+    let expected_percent = (prompt + completion) as f64 / window as f64 * 100.0;
+    assert!((actual_percent.as_f64().unwrap() - expected_percent).abs() < 1e-9);
+    assert_eq!(usage, json!({"prompt_tokens":prompt, "completion_tokens":completion,
+        "context_window":window, "usage_source":"estimated"}));
+}
+
+#[tokio::test]
 async fn current_review_accepts_no_scorecard_without_a_format_retry() {
     let mock = MockReviewer::new(vec![json!({
         "findings":[],"confidence":"confirmed","evidence_refs":[],"missing_evidence":[]

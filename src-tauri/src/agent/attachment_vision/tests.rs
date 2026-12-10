@@ -205,7 +205,7 @@ async fn observed_attachments_restore_planning_and_survive_checkpoint_recovery()
     let app = tauri::test::mock_app();
     app.manage(f.data.db.clone());
     let (_sender, mut rx) = watch::channel(0);
-    let (inst, _, _, _) = crate::agent::utils::call_llm(
+    let (inst, _, _, _, _) = crate::agent::utils::call_llm(
         &resumed,
         &app.state::<DbState>(),
         selected.model_id,

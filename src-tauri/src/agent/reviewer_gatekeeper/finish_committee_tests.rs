@@ -20,7 +20,13 @@ fn individually_cancelled_member_neither_approves_nor_erases_other_members_block
     let rejected = aggregate_committee_results(vec![("slow".into(),cancelled.clone()),("fast".into(),approved)]);
     assert!(!rejected.is_passed());
     assert_eq!(rejected.blocking_issues.len(), 1);
-    assert!(!aggregate_committee_results(vec![("slow".into(),cancelled)]).is_passed(), "全取消不能当批准");
+    let all_cancelled = aggregate_committee_results(vec![
+        ("slow".into(), cancelled),
+        ("other".into(), ReviewResult::cancelled("本任务排除", "other", "hash")),
+    ]);
+    assert_eq!(all_cancelled.verdict, "cancelled");
+    assert_eq!(all_cancelled.model_id, "slow,other");
+    assert!(!all_cancelled.is_passed(), "全取消不能当批准");
 }
 
 async fn review(
@@ -39,6 +45,19 @@ async fn review_task(
     mechanical_only: bool,
     complex: bool,
 ) -> (ReviewResult, Vec<serde_json::Value>) {
+    let session = format!("committee-session-{}", uuid::Uuid::new_v4());
+    review_task_in_session(mock, committee, rx, writes, mechanical_only, complex, &session).await
+}
+
+async fn review_task_in_session(
+    mock: &MockReviewer,
+    committee: bool,
+    rx: &mut watch::Receiver<u64>,
+    writes: bool,
+    mechanical_only: bool,
+    complex: bool,
+    session_id: &str,
+) -> (ReviewResult, Vec<serde_json::Value>) {
     let mut context = SandwichContext::new("sys".into(), "完成当前任务".into());
     let baseline = GitBaseline::capture(&mock.root);
     if writes {
@@ -53,7 +72,6 @@ async fn review_task(
     triage.final_review_mode = if mechanical_only { "mechanical_only" } else { "artifact_quality" }.into();
     triage.final_review_roles = vec!["missing_candidate".into(), "review_0".into()];
     let app = tauri::test::mock_app();
-    let session_id = format!("committee-session-{}", uuid::Uuid::new_v4());
     use tauri::Listener;
     let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     for channel in [format!("agent-progress-{session_id}"), format!("agent-log-{session_id}")] {
@@ -73,7 +91,7 @@ async fn review_task(
         &mock.root,
         &baseline,
         chrono::Utc::now(),
-        &session_id,
+        session_id,
         rx,
         None,
         None,
@@ -91,6 +109,41 @@ async fn review_task(
     .await;
     let recorded = events.lock().unwrap().clone();
     (result.result, recorded)
+}
+
+#[tokio::test]
+async fn final_review_keeps_roles_on_an_allowed_model_and_leaves_all_excluded_unreviewed() {
+    use crate::agent::review_team::tests::{save_review_exclusions, seed_cards, seed_review_model};
+    let mock = MockReviewer::new(vec![passed(); 4]).await;
+    seed_cards(&mock.db, 4);
+    seed_review_model(&mock.db, "excluded", "must-not-be-called", true);
+    for name in ["review_0", "review_1", "review_2"] {
+        crate::agent::tools::role_manager::upsert_card(
+            &mock.db, &json!({"name":name,"model_id":"excluded","allowed_kinds":"reviewer",
+                "persona_prompt":format!("PRESERVE_ROLE_{name}")}),
+        ).unwrap();
+    }
+    let session = "final-exclusion";
+    save_review_exclusions(&mock.db, session, &["excluded"]);
+    let (_tx, mut rx) = watch::channel(0);
+    for committee in [false, true] {
+        let (result, _) = review_task_in_session(&mock, committee, &mut rx, true, false, true, session).await;
+        assert!(result.is_passed(), "{result:?}");
+    }
+    {
+        let requests = mock.requests.lock().unwrap();
+        assert_eq!(requests.len(), 4);
+        assert!(requests[0].to_string().contains("PRESERVE_ROLE_review_0"));
+        assert!(requests[1..].iter().any(|request| request.to_string().contains("PRESERVE_ROLE_review_0")));
+        for request in requests.iter() {
+            assert_eq!(request["model"], "test-model");
+        }
+    }
+    save_review_exclusions(&mock.db, session, &["excluded", "mock"]);
+    let (result, _) = review_task_in_session(&mock, true, &mut rx, true, false, true, session).await;
+    assert!(result.is_service_failure());
+    assert!(result.summary.contains(crate::agent::review_team::NO_REVIEW_MODEL));
+    assert_eq!(mock.requests.lock().unwrap().len(), 4);
 }
 
 #[tokio::test]
@@ -160,7 +213,7 @@ async fn committee_preserves_one_members_real_blocker_without_score_voting() {
 }
 
 #[tokio::test]
-async fn committee_excludes_unavailable_members_without_treating_them_as_approvals() {
+async fn committee_replaces_an_unavailable_default_model_without_losing_the_role() {
     let mock = MockReviewer::new(vec![passed()]).await;
     crate::agent::review_team::tests::seed_cards(&mock.db, 1);
     let (_tx, mut rx) = watch::channel(0);
@@ -170,19 +223,17 @@ async fn committee_excludes_unavailable_members_without_treating_them_as_approva
     crate::agent::review_team::tests::seed_cards(&mock.db, 3);
     crate::agent::tools::role_manager::upsert_card(
         &mock.db,
-        &json!({"name":"review_1","model_id":"missing-model"}),
+        &json!({"name":"review_1","model_id":"missing-model","persona_prompt":"PRESERVE_UNAVAILABLE_DEFAULT_ROLE"}),
     )
     .unwrap();
     let partial = review(&mock, true, &mut rx).await;
     assert!(partial.is_passed(), "{partial:?}");
     assert!(!partial.is_service_failure());
-    assert!(partial.summary.contains("通道失败 1 位"));
-    assert!(partial.summary.contains("有效结论 2 位"));
-    assert_eq!(
-        mock.requests.lock().unwrap().len(),
-        3,
-        "一位单审加两位有效模型，无第三方自动换模"
-    );
+    assert!(partial.summary.contains("通道失败 0 位"));
+    assert!(partial.summary.contains("有效结论 3 位"));
+    let requests = mock.requests.lock().unwrap();
+    assert_eq!(requests.len(), 4);
+    assert!(requests[1..].iter().any(|request| request.to_string().contains("PRESERVE_UNAVAILABLE_DEFAULT_ROLE")));
 }
 
 #[tokio::test]
@@ -191,7 +242,7 @@ async fn committee_one_valid_member_can_pass_but_all_unavailable_cannot() {
     crate::agent::review_team::tests::seed_cards(&mock.db, 3);
     for i in [1, 2] {
         crate::agent::tools::role_manager::upsert_card(&mock.db,
-            &json!({"name":format!("review_{i}"),"model_id":"missing-model"})).unwrap();
+            &json!({"name":format!("review_{i}"),"model_id":"missing-model","model_locked":true})).unwrap();
     }
     let (_tx, mut rx) = watch::channel(0);
     let out = review(&mock, true, &mut rx).await;
@@ -201,11 +252,11 @@ async fn committee_one_valid_member_can_pass_but_all_unavailable_cannot() {
     assert!(out.summary.contains("实际为单人"));
     assert_eq!(mock.requests.lock().unwrap().len(), 1);
     crate::agent::tools::role_manager::upsert_card(&mock.db,
-        &json!({"name":"review_0","model_id":"missing-model"})).unwrap();
+        &json!({"name":"review_0","model_id":"missing-model","model_locked":true})).unwrap();
     let out = review(&mock, true, &mut rx).await;
     assert!(!out.is_passed());
     assert!(out.is_service_failure());
-    assert!(out.summary.contains("有效结论 0 位"));
+    assert!(out.summary.contains(crate::agent::review_team::NO_REVIEW_MODEL));
     assert_eq!(mock.requests.lock().unwrap().len(), 1);
 }
 

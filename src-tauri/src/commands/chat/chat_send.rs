@@ -228,7 +228,7 @@ pub async fn send_chat(
         llm::RawUsage {
             prompt_tokens: p,
             completion_tokens: c,
-            cached_tokens: 0,
+            ..Default::default()
         }
     });
     let final_prompt = raw_usage.prompt_tokens;

@@ -34,6 +34,8 @@ pub struct RoleCard {
     pub name: String,
     pub label: String,
     pub model_id: String,
+    #[serde(default)]
+    pub model_locked: bool,
     pub persona_prompt: String,
     pub scope_hints: String,
     pub default_test_command: String,
@@ -59,6 +61,10 @@ pub struct RoleCard {
 }
 
 impl RoleCard {
+    pub(crate) fn locked_model(&self) -> Option<&str> {
+        (self.model_locked && !self.model_id.trim().is_empty()).then_some(self.model_id.as_str())
+    }
+
     /// 解析角色卡绑定的结构化交付契约模式（ContractSchema）
     pub fn parse_custom_schema(&self) -> Option<crate::agent::protocol::ContractSchema> {
         let trimmed = self.custom_schema.trim();
@@ -127,11 +133,12 @@ fn map_card(row: &rusqlite::Row<'_>) -> rusqlite::Result<RoleCard> {
         allowed_skills: row.get::<_, Option<String>>(13).ok().flatten().unwrap_or_default(),
         allowed_mcp: row.get::<_, Option<String>>(14).ok().flatten().unwrap_or_default(),
         execution_defaults: row.get::<_,Option<String>>(15).ok().flatten().unwrap_or_default(),
+        model_locked: row.get(16)?,
     })
 }
 
 const CARD_COLUMNS: &str =
-    "id, name, label, model_id, persona_prompt, scope_hints, default_test_command, allowed_kinds, max_concurrency, enabled, custom_schema, focus_domains, input_schema, allowed_skills, allowed_mcp, execution_defaults";
+    "id, name, label, model_id, persona_prompt, scope_hints, default_test_command, allowed_kinds, max_concurrency, enabled, custom_schema, focus_domains, input_schema, allowed_skills, allowed_mcp, execution_defaults, model_locked";
 
 
 pub fn list_cards(db: &DbState, include_disabled: bool) -> Result<Vec<RoleCard>, String> {
@@ -319,22 +326,39 @@ fn validate_card_input(
 }
 
 pub fn upsert_card(db: &DbState, params: &Value) -> Result<RoleCard, String> {
+    save_card(db, params, true)
+}
+
+fn save_card(db: &DbState, params: &Value, user_edit: bool) -> Result<RoleCard, String> {
     let name = params.get("name").and_then(Value::as_str).unwrap_or("").trim();
+    let requested_lock = params.get("model_locked").map(|value| {
+        if !user_edit {
+            return Err("model_locked 只能在用户角色设置中修改。");
+        }
+        value.as_bool().ok_or("model_locked 必须是布尔值。")
+    }).transpose()?;
     if system_role_kind(name).is_some() {
-        // 基础卡只开放模型绑定；专精人设/入参/交付字段请放在自定义卡中。
         let object = params.as_object().ok_or("角色卡参数必须为对象")?;
-        if object.keys().any(|key| key != "name" && key != "model_id") {
-            return Err("系统基础卡仅支持修改 model_id；不能更改人设、工位或契约，请新建自定义角色卡。".into());
+        if object.keys().any(|key| !matches!(key.as_str(), "name" | "model_id" | "model_locked")) {
+            return Err("系统基础卡只支持设置模型和锁定状态；自定义人设、工位或契约请新建角色卡。".into());
         }
         let model_id = params.get("model_id").and_then(Value::as_str)
-            .ok_or("系统基础卡模型设置需要字符串 model_id（空串表示跟随路由）")?;
+            .ok_or("系统基础卡模型设置需要字符串 model_id（空串表示跟随路由）")?.trim();
+        if requested_lock == Some(true) && model_id.is_empty() {
+            return Err("请先选择要锁定的模型。".into());
+        }
         let conn = db.0.lock().map_err(|e| e.to_string())?;
         let changed = conn.execute(
-            "UPDATE agent_role_cards SET model_id = ?1, updated_at = ?2 WHERE name = ?3",
-            params![model_id, chrono::Utc::now().to_rfc3339(), name],
+            "UPDATE agent_role_cards SET model_id = ?1, updated_at = ?2,
+             model_locked = CASE WHEN ?1 = '' THEN 0 ELSE COALESCE(?4, model_locked) END
+             WHERE name = ?3 AND (?5 OR model_locked = 0)",
+            params![model_id, chrono::Utc::now().to_rfc3339(), name, requested_lock, user_edit],
         ).map_err(|e| e.to_string())?;
         drop(conn);
-        if changed == 0 { return Err("系统基础卡尚未初始化，请重启应用。".into()); }
+        if changed == 0 {
+            let current = resolve_enabled_card(db, name)?;
+            return Err(if current.is_some() { "角色模型已由用户锁定，请通过角色设置修改。" } else { "系统基础卡尚未初始化，请重启应用。" }.into());
+        }
         return resolve_enabled_card(db, name)?.ok_or("系统基础卡不可用".into());
     }
     let execution_defaults=execution::normalize(params)?;
@@ -353,28 +377,36 @@ pub fn upsert_card(db: &DbState, params: &Value) -> Result<RoleCard, String> {
         allowed_skills,
         allowed_mcp,
     ) = validate_card_input(params)?;
+    if requested_lock == Some(true) && model_id.is_empty() {
+        return Err("请先选择要锁定的模型。".into());
+    }
     let conn = db.0.lock().map_err(|e| e.to_string())?;
     let count: i64 = conn
         .query_row("SELECT COUNT(*) FROM agent_role_cards", [], |row| row.get(0))
         .map_err(|e| e.to_string())?;
     let now = chrono::Utc::now().to_rfc3339();
-    let existing: Option<String> = conn
+    let existing: Option<(String, bool)> = conn
         .query_row(
-            "SELECT id FROM agent_role_cards WHERE name = ?1",
+            "SELECT id, model_locked FROM agent_role_cards WHERE name = ?1",
             params![name],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()
         .map_err(|e| e.to_string())?;
     if existing.is_none() && count >= MAX_ROLE_CARDS as i64 {
         return Err(format!("角色池已满（最多 {} 张卡）；请先删除不再使用的角色。", MAX_ROLE_CARDS));
     }
-    let id = existing.unwrap_or_else(|| Uuid::new_v4().to_string());
+    let was_locked = existing.as_ref().is_some_and(|(_, locked)| *locked);
+    if was_locked && !user_edit {
+        return Err("角色模型已由用户锁定，请通过角色设置修改。".into());
+    }
+    let model_locked = !model_id.is_empty() && requested_lock.unwrap_or(was_locked);
+    let id = existing.map(|(id, _)| id).unwrap_or_else(|| Uuid::new_v4().to_string());
     conn.execute(
-        "INSERT INTO agent_role_cards (id, name, label, model_id, persona_prompt, scope_hints, default_test_command, allowed_kinds, max_concurrency, enabled, custom_schema, focus_domains, input_schema, allowed_skills, allowed_mcp, created_at, updated_at, execution_defaults)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1, ?10, ?11, ?12, ?13, ?14, ?15, ?15, COALESCE(?16,''))
+        "INSERT INTO agent_role_cards (id, name, label, model_id, persona_prompt, scope_hints, default_test_command, allowed_kinds, max_concurrency, enabled, custom_schema, focus_domains, input_schema, allowed_skills, allowed_mcp, created_at, updated_at, execution_defaults, model_locked)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1, ?10, ?11, ?12, ?13, ?14, ?15, ?15, COALESCE(?16,''), ?17)
          ON CONFLICT(name) DO UPDATE SET
-            label=excluded.label, model_id=excluded.model_id, persona_prompt=excluded.persona_prompt,
+            label=excluded.label, model_id=excluded.model_id, model_locked=excluded.model_locked, persona_prompt=excluded.persona_prompt,
             scope_hints=excluded.scope_hints, default_test_command=excluded.default_test_command,
             allowed_kinds=excluded.allowed_kinds, max_concurrency=excluded.max_concurrency,
             custom_schema=excluded.custom_schema,
@@ -384,7 +416,7 @@ pub fn upsert_card(db: &DbState, params: &Value) -> Result<RoleCard, String> {
             allowed_mcp=excluded.allowed_mcp,
             execution_defaults=COALESCE(?16,agent_role_cards.execution_defaults),
             updated_at=excluded.updated_at",
-        params![id, name, label, model_id, persona_prompt, scope_hints, default_test_command, allowed_kinds, max_concurrency, custom_schema, focus_domains, input_schema, allowed_skills, allowed_mcp, now, execution_defaults],
+        params![id, name, label, model_id, persona_prompt, scope_hints, default_test_command, allowed_kinds, max_concurrency, custom_schema, focus_domains, input_schema, allowed_skills, allowed_mcp, now, execution_defaults, model_locked],
     )
     .map_err(|e| e.to_string())?;
     conn.query_row(&format!("SELECT {CARD_COLUMNS} FROM agent_role_cards WHERE name = ?1"),
@@ -414,6 +446,10 @@ pub fn toggle_card(db: &DbState, params: &Value) -> Result<String, String> {
 }
 
 pub fn delete_card(db: &DbState, params: &Value) -> Result<String, String> {
+    remove_card(db, params, true)
+}
+
+fn remove_card(db: &DbState, params: &Value, user_edit: bool) -> Result<String, String> {
     let name = if let Some(s) = params.as_str() {
         s
     } else {
@@ -427,8 +463,14 @@ pub fn delete_card(db: &DbState, params: &Value) -> Result<String, String> {
     }
     let conn = db.0.lock().map_err(|e| e.to_string())?;
     let rows = conn
-        .execute("DELETE FROM agent_role_cards WHERE name = ?1", params![name])
+        .execute("DELETE FROM agent_role_cards WHERE name = ?1 AND (?2 OR model_locked = 0)", params![name, user_edit])
         .map_err(|e| e.to_string())?;
+    if !user_edit && rows == 0 && conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM agent_role_cards WHERE name = ?1 AND model_locked = 1)",
+        [name], |row| row.get::<_, bool>(0),
+    ).map_err(|e| e.to_string())? {
+        return Err("角色模型已由用户锁定，请通过角色设置删除。".into());
+    }
     Ok(format!("已删除角色 {}（{} 行）", name, rows))
 }
 
@@ -582,6 +624,16 @@ pub fn is_card_disabled_for(disabled_names: &[String], card_name: &str, kind: &s
 }
 
 /// 主 Agent 的角色池菜单（注入工具目录旁）：一行一卡，说明派发方式。
+fn card_model_note(card: &RoleCard) -> String {
+    if let Some(id) = card.locked_model() {
+        format!("用户锁定 {id}")
+    } else if card.model_id.is_empty() {
+        "跟随档位路由".into()
+    } else {
+        format!("默认 {}", card.model_id)
+    }
+}
+
 pub fn build_role_cards_menu_filtered(db: &DbState, disabled_names: &[String]) -> Result<String, String> {
     let cards = list_cards(db, false)?;
     let active_cards: Vec<RoleCard> = cards
@@ -603,14 +655,10 @@ pub fn build_role_cards_menu_filtered(db: &DbState, disabled_names: &[String]) -
     if active_cards.is_empty() {
         return Ok(String::new());
     }
-    let mut out = String::from("\n### 角色池（派发 child_task 或兼容的 child_reviewer/child_worker/child_writer 时传 \"role\": \"角色标识\" 即可挂载人设与专属模型；每张卡标注了「可挂载」类型，只能用于所列类型，否则派发会被拒）\n【提示】reviewer 角色建议在角色选择器中钉一个与规划者不同家族的模型：异构模型盲区互补，交叉审查收益最大。\n");
+    let mut out = String::from("\n### 角色池（派发时用 role 挂载角色人设与任务契约。角色默认模型可用 model_id 覆盖；用户锁定的模型必须遵守。每张卡只用于可挂载类型。）\n");
     out.push_str("【基础卡】system_worker / system_writer / system_reviewer 常驻，不可删除或休眠，默认跟随路由；专业卡可自由管理。tech_lead 缺失时 submit_plan 使用基础 reviewer 加载方案审查协议，不免除审查。\n");
     for card in active_cards {
-        let model_note = if card.model_id.is_empty() {
-            "跟随档位路由".to_string()
-        } else {
-            "钉死专属模型".to_string()
-        };
+        let model_note = card_model_note(&card);
         let scope_note = if card.scope_hints.is_empty() {
             String::new()
         } else {
@@ -843,7 +891,7 @@ pub fn dispatch(db: &DbState, action: &str, params: &Value) -> crate::agent::typ
                             "- [{}] {} | 模型: {} | 启用: {} | 人设: {} 字 | 默认测试: {}",
                             c.name,
                             c.label,
-                            if c.model_id.is_empty() { "跟随档位" } else { &c.model_id },
+                            card_model_note(c),
                             c.enabled,
                             c.persona_prompt.chars().count(),
                             if c.default_test_command.is_empty() { "（无）" } else { &c.default_test_command },
@@ -853,10 +901,10 @@ pub fn dispatch(db: &DbState, action: &str, params: &Value) -> crate::agent::typ
                     .join("\n")
             }
         }),
-        "upsert" => upsert_card(db, params)
-            .map(|c| format!("角色卡已保存：[{}] {}（模型: {}）", c.name, c.label, if c.model_id.is_empty() { "跟随档位" } else { &c.model_id })),
+        "upsert" => save_card(db, params, false)
+            .map(|c| format!("角色卡已保存：[{}] {}（{}）", c.name, c.label, card_model_note(&c))),
         "toggle" => toggle_card(db, params),
-        "delete" => delete_card(db, params),
+        "delete" => remove_card(db, params, false),
         other => Err(format!(
             "未知 action '{other}'；可用：list、upsert、toggle、delete。"
         )),

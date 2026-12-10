@@ -486,9 +486,9 @@
                                                     </div>
 
                                                     <div class="member-badges-row">
-                                                        <div class="member-model-tag" :title="card.model_id ? `专属锁定: ${getCardModelName(card.model_id)}` : '跟随写入算力'">
+                                                        <div class="member-model-tag" :title="card.model_id ? `${card.model_locked ? '已锁定' : '角色默认'} · ${getCardModelName(card.model_id)}` : '跟随写入算力'">
                                                             <span class="model-icon">🎯</span>
-                                                            <span class="model-text">{{ card.model_id ? getCardModelName(card.model_id) : '跟随算力' }}</span>
+                                                            <span class="model-text">{{ card.model_id ? (card.model_locked ? '锁定 · ' : '默认 · ') + getCardModelName(card.model_id) : '跟随算力' }}</span>
                                                         </div>
                                                         <span v-if="card.default_test_command" class="scope-fence-badge" :title="`默认测试命令: ${card.default_test_command}`">
                                                             🧪 {{ card.default_test_command }}
@@ -735,9 +735,9 @@
                                                     </div>
 
                                                     <div class="member-badges-row">
-                                                        <div class="member-model-tag" :title="card.model_id ? `专属锁定: ${getCardModelName(card.model_id)}` : '跟随审查算力'">
+                                                        <div class="member-model-tag" :title="card.model_id ? `${card.model_locked ? '已锁定' : '角色默认'} · ${getCardModelName(card.model_id)}` : '跟随审查算力'">
                                                             <span class="model-icon">🎯</span>
-                                                            <span class="model-text">{{ card.model_id ? getCardModelName(card.model_id) : '跟随算力' }}</span>
+                                                            <span class="model-text">{{ card.model_id ? (card.model_locked ? '锁定 · ' : '默认 · ') + getCardModelName(card.model_id) : '跟随算力' }}</span>
                                                         </div>
                                                         <span v-if="card.focus_domains && card.focus_domains !== '[]'" class="scope-fence-badge" :title="`预装材料: ${card.focus_domains}`">
                                                             📦 预装材料
@@ -902,9 +902,9 @@
                                                     </div>
 
                                                     <div class="member-badges-row">
-                                                        <div class="member-model-tag" :title="card.model_id ? `专属锁定: ${getCardModelName(card.model_id)}` : '跟随探针算力'">
+                                                        <div class="member-model-tag" :title="card.model_id ? `${card.model_locked ? '已锁定' : '角色默认'} · ${getCardModelName(card.model_id)}` : '跟随探针算力'">
                                                             <span class="model-icon">🎯</span>
-                                                            <span class="model-text">{{ card.model_id ? getCardModelName(card.model_id) : '跟随算力' }}</span>
+                                                            <span class="model-text">{{ card.model_id ? (card.model_locked ? '锁定 · ' : '默认 · ') + getCardModelName(card.model_id) : '跟随算力' }}</span>
                                                         </div>
                                                     </div>
                                                 </div>

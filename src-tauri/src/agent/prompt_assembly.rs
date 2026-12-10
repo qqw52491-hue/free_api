@@ -51,6 +51,16 @@ pub(crate) fn builtin_tool_specs() -> &'static [BuiltinToolSpec] {
 /// 和外部 MCP schema 仍由 tool_manual 按需加载。真实 handler 继续负责最终校验。
 const BUILTIN_TOOL_SPECS: &[BuiltinToolSpec] = &[
     BuiltinToolSpec {
+        name: "current_model",
+        summary: "按需查询自己刚才一轮实际请求的模型 ID 和名称；与可派发模型目录分开。旧记录缺少字段时返回 null。",
+        actions: &[crate::llm::CURRENT_MODEL_TOOL_PROMPT],
+    },
+    BuiltinToolSpec {
+        name: "context_usage",
+        summary: "按需查询自己刚完成请求的输入、输出、上下文窗口、占比和计量来源。",
+        actions: &[crate::agent::types::CONTEXT_USAGE_TOOL_PROMPT],
+    },
+    BuiltinToolSpec {
         name: "fail_task",
         summary: "无法继续时明确失败停止，不是成功交付：单独输出 {\"fail_task\":{\"reason\":\"具体失败原因\"}}。宿主保留已有改动/证据/TODO/审查要求并停止后台任务；无需先完成或豁免义务。不要附带写入或把未完成任务包装为 finish。",
         actions: &["fail_task(reason: non-empty string)"],
@@ -112,14 +122,14 @@ const BUILTIN_TOOL_SPECS: &[BuiltinToolSpec] = &[
         name: "child_reviewer",
         summary: "受限只读子调查：审查父证据包，回交带 ID/严重级别/物理行号的结构化 findings 与 routing（certain/needs_alignment/blocked）；收到结果后必须先分诊再行动：逐条判定接受/反驳(须附证据)/需澄清，不要直接照改，也不要直接忽略；可使用宿主授权的只读取证工具，不可写入文件；支持单发或 dispatches 批量并发派发多个专家会审",
         actions: &[
-            "investigate(question: string, context?: string [派发方背景，作为待核对材料], review_purpose?: ad_hoc [主动专项审查，独立结果，不参与方案审批；可引用本次调查发现的证据，引用本身不代表宿主已核实；例如 params 中填 review_purpose=ad_hoc；省略沿用方案审查], role?: string [挂载专精角色卡标识], evidence_refs?: string[] [去重后合计 <=16384 字符，含分隔；无固定条数或单条长度限制], evidence_excerpt?: string <=6000 chars, resource_ids?: string[] <=2 [仅当前项目会话的受管资源；不得传路径] 【⚠️证据三选一必填：refs/excerpt/resource_ids 至少供给一项（通常为你刚读过的文件路径列表），本次调用未提供三者中的任一项会被拒】, custom_inputs?: object [专项业务参数；角色卡声明必填项必须供给；verified_facts/hard_constraints/definition_of_done 分节呈现，字段名不认证来源；入口分流另以可修正的 triage_reference 附带；注意 plan_summary 不算证据], dispatches?: Array<{question, review_purpose?, role?, evidence_refs|evidence_excerpt|resource_ids 三选一必填, ...}> [每项 review_purpose 必须一致；一步批量并发派发多个审查员会审])",
+            "investigate(question: string, context?: string [派发方背景，作为待核对材料], review_purpose?: ad_hoc [主动专项审查，独立结果，不参与方案审批；可引用本次调查发现的证据，引用本身不代表宿主已核实；例如 params 中填 review_purpose=ad_hoc；省略沿用方案审查], model_id?: string [仅主动专项审查；先用 child_task.models 取得精确 ID；角色默认可覆盖，用户锁定优先], role?: string [挂载专精角色卡标识], evidence_refs?: string[] [去重后合计 <=16384 字符，含分隔；无固定条数或单条长度限制], evidence_excerpt?: string <=6000 chars, resource_ids?: string[] <=2 [仅当前项目会话的受管资源；不得传路径] 【⚠️证据三选一必填：refs/excerpt/resource_ids 至少供给一项（通常为你刚读过的文件路径列表），本次调用未提供三者中的任一项会被拒】, custom_inputs?: object [专项业务参数；角色卡声明必填项必须供给；verified_facts/hard_constraints/definition_of_done 分节呈现，字段名不认证来源；入口分流另以可修正的 triage_reference 附带；注意 plan_summary 不算证据], dispatches?: Array<{question, review_purpose?, role?, model_id?, evidence_refs|evidence_excerpt|resource_ids 三选一必填, ...}> [每项 review_purpose 必须一致；一步批量并发派发多个审查员会审])",
         ],
     },
     BuiltinToolSpec {
         name: "child_writer",
-        summary: "实施角色兼容入口：等价 child_task.dispatch(profile=writer)，使用通用主循环并直接修改共享父工作区。apply 仅用于已有的历史隔离补丁。模型沿用 writer 槽，指定测试命令进入现有验证契约。",
+        summary: "实施角色兼容入口：等价 child_task.dispatch(profile=writer)，使用通用主循环并直接修改共享父工作区。apply 仅用于已有的历史隔离补丁。模型按显式派发或角色、工位默认选择，用户锁定优先；指定测试命令进入现有验证契约。",
         actions: &[
-            "dispatch(task: string, test_command?: string [可选单条命令；指定后须执行，未指定按实际任务选择验证], focus_paths?: string[] <=5, role?: string, context_excerpts?: {background?: string, todo_slice?: string[], file_hints?: string[], prior_findings?: string[]}, custom_inputs?: object [专项业务参数；verified_facts/hard_constraints/definition_of_done 分节呈现，字段名不认证来源；入口分流另以可修正的 triage_reference 附带], dispatches?: Array<{task, test_command?, ...}> [一步批量派发多个 writer])",
+            "dispatch(task: string, model_id?: string [可覆盖角色默认模型], test_command?: string [可选单条命令；指定后须执行，未指定按实际任务选择验证], focus_paths?: string[] <=5, role?: string, context_excerpts?: {background?: string, todo_slice?: string[], file_hints?: string[], prior_findings?: string[]}, custom_inputs?: object [专项业务参数；verified_facts/hard_constraints/definition_of_done 分节呈现，字段名不认证来源；入口分流另以可修正的 triage_reference 附带], dispatches?: Array<{task, test_command?, ...}> [一步批量派发多个 writer])",
             "apply(child_run_id: string) [审阅 diff 后机械合入：宿主逐文件现算冲突指纹，全部干净才搬运，任何冲突整体拒绝；副本已回收时自动退化到补丁工件合入]",
         ],
     },
@@ -127,9 +137,9 @@ const BUILTIN_TOOL_SPECS: &[BuiltinToolSpec] = &[
         name: "child_task",
         summary: "统一子任务入口：未指定动作时默认 dispatch，查询成员可用 params.action=list；各动作单步调用，逐次派发的任务在后台并行。profile=task/worker/writer 均使用通用执行器，worker/writer 选择调查/实施角色；reviewer 保留正式审查；role 挂载人设/模型/默认组合，任务标题不决定类型。worker/writer 也能直接通信，无需为通信改选 task。立即返回身份与结果回收方式；共享工作区可并行，相关变更需协调；普通任务最多五层（主任务为第零层）；消息不是人工授权，专用 Agent 原契约保留",
         actions: &[
-            "dispatch(task: string, model_id?: string [已配置模型精确 ID；省略继承父执行模型，人工角色模型优先；不会按难度自动升级], context?: string [task+context <=65536 字符；可附本次任务相关的背景与文件、回执出处], role?: string, profile?: task|worker|writer|reviewer, custom_inputs?: object [普通子任务按已有事实线索、约束和完成定义分节展示], execution?: {stages?: {plan?: boolean, plan_review?: boolean, stage_review?: boolean, final_review?: boolean} [按本次子任务分别设置；省略沿用角色与子任务默认流程], allowed_tools?: string[], workflow?: {plan_mode?: auto|cross_review|plan_approval, completion?: handoff|delivery}}) — 普通 task/worker/writer 可单独选择交回结果或完整交付；已有人工批准要求须保留 plan_approval 和正式方案。模型在宿主授权范围内选工具；allowed_tools 可按工具或 tool.action 进一步缩小范围，空数组禁用业务工具。正式 reviewer 使用专用结果适配。返回 child_run_id",
+            "dispatch(task: string, model_id?: string [普通子任务或主动专项审查可用已启用模型的精确 ID；省略依次沿用角色默认、工位默认、父执行模型；用户锁定优先], context?: string [task+context <=65536 字符；可附本次任务相关的背景与文件、回执出处], role?: string, profile?: task|worker|writer|reviewer, custom_inputs?: object [普通子任务按已有事实线索、约束和完成定义分节展示], execution?: {stages?: {plan?: boolean, plan_review?: boolean, stage_review?: boolean, final_review?: boolean} [按本次子任务分别设置；省略沿用角色与子任务默认流程], allowed_tools?: string[], workflow?: {plan_mode?: auto|cross_review|plan_approval, completion?: handoff|delivery}}) — 普通 task/worker/writer 可单独选择交回结果或完整交付；已有人工批准要求须保留 plan_approval 和正式方案。模型在宿主授权范围内选工具；allowed_tools 可按工具或 tool.action 进一步缩小范围，空数组禁用业务工具。reviewer 需提供 evidence_refs、evidence_excerpt 或 resource_ids；主动审查填 review_purpose=ad_hoc。正式审查由宿主选取允许的模型。返回 child_run_id",
             "dispatch(executor: project_external, task: string, context?: string, external_agent_id?: string) — 逐次派发项目内的外部只读任务。点名时先查 child_task.models，传匹配连接的 id；省略 ID 使用项目默认。等结果用 child_task.wait，取消用 child_task.cancel",
-            "models(offset?: number) — 分页列出已启用模型的精确 model_id、名称和平台。configured_flash_model_id 返回本次配置的可用执行模型精确 ID（不可用时为 null）。project_external_agents 列出项目可用外部连接、默认标记和能力。派发可用 model_id 显式选择，人工角色配置优先；不返回凭据",
+            "models(offset?: number) — 分页列出已启用模型的精确 model_id、名称和平台。configured_flash_model_id 返回本次配置的可用执行模型精确 ID（不可用时为 null）。project_external_agents 列出项目可用外部连接、默认标记和能力。普通或主动审查派发可用 model_id 显式选择；角色锁定只能由用户设置；不返回凭据",
             "status(child_run_id: string) / list(scope?: current|history, offset?: number, limit?: number) — 查同一任务树主任务及各层成员的状态和近期步骤；list 默认分页返回当前任务树及协作登记，按 next_offset 翻页，scope=history 分页查看本会话此前直接派发的成员；旧 ID 不是本轮等待句柄",
             "send(target: string [任务ID或parent], message?: string, data?: any JSON, refs?: string[], idempotency_key?: string) — 向同树主任务或 task/worker/writer 提问、回复、通知；至少一种内容，合计<=65536字符；保存后返回 message_id；成功结束的通用成员可安排只读收信，是否回复由接收者判断；失败或取消不自动唤醒；方案或阶段审查的对质用 resume_child，终审复审走正式交付入口",
             "ask(target: string [同树已成功结束的子任务ID], message?: string, data?: JSON, refs?: string[], idempotency_key?: string) — 登记一次只读补充答复，返回 request_id/reply_run_id；后台通知负责人，结果送回自己的信箱；需要等答复时用 wait()，不自动修改原成果，不复活已关闭的主任务",
@@ -138,15 +148,15 @@ const BUILTIN_TOOL_SPECS: &[BuiltinToolSpec] = &[
             "receipt(message_id: string) — 查自己的收发消息或宿主绑定前次任务的消息原文/投递状态；不代表模型理解或完成",
             "wait(child_run_id?: string, timeout_secs?: number [1..600，默认180]) — 省略 ID 等自己的信箱，收到消息后核对发送方与关联；指定 ID 也可在目标结束时返回；有真实人工请求时保持挂起直到回答/消息/停止，不消耗模型轮次；普通窗口结束不代表失败",
             "result(child_run_id: string, output_id?: string [可分页读该子任务原始回执]) — 查交接与验收结果；最终用户交付仍由父 Agent 负责",
-            "resume(child_run_id: string, message: string, model_id?: string [省略沿用原模型；指定其他模型创建新尝试，旧执行与结果保留]) — 对已结束任务追问，新建带原交接与来源的独立后续尝试；send 可直接通信；已成功结束的接收方由新的只读执行收信，原交付不变",
+            "resume(child_run_id: string, message: string, model_id?: string [省略沿用原模型；在角色未锁定时可指定其他模型创建新尝试，旧执行与结果保留]) — 对已结束任务追问，新建带原交接与来源的独立后续尝试；send 可直接通信；已成功结束的接收方由新的只读执行收信，原交付不变",
             "cancel(child_run_id: string) — 仅向自己派发的通用任务请求取消；实际终态随后查询",
         ],
     },
     BuiltinToolSpec {
         name: "child_worker",
-        summary: "调查角色兼容入口：等价 child_task.dispatch(profile=worker)，使用通用主循环、共享工具/Skill/MCP、独立检查点和角色契约；默认交回结果，模型默认继承父执行；人工 scout 槽或角色模型优先，可传 model_id 显式覆盖未锁定的选择。共享工作区可并行，相关任务由主 Agent 协调；按每项实际回执确认受理；wait_jobs 或 child_task.wait 回收结果。用户要求只读时按任务执行，需要工具硬限制可显式配置 allowed_tools。",
+        summary: "调查角色兼容入口：等价 child_task.dispatch(profile=worker)，使用通用主循环、共享工具/Skill/MCP、独立检查点和角色契约；默认交回结果，可传 model_id；省略沿用角色默认、探针工位或父执行模型，用户锁定优先。共享工作区可并行，相关任务由主 Agent 协调；按每项实际回执确认受理；wait_jobs 或 child_task.wait 回收结果。用户要求只读时按任务执行，需要工具硬限制可显式配置 allowed_tools。",
         actions: &[
-            "dispatch(task: string [自包含侦察任务], focus_paths?: string[] <=5 [工作区内路径], role?: string, context_excerpts?: {background?: string, todo_slice?: string[], file_hints?: string[], prior_findings?: string[]}, custom_inputs?: object [专项业务参数；verified_facts/hard_constraints/definition_of_done 分节呈现，字段名不认证来源；入口分流另以可修正的 triage_reference 附带], dispatches?: Array<{task, focus_paths?, role?, ...}> [一步批量派发多个 worker])",
+            "dispatch(task: string [自包含侦察任务], model_id?: string [可覆盖角色默认模型], focus_paths?: string[] <=5 [工作区内路径], role?: string, context_excerpts?: {background?: string, todo_slice?: string[], file_hints?: string[], prior_findings?: string[]}, custom_inputs?: object [专项业务参数；verified_facts/hard_constraints/definition_of_done 分节呈现，字段名不认证来源；入口分流另以可修正的 triage_reference 附带], dispatches?: Array<{task, focus_paths?, role?, ...}> [一步批量派发多个 worker])",
         ],
     },
     BuiltinToolSpec {
@@ -171,7 +181,7 @@ const BUILTIN_TOOL_SPECS: &[BuiltinToolSpec] = &[
         summary: "专精角色池维护：角色卡包含人设、模型、适用场景、输入输出契约和 execution_defaults 默认组合；派发时传 role 挂载，显式 profile/流程可调整默认值，工具列表仍是权限上限",
         actions: &[
             "list()",
-            "upsert(name: string, label?: string, model_id?: string, persona_prompt?: string, scope_hints?: string, default_test_command?: string, allowed_kinds?: string [逗号分隔 task/worker/writer/reviewer], execution_defaults?: {profile?: task|worker|writer|reviewer [可省略，沿用派发入口], execution?: {stages?: {plan?: boolean, plan_review?: boolean, stage_review?: boolean, final_review?: boolean} [省略自动，false 关闭自动触发；handoff 子任务默认关闭重复环节], allowed_tools?: string[], workflow?: {plan_mode?: auto|cross_review|plan_approval, completion?: handoff|delivery}}} [省略保留原值，空字符串撤下默认组合；正式审查不填 plan_mode；共享 worker/writer 可选择完整流程])",
+            "upsert(name: string, label?: string, model_id?: string [角色默认模型；锁定由用户设置], persona_prompt?: string, scope_hints?: string, default_test_command?: string, allowed_kinds?: string [逗号分隔 task/worker/writer/reviewer], execution_defaults?: {profile?: task|worker|writer|reviewer [可省略，沿用派发入口], execution?: {stages?: {plan?: boolean, plan_review?: boolean, stage_review?: boolean, final_review?: boolean} [省略自动，false 关闭自动触发；handoff 子任务默认关闭重复环节], allowed_tools?: string[], workflow?: {plan_mode?: auto|cross_review|plan_approval, completion?: handoff|delivery}}} [省略保留原值，空字符串撤下默认组合；正式审查不填 plan_mode；共享 worker/writer 可选择完整流程])",
             "toggle(name: string)",
             "delete(name: string)",
         ],

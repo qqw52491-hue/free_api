@@ -1132,27 +1132,27 @@ fn stage_role_recommendation_respects_explicit_role_off_switch_and_exclusions() 
         cards.into_iter().map(|c| c.name).collect::<Vec<_>>()
     };
     assert_eq!(
-        names(select_stage_cards(&fixture.db, &context, &cp, &config).unwrap()),
+        names(select_stage_cards(&fixture.db, &context, &cp, &config, |_| true).unwrap()),
         vec!["review_2"]
     );
     config.stage_review_committee = true;
     config.stage_reviewer_override = Some("review_1".into());
     assert_eq!(
-        names(select_stage_cards(&fixture.db, &context, &cp, &config).unwrap()),
+        names(select_stage_cards(&fixture.db, &context, &cp, &config, |_| true).unwrap()),
         vec!["review_1"]
     );
     config.stage_reviewer_override = None;
     config.disabled_role_cards = vec!["review_2".into()];
-    let cards = names(select_stage_cards(&fixture.db, &context, &cp, &config).unwrap());
+    let cards = names(select_stage_cards(&fixture.db, &context, &cp, &config, |_| true).unwrap());
     assert_eq!(cards[0], "review_3");
     assert_eq!(cards.len(), 3);
     assert!(!cards.iter().any(|c| c == "review_2"));
     config.stage_reviewer_override = Some("disabled".into());
-    assert!(select_stage_cards(&fixture.db, &context, &cp, &config).is_none());
+    assert!(select_stage_cards(&fixture.db, &context, &cp, &config, |_| true).is_none());
     cp.stages.stage_review = Some(true);
-    assert!(select_stage_cards(&fixture.db, &context, &cp, &config).is_some());
+    assert!(select_stage_cards(&fixture.db, &context, &cp, &config, |_| true).is_some());
     cp.stages.stage_review = Some(false);
-    assert!(select_stage_cards(&fixture.db, &context, &cp, &config).is_none());
+    assert!(select_stage_cards(&fixture.db, &context, &cp, &config, |_| true).is_none());
 }
 #[test]
 fn stage_batch_bookkeeping_is_ready_after_first_member_starts() {
@@ -1192,10 +1192,41 @@ fn automatic_stage_review_uses_the_next_role_with_available_inputs() {
     let context = SandwichContext::new("sys".into(), "goal".into());
     let recommended = vec!["review_0".into(), "review_1".into()];
     for names in [recommended.as_slice(), &[]] {
-        let cards = resolve_adaptive_reviewer_cards(&fixture.db, &context, &[], false, names);
+        let cards = resolve_adaptive_reviewer_cards(&fixture.db, &context, &[], false, names, |_| true);
         assert_eq!(cards.len(), 1);
         assert_eq!(cards[0].name, "review_1");
     }
+}
+
+#[test]
+fn stage_selection_preserves_the_selected_role_when_its_default_model_is_excluded() {
+    use crate::agent::review_team::{tests::{save_review_exclusions, seed_cards, seed_review_model, TestDb}, ReviewModels};
+    let fixture = TestDb::new();
+    seed_cards(&fixture.db, 4);
+    seed_review_model(&fixture.db, "mock", "test-excluded", true);
+    seed_review_model(&fixture.db, "alternate", "test-alternate", true);
+    crate::agent::tools::role_manager::upsert_card(
+        &fixture.db, &json!({"name":"review_3","model_id":"alternate"}),
+    ).unwrap();
+    save_review_exclusions(&fixture.db, "session", &["mock"]);
+    let models = ReviewModels::load(&fixture.db, "session", &[]).unwrap();
+    let context = SandwichContext::new("sys".into(), "goal".into());
+    let mut cp = AgentCheckpoint::new("session".into(), &context);
+    cp.stages.stage_review = Some(true);
+    let mut config = ModelRoutingConfig {
+        stage_review_committee: true, stage_reviewer_override: Some("review_0".into()),
+        reviewer_backup_model: "alternate".into(),
+        ..Default::default()
+    };
+    for committee in [true, false] {
+        config.stage_review_committee = committee;
+        let result = select_stage_cards(&fixture.db, &context, &cp, &config,
+            |card| models.model_for_role(Some(card), "mock", &config).is_some()).unwrap();
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].name, "review_0");
+        assert_eq!(models.model_for_role(Some(&result[0]), "mock", &config), Some("alternate"));
+    }
+    assert_eq!(cp.stages.stage_review, Some(true));
 }
 
 #[test]

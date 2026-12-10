@@ -357,8 +357,6 @@ async fn dispatch_inner(
         crate::agent::router::AgentRouter::route_for_step(ctx.context,ctx.model_routing,ctx.step_id).model_id);
     let model_slot=match profile {"worker"=>Some("scout"),"writer"=>Some("writer"),_=>None};
     let slot_model=model_slot.and_then(|slot|ctx.model_routing.role_override(slot)).map(|r|r.model_id);
-    let locked=task_role.as_ref().filter(|c|!c.model_id.is_empty()).map(|c|(c.model_id.as_str(),"role_card"))
-        .or_else(||slot_model.as_deref().map(|m|(m,"role_slot")));
 
     if params.get("test_command").is_some_and(|v|!v.is_string()) {return Err("test_command 类型错误：期望字符串；未派发。".into());}
     if params.get("test_command").is_none() {
@@ -414,8 +412,10 @@ async fn dispatch_inner(
             return Ok(output(body));
         }
     }
-    let mut model_selection=if existing.is_some() {child_task::models::Selection {model_id:String::new(),source:"registered_execution".into()}} else { child_task::models::select(&params,&parent_model,locked)? };
-    if resume_inherits_model { model_selection.source="previous_attempt".into(); }
+    let mut model_selection=if existing.is_some() {child_task::models::Selection {model_id:String::new(),source:"registered_execution".into()}} else {
+        child_task::models::select_for_role(&params, &parent_model, task_role.as_ref(), slot_model.as_deref())?
+    };
+    if resume_inherits_model && model_selection.source == "dispatch_override" { model_selection.source="previous_attempt".into(); }
     else if model_selection.source=="parent_execution" && ctx.context.last_execution_model.is_none() { model_selection.source="legacy_parent_route".into(); }
     child_task::models::pin(&mut child_routing,&model_selection.model_id);
     if let Some(id)=&existing {

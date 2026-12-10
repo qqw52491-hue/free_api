@@ -239,6 +239,11 @@ pub struct SandwichContext {
     /// Host fact: model that produced the current instruction, saved in checkpoint data.
     #[serde(default)]
     pub last_execution_model: Option<String>,
+    /// Provider model name captured from the same successful request.
+    #[serde(default)]
+    pub last_execution_model_name: Option<String>,
+    #[serde(default)]
+    pub(crate) last_request_usage: Option<crate::agent::types::RequestUsageSnapshot>,
     // ════════════════════════════════════════════════════════════════════
     // 🍞 1. 顶层面包 (Static Prefix Zone - 100% 静态，锁死前缀缓存)
     // ════════════════════════════════════════════════════════════════════
@@ -483,6 +488,8 @@ impl SandwichContext {
     pub fn new(system_prompt: String, user_goal: String) -> Self {
         Self {
             last_execution_model: None,
+            last_execution_model_name: None,
+            last_request_usage: None,
             system_prompt,
             active_role_context: String::new(),
             current_goal: user_goal.clone(),

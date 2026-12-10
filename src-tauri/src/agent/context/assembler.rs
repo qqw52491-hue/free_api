@@ -158,15 +158,9 @@ impl SandwichContext {
                 &self.failed_attempts,
             ));
 
-            // (3.1) 运行遥测（纯事实：当前步号 + 累计 token + 当前上下文规模；
-            // 只报数不带节奏暗示——是否该收敛由模型判断，宿主不代理认知）
-            bottom_state_card.push_str(&ContextRenderer::render_run_telemetry(
-                self.current_step_id,
-                self.run_prompt_tokens,
-                self.run_completion_tokens,
-                self.last_reported_prompt_tokens,
-                self.context_window_tokens,
-            ));
+            if self.current_step_id > 0 {
+                bottom_state_card.push_str(&format!("【当前步骤】step={}\n\n", self.current_step_id));
+            }
 
             // (4) 不可逆操作安全台账
             bottom_state_card.push_str(&AuditLedger::render_ledger(&self.side_effects));

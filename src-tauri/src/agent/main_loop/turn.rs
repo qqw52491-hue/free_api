@@ -838,6 +838,13 @@ pub(super) async fn turn_main<'a, 'b>(
                     );
                 }
                 Err(err) => {
+                    if err == crate::agent::review_team::NO_REVIEW_MODEL {
+                        let notice = format!("{err} 当前阶段未取得审查结论。请通过 ask_human 请用户决定如何处理阶段审查，并保留已有验证和审查意见。");
+                        let previous = format!("【宿主反馈】\n{notice}");
+                        if !context.turns_history.iter().any(|message| message.content.as_str() == Some(previous.as_str())) {
+                            context.add_host_feedback(&notice);
+                        }
+                    }
                     let _ = app.emit_agent_log(
                         &final_session_id,
                         format!("⚠️ 阶段审查派发失败: {}", err),

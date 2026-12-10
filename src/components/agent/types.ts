@@ -432,6 +432,7 @@ export interface RoleCard {
     name: string;
     label: string;
     model_id: string;
+    model_locked?: boolean;
     persona_prompt: string;
     scope_hints: string;
     default_test_command: string;
