@@ -219,7 +219,7 @@ async fn plan_review_cache_uses_the_actual_submit_plan_prefix_and_keeps_full_fal
         json!({"role":"user","content":format!("新方案和验收要求\n{receipt}\n新证据仍须保留")}),
     ];
     let reuse = PlanReviewReuse {
-        prefix, full_digest: receipt.clone(), compact_digest: "output_id: receipt-1".into(),
+        prefix, full_evidence: receipt.clone(), compact_evidence: "output_id: receipt-1".into(),
     };
     let good = crate::llm::ModelConfig::from_db_state(&fixture.data.db, "mock").unwrap();
     let other = crate::llm::ModelConfig::from_db_state(&fixture.data.db, "other").unwrap();

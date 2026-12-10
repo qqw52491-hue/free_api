@@ -45,8 +45,8 @@ struct PlanScope {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PlanReviewReuse {
     pub(crate) prefix: ParentRequestPrefix,
-    pub(crate) full_digest: String,
-    pub(crate) compact_digest: String,
+    pub(crate) full_evidence: String,
+    pub(crate) compact_evidence: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -214,10 +214,10 @@ impl PlanReviewReuse {
         let prefix = self.prefix.clone();
         // This digest is host-generated. Keep the original messages for recovery
         // or for a late compatibility/budget fallback at the actual request.
-        if !self.full_digest.is_empty() && self.full_digest != self.compact_digest
-            && full_goal.matches(&self.full_digest).count() == 1
+        if !self.full_evidence.is_empty() && self.full_evidence != self.compact_evidence
+            && full_goal.matches(&self.full_evidence).count() == 1
         {
-            let compact = full_goal.replacen(&self.full_digest, &self.compact_digest, 1);
+            let compact = full_goal.replacen(&self.full_evidence, &self.compact_evidence, 1);
             return Some(prefix.with_compact_goal(&full_goal, compact));
         }
         Some(prefix)
@@ -377,6 +377,63 @@ impl ParentRequestPrefix {
                             && text.trim_end() == raw.trim_end()
                     })
             })
+    }
+
+    /// Only host-rendered local file pages can replace a source excerpt. Do not
+    /// treat caller text, search hits or an arbitrary path mention as proof.
+    pub(crate) fn file_excerpt_locator(
+        &self, canonical: &std::path::Path, excerpt: &str,
+    ) -> Option<String> {
+        let canonical = canonical.to_str()?;
+        let mut expected = Vec::new();
+        for line in excerpt.lines() {
+            if line.starts_with("…（显示第 ") {
+                break; // footer about the excerpt, not a source line
+            }
+            let (number, body) = numbered_source_line(line)?;
+            if expected.last().is_some_and(|(previous, _)| number != previous + 1) {
+                return None;
+            }
+            expected.push((number, body));
+        }
+        let first = expected.first()?.0;
+        let last = expected.last()?.0;
+        for msg in self.messages.iter().filter(|msg| msg["role"] == "user") {
+            let Some(text) = msg["content"].as_str() else { continue };
+            let mut lines = text.lines();
+            let Some(heading) = lines.next() else { continue };
+            let Some(id) = lines.next().and_then(|line| line.strip_prefix("output_id: "))
+                .filter(|id| !id.is_empty() && id.len() <= 80
+                    && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))
+            else { continue };
+            let tail = lines.collect::<Vec<_>>();
+            if heading == "【执行输出 · 并行分支】" {
+                for (idx, line) in tail.iter().enumerate() {
+                    let Some((ordinal, metadata)) = line.strip_prefix("[分支 ")
+                        .and_then(|line| line.split_once("] ")) else { continue };
+                    if ordinal.parse::<usize>().ok().filter(|n| *n > 0).is_none() { continue; }
+                    let Ok(meta) = serde_json::from_str::<Value>(metadata) else { continue };
+                    if meta["tool"] != "local_file" || meta["ok"] != true || meta["timed_out"] != false {
+                        continue;
+                    }
+                    let Some(branch) = meta["branch_id"].as_str().filter(|b| b.strip_prefix('$')
+                        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())))
+                    else { continue };
+                    let body = &tail[idx + 1..];
+                    let body = if body.first() == Some(&"[分支正文已节选，可回查原文]") { &body[1..] } else { body };
+                    if has_exact_source_page(body, canonical, &expected) {
+                        return Some(format!("output_id: {id}, branch_id={branch}，第 {first}–{last} 行"));
+                    }
+                }
+            } else if (heading == "【执行输出】" || heading.strip_prefix("【执行输出 (v")
+                .and_then(|h| h.strip_suffix(")】"))
+                .is_some_and(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit())))
+                && has_exact_source_page(&tail, canonical, &expected)
+            {
+                return Some(format!("output_id: {id}，第 {first}–{last} 行"));
+            }
+        }
+        None
     }
 
     pub(crate) fn contains_system_text(&self, text: &str) -> bool {
@@ -599,6 +656,37 @@ impl ParentRequestPrefix {
         messages.splice(..0, self.messages.iter().cloned());
         true
     }
+}
+
+fn numbered_source_line(line: &str) -> Option<(usize, &str)> {
+    let (number, source) = line.trim_start().split_once(": ")?;
+    Some((number.parse().ok()?, source))
+}
+
+fn has_exact_source_page(lines: &[&str], path: &str, expected: &[(usize, &str)]) -> bool {
+    let [heading, extent_path, "---", rest @ ..] = lines else { return false };
+    if extent_path.strip_prefix("实际路径: ") != Some(path) {
+        return false;
+    }
+    let Some((start, end)) = heading.strip_prefix("📄 文件: ")
+        .and_then(|h| h.rsplit_once(" | 显示第 "))
+        .and_then(|(_, range)| range.strip_suffix(" 行"))
+        .and_then(|range| range.split_once(" 至 "))
+        .and_then(|(a, b)| a.parse::<usize>().ok().zip(b.parse::<usize>().ok()))
+    else { return false };
+    if expected[0].0 < start || expected.last().is_some_and(|(n, _)| *n > end) {
+        return false;
+    }
+    let mut content = rest.iter()
+        .skip_while(|line| line.is_empty() || line.starts_with("💡 该文件共 "))
+        .map(|line| numbered_source_line(line))
+        .zip(start..=end);
+    for _ in start..expected[0].0 {
+        if !content.next().is_some_and(|(actual, n)| actual.is_some_and(|(seen, _)| seen == n)) {
+            return false;
+        }
+    }
+    expected.iter().all(|want| content.next().is_some_and(|(seen, _)| seen == Some(*want)))
 }
 
 #[cfg(test)]

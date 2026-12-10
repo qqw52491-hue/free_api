@@ -977,15 +977,25 @@ pub(crate) fn render_ref_excerpt(
 
 /// 把方案的 evidence_refs（文件路径，可带 `:起-止` 行号）由宿主展开为原文片段。
 /// 复用审查工具的会话读取边界；非文本/过大文件只给元信息。非路径引用（UUID、step_N 等）忽略。
+#[cfg(test)]
 pub(crate) fn resolve_evidence_refs(
+    workspace: &Path, session_id: &str, refs: &[String], anchors: &[String], budget_chars: usize,
+) -> Option<String> {
+    resolve_evidence_refs_pair(workspace, session_id, refs, anchors, budget_chars, None)
+        .map(|(full, _)| full)
+}
+
+pub(crate) fn resolve_evidence_refs_pair(
     workspace: &Path,
     session_id: &str,
     refs: &[String],
     anchors: &[String],
     budget_chars: usize,
-) -> Option<String> {
+    inherited: Option<&ParentRequestPrefix>,
+) -> Option<(String, String)> {
     let tmp_root = crate::agent::path_guard::get_session_tmp_dir(session_id);
     let mut blocks: Vec<String> = Vec::new();
+    let mut compact_blocks: Vec<String> = Vec::new();
     let mut used = 0usize;
     for r in refs {
         let (path_str, range) = parse_ref_range(r);
@@ -1006,33 +1016,38 @@ pub(crate) fn resolve_evidence_refs(
         } else {
             std::fs::read_to_string(&canon).ok()
         };
-        let block = match text {
+        let (block, reference) = match text {
             Some(t) => {
                 let ex = render_ref_excerpt(&t, range, anchors);
                 if ex.trim().is_empty() {
                     continue;
                 }
-                format!("- {}（实际路径：{}）\n```\n{}```", r.trim(), canon.display(), ex)
+                let reference = inherited.and_then(|prefix| prefix.file_excerpt_locator(&canon, &ex))
+                    .map(|locator| format!("- {}（实际路径：{}；已在父前缀提供相同源码，可按 {} 回查）",
+                        r.trim(), canon.display(), locator));
+                (format!("- {}（实际路径：{}）\n```\n{}```", r.trim(), canon.display(), ex), reference)
             }
-            None => format!(
+            None => (format!(
                 "- {}（{} 字节，非文本或过大，未摘录；审查员可用工具按需查看）",
                 path_str, size
-            ),
+            ), None),
         };
         let n = block.chars().count();
         if used + n > budget_chars {
             continue;
         }
         used += n;
+        compact_blocks.push(reference.filter(|text| text.len() < block.len()).unwrap_or_else(|| block.clone()));
         blocks.push(block);
     }
     if blocks.is_empty() {
         return None;
     }
-    Some(format!(
+    let render = |blocks: Vec<String>| format!(
         "\n\n【📎 方案引用的证据原文（宿主按引用的 文件:行号 取出，非执行者转述）】\n{}",
         blocks.join("\n")
-    ))
+    );
+    Some((render(blocks), render(compact_blocks)))
 }
 
 #[cfg(test)]
@@ -1059,6 +1074,56 @@ mod evidence_ref_tests {
         let h = render_ref_excerpt(&body, None, &[]);
         assert!(h.contains("1: line1\n") && h.contains("文件共 200 行"));
         assert!(render_ref_excerpt(&body, Some((500, 600)), &[]).contains("超出文件范围"));
+    }
+
+    #[test]
+    fn source_refs_reuse_only_the_exact_visible_page_with_its_locator() {
+        use crate::agent::context::SandwichContext;
+        use serde_json::json;
+
+        let data = crate::agent::review_team::tests::TestDb::new();
+        let root = &data.root;
+        let repeated = "fn files_already_read() { /* source excerpt */ }".repeat(3);
+        let changed = "let source = \"new version that was not visible\";".repeat(3);
+        let clipped = "let source = \"this raw line never made it into the inherited prompt\";".repeat(2);
+        let same_basename = "let no = \"different file with identical contents\";".repeat(3);
+        std::fs::create_dir_all(root.join("other")).unwrap();
+        for (name, body) in [("a.rs", &repeated), ("b.rs", &changed),
+                            ("clip.rs", &clipped), ("other/same.rs", &same_basename)] {
+            std::fs::write(root.join(name), format!("first line\n{body}\nthird line\n")).unwrap();
+        }
+        let page = |path: &str, line: &str| format!(
+            "📄 文件: {path} | 共 3 行 | 显示第 1 至 3 行\n实际路径: {}\n---\n\n💡 该文件共 3 行，未指定行号区间即可一次读取全文，避免碎片化重读。\n   1: first line\n   2: {line}\n   3: third line", root.join(path).display()
+        );
+        let branch = |id: &str, body: String| format!(
+            "[分支 1] {}\n{body}", json!({"branch_id":id,"tool":"local_file","ok":true,"timed_out":false})
+        );
+        let parallel = format!(
+            "【执行输出 · 并行分支】\noutput_id: batch-1\n4 个分支。\n{}\n{}\n{}\n{}",
+            branch("$1", page("b.rs","let source = \"old version\";")),
+            branch("$2", page("a.rs",&repeated)),
+            branch("$3", page("same.rs",&same_basename)),
+            branch("$4", page("clip.rs","let source =").lines().take(6).collect::<Vec<_>>().join("\n")),
+        );
+        let direct = format!("【执行输出 (v4)】\noutput_id: direct\n{}", page("a.rs",&repeated));
+        let parent = SandwichContext::new("fixture".into(), "test".into());
+        crate::agent::review_team::tests::seed_review_model(&data.db, "pro", "fixture-model", true);
+        let mut model = crate::llm::ModelConfig::from_db_state(&data.db, "pro").unwrap();
+        model.provider_capabilities = r#"{"mid_conversation_system":true}"#.into();
+        let prefix = ParentRequestPrefix::capture(&parent, &model, "auto", 1000,
+            vec![json!({"role":"system","content":"fixture"}),json!({"role":"user","content":parallel}),
+                 json!({"role":"user","content":direct})]).unwrap();
+        let refs = ["a.rs:2", "b.rs:2", "clip.rs:2", "other/same.rs:2"].map(str::to_owned);
+        let (full, compact) = resolve_evidence_refs_pair(root, "fixture", &refs, &[], 8000, Some(&prefix)).unwrap();
+        assert!(full.contains(&repeated));
+        assert!(!compact.contains(&repeated));
+        assert!(compact.contains("output_id: batch-1, branch_id=$2"));
+        assert!(!compact.contains("branch_id=$1") && !compact.contains("branch_id=$4"));
+        assert!(compact.contains(&changed) && compact.contains(&clipped) && compact.contains(&same_basename));
+        assert!(compact.len() < full.len());
+        let (standalone, fallback) = resolve_evidence_refs_pair(root, "fixture", &refs, &[], 8000, None).unwrap();
+        assert_eq!(full, standalone);
+        assert_eq!(standalone, fallback);
     }
 
     #[test]

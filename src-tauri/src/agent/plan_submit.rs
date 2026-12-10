@@ -375,22 +375,22 @@ pub async fn handle_submit_plan(
             parent_prefix,
         );
         // 模型自选的引用（文件:行号）由宿主展开为原文，优先于猜测式的排查摘录
-        let refs_text = crate::agent::reviewer_gatekeeper::resolve_evidence_refs(
+        let (full_refs, compact_refs) = crate::agent::reviewer_gatekeeper::resolve_evidence_refs_pair(
             workspace_dir,
             final_session_id,
             &evidence_refs,
             &anchors,
             8_000,
-        );
+            parent_prefix,
+        ).unwrap_or_default();
         let (full_digest, compact_digest) = digest.unwrap_or_default();
-        let refs_text = refs_text.unwrap_or_default();
-        let extra = format!("{refs_text}{full_digest}");
-        let trim_digest = specialized_context.is_none() && refs_text.is_empty();
+        let extra = format!("{full_refs}{full_digest}");
+        let compact_extra = format!("{compact_refs}{compact_digest}");
         let reuse = parent_prefix.map(|prefix| std::sync::Arc::new(
             crate::agent::task_context::PlanReviewReuse {
                 prefix: prefix.clone(),
-                full_digest: if trim_digest { full_digest.trim_start().into() } else { full_digest },
-                compact_digest: if trim_digest { compact_digest.trim_start().into() } else { compact_digest },
+                full_evidence: if specialized_context.is_none() { extra.trim_start().into() } else { extra.clone() },
+                compact_evidence: if specialized_context.is_none() { compact_extra.trim_start().into() } else { compact_extra },
             }
         ));
         let context = match (specialized_context, extra.trim().is_empty()) {
