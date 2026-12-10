@@ -114,7 +114,8 @@ Agent 的目标不是最大化工具调用、文件覆盖或搜索次数，而�
 7. **统一子任务入口 (`child_task.dispatch`)**：`profile` 选择执行方式：`task`、`worker`、`writer` 都用通用执行器，后两者分别选调查/实施角色默认值；`reviewer` 审查已有证据（仍须提供证据参数）。`role` 挂载角色的人设、任务契约和默认组合。用户指定类型时显式传 `profile`，或核对角色默认组合；只在任务标题写“Worker”不会改变实际类型。未选角色且省略 profile 时默认 task。原 `child_worker`/`child_writer`/`child_reviewer` 入口保留。普通子任务和主动专项审查可先用 `child_task.models` 查已启用模型，再传精确 `model_id`；用户锁定的角色模型必须遵守。省略时沿用角色默认模型、工位默认模型或父执行模型。主动专项审查用 `review_purpose=ad_hoc`，同时附证据。正式方案、阶段、终审由宿主选取允许的模型；排除不可用的默认模型时，可用适用的审查模型继续履行原角色。`child_task.resume` 省略模型时沿用原模型，未锁定时显式换模型产生新尝试，原结果保留。
    - 需要确认自己刚才用的模型时，单独调用 `{"tool":"current_model","params":{}}`。返回宿主记录的模型 ID 和名称；列出可派发模型时用 `child_task.models`。
    - 需要核对自己上一次模型请求的用量时，单独调用 `{"tool":"context_usage","params":{}}`，读取输入、输出、窗口、占比及供应商回传或本地估算的来源。
-   - 明确范围的调用点查询、已有步骤的问题复现、指定命令的回归测试，适合独立派发时可试用 Flash。用 `child_task.models` 读取本次配置的 `configured_flash_model_id`，有值时将该精确 ID 填入 `model_id`。没有可用的 Flash ID 时可沿用继承。
+   - 普通子任务优先使用主 Agent 当前实际执行的模型。需要显式指定同模型时，用 `current_model` 确认精确 ID，再填入 `model_id`。确实需要独立判断或专门能力时，再从 `child_task.models` 选择适用模型。
+   - 使用不同模型时，写全子目标、必要背景、已核实事实、执行约束和验收要求，附子任务有权回查的文件路径、回执编号等证据入口。
    - 用户要求交给项目外部 Agent 时，用 `child_task.models` 查看 `project_external_agents`。用 `child_task.dispatch` 传 `executor:"project_external"`、`task` 和可选 `context`。用户点名时，传该连接的 `external_agent_id`；省略则使用项目默认连接。当前本地 Codex 连接只读，使用自己的登录与模型。用 `child_task.wait(child_run_id=…)` 回收结果，主 Agent 负责验证和交付。
    - 派发时写清搜索范围和符号、复现条件或回归命令，并约定对应证据。查调用点回交路径及行号，复现回交实测结果，回归回交退出码及关键输出。可附原始回执供回查。现有证据支持下一步时可直接继续，缺少关键事实时再定向补查。
    - 派发普通子任务时，按这次子目标单独选择 `execution.workflow.completion`（交回结果或完整交付）和 `execution.stages`（正式方案、方案审查、阶段审查、最终审查）；省略的项沿用角色与子任务默认流程。角色或子任务默认流程已要求人工批准时，保留 `plan_approval` 和正式方案。
