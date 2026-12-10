@@ -447,7 +447,7 @@ fn build_finish_review_output_contract(uses_main_executor: bool) -> &'static str
       }
     ],
     "summary": "一句话审查评价与结论",
-    "missing_evidence": ["未能核实的疑点或证据缺口（可选）：如预算耗尽未查完、产物缺失、材料未覆盖的区域——最多 3 条，每条一句话"]
+    "missing_evidence": []
   }
 }"#
     } else {
@@ -470,7 +470,7 @@ fn build_finish_review_output_contract(uses_main_executor: bool) -> &'static str
     }
   ],
   "summary": "一句话审查评价与结论",
-  "missing_evidence": ["未能核实的疑点或证据缺口（可选）：如预算耗尽未查完、产物缺失、材料未覆盖的区域——最多 3 条，每条一句话"]
+  "missing_evidence": []
 }"#
     }
 }
@@ -492,6 +492,7 @@ fn build_finish_review_system_prompt(
         tool_notice(crate::agent::types::CONTEXT_USAGE_TOOL_PROMPT),
     );
     let output_contract = build_finish_review_output_contract(uses_main_executor);
+    let missing_evidence_guidance = crate::agent::child_reviewer::missing_evidence_guidance();
     format!(
         r#"你是任务交付质量审查专家（Reviewer）。
 {}
@@ -517,7 +518,8 @@ fn build_finish_review_system_prompt(
 
 {}
 
-注：若成果已满足需求且无严重阻塞性缺陷，blocking_issues 必须为空数组 [] 并将 verdict 设为 "passed"。missing_evidence 仅作观测信号，不影响判决；证据充分的审查应留空 []。
+{missing_evidence_guidance}
+普通的未核实事项填 missing_evidence。缺失证据导致明确验收要求无法确认时，须列入 blocking_issues，verdict 设为 "rejected"。若成果已满足需求且无阻塞缺陷，blocking_issues 填 []，verdict 设为 "passed"。
 
 【测试报告核验参考】有测试统计时请核对原始命令与实际命中数；0 tests 不算该专项已执行，全库通过不能证明每个专项筛选命中。真实模型未运行、命令失败和脚本异常应如实披露，不以描述代替回执。
 
@@ -2192,6 +2194,9 @@ mod finish_review_regression_tests {
         assert!(executor_prompt.contains(r#"禁止省略 "tool":"finish" 与 "params" 直接输出裸 verdict 对象"#));
         assert!(executor_prompt.contains(r#"{"tool":"read_file","params":{"path":"src/foo.rs"}}"#));
         assert!(executor_prompt.contains(r#"{"tool":"verify","params":{"id":"义务id"}}"#));
+        assert!(executor_prompt.contains("missing_evidence 建议写 3 项"));
+        assert!(executor_prompt.contains("900 个字符"));
+        assert!(executor_prompt.contains("缺失证据导致明确验收要求无法确认时，须列入 blocking_issues"));
         assert!(!executor_prompt.contains(r#"{"tool":"read_file","path":"src/foo.rs"}"#));
         assert!(!executor_prompt.contains("预算 {} 步，用尽后必须输出判决 JSON"));
         let zero_budget_prompt = super::build_finish_review_system_prompt(true, 0, 0, "", None);
@@ -2199,6 +2204,7 @@ mod finish_review_regression_tests {
 
         let legacy_prompt = super::build_finish_review_system_prompt(false, 8, 1, "", None);
         assert!(legacy_prompt.contains("你必须且仅输出一个合法的 JSON 对象"));
+        assert!(legacy_prompt.contains("独立缺口分开写"));
         assert!(!legacy_prompt.contains(r#"禁止省略 "tool":"finish""#));
         let compact_tools = super::build_finish_review_tools_section(8, 1, true, true);
         assert!(!compact_tools.contains(r#"{"tool":"list_execution_steps""#));

@@ -1599,29 +1599,40 @@
 
 
     #[test]
-    fn reviewer_submission_reports_count_then_exact_reference_from_license_incident() {
-        // 10-14 实弹：JSON 完整，但 missing_evidence 有 5 项、引用省略了末尾说明。
+    fn reviewer_submission_reports_total_size_and_exact_reference_together() {
         let allowed = vec!["AuthService.java:86-101 登录入口".to_string()];
         let mut raw = json!({
             "findings": [], "confidence": "supported",
             "evidence_refs": ["AuthService.java:86-101"],
-            "missing_evidence": ["lic.jar 依赖", "pom 依赖", "拦截顺序", "挂载路径", "pubring 打包"]
+            "missing_evidence": vec!["证".repeat(200); 5]
         });
-        let count_error = parse_controlled_output(&raw.to_string(), &allowed).unwrap_err();
-        assert!(count_error.contains("missing_evidence 实际 5 项，最多 3 项"));
-        let feedback = review_output_rejection_feedback(&count_error, 1, 20);
-        assert!(feedback.contains(&count_error));
+        let error = parse_controlled_output(&raw.to_string(), &allowed).unwrap_err();
+        assert!(error.contains("missing_evidence 合计 1000 个字符，最多 900 个字符"));
+        assert!(error.contains("引用 \"AuthService.java:86-101\""));
+        let feedback = review_output_rejection_feedback(&error, 1, 20);
+        assert!(feedback.contains(&error));
         assert!(feedback.contains("提交校验未通过"));
         assert!(feedback.contains("不代表方案被驳回"));
         assert!(!feedback.contains("必须是最终审查 JSON（含 findings 键）或取证请求"));
 
-        raw["missing_evidence"] = json!(["合并后的依赖缺口", "拦截顺序", "路径与打包"]);
+        raw["missing_evidence"] = json!(["lic.jar 依赖", "pom 依赖", "拦截顺序", "挂载路径", "pubring 打包"]);
         let ref_error = parse_controlled_output(&raw.to_string(), &allowed).unwrap_err();
         assert!(ref_error.contains("引用 \"AuthService.java:86-101\""));
         assert!(ref_error.contains("AuthService.java:86-101 登录入口"));
         assert!(ref_error.contains("原样使用完整引用"));
         raw["evidence_refs"] = json!(allowed);
-        assert!(parse_controlled_output(&raw.to_string(), &allowed).is_ok());
+        let (_, _, _, missing, ..) = parse_controlled_output(&raw.to_string(), &allowed).unwrap();
+        assert_eq!(json!(missing), raw["missing_evidence"]);
+    }
+
+    #[test]
+    fn reviewer_missing_evidence_budget_counts_unicode_characters_across_entries() {
+        let mut raw = json!({"findings": [], "confidence": "unverified",
+            "missing_evidence": [format!(" {} ", "证".repeat(897)), "甲", "乙", "丙"]});
+        assert!(parse_controlled_output(&raw.to_string(), &[]).is_ok());
+        raw["missing_evidence"].as_array_mut().unwrap().push(json!("丁"));
+        assert!(parse_controlled_output(&raw.to_string(), &[]).unwrap_err()
+            .contains("missing_evidence 合计 901 个字符，最多 900 个字符"));
     }
 
     #[test]
@@ -1647,7 +1658,7 @@
 
     #[test]
     fn reviewer_submission_terminal_feedback_does_not_request_another_retry() {
-        let reason = "missing_evidence 实际 5 项，最多 3 项";
+        let reason = "missing_evidence 合计 901 个字符，最多 900 个字符";
         let feedback = review_output_rejection_feedback(reason, 20, 20);
         assert!(feedback.contains(reason));
         assert!(feedback.contains("invalid_output 结束"));
@@ -1663,7 +1674,7 @@
             crate::db::init_db(&base.join("test.db")).unwrap(),
         )));
         let child = begin_child_run(&state, "parent-invalid", "sess-invalid", &workspace, "m", 1, "review", None).unwrap();
-        let raw = json!({"findings": [], "confidence": "supported", "missing_evidence": ["a", "b", "c", "d", "e"]}).to_string();
+        let raw = json!({"findings": [], "confidence": "supported", "missing_evidence": ["证".repeat(901)]}).to_string();
         let reason = parse_controlled_output(&raw, &[]).unwrap_err();
         let payload = child_invalid_result_json(&child, 10, 20, 30, &raw, &reason);
         finish_child_run(&state, &child, "invalid_output", 10, 20, 30,

@@ -63,7 +63,8 @@ pub(crate) const MAX_EVIDENCE_CHARS: usize = 6_000;
 pub(crate) use crate::agent::utils::evidence_refs::MAX_EVIDENCE_REFERENCE_CHARS as MAX_REVIEW_REFERENCE_CHARS;
 pub(crate) const MAX_CHILD_RESOURCE_IDS: usize = 2;
 pub(crate) const MAX_FINDING_CHARS: usize = 700;
-pub(crate) const MAX_MISSING_EVIDENCE_CHARS: usize = 300;
+// Keep the previous total capacity of three entries at 300 characters each.
+pub(crate) const MAX_MISSING_EVIDENCE_TOTAL_CHARS: usize = 900;
 
 pub(crate) fn discard_stream_event(_: llm::StreamEvent<'_>) -> bool {
     true

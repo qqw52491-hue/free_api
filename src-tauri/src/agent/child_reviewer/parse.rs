@@ -326,31 +326,45 @@ pub(crate) fn parse_controlled_output(
             None => Err(original_error),
         })
         .map_err(|error| format!("child_reviewer 审查 JSON 解析失败：{}。请修正对应字段或 JSON 语法。", error))?;
+    let mut field_errors = Vec::new();
     if output.findings.len() > 5 {
-        return Err(format!("child_reviewer.findings 实际 {} 项，最多 5 项。请缩减或合并为至多 5 项。", output.findings.len()));
+        field_errors.push(format!("child_reviewer.findings 实际 {} 项，最多 5 项。请缩减或合并为至多 5 项。", output.findings.len()));
     }
     if !matches!(output.confidence.as_str(), "confirmed" | "supported" | "unverified") {
-        return Err(format!("child_reviewer.confidence 实际为 {:?}，允许值是 confirmed、supported 或 unverified。", output.confidence));
+        field_errors.push(format!("child_reviewer.confidence 实际为 {:?}，允许值是 confirmed、supported 或 unverified。", output.confidence));
     }
-    if output.missing_evidence.len() > 3 {
-        return Err(format!("child_reviewer.missing_evidence 实际 {} 项，最多 3 项。请缩减或合并为至多 3 项。", output.missing_evidence.len()));
+    let missing_evidence_chars: usize = output.missing_evidence.iter()
+        .map(|item| item.trim().chars().count())
+        .sum();
+    if missing_evidence_chars > MAX_MISSING_EVIDENCE_TOTAL_CHARS {
+        field_errors.push(format!(
+            "child_reviewer.missing_evidence 合计 {missing_evidence_chars} 个字符，最多 {MAX_MISSING_EVIDENCE_TOTAL_CHARS} 个字符。请精简每项说明，保留独立缺口。"
+        ));
+    } else if let Some(error) = output.missing_evidence.iter().find_map(|item| {
+        normalize_nonempty(item, MAX_MISSING_EVIDENCE_TOTAL_CHARS, "missing_evidence").err()
+    }) {
+        field_errors.push(error);
     }
 
+    let references = normalize_review_evidence_refs(&output.evidence_refs).unwrap_or_else(|error| {
+        field_errors.push(error);
+        Vec::new()
+    });
     let allowed_refs_set = allowed_refs.iter().collect::<BTreeSet<_>>();
-    let mut output_refs = BTreeSet::new();
-    for reference in normalize_review_evidence_refs(&output.evidence_refs)? {
-        if !allowed_refs.is_empty() && !allowed_refs_set.contains(&reference) {
-            return Err(format!(
-                "child_reviewer.evidence_refs 引用 {:?} 不在父 Agent 显式传入的列表中。请原样使用完整引用（包括末尾说明），允许列表：{}。",
-                reference, serde_json::to_string(allowed_refs).unwrap_or_default()
-            ));
-        }
-        output_refs.insert(reference);
+    let invalid_refs: Vec<_> = references.iter()
+        .filter(|reference| !allowed_refs_set.is_empty() && !allowed_refs_set.contains(*reference))
+        .map(|reference| format!("{reference:?}"))
+        .collect();
+    if !invalid_refs.is_empty() {
+        field_errors.push(format!(
+            "child_reviewer.evidence_refs 引用 {} 不在父 Agent 显式传入的列表中。请原样使用完整引用（包括分支、行号和末尾说明），允许列表：{}。",
+            invalid_refs.join("、"), json!(allowed_refs),
+        ));
     }
-    for missing in &output.missing_evidence {
-        normalize_nonempty(missing, MAX_MISSING_EVIDENCE_CHARS, "missing_evidence")?;
+    if !field_errors.is_empty() {
+        return Err(field_errors.join("\n- "));
     }
-
+    let output_refs: BTreeSet<_> = references.into_iter().collect();
     let mut structured_findings = Vec::new();
     let mut has_blocking = false;
 

@@ -257,12 +257,6 @@ pub async fn handle_submit_plan(
             .collect::<Vec<_>>(),
         Some(workspace_dir),
     );
-    if !evidence_scope_refs.is_empty() {
-        evidence_excerpt.push_str(&format!(
-            "\n\n【📎 证据范围对账】以下文件被方案引为证据但未列入拟修改目标：{}",
-            evidence_scope_refs.join(", ")
-        ));
-    }
     let evidence_excerpt: String = evidence_excerpt.chars().take(5500).collect();
     let evidence_refs: Vec<String> = evidence_refs.iter().map(|r| flatten(r)).collect();
 

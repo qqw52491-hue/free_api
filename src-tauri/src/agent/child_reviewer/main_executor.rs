@@ -142,6 +142,10 @@ pub(crate) fn validate(
             }
         }
     }
+    let scope_error = crate::agent::impact_pack::check_evidence_scope_verdicts(
+        &program.evidence_scope_refs,
+        &raw,
+    ).err();
     let mut result = build_review_delivery(
         &raw.to_string(),
         ReviewDeliveryContext {
@@ -158,11 +162,11 @@ pub(crate) fn validate(
             model: &program.model,
             plan_review_can_finalize: program.can_finalize,
         },
-    )?;
-    if let Err(error) = crate::agent::impact_pack::check_evidence_scope_verdicts(
-        &program.evidence_scope_refs,
-        &result,
-    ) {
+    ).map_err(|error| match scope_error.as_ref() {
+        Some(scope) if !error.contains("evidence_scope_verdicts") => format!("{error}\n- {scope}"),
+        _ => error,
+    })?;
+    if let Some(error) = scope_error {
         let mut snapshot = Snapshot::load(db, id, "reviewer")?.ok_or("审查记录缺失")?;
         let attempts = snapshot.state["coverage_attempts"].as_u64().unwrap_or(0);
         if attempts < 2 {

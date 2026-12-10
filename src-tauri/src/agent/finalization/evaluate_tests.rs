@@ -394,8 +394,8 @@ async fn existing_evidence_reaches_finish_without_reexecuting_its_command() {
 async fn rejected_review_reuses_real_frozen_execution_but_changed_artifact_runs_again() {
     use crate::agent::child_reviewer::retirement_tests::MockReviewer;
     let rejection = json!({"verdict":"rejected", "score":60, "summary":"交付说明不清晰",
-        "blocking_issues":[{"file":"artifact.txt","issue":"说明缺失","requirement":"补充交付说明"}],
-        "nit_issues":[]});
+        "blocking_issues":[{"file":"artifact.txt","issue":"声称做过的专项验证缺少执行回执","requirement":"补充执行回执"}],
+        "nit_issues":[], "missing_evidence":["字体", "网络", "运行环境", "旧版本"]});
     let accepted = json!({"verdict":"passed", "score":93, "summary":"已核对旧执行证据和新说明",
         "blocking_issues":[], "nit_issues":[]});
     let mock = MockReviewer::new(vec![rejection, accepted.clone(), accepted.clone(), accepted]).await;
@@ -430,6 +430,9 @@ async fn rejected_review_reuses_real_frozen_execution_but_changed_artifact_runs_
         "frozen-run", "frozen-session", 10, &workspace, &baseline, start, &routing,
         &mut rx, &finish("初稿"), CompletionMode::Finish, false, false).await;
     assert!(!first.receipt.is_ready(), "Reviewer 阻塞应保留");
+    assert!(matches!(&first.receipt.review, ReceiptReview::Failed { blocking_count: 1, .. }));
+    assert!(first.receipt.blockers.iter().any(|blocker| blocker.contains("专项验证缺少执行回执")));
+    assert_eq!(cp.last_review_result.as_ref().unwrap().missing_evidence.len(), 4);
     assert!(first.receipt.frozen_verification_run.is_some(),
         "打回也必须保留真实宿主冻结验证回执");
     assert_eq!(std::fs::read_to_string(workspace.join("frozen-count")).unwrap(), "x");

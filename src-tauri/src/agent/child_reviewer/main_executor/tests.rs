@@ -92,6 +92,34 @@ impl Drop for Fixture {
 }
 
 #[test]
+fn review_submission_reports_reference_size_and_scope_in_one_correction() {
+    let f = Fixture::new();
+    let mut program = f.program.clone();
+    program.allowed_refs = vec!["output_id=read-batch branch_id=$3".into()];
+    program.evidence_scope_refs = vec!["render.mjs".into(), "template/reel.js".into()];
+    let mut payload = f.payload();
+    payload["evidence_refs"] = json!(["output_id=read-batch", "output_id=own-read"]);
+    payload["missing_evidence"] = json!(vec!["证".repeat(200); 5]);
+
+    let errors = validate(&f.db, &f.id, &program, &payload, 1).unwrap_err();
+    assert!(errors.contains("output_id=read-batch branch_id=$3"));
+    assert!(errors.contains("output_id=own-read"));
+    assert!(errors.contains("missing_evidence 合计 1000 个字符，最多 900 个字符"));
+    assert!(errors.contains("缺少必填字段 evidence_scope_verdicts"));
+
+    payload["evidence_refs"] = json!(program.allowed_refs);
+    payload["missing_evidence"] = json!(["字体", "模板", "渲染参数", "素材", "网络"]);
+    payload["evidence_scope_verdicts"] = json!([
+        "render.mjs => NA: 渲染器保持原样",
+        "template/reel.js => NA: 使用模板的副本",
+    ]);
+    let receipt = validate(&f.db, &f.id, &program, &payload, 1).unwrap();
+    assert_eq!(receipt["evidence_refs"], payload["evidence_refs"]);
+    assert_eq!(receipt["missing_evidence"], payload["missing_evidence"]);
+    assert_eq!(receipt["evidence_scope_verdicts"], payload["evidence_scope_verdicts"]);
+}
+
+#[test]
 fn final_review_validates_and_preserves_persisted_role_contract() {
     let f = Fixture::new();
     let mut program = f.program.clone();
