@@ -168,7 +168,7 @@ pub struct ContextBudget {
 }
 
 impl ContextBudget {
-    pub const DEFAULT_WINDOW_TOKENS: usize = 32_768;
+    pub const DEFAULT_WINDOW_TOKENS: usize = crate::llm::DEFAULT_MODEL_CONTEXT_WINDOW as usize;
     pub const DEFAULT_MAX_OUTPUT_TOKENS: usize = 4_096;
     pub const DEFAULT_TAIL_STATE_TOKENS: usize = 1_000;
     pub const SINGLE_OBSERVATION_INGRESS_CAP: usize = 4_000; // 单条观测入口硬截断 4k tokens

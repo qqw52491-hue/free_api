@@ -180,9 +180,9 @@
                       <button v-if="m.status === 'offline' || m.diagnostics" type="button" class="btn-diag-badge" @click="openDiagnostics(m)" title="查看详细网络与请求头诊断">
                         🔍 诊断详情
                       </button>
-                      <span class="m-tokens">输出上限: {{ m.max_tokens }} tok</span>
+                      <span class="m-tokens">输出上限: {{ m.max_tokens > 0 ? m.max_tokens : DEFAULT_MODEL_MAX_TOKENS }} tok</span>
                       <span class="m-tokens" :style="{ color: m.context_window > 0 ? 'var(--accent-light)' : 'var(--text-4)' }">
-                        上下文窗口: {{ m.context_window > 0 ? formatTok(m.context_window) : '未配置 (默认32k)' }}
+                        上下文窗口: {{ m.context_window > 0 ? formatTok(m.context_window) : '默认 ' + formatTok(DEFAULT_MODEL_CONTEXT_WINDOW) }}
                       </span>
                     </div>
                   </div>
@@ -474,6 +474,7 @@
                   <span class="quick-pill" @click="mForm.context_window = 65536">64k</span>
                   <span class="quick-pill" @click="mForm.context_window = 128000">128k</span>
                   <span class="quick-pill" @click="mForm.context_window = 200000">200k</span>
+                  <span class="quick-pill" @click="mForm.context_window = DEFAULT_MODEL_CONTEXT_WINDOW">256k</span>
                   <span class="quick-pill" @click="mForm.context_window = 1048576">1M</span>
                 </div>
                 <div style="font-size:11px;color:var(--text-4);margin-top:4px">
@@ -483,11 +484,11 @@
               <div class="form-group">
                 <label class="form-label">单次最大输出 (max_tokens)</label>
                 <input class="form-input" type="number" v-model.number="mForm.max_tokens"
-                  placeholder="如 4096、8192" min="256" step="256" />
+                  placeholder="默认 16384" min="256" step="256" />
                 <div class="quick-pills">
                   <span class="quick-pill" @click="mForm.max_tokens = 4096">4k</span>
                   <span class="quick-pill" @click="mForm.max_tokens = 8192">8k</span>
-                  <span class="quick-pill" @click="mForm.max_tokens = 16384">16k</span>
+                  <span class="quick-pill" @click="mForm.max_tokens = DEFAULT_MODEL_MAX_TOKENS">16k</span>
                 </div>
               </div>
               <div class="form-group">
@@ -545,6 +546,7 @@
                   <span class="quick-pill" @click="specForm.context_window = 65536">64k (65,536)</span>
                   <span class="quick-pill" @click="specForm.context_window = 128000">128k (128,000)</span>
                   <span class="quick-pill" @click="specForm.context_window = 200000">200k (200,000)</span>
+                  <span class="quick-pill" @click="specForm.context_window = DEFAULT_MODEL_CONTEXT_WINDOW">256k (256,000)</span>
                   <span class="quick-pill" @click="specForm.context_window = 1048576">1M (1,048,576)</span>
                 </div>
               </div>
@@ -555,7 +557,7 @@
                 <div class="quick-pills">
                   <span class="quick-pill" @click="specForm.max_tokens = 4096">4k (4,096)</span>
                   <span class="quick-pill" @click="specForm.max_tokens = 8192">8k (8,192)</span>
-                  <span class="quick-pill" @click="specForm.max_tokens = 16384">16k (16,384)</span>
+                  <span class="quick-pill" @click="specForm.max_tokens = DEFAULT_MODEL_MAX_TOKENS">16k (16,384)</span>
                   <span class="quick-pill" @click="specForm.max_tokens = 32768">32k (32,768)</span>
                 </div>
               </div>
@@ -788,8 +790,11 @@
                       <span v-if="m.matched_spec_name" class="spec-match-tag">
                         ⚡ 匹配规格: <strong>{{ m.matched_spec_name }}</strong>
                       </span>
-                      <span class="param-tag">窗口: {{ formatTok(m.context_window) }}</span>
-                      <span class="param-tag">输出: {{ formatTok(m.max_tokens) }}</span>
+                      <template v-if="!m.exists || m.matched_spec_id">
+                        <span class="param-tag">窗口: {{ formatTok(m.context_window) }}</span>
+                        <span class="param-tag">输出: {{ formatTok(m.max_tokens) }}</span>
+                      </template>
+                      <span v-else class="param-tag">保留已配置的窗口和输出上限</span>
                       <span class="param-tag">温度: {{ m.temperature }}</span>
                     </div>
                   </div>
@@ -833,6 +838,7 @@ import { ref, computed, nextTick, onMounted } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
 import ModelConfigTransfer from '../components/ModelConfigTransfer.vue'
 import SpecSelectDropdown from '../components/common/SpecSelectDropdown.vue'
+import { DEFAULT_MODEL_CONTEXT_WINDOW, DEFAULT_MODEL_MAX_TOKENS } from '../utils/modelConfigTransfer'
 
 const emit = defineEmits<{
   'models-updated': [];
@@ -956,11 +962,16 @@ const configRefreshError = ref('')
 
 // 表单对象
 const pForm = ref({ name: '', base_url: '', api_key: '' })
-const mForm = ref({ display_name: '', max_tokens: 4096, context_window: 0, provider_capabilities: '{}' })
+const mForm = ref({
+  display_name: '',
+  max_tokens: DEFAULT_MODEL_MAX_TOKENS,
+  context_window: DEFAULT_MODEL_CONTEXT_WINDOW,
+  provider_capabilities: '{}',
+})
 const specForm = ref({
   name: '',
-  context_window: 128000,
-  max_tokens: 8192,
+  context_window: DEFAULT_MODEL_CONTEXT_WINDOW,
+  max_tokens: DEFAULT_MODEL_MAX_TOKENS,
   supports_thinking: false,
   default_temperature: 0.7,
   description: '',
@@ -1212,8 +1223,8 @@ async function addModel() {
   if (!newModelName.value.trim() || !selectedPlatformId.value) return
 
   const spec = activeQuickSpec.value
-  const ctx = spec ? spec.context_window : 0
-  const maxTok = spec ? spec.max_tokens : 4096
+  const ctx = spec && spec.context_window > 0 ? spec.context_window : DEFAULT_MODEL_CONTEXT_WINDOW
+  const maxTok = spec && spec.max_tokens > 0 ? spec.max_tokens : DEFAULT_MODEL_MAX_TOKENS
   const temp = spec ? spec.default_temperature : 0.7
   const dispName = newModelName.value.trim()
 
@@ -1237,23 +1248,18 @@ function editModel(m: ModelData) {
   editingModel.value = m
   mForm.value = {
     display_name: m.display_name || m.name,
-    max_tokens: m.max_tokens,
-    context_window: m.context_window ?? 0,
+    max_tokens: m.max_tokens > 0 ? m.max_tokens : DEFAULT_MODEL_MAX_TOKENS,
+    context_window: m.context_window > 0 ? m.context_window : DEFAULT_MODEL_CONTEXT_WINDOW,
     provider_capabilities: m.provider_capabilities || '{}',
   }
   modelConfigError.value = ''
 }
 
 function onApplySpecToEditModel(specId: string, spec: any) {
-  if (spec) {
-    mForm.value.context_window = spec.context_window || 0
-    mForm.value.max_tokens = spec.max_tokens || 4096
-  } else if (specId) {
-    const found = modelSpecs.value.find(s => s.id === specId)
-    if (found) {
-      mForm.value.context_window = found.context_window || 0
-      mForm.value.max_tokens = found.max_tokens || 4096
-    }
+  const selected = spec ?? modelSpecs.value.find(s => s.id === specId)
+  if (selected) {
+    mForm.value.context_window = selected.context_window > 0 ? selected.context_window : DEFAULT_MODEL_CONTEXT_WINDOW
+    mForm.value.max_tokens = selected.max_tokens > 0 ? selected.max_tokens : DEFAULT_MODEL_MAX_TOKENS
   }
 }
 
@@ -1351,19 +1357,21 @@ async function saveModelConfig() {
     return
   }
   modelConfigError.value = ''
+  const maxTokens = mForm.value.max_tokens > 0 ? mForm.value.max_tokens : DEFAULT_MODEL_MAX_TOKENS
+  const contextWindow = mForm.value.context_window > 0 ? mForm.value.context_window : DEFAULT_MODEL_CONTEXT_WINDOW
   try {
     await invoke('update_model', {
       id: editingModel.value.id,
-      maxTokens: mForm.value.max_tokens,
-      contextWindow: mForm.value.context_window,
+      maxTokens,
+      contextWindow,
       displayName: mForm.value.display_name,
       providerCapabilities,
     })
     const idx = models.value.findIndex(x => x.id === editingModel.value!.id)
     if (idx >= 0) {
       models.value[idx].display_name = mForm.value.display_name
-      models.value[idx].max_tokens = mForm.value.max_tokens
-      models.value[idx].context_window = mForm.value.context_window
+      models.value[idx].max_tokens = maxTokens
+      models.value[idx].context_window = contextWindow
       models.value[idx].provider_capabilities = providerCapabilities
     }
     editingModel.value = null
@@ -1382,8 +1390,8 @@ function openAddSpecModal() {
   editingSpec.value = null
   specForm.value = {
     name: '',
-    context_window: 128000,
-    max_tokens: 8192,
+    context_window: DEFAULT_MODEL_CONTEXT_WINDOW,
+    max_tokens: DEFAULT_MODEL_MAX_TOKENS,
     supports_thinking: false,
     default_temperature: 0.7,
     description: '',
@@ -1635,8 +1643,8 @@ async function executeImportRemoteModels() {
     const payload = selected.map(m => ({
       name: m.name,
       display_name: m.display_name,
-      context_window: m.context_window,
-      max_tokens: m.max_tokens,
+      context_window: m.exists && !m.matched_spec_id ? undefined : m.context_window,
+      max_tokens: m.exists && !m.matched_spec_id ? undefined : m.max_tokens,
       temperature: m.temperature,
       provider_capabilities: '{}',
     }))

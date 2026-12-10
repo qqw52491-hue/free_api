@@ -603,7 +603,7 @@ pub(crate) async fn run_agent_main_loop_in_workspace_inner(
         context.context_window_tokens = effective_window;
         context.compaction_model_config = Some(cfg.clone());
     } else {
-        context.context_window_tokens = 32_768;
+        context.context_window_tokens = crate::agent::context::budget::ContextBudget::DEFAULT_WINDOW_TOKENS;
     }
     context.budget_config = match model_routing.context_budget_mode.as_str() {
         "cost_saving" => crate::agent::context::budget::ContextBudgetConfig::cost_saving(),

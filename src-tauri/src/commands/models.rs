@@ -2,6 +2,7 @@ use crate::db::{
     delete_model_spec_record, get_all_model_specs, upsert_model_spec_record, DbState, Model,
     ModelSpec, Platform,
 };
+use crate::llm::{model_limit_or_default, DEFAULT_MODEL_CONTEXT_WINDOW, DEFAULT_MODEL_MAX_TOKENS};
 use chrono::Utc;
 use rusqlite::params;
 use serde_json::{json, Value};
@@ -172,20 +173,21 @@ pub async fn add_model(
     let id = Uuid::new_v4().to_string();
     let now = Utc::now().to_rfc3339();
     conn.execute(
-        "INSERT INTO models (id, platform_id, name, display_name, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
-        params![id, platform_id, name, display_name, now],
+        "INSERT INTO models (id, platform_id, name, display_name, created_at, max_tokens, context_window)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![id, platform_id, name, display_name, now, DEFAULT_MODEL_MAX_TOKENS, DEFAULT_MODEL_CONTEXT_WINDOW],
     ).map_err(|e| e.to_string())?;
     Ok(Model {
         id,
         platform_id,
         name,
         display_name,
-        max_tokens: 4096,
+        max_tokens: DEFAULT_MODEL_MAX_TOKENS,
         temperature: 0.7,
         enabled: true,
         status: "unknown".to_string(),
         latency_ms: 0,
-        context_window: 0,
+        context_window: DEFAULT_MODEL_CONTEXT_WINDOW,
         provider_capabilities: "{}".to_string(),
     })
 }
@@ -296,6 +298,8 @@ pub async fn add_model_with_spec(
     temperature: f64,
     context_window: i64,
 ) -> Result<Model, String> {
+    let max_tokens = model_limit_or_default(max_tokens, DEFAULT_MODEL_MAX_TOKENS);
+    let context_window = model_limit_or_default(context_window, DEFAULT_MODEL_CONTEXT_WINDOW);
     let conn = state.0.lock().map_err(|e| e.to_string())?;
     let id = Uuid::new_v4().to_string();
     let now = Utc::now().to_rfc3339();
@@ -513,7 +517,9 @@ pub struct FetchRemoteModelsResult {
 pub struct ImportRemoteModelPayload {
     pub name: String,
     pub display_name: String,
+    #[serde(default)]
     pub context_window: i64,
+    #[serde(default)]
     pub max_tokens: i64,
     pub temperature: f64,
     pub provider_capabilities: Option<String>,
@@ -797,46 +803,31 @@ pub async fn fetch_remote_models(
             (
                 Some(s.id.clone()),
                 Some(s.name.clone()),
-                s.context_window,
-                s.max_tokens,
+                model_limit_or_default(s.context_window, DEFAULT_MODEL_CONTEXT_WINDOW),
+                model_limit_or_default(s.max_tokens, DEFAULT_MODEL_MAX_TOKENS),
                 s.default_temperature,
                 s.supports_thinking,
                 Some(s.description.clone()),
             )
         } else {
             let lower = id.to_lowercase();
-            let (ctx, max_tok, temp, thinking) = if lower.contains("deepseek-r1")
+            let (temp, thinking) = if lower.contains("deepseek-r1")
                 || lower.contains("reasoner")
                 || lower.contains("thinking")
                 || lower.contains("r1")
             {
-                (128000, 8192, 0.6, true)
-            } else if lower.contains("deepseek") {
-                (128000, 8192, 0.7, false)
-            } else if lower.contains("gemini-2.0") || lower.contains("gemini-2") {
-                (1048576, 8192, 0.7, false)
-            } else if lower.contains("gemini-1.5-pro") {
-                (2097152, 8192, 0.7, false)
-            } else if lower.contains("gemini") {
-                (1048576, 8192, 0.7, false)
+                (0.6, true)
             } else if lower.contains("claude-3-7") || lower.contains("claude-3.7") {
-                (200000, 8192, 0.7, true)
+                (0.7, true)
             } else if lower.contains("claude-3-5") || lower.contains("claude-3.5") {
-                (200000, 8192, 0.5, false)
-            } else if lower.contains("claude") {
-                (200000, 4096, 0.7, false)
-            } else if lower.contains("gpt-4o-mini") {
-                (128000, 16384, 0.7, false)
-            } else if lower.contains("gpt-4o") || lower.contains("o1") || lower.contains("o3") {
-                (128000, 16384, 0.7, true)
-            } else if lower.contains("sensenova") {
-                (128000, 8192, 0.7, false)
-            } else if lower.contains("qwen") {
-                (32768, 4096, 0.7, false)
+                (0.5, false)
+            } else if (lower.contains("gpt-4o") && !lower.contains("gpt-4o-mini"))
+                || lower.contains("o1") || lower.contains("o3") {
+                (0.7, true)
             } else {
-                (32768, 4096, 0.7, false)
+                (0.7, false)
             };
-            (None, None, ctx, max_tok, temp, thinking, None)
+            (None, None, DEFAULT_MODEL_CONTEXT_WINDOW, DEFAULT_MODEL_MAX_TOKENS, temp, thinking, None)
         };
 
         let disp_name = id.clone();
@@ -920,16 +911,21 @@ pub async fn import_remote_models(
 
         if let Some(id) = existing_id {
             conn.execute(
-                "UPDATE models SET display_name = ?1, max_tokens = ?2, temperature = ?3, context_window = ?4, provider_capabilities = ?5 WHERE id = ?6",
+                "UPDATE models SET display_name = ?1,
+                 max_tokens = CASE WHEN ?2 > 0 THEN ?2 ELSE max_tokens END, temperature = ?3,
+                 context_window = CASE WHEN ?4 > 0 THEN ?4 ELSE context_window END,
+                 provider_capabilities = ?5 WHERE id = ?6",
                 params![disp, m.max_tokens, m.temperature, m.context_window, prov_cap, id],
             ).map_err(|e| e.to_string())?;
             updated_count += 1;
         } else {
             let new_id = Uuid::new_v4().to_string();
+            let max_tokens = model_limit_or_default(m.max_tokens, DEFAULT_MODEL_MAX_TOKENS);
+            let context_window = model_limit_or_default(m.context_window, DEFAULT_MODEL_CONTEXT_WINDOW);
             conn.execute(
                 "INSERT INTO models (id, platform_id, name, display_name, max_tokens, temperature, enabled, status, latency_ms, context_window, provider_capabilities, created_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, 'unknown', 0, ?7, ?8, ?9)",
-                params![new_id, platform_id, name, disp, m.max_tokens, m.temperature, m.context_window, prov_cap, now],
+                params![new_id, platform_id, name, disp, max_tokens, m.temperature, context_window, prov_cap, now],
             ).map_err(|e| e.to_string())?;
             added_count += 1;
         }

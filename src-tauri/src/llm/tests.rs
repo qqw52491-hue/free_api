@@ -25,6 +25,41 @@
         assert_eq!(cfg2.model_name, "deepseek-v4-pro");
     }
 
+    #[test]
+    fn missing_model_limits_default_to_16k_output_and_256k_context() {
+        let conn = crate::db::init_db(&std::path::PathBuf::from(":memory:")).unwrap();
+        conn.execute_batch(
+            "INSERT INTO platforms (id, name, base_url, api_key, created_at) VALUES
+                ('remote', 'Remote', 'https://example.test/v1', '', 'now'),
+                ('local', 'Local', 'http://localhost:11434/v1', '', 'now');
+             INSERT INTO models (id, platform_id, name, display_name, created_at)
+                VALUES ('new', 'remote', 'custom-model', 'New', 'now');
+             INSERT INTO models (id, platform_id, name, display_name, created_at, max_tokens, context_window) VALUES
+                ('unset', 'local', 'custom-model', 'Unset', 'now', 0, 0),
+                ('explicit', 'remote', 'custom-model', 'Explicit', 'now', 8192, 128000);",
+        ).unwrap();
+
+        for (id, output, window) in [
+            ("new", 16_384, 256_000),
+            ("unset", 16_384, 256_000),
+            ("explicit", 8_192, 128_000),
+        ] {
+            let config = ModelConfig::from_conn(&conn, id).unwrap();
+            assert_eq!((config.max_tokens, config.context_window), (output, window));
+            let body = config.build_body(&[], "auto");
+            assert_eq!(body["max_tokens"], output);
+            if config.is_ollama {
+                assert_eq!(body["options"]["num_ctx"], window);
+                assert_eq!(body["options"]["num_predict"], output);
+            }
+        }
+        let stored: (i64, i64) = conn.query_row(
+            "SELECT max_tokens, context_window FROM models WHERE id = 'unset'",
+            [], |row| Ok((row.get(0)?, row.get(1)?)),
+        ).unwrap();
+        assert_eq!(stored, (0, 0));
+    }
+
     fn config(model_name: &str, base_url: &str) -> ModelConfig {
         ModelConfig {
             model_id: "test-model-id".to_string(),

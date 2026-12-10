@@ -12,10 +12,17 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use tauri::State;
 use tokio::sync::watch;
 
+pub(crate) const DEFAULT_MODEL_MAX_TOKENS: i64 = 16_384;
+pub(crate) const DEFAULT_MODEL_CONTEXT_WINDOW: i64 = 256_000;
+
 pub(crate) const CURRENT_MODEL_TOOL_PROMPT: &str = r#"需要确认自己刚才一轮使用的模型时，单独调用 {"tool":"current_model","params":{}}。宿主返回本轮请求的 model_id 和 model_name。"#;
 
 pub(crate) fn current_model_receipt(model_id: Option<&str>, model_name: Option<&str>) -> String {
     json!({ "model_id": model_id, "model_name": model_name }).to_string()
+}
+
+pub(crate) fn model_limit_or_default(value: i64, default: i64) -> i64 {
+    if value > 0 { value } else { default }
 }
 
 /// 全局多 Key 负载均衡轮询计数器（每次新请求顺序轮换起始 Key，把高并发打散到各个 Key，避免单一 Key 触发 RPM/并发限流）
@@ -133,14 +140,7 @@ impl ModelConfig {
             || base_url.contains("lmstudio");
         let is_local = base_url.contains("localhost") || base_url.contains("127.0.0.1");
 
-        // 用户配置的 context_window 优先；未配置（0）时按类型使用保守默认值
-        let context_window = if context_window_db > 0 {
-            context_window_db
-        } else if is_ollama || is_lmstudio {
-            32768
-        } else {
-            128000
-        };
+        let context_window = model_limit_or_default(context_window_db, DEFAULT_MODEL_CONTEXT_WINDOW);
         let timeout_secs = if is_local { 300 } else { 120 };
 
         Ok(Self {
@@ -149,7 +149,7 @@ impl ModelConfig {
             base_url,
             api_key,
             model_name,
-            max_tokens,
+            max_tokens: model_limit_or_default(max_tokens, DEFAULT_MODEL_MAX_TOKENS),
             temperature,
             is_ollama,
             is_lmstudio,
@@ -200,11 +200,8 @@ impl ModelConfig {
             (self.temperature, 1.0)
         };
 
-        let effective_max_tokens = if self.max_tokens < 8192 {
-            8192
-        } else {
-            self.max_tokens
-        };
+        let effective_max_tokens = model_limit_or_default(self.max_tokens, DEFAULT_MODEL_MAX_TOKENS)
+            .max(8_192);
 
         let mut body = json!({
             "model": self.model_name,
@@ -247,7 +244,7 @@ impl ModelConfig {
         // Ollama 需要通过 options 注入 num_ctx 与 num_predict
         if self.is_ollama {
             body["options"] = json!({
-                "num_ctx": self.context_window.max(32768),
+                "num_ctx": model_limit_or_default(self.context_window, DEFAULT_MODEL_CONTEXT_WINDOW).max(32_768),
                 "num_predict": effective_max_tokens,
                 "temperature": 0.0,
                 "top_p": 0.9,

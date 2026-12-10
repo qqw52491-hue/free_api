@@ -141,7 +141,7 @@ pub struct Model {
     pub status: String, // unknown, online, offline, testing
     pub latency_ms: i64,
     /// 模型上下文窗口大小（tokens）。用于 Agent 历史压缩水位计算。
-    /// 0 表示未配置，后端将使用保守默认值（32768）。
+    /// 0 表示未配置，运行时使用 `DEFAULT_MODEL_CONTEXT_WINDOW`。
     #[serde(default)]
     pub context_window: i64,
     /// 每模型的 provider 能力配置（JSON）。空对象表示仅使用通用 OpenAI 兼容字段。

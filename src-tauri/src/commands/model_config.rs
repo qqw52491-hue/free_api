@@ -1,5 +1,6 @@
 //! Portable LLM configuration. Preview never writes; import is additive and atomic.
 use crate::db::DbState;
+use crate::llm::{DEFAULT_MODEL_CONTEXT_WINDOW, DEFAULT_MODEL_MAX_TOKENS};
 use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -32,7 +33,7 @@ pub struct ConfigModel {
     pub max_tokens: i64,
     #[serde(default = "default_temperature")]
     pub temperature: f64,
-    #[serde(default)]
+    #[serde(default = "default_context_window")]
     pub context_window: i64,
     #[serde(default = "default_enabled")]
     pub enabled: bool,
@@ -41,7 +42,10 @@ pub struct ConfigModel {
 }
 
 fn default_max_tokens() -> i64 {
-    4096
+    DEFAULT_MODEL_MAX_TOKENS
+}
+fn default_context_window() -> i64 {
+    DEFAULT_MODEL_CONTEXT_WINDOW
 }
 fn default_temperature() -> f64 {
     0.7
@@ -389,7 +393,7 @@ mod tests {
         assert_eq!(model.display_name, "small");
         assert_eq!(
             (model.max_tokens, model.context_window, model.enabled),
-            (4096, 0, true)
+            (16_384, 256_000, true)
         );
         assert!(preview_model_config(format!("{input} trailing"))
             .await

@@ -68,17 +68,26 @@ console.log('PASS config search: platform/endpoint/model/alias matching, case an
 const managerSource = fs.readFileSync('src/views/ApiManager.vue', 'utf8');
 const managerScript = managerSource.split('<script setup lang="ts">')[1].split('</script>')[0];
 const ast = ts.createSourceFile('manager.ts', managerScript, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
-const handlers = ast.statements.filter(n => ts.isFunctionDeclaration(n) && ['addModel', 'quickApplySpecToPlatform'].includes(n.name?.text));
-assert.equal(handlers.length, 2);
+const handlerNames = ['addModel', 'quickApplySpecToPlatform', 'executeImportRemoteModels'];
+const handlers = ast.statements.filter(n => ts.isFunctionDeclaration(n) && handlerNames.includes(n.name?.text));
+assert.equal(handlers.length, handlerNames.length);
 assert(!managerSource.includes('onQuickSpecSelect'), 'selecting a spec must not fill the model-name input');
 const preset = {id: 'capacity-128k', name: '128K 通用规格', context_window: 128000, max_tokens: 8192, default_temperature: 0.5};
 const modelName = {value: ''}, selectedSpec = {value: ''}, tab = {value: 'specs'}, ipc = [];
+const activeQuickSpec = {value: preset};
+const remoteFetchResult = {value: null};
 let focused = 0;
-const handlerCode = ts.transpileModule(handlers.map(n => n.getText(ast)).join('\n') + '\n({addModel, quickApplySpecToPlatform});', {compilerOptions: {target: ts.ScriptTarget.ES2022}}).outputText;
+const handlerCode = ts.transpileModule(handlers.map(n => n.getText(ast)).join('\n') + `\n({${handlerNames.join(', ')}});`, {compilerOptions: {target: ts.ScriptTarget.ES2022}}).outputText;
 const actual = vm.runInNewContext(handlerCode, {
-  selectedPlatformId: {value: 'platform-a'}, activeQuickSpec: {value: preset}, newModelName: modelName,
+  ...context.exports,
+  selectedPlatformId: {value: 'platform-a'}, activeQuickSpec, newModelName: modelName,
   quickSelectedSpecId: selectedSpec, activeTab: tab, nextTick: async () => {},
-  newModelInput: {value: {focus: () => {focused++;}}}, invoke: async (name, args) => {ipc.push({name, args});},
+  newModelInput: {value: {focus: () => {focused++;}}}, invoke: async (name, args) => {
+    ipc.push({name, args});
+    return {added_count: 1, updated_count: 1};
+  },
+  remoteFetchResult, remoteFetchPlatformId: {value: ''}, isImportingRemoteModels: {value: false},
+  remoteModelFetchError: {value: ''}, importSuccessMsg: {value: ''},
   selectPlatform: async () => {}, refreshModelCounts: async () => {}, emit: () => {},
 });
 async function testModelNaming() {
@@ -101,6 +110,29 @@ async function testModelNaming() {
   assert.equal(ipc[0].args.contextWindow, 128000);
   assert.equal(ipc[0].args.maxTokens, 8192);
   assert.equal(modelName.value, '');
+  activeQuickSpec.value = null;
+  modelName.value = 'unmatched-provider-model';
+  await actual.addModel();
+  assert.equal(ipc[1].args.contextWindow, 256000);
+  assert.equal(ipc[1].args.maxTokens, 16384);
   console.log('PASS model naming: specs only supply parameters, no guessed name or implicit insert; explicit model name and display name are preserved');
 }
-testModelNaming().catch(error => {console.error(error); process.exitCode = 1;});
+
+async function testRemoteDefaults() {
+  const unmatched = {selected: true, matched_spec_id: null, context_window: 256000, max_tokens: 16384};
+  remoteFetchResult.value = {models: [
+    {...unmatched, name: 'existing-model', exists: true},
+    {...unmatched, name: 'new-model', exists: false},
+  ]};
+  await actual.executeImportRemoteModels();
+  const request = ipc.at(-1);
+  assert.equal(request.name, 'import_remote_models');
+  const [existing, added] = JSON.parse(JSON.stringify(request.args.models));
+  assert(!Object.hasOwn(existing, 'context_window'));
+  assert(!Object.hasOwn(existing, 'max_tokens'));
+  assert.equal(added.context_window, 256000);
+  assert.equal(added.max_tokens, 16384);
+  console.log('PASS remote import: fallback limits apply to new models and preserve existing limits');
+}
+
+testModelNaming().then(testRemoteDefaults).catch(error => {console.error(error); process.exitCode = 1;});

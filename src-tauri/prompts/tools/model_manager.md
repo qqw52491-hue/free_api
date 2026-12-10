@@ -9,8 +9,8 @@
 1. `list_specs`: 查看全局模型物理规格库（包含所有预设及自定义模型规格）。
 2. `upsert_spec`: 添加或更新模型物理规格。
    - `name` (String, 必填): 规格名称，如 "DeepSeek-V4", "Claude-3.7-Sonnet"。
-   - `context_window` (Number, 可选): 物理上下文窗口大小（Tokens），默认 128000。
-   - `max_tokens` (Number, 可选): 最大输出 Tokens，默认 8192。
+   - `context_window` (Number, 可选): 上下文窗口大小（Tokens），默认 256000。
+   - `max_tokens` (Number, 可选): 单次输出上限（Tokens），默认 16384。
    - `supports_thinking` (Boolean, 可选): 是否为推理/思考模型，默认 false。
    - `default_temperature` (Number, 可选): 推荐默认温度，默认 0.7。
    - `description` (String, 可选): 规格描述。
@@ -34,7 +34,7 @@
    - `model_name` (String, 必填): 平台实际调用的 API 模型标识。
    - `display_name` (String, 可选): 前端显示名称。
    - `spec_name` (String, 可选): 引用的规格名称（将自动继承上下文大小与输出上限）。
-   - `context_window`、`max_tokens`、`temperature` (Number, 可选): 仅覆盖模型参数；不得传 `base_url` 或 `api_key`。
+   - `context_window`、`max_tokens`、`temperature` (Number, 可选): 仅覆盖模型参数。未指定规格及对应参数时，上下文用 256000，单次输出用 16384。此动作只接收模型参数。
 8. `delete_model`: 从渠道中移除模型。
    - `model_id` 或 `model_name` (String, 必填): 模型标识或ID。
    - `confirm` (Boolean, 必填): 必须显式传 `true` 以确认删除。

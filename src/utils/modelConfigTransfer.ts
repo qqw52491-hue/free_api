@@ -92,12 +92,20 @@ export function toggleConfigMatch(group: FilteredConfigPlatform, selected: boole
   else if (!group.row.models.some(item => item.selected)) group.row.selected = false
 }
 
+export const DEFAULT_MODEL_MAX_TOKENS = 16_384
+export const DEFAULT_MODEL_CONTEXT_WINDOW = 256_000
+
 export const MODEL_CONFIG_EXAMPLE = JSON.stringify({
   version: 1,
   platforms: [{
     name: '我的平台',
     base_url: 'https://api.example.com/v1',
     api_key: '替换为你的 API Key（无需 Key 的本地服务可留空）',
-    models: [{ name: '替换为平台的模型标识', display_name: '我的模型', context_window: 128000, max_tokens: 8192 }],
+    models: [{
+      name: '替换为平台的模型标识',
+      display_name: '我的模型',
+      context_window: DEFAULT_MODEL_CONTEXT_WINDOW,
+      max_tokens: DEFAULT_MODEL_MAX_TOKENS,
+    }],
   }],
 }, null, 2)

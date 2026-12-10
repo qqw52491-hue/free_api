@@ -1,5 +1,6 @@
 use crate::agent::types::DispatchResult;
 use crate::db::DbState;
+use crate::llm::{model_limit_or_default, DEFAULT_MODEL_CONTEXT_WINDOW, DEFAULT_MODEL_MAX_TOKENS};
 
 /// 与真实 handler 对齐的查询动作；不能仅因调用方声称 read/list 就放宽。
 pub(crate) fn is_readonly_action(action: &str) -> bool {
@@ -60,11 +61,11 @@ pub fn dispatch(db: &DbState, action: &str, params: &serde_json::Value) -> Dispa
             let context_window = params
                 .get("context_window")
                 .and_then(|v| v.as_i64())
-                .unwrap_or(128000);
+                .unwrap_or(DEFAULT_MODEL_CONTEXT_WINDOW);
             let max_tokens = params
                 .get("max_tokens")
                 .and_then(|v| v.as_i64())
-                .unwrap_or(8192);
+                .unwrap_or(DEFAULT_MODEL_MAX_TOKENS);
             let supports_thinking = params
                 .get("supports_thinking")
                 .and_then(|v| v.as_bool())
@@ -398,7 +399,7 @@ pub fn dispatch(db: &DbState, action: &str, params: &serde_json::Value) -> Dispa
             };
 
             let spec_name = params.get("spec_name").and_then(|v| v.as_str());
-            let (mut cw, mut mt, mut temp) = (128000, 8192, 0.7);
+            let (mut cw, mut mt, mut temp) = (DEFAULT_MODEL_CONTEXT_WINDOW, DEFAULT_MODEL_MAX_TOKENS, 0.7);
 
             if let Some(sn) = spec_name {
                 if let Ok((spec_cw, spec_mt, spec_temp)) = conn.query_row(
@@ -421,6 +422,8 @@ pub fn dispatch(db: &DbState, action: &str, params: &serde_json::Value) -> Dispa
             if let Some(val) = params.get("temperature").and_then(|v| v.as_f64()) {
                 temp = val;
             }
+            let cw = model_limit_or_default(cw, DEFAULT_MODEL_CONTEXT_WINDOW);
+            let mt = model_limit_or_default(mt, DEFAULT_MODEL_MAX_TOKENS);
 
             let display_name = params
                 .get("display_name")
