@@ -141,15 +141,18 @@ mod tests {
     #[test]
     fn dispatch_model_overrides_an_unlocked_role_and_slot() {
         let mut card = RoleCard { model_id: "role-default".into(), ..Default::default() };
-        let select = |params: &Value, card: &RoleCard| {
-            select_for_role(params, "parent", Some(card), Some("slot"))
+        let select = |params: &Value, card: Option<&RoleCard>| {
+            select_for_role(params, "parent", card, Some("slot"))
         };
-        assert_eq!(select(&json!({}), &card).unwrap().model_id, "role-default");
-        assert_eq!(select(&json!({"model_id":"chosen"}), &card).unwrap().model_id, "chosen");
-        assert_eq!(select(&json!({"model_id":"chosen"}), &RoleCard::default()).unwrap().model_id, "chosen");
+        assert_eq!(select(&json!({}), Some(&card)).unwrap().model_id, "role-default");
+        assert_eq!(select(&json!({}), None).unwrap().model_id, "slot");
+        assert_eq!(select_for_role(&json!({}), "parent", None, None).unwrap().model_id, "parent");
+        assert_eq!(select(&json!({"model_id":"parent"}), Some(&card)).unwrap().model_id, "parent");
+        assert_eq!(select(&json!({"model_id":"parent"}), None).unwrap().model_id, "parent");
         card.model_locked = true;
-        assert!(select(&json!({"model_id":"chosen"}), &card).is_err());
-        assert_eq!(select(&json!({"model_id":"role-default"}), &card).unwrap().source, "role_lock");
+        assert_eq!(select(&json!({}), Some(&card)).unwrap().source, "role_lock");
+        assert!(select(&json!({"model_id":"parent"}), Some(&card)).is_err());
+        assert_eq!(select(&json!({"model_id":"role-default"}), Some(&card)).unwrap().source, "role_lock");
     }
 
     #[test]
