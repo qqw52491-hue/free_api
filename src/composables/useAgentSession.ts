@@ -450,6 +450,7 @@ export function useAgentSession(sessionId: string, options?: UseAgentSessionOpti
     let activeLocalRunCount = 0;
     const activeRunId = ref<string | null>(null);
     const liveStepsRunId = ref<string | null>(null);
+    const confirmedDeliveryRunId = ref<string | null>(null);
     let stoppingRunId: string | null = null;
     const completedRunIds = new Set<string>();
     const elapsedSeconds = ref(0);
@@ -474,8 +475,10 @@ export function useAgentSession(sessionId: string, options?: UseAgentSessionOpti
         }
     }
     const canResumeTask = computed(() => {
+        if (isRunning.value || stopRequested.value || runState.value === "succeeded") return false;
         const latest = historyRuns.value[historyRuns.value.length - 1];
-        return !isRunning.value && !!latest && ["failed", "cancelled", "running", "waiting_human"].includes(latest.status);
+        if (!latest || (liveStepsRunId.value ?? latest.id) === confirmedDeliveryRunId.value) return false;
+        return ["failed", "cancelled", "running", "waiting_human"].includes(latest.status);
     });
     async function changeSavedReview(expected: TaskWorkflowSnapshot, action: "take_over_saved_final_review" | "disable_saved_stage_review") {
         const session = activeSessionId.value;
@@ -1070,6 +1073,9 @@ export function useAgentSession(sessionId: string, options?: UseAgentSessionOpti
         statusDescription.value = cleanDesc || AGENT_RUN_STATE_CATALOG[nextState].description;
         const terminal = ["succeeded", "failed", "cancelled"].includes(nextState);
         if (terminal) {
+            if (nextState === "succeeded" && liveStepsRunId.value) {
+                confirmedDeliveryRunId.value = liveStepsRunId.value;
+            }
             runTerminal.value = true;
             isRunning.value = false;
             if (nextState !== "succeeded") {
@@ -2387,6 +2393,9 @@ export function useAgentSession(sessionId: string, options?: UseAgentSessionOpti
                     saved.form,
                 );
             } else if (isRunning.value) {
+                // 后台已退出时，终态事件可能还在路上。先同步历史，再开放续跑入口。
+                await loadRunTraces();
+                if (!isCurrent() || stopRequested.value || !isRunning.value) return;
                 activeRunId.value = null;
                 isRunning.value = false;
                 isThinking.value = false;
@@ -2451,6 +2460,10 @@ export function useAgentSession(sessionId: string, options?: UseAgentSessionOpti
                 const doneRunId = toText(payload?.run_id);
                 const doneStatus = toText(payload?.status);
                 const isDeletedSession = doneStatus === "deleted";
+                // 收尾通知来自已保存的终态，历史列表可能仍然显示同一轮运行中。
+                if (doneRunId && doneRunId === liveStepsRunId.value && ["done", "succeeded"].includes(doneStatus)) {
+                    confirmedDeliveryRunId.value = doneRunId;
+                }
                 const recordDoneRun = () => {
                     if (!doneRunId) return;
                     completedRunIds.add(doneRunId);
@@ -2652,7 +2665,6 @@ export function useAgentSession(sessionId: string, options?: UseAgentSessionOpti
                 isThinking.value = false;
                 activeRunId.value = null;
                 stoppingRunId = null;
-                if (!pendingReplacementGoal.value?.afterStop) stopRequested.value = false;
                 stopElapsedTimer();
                 try {
                     await loadConversation();

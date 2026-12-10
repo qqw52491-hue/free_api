@@ -150,6 +150,101 @@ function deferred() {
     return { promise, resolve };
 }
 
+async function testDeliveryStopRace() {
+    const sessionId = 'existing-session';
+    const runId = 'delivery-race';
+    const event = (channel, payload) => handlers.get(channel)({payload});
+    const progress = payload => event(`agent-progress-${sessionId}`, {run_id:runId, ...payload});
+    const started = () => event('channel-run-started', {session_id:sessionId, run_id:runId, goal:'交付报告'});
+    const done = status => event('channel-run-done', {session_id:sessionId, run_id:runId, status});
+    const traces = status => [{id:runId, goal:'交付报告', status, started_at:'2026-10-13T08:00:00Z', steps:[]}];
+    const stopAck = {delivered:true, has_active_run:true, active_run_id:runId};
+
+    for (const completion of ['progress', 'done', 'cancelled']) {
+        const stopReply = deferred();
+        const historyReply = deferred();
+        let delayHistory = false;
+        let status = 'running';
+        const s = await session('running', {invoke:{
+            cancel_agent_execution: ({runId: target}) => {
+                assert.equal(target, runId);
+                return stopReply.promise;
+            },
+            get_session_run_traces: () => delayHistory ? historyReply.promise : traces(status),
+        }});
+        await started();
+        const stop = s.requestStop();
+        delayHistory = true;
+        const cancelled = completion === 'cancelled';
+        status = cancelled ? 'cancelled' : 'succeeded';
+        if (completion === 'progress') {
+            await progress({type:'complete', success:true, finish:{summary:'报告已交付'}});
+            assert.equal(s.runState.value, 'succeeded');
+        } else if (cancelled) {
+            await event(`agent-run-state-${sessionId}`, {run_id:runId, state:'cancelled'});
+        }
+        assert.equal(s.canResumeTask.value, false, `${completion}: wait for stop and history to settle`);
+
+        const finishing = done(cancelled ? 'cancelled' : 'done');
+        stopReply.resolve(stopAck);
+        assert.equal(await stop, true);
+        assert.equal(s.canResumeTask.value, false, `${completion}: history refresh is still pending`);
+        // A stale history read must not override the committed completion event.
+        historyReply.resolve(traces(completion === 'done' ? 'running' : status));
+        await finishing;
+        assert.equal(s.stopRequested.value, false);
+        assert.equal(s.canResumeTask.value, cancelled, `${completion}: only the actual cancellation is resumable`);
+        delayHistory = false;
+        await s.runAgent(cancelled ? '继续做完原任务' : '在报告里补一句');
+        assert.equal(requests[0].taskStartMode, cancelled ? 'resume' : undefined);
+        unmounted.forEach(fn => fn());
+    }
+
+    for (const status of ['succeeded', 'cancelled']) {
+        const historyReply = deferred();
+        let closing = false;
+        const s = await session('running', {invoke:{
+            cancel_agent_execution: () => ({delivered:false, has_active_run:false, active_run_id:null}),
+            get_session_run_traces: () => closing ? historyReply.promise : traces('running'),
+        }});
+        await started();
+        closing = true;
+        const stop = s.requestStop();
+        await new Promise(resolve => setImmediate(resolve));
+        assert.equal(s.canResumeTask.value, false, 'an idle backend must not expose a stale running trace before refresh');
+        historyReply.resolve(traces(status));
+        assert.equal(await stop, false, 'the late click could not send a stop signal');
+        assert.equal(s.isRunning.value, false);
+        assert.equal(s.canResumeTask.value, status === 'cancelled');
+        unmounted.forEach(fn => fn());
+    }
+
+    const localExit = deferred();
+    const localHistory = deferred();
+    let delayLocalHistory = false;
+    const s = await session('succeeded', {invoke:{
+        run_agent_main_loop: () => localExit.promise,
+        cancel_agent_execution: ({runId: target}) => ({...stopAck, active_run_id:target}),
+        get_session_run_traces: () => delayLocalHistory ? localHistory.promise : traces('running'),
+    }});
+    const run = s.runAgent('桌面任务', undefined, 'new');
+    await new Promise(resolve => setImmediate(resolve));
+    const localRunId = requests[0].desktopRunId;
+    await event('channel-run-started', {session_id:sessionId, run_id:localRunId, goal:'桌面任务'});
+    assert.equal(await s.requestStop(), true);
+    delayLocalHistory = true;
+    localExit.resolve();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(s.isRunning.value, false);
+    assert.equal(s.stopRequested.value, true, 'local exit holds the stop until the history refresh');
+    const finishing = event('channel-run-done', {session_id:sessionId, run_id:localRunId, status:'done'});
+    localHistory.resolve(traces('running').map(trace => ({...trace, id:localRunId})));
+    await Promise.all([run, finishing]);
+    assert.equal(s.stopRequested.value, false);
+    assert.equal(s.canResumeTask.value, false, 'a successful close arriving during local cleanup overrides its stale trace');
+    unmounted.forEach(fn => fn());
+}
+
 async function testExecutionBoundaries() {
     const event = (channel, payload) => handlers.get(channel)({payload});
     const progress = payload => event('agent-progress-existing-session', payload);
@@ -331,6 +426,7 @@ async function main() {
     assert.equal(requests[1].taskStartMode, 'new', 'queued task must not inherit failed predecessor');
     await replaceWaitingTask();
     await testExecutionBoundaries();
+    await testDeliveryStopRace();
     invokeFixtures = {};
     requests = []; creations = []; failCreation = false;
     let promoted = [];
@@ -371,7 +467,7 @@ async function main() {
     assert.equal(requests[0].modelRouting.pro, 'updated-project-pro');
     assert.deepEqual(requests[0].modelRouting.disabled_role_cards, ['reviewer:chosen']);
     assert.equal(JSON.parse(storage.get('free-api.agent.model-routing.v1')).disabled_role_cards, undefined);
-    console.log('PASS: task intent, replacement, scoped controls, saved waits, initial snapshot and late refresh/listener isolation; real composable with mocked I/O');
+    console.log('PASS: task intent, replacement, scoped controls, saved waits, delivery-stop race, initial snapshot and late refresh/listener isolation; real composable with mocked I/O');
 }
 module.exports = { load, session, emit: (channel, payload) => { assert(handlers.has(channel), channel); return handlers.get(channel)({ payload }); } };
 if (require.main === module) main().then(() => process.exit(0), e => { console.error(e); process.exit(1); });
