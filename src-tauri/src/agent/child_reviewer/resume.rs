@@ -135,6 +135,7 @@ pub(crate) fn spawn_review_resume(
     config.max_tokens = 900;
     if let Some(app)=app {
         let mut program=prior_main_program.unwrap_or(super::main_executor::ReviewProgram {
+            parent_prefix: None,
             parent_session:session.into(),workspace:workspace.into(),messages:vec![],allowed_refs:vec![],schema:None,
             has_verify_obligation:None,role:None,role_label:None,model:config.model_name.clone(),can_finalize,
             evidence_scope_refs:vec![],final_fingerprint:None,execution_config:None,verify_obligations:vec![],

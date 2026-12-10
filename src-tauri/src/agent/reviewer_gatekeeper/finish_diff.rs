@@ -348,6 +348,7 @@ fn build_finish_review_tools_section(
     forensic_budget: u32,
     verify_obligations_count: usize,
     uses_main_executor: bool,
+    compact: bool,
 ) -> String {
     if forensic_budget == 0 {
         return if uses_main_executor {
@@ -372,13 +373,18 @@ fn build_finish_review_tools_section(
     };
 
     if uses_main_executor {
+        let history_tools = if compact {
+            "执行步骤、子执行目录及完整交付按末尾的只读工具菜单分页。读取后代 output_id 时携带 run_id；宿主校验任务树范围。步骤描述和子任务自述不能代替实际回执。"
+        } else {
+            r#"可用 {"tool":"list_execution_steps","params":{"after_seq":-1,"limit":30}} 翻查完整父任务步骤目录；按 next_after_seq 继续，后代步骤需填 run_id。可用 {"tool":"list_child_runs","params":{"limit":30}} 查询本任务树的子执行状态（用 next_after_id 作为 after_id 翻页），再用 {"tool":"read_child_result","params":{"child_run_id":"目录中的ID","offset":0}} 分页查看完整交付。读取后代 output_id 时携带该 run_id；范围按宿主任务树校验。步骤描述和子任务自述不能代替实际回执。"#
+        };
         format!(
             r#"【只读取证工具（可选，预算 {} 步，用尽后必须用 finish 提交判决）】
 材料不足以核实疑点时，可输出一个标准工具调用 JSON（必须包含 "tool" 与 "params"）请求取证：
 {{"tool":"read_file","params":{{"path":"src/foo.rs"}}}} 或 {{"tool":"read_file","params":{{"path":"tmp/产物.xlsx"}}}}（tmp/ 前缀对 read_file/list_dir/grep_search 有效，直达会话产物区；办公/数据文件自动返回内容预览；大文件加 "start_line":221 翻页，单次最多 220 行）/ {{"tool":"list_dir","params":{{"path":"."}}}} / {{"tool":"grep_search","params":{{"pattern":"关键字","path":"src/"}}}}（不区分大小写的字面量搜索；path 可指定文件/目录或 tmp/ 路径，省略时覆盖工作区与会话产物区；返回 search_complete、has_more 与未读项，has_more=null 表示是否还有匹配未知） / {{"tool":"git_diff","params":{{}}}} / {{"tool":"git_log","params":{{"n":10}}}} / {{"tool":"run_command","params":{{"command":"cat \"$SESSION_TMP/data.csv\" | head -20"}}}}（仅只读命令；工作目录=工作区，$SESSION_TMP 为会话产物物理根——路径含空格必须加引号；命令内路径参数限工作区与会话 tmp 内）/ {{"tool":"python","params":{{"code":"import os,openpyxl; wb=openpyxl.load_workbook(os.environ['SESSION_TMP']+'/xx.xlsx'); ..."}}}}（只读 python：文件写删/进程派生/网络访问均被宿主护栏拦截；宿主家目录不可读，系统区与两根内文件可读；SESSION_TMP 未设置说明本会话无产物区）{}。
 数据/报表类交付物强烈建议取证：机械材料只见文件名与大小，列全空、字段映射错、单位错这类语义缺陷只有读了内容才看得见。
 证据索引默认仅覆盖当前任务；同任务续跑保留原起点，明确引用的旧 output_id 仍可读取，source.relation 会标明 historical_reference。
-可用 {{"tool":"list_execution_steps","params":{{"after_seq":-1,"limit":30}}}} 翻查完整父任务步骤目录；按 next_after_seq 继续，后代步骤需填 run_id。可用 {{"tool":"list_child_runs","params":{{"limit":30}}}} 查询本任务树的子执行状态（用 next_after_id 作为 after_id 翻页），再用 {{"tool":"read_child_result","params":{{"child_run_id":"目录中的ID","offset":0}}}} 分页查看完整交付。读取后代 output_id 时携带该 run_id；范围按宿主任务树校验。步骤描述和子任务自述不能代替实际回执。
+{history_tools}
 另可按工具证据索引读取原文：{{"tool":"read_step_output","params":{{"output_id":"索引中的句柄","offset":0,"limit":4000}}}}（只限本会话，offset/limit 按字符；批量回执可加 branch_id 按分支读取或搜索，offset 在分支内计数；has_more=true 时用 next_offset 继续）。
 需要在长输出中定位具体错误时，可选用 {{"tool":"search_step_output","params":{{"output_id":"索引中或明确引用的句柄","pattern":"E11000","context_lines":3,"max_matches":4}}}}（复用已有输出搜索，大小写不敏感字面量匹配；返回匹配行号、上下文、总命中数和 has_more。范围仅限已保存输出，不代表完整服务日志；不要求每次审查都搜索）。
 另可选用 {{"tool":"evidence_find","params":{{"query":"对象或验证目的"}}}} 查本会话候选、{{"tool":"evidence_inspect","params":{{"evidence_id":"登记句柄"}}}} 查完整记录、{{"tool":"evidence_compare","params":{{"evidence_id":"登记句柄"}}}} 对登记文件采样比较。登记字段中的 command/reported_outcome 是 Agent 声明；核实原始命令与结果仍用 read_step_output。比较仅提供现场事实，不能证明验证与快照之间没有变化，亦不豁免当前契约验证。
@@ -465,12 +471,16 @@ fn build_finish_review_system_prompt(
     forensic_budget: u32,
     verify_obligations_count: usize,
     persona_extra: &str,
+    inherited: Option<&crate::agent::task_context::FinalReviewPrefix>,
 ) -> String {
+    let tool_notice = |text: &'static str| {
+        if inherited.is_some_and(|prefix| prefix.contains_system_text(text)) { "" } else { text }
+    };
     let tools_section = format!(
         "{}\n{}\n{}",
-        build_finish_review_tools_section(forensic_budget, verify_obligations_count, uses_main_executor),
-        crate::llm::CURRENT_MODEL_TOOL_PROMPT,
-        crate::agent::types::CONTEXT_USAGE_TOOL_PROMPT,
+        build_finish_review_tools_section(forensic_budget, verify_obligations_count, uses_main_executor, inherited.is_some()),
+        tool_notice(crate::llm::CURRENT_MODEL_TOOL_PROMPT),
+        tool_notice(crate::agent::types::CONTEXT_USAGE_TOOL_PROMPT),
     );
     let output_contract = build_finish_review_output_contract(uses_main_executor);
     format!(
@@ -619,21 +629,25 @@ async fn evaluate_finish_diff_once<R: tauri::Runtime>(
 
     // 执行轨迹摘要：审查者核对"声称做过的验证"是否真实执行（谎报检测），
     // 也兼作已知证据地图减少重复取证。
-    let (execution_evidence, recent_refs) = collect_execution_review_evidence(db, session_id, run_started_at, delivery_text);
-    let mut execution_evidence = execution_evidence.unwrap_or_default();
+    let inherited_candidate = context.last_final_review_prefix.as_deref()
+        .filter(|prefix| prefix.belongs_to(context));
+    let mut execution_evidence = collect_execution_review_evidence(
+        db, session_id, run_started_at, delivery_text, inherited_candidate,
+    );
     if let Some(parent) = crate::agent::child_reviewer::main_executor::parent_run() {
         let children = review_history_tool(db, &parent, "list_child_runs", &json!({"limit":30}))
             .unwrap_or_else(|e|format!("查询失败：{e}；不能据此判断没有子任务。"));
-        execution_evidence.push_str(&format!("\n【宿主子执行状态目录（可翻页）】\n{children}\n按需用 read_child_result 和 list_execution_steps 核对原文；本目录不认证子任务自述。"));
+        execution_evidence.append(&format!("\n【宿主子执行状态目录（可翻页）】\n{children}\n按需用 read_child_result 和 list_execution_steps 核对原文；本目录不认证子任务自述。"));
     }
-    let execution_evidence = (!execution_evidence.is_empty()).then_some(execution_evidence);
-    if let Some(digest) = execution_evidence.as_ref() { review_material.push_str(digest); }
+    let evidence_start = review_material.len();
+    review_material.push_str(&execution_evidence.full);
+    let evidence_end = review_material.len();
     // 路径归属线索变化后也须重新审查，不能沿用旧材料下的裁决。
     let evidence_fingerprint = with_execution_evidence_fingerprint(
         &base_review_fingerprint, Some(&write_origin_evidence),
     );
     let review_fingerprint = with_execution_evidence_fingerprint(
-        &evidence_fingerprint, execution_evidence.as_deref(),
+        &evidence_fingerprint, (!execution_evidence.full.is_empty()).then_some(execution_evidence.full.as_str()),
     );
     let review_fingerprint = if stage_carry_over.is_empty() {
         review_fingerprint
@@ -718,14 +732,23 @@ async fn evaluate_finish_diff_once<R: tauri::Runtime>(
     // 门禁适用域交接：机械门因证据域不存在而跳过的检查项绝不静默——
     // 终审是语义层，须直接核验这些项对应的语义证据（命令退出码、终端输出、
     // API 响应、系统状态），而不是依赖不存在的 diff 对账结果。
-    if !gate_notices.is_empty() {
-        review_material.push_str(
+    let render_gate_notices = |inherited: Option<&crate::agent::task_context::FinalReviewPrefix>| {
+        let mut text = String::new();
+        if gate_notices.is_empty() {
+            return text;
+        }
+        text.push_str(
             "\n\n【门禁适用域交接与宿主补充观察】\n以下记录可能是机械检查不适用的原因、验证边界或审查期间的材料变化；请按记录中的实际事实核验，不把提示本身视为额外验收义务。\n",
         );
         for notice in gate_notices {
-            review_material.push_str(&format!("- {}\n", notice));
+            let compact = inherited.and_then(|prefix| prefix.compact_plan_notice(notice));
+            text.push_str(&format!("- {}\n", compact.as_deref().unwrap_or(notice)));
         }
-    }
+        text
+    };
+    let notices_start = review_material.len();
+    review_material.push_str(&render_gate_notices(None));
+    let notices_end = review_material.len();
 
     // 2. 防敷衍拦截：若审查对象未变（diff/摘要/契约/scope 联合指纹相同）且上次审查未通过，
     // 且期间未发生人类人工仲裁特赦（无 human_waivers 介入），直接复用上次拦截结果，避免浪费 Token 重跑
@@ -840,19 +863,22 @@ async fn evaluate_finish_diff_once<R: tauri::Runtime>(
     // 否则审查者被邀请使用注定被拒的工具，白烧调用还可能触发 fail-open。
     let forensic_budget = crate::agent::review_tools::forensic_budget();
     let uses_main_executor = finish_review_uses_main_executor(app);
-    let mut system_prompt = build_finish_review_system_prompt(
-        uses_main_executor,
-        forensic_budget,
-        verify_obligations.len(),
-        &persona_extra,
-    );
-    if let Some(schema) = &role_schema {
-        if uses_main_executor {
-            system_prompt.push_str("\n\n请把以下角色扩展字段与标准判决字段一起放在 finish.params 对象内。");
+    let render_system_prompt = |inherited: Option<&crate::agent::task_context::FinalReviewPrefix>| {
+        let mut prompt = build_finish_review_system_prompt(
+            uses_main_executor, forensic_budget, verify_obligations.len(), &persona_extra, inherited,
+        );
+        if let Some(schema) = &role_schema {
+            if uses_main_executor {
+                prompt.push_str("\n\n请把以下角色扩展字段与标准判决字段一起放在 finish.params 对象内。");
+            }
+            prompt.push_str("\n\n");
+            prompt.push_str(&schema.render_prompt_instructions());
         }
-        system_prompt.push_str("\n\n");
-        system_prompt.push_str(&schema.render_prompt_instructions());
-    }
+        if !inherited.is_some_and(|prefix| prefix.contains_system_text(crate::agent::review_tools::TEST_EVIDENCE_GUIDANCE)) {
+            prompt.push_str(crate::agent::review_tools::TEST_EVIDENCE_GUIDANCE);
+        }
+        prompt
+    };
 
     // 动态拼接目标块的 Checklist、Scope 边界与执行者自述
     let mut block_sections = Vec::new();
@@ -919,21 +945,21 @@ async fn evaluate_finish_diff_once<R: tauri::Runtime>(
         format!("\n\n{}", block_sections.join("\n\n"))
     };
 
-    let priority_evidence = if recent_refs.is_empty() {
+    let priority_evidence = if execution_evidence.recent_refs.is_empty() {
         "（当前未找到可前置的近期回执；仍可按需回查。）".to_string()
     } else {
-        recent_refs.join("\n")
+        execution_evidence.recent_refs.join("\n")
     };
-    let user_prompt = format!(
-        "【本次终审重点】\n以当前任务目标和交付正文为准，核对交付声明与实际证据。以下是交付引用及近期执行回执的定位信息。适用性由审查者判断，完整索引见后续材料。\n{}\n\n【任务目标】\n{}\n\n【当前提交的交付正文（本次待验收对象，完整原文）】\n{}\n\n【辅助材料：工作区状态、已登记产物与证据索引】\n下列文件差异仅表示相对保留基线的工作区状态，不证明由本轮 Agent 写入。没有写入归属证据时应标记归属未确认，不得仅据此认定只读自述造假或要求撤销工作区差异。流程状态不是产品质量缺陷；正在申请验收，无须先取得本次验收通过。方案审查与终审是不同阶段，其结果可以不同。\n```\n{}\n```{}\n\n请核验当前交付正文的结论与证据；补证可读取现有源码和工具原文，不要求为提供证据而制造代码 diff。",
-        priority_evidence, context.effective_goal(), delivery_text.unwrap_or("（本次未附交付正文，请核验已登记产物）"),
-        review_material, extra_guidance
+    let priority_note = format!("以下是交付引用及近期执行回执的定位信息。适用性由审查者判断，完整索引见后续材料。\n{priority_evidence}");
+    let render_user_prompt = |goal: &str, material: &str, evidence_note: &str| format!(
+        "【本次终审重点】\n以当前任务目标和交付正文为准，核对交付声明与实际证据。{evidence_note}\n\n【任务目标】\n{}\n\n【当前提交的交付正文（本次待验收对象，完整原文）】\n{}\n\n【辅助材料：工作区状态、已登记产物与证据索引】\n下列文件差异仅表示相对保留基线的工作区状态，不证明由本轮 Agent 写入。没有写入归属证据时应标记归属未确认，不得仅据此认定只读自述造假或要求撤销工作区差异。流程状态不是产品质量缺陷；正在申请验收，无须先取得本次验收通过。方案审查与终审是不同阶段，其结果可以不同。\n```\n{}\n```{}\n\n请核验当前交付正文的结论与证据；补证可读取现有源码和工具原文，不要求为提供证据而制造代码 diff。",
+        goal, delivery_text.unwrap_or("（本次未附交付正文，请核验已登记产物）"),
+        material, extra_guidance
     );
 
-    system_prompt.push_str(crate::agent::review_tools::TEST_EVIDENCE_GUIDANCE);
     let mut messages = vec![
-        json!({ "role": "system", "content": system_prompt }),
-        json!({ "role": "user", "content": user_prompt }),
+        json!({ "role": "system", "content": render_system_prompt(None) }),
+        json!({ "role": "user", "content": render_user_prompt(context.effective_goal(), &review_material, &priority_note) }),
     ];
 
     let model_config = match ModelConfig::from_db_state(db, &model_id) {
@@ -968,6 +994,34 @@ async fn evaluate_finish_diff_once<R: tauri::Runtime>(
             crate::agent::child_reviewer::main_executor::parent_run(),
         ) {
             progress.phase("preparing", "终审 Agent 正在准备");
+            let parent_prefix = inherited_candidate.filter(|prefix| prefix.for_submission(context, &model_config))
+                .map(|prefix| {
+                    let goal = context.effective_goal();
+                    let goal_reference = "见前缀中的任务目标。";
+                    let use_goal_reference = goal.len() > goal_reference.len() && prefix.contains_goal(context);
+                    let mut compact_material = review_material.clone();
+                    // Edit the later range first so the receipt index offsets stay valid.
+                    compact_material.replace_range(notices_start..notices_end, &render_gate_notices(Some(prefix)));
+                    let mut compact_note = priority_note.as_str();
+                    if let Some(compact_evidence) = execution_evidence.compact.as_deref() {
+                        compact_material.replace_range(evidence_start..evidence_end, compact_evidence);
+                        if !execution_evidence.recent_refs.is_empty() {
+                            compact_note = "交付引用和近期重点回执已排在下方证据索引前部。";
+                        }
+                    }
+                    let compact = render_user_prompt(
+                        if use_goal_reference { goal_reference } else { goal },
+                        &compact_material,
+                        compact_note,
+                    );
+                    prefix.clone().with_compact_goal(
+                        &crate::agent::task_context::review_goal(&messages),
+                        crate::agent::task_context::review_goal(&[json!({"role":"user","content":compact})]),
+                    ).with_compact_system(
+                        &crate::agent::task_context::review_system(&messages),
+                        crate::agent::task_context::review_system(&[json!({"role":"system","content":render_system_prompt(Some(prefix))})]),
+                    )
+                });
             let result = progress
                 .wait(crate::agent::child_reviewer::main_executor::run_final(
                     handle.clone(),
@@ -977,6 +1031,7 @@ async fn evaluate_finish_diff_once<R: tauri::Runtime>(
                     workspace,
                     &model_config,
                     &messages,
+                    parent_prefix,
                     &review_fingerprint,
                     verify_obligations.clone(),
                     run_started_at,
@@ -2123,18 +2178,23 @@ mod finish_review_regression_tests {
 
     #[test]
     fn main_executor_finish_review_prompt_requires_finish_tool_envelope() {
-        let executor_prompt = super::build_finish_review_system_prompt(true, 8, 1, "");
+        let executor_prompt = super::build_finish_review_system_prompt(true, 8, 1, "", None);
         assert!(executor_prompt.contains(r#""tool": "finish""#));
         assert!(executor_prompt.contains(r#"禁止省略 "tool":"finish" 与 "params" 直接输出裸 verdict 对象"#));
         assert!(executor_prompt.contains(r#"{"tool":"read_file","params":{"path":"src/foo.rs"}}"#));
         assert!(executor_prompt.contains(r#"{"tool":"verify","params":{"id":"义务id"}}"#));
         assert!(!executor_prompt.contains(r#"{"tool":"read_file","path":"src/foo.rs"}"#));
         assert!(!executor_prompt.contains("预算 {} 步，用尽后必须输出判决 JSON"));
-        let zero_budget_prompt = super::build_finish_review_system_prompt(true, 0, 0, "");
+        let zero_budget_prompt = super::build_finish_review_system_prompt(true, 0, 0, "", None);
         assert!(zero_budget_prompt.contains(r#"{"tool":"finish","params":{...}}"#));
 
-        let legacy_prompt = super::build_finish_review_system_prompt(false, 8, 1, "");
+        let legacy_prompt = super::build_finish_review_system_prompt(false, 8, 1, "", None);
         assert!(legacy_prompt.contains("你必须且仅输出一个合法的 JSON 对象"));
         assert!(!legacy_prompt.contains(r#"禁止省略 "tool":"finish""#));
+        let compact_tools = super::build_finish_review_tools_section(8, 1, true, true);
+        assert!(!compact_tools.contains(r#"{"tool":"list_execution_steps""#));
+        assert!(compact_tools.contains("只读工具菜单分页"));
+        assert!(compact_tools.contains("branch_id") && compact_tools.contains("search_step_output"));
+        assert!(compact_tools.contains(r#"{"tool":"verify""#));
     }
 }

@@ -23,12 +23,10 @@ pub(crate) fn review_goal(messages: &[Value]) -> String {
             m["role"].as_str().unwrap_or("unknown")
         ));
     }
-    text.push_str(REVIEW_PROTOCOL);
     text
 }
 /// Total stays below the existing 6000-character transport limit, including notices.
 pub(crate) fn stage(
-    goal: &str,
     todos: &str,
     extras: &[String],
     focus: Option<&str>,
@@ -36,7 +34,6 @@ pub(crate) fn stage(
 ) -> String {
     let placeholder = "尚未到达阶段的预生成存根不构成当前阻塞；按当前阶段目标审查。";
     let mut blocks = vec![
-        ("任务目标".to_string(), goal, 1200, false),
         ("阶段计划（中间态，非最终形态）".into(), todos, 900, false),
         ("未来阶段占位存根".into(), placeholder, 100, false),
     ];

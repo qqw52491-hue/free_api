@@ -1,0 +1,473 @@
+use crate::agent::context::{budget::conservative_token_estimate, SandwichContext};
+use crate::llm::ModelConfig;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+
+const PLAN_STATE_HEADING: &str = "【宿主方案与阶段状态】";
+const PLAN_STATE_NOTE: &str =
+    "。方案讨论、执行结束与最终验收是不同事实；按用户要求及真实回执核验。";
+
+pub(crate) fn final_review_plan_state_notice(state: &Value) -> String {
+    format!("{PLAN_STATE_HEADING}{state}{PLAN_STATE_NOTE}")
+}
+
+/// The text prefix actually sent for the parent's current finish instruction.
+/// A reviewer appends its own system and user messages after this prefix.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct FinalReviewPrefix {
+    route: String,
+    pub(crate) effort: String,
+    history_task_id: String,
+    scope_revision: u64,
+    prompt_tokens: usize,
+    messages: Vec<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    compact_goal: Option<CompactReviewGoal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    compact_system: Option<CompactReviewSystem>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct CompactReviewGoal {
+    full_goal_hash: String,
+    text: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct CompactReviewSystem {
+    full_len: usize,
+    full_hash: String,
+    text: String,
+}
+
+impl FinalReviewPrefix {
+    fn supported(config: &ModelConfig) -> bool {
+        // Appending a system message must preserve its position and authority.
+        // Asari is verified; other adapters can declare the same capability.
+        if crate::agent::utils::llm_client::provider_requires_alternating_roles(config) {
+            return false;
+        }
+        let profile = serde_json::from_str::<Value>(&config.provider_capabilities).ok();
+        if let Some(supported) = profile
+            .as_ref()
+            .and_then(|p| p["mid_conversation_system"].as_bool())
+        {
+            return supported;
+        }
+        reqwest::Url::parse(&config.base_url)
+            .is_ok_and(|url| url.scheme() == "https" && url.host_str() == Some("api.asari.ai"))
+    }
+
+    fn route(config: &ModelConfig, effort: &str) -> String {
+        let mut hash = Sha256::new();
+        hash.update(config.model_id.as_bytes());
+        hash.update([0]);
+        hash.update(config.endpoint_url().as_bytes());
+        hash.update([0]);
+        hash.update(config.build_body(&[], effort).to_string().as_bytes());
+        format!("{:x}", hash.finalize())
+    }
+
+    pub(crate) fn capture(
+        context: &SandwichContext,
+        config: &ModelConfig,
+        effort: &str,
+        prompt_tokens: usize,
+        mut messages: Vec<Value>,
+    ) -> Option<Self> {
+        if !Self::supported(config) || context.inherited_final_review_prefix.is_some() {
+            return None;
+        }
+        // Keep the original order. Cutting at a non-text message preserves the
+        // preceding prefix without replaying temporary media payloads.
+        if let Some(index) = messages.iter().position(|m| !m["content"].is_string()) {
+            messages.truncate(index);
+        }
+        if messages.len() < 2 {
+            return None;
+        }
+        Some(Self {
+            route: Self::route(config, effort),
+            effort: effort.into(),
+            history_task_id: context.history_task_id.clone(),
+            scope_revision: context.resource_scope.revision,
+            prompt_tokens,
+            messages,
+            compact_goal: None,
+            compact_system: None,
+        })
+    }
+
+    pub(crate) fn belongs_to(&self, context: &SandwichContext) -> bool {
+        self.history_task_id == context.history_task_id
+            && self.scope_revision == context.resource_scope.revision
+    }
+
+    pub(crate) fn for_submission(&self, context: &SandwichContext, config: &ModelConfig) -> bool {
+        self.belongs_to(context) && self.matches_request(config, &self.effort)
+    }
+
+    pub(crate) fn contains_goal(&self, context: &SandwichContext) -> bool {
+        if context.user_goal.is_empty() || context.user_goal != context.effective_goal() {
+            return false;
+        }
+        let mut expected = format!("【任务目标】\n{}", context.user_goal);
+        if let Some(manifest) = context.project_resource_manifest.as_deref() {
+            if !manifest.trim().is_empty() {
+                expected.push_str("\n\n");
+                expected.push_str(manifest.trim_end());
+            }
+        }
+        self.messages
+            .get(1)
+            .is_some_and(|m| m["role"] == "user" && m["content"] == expected)
+    }
+
+    pub(crate) fn contains_receipt(&self, output_id: &str, raw: &str) -> bool {
+        if raw.trim().is_empty() {
+            return false;
+        }
+        self.messages
+            .iter()
+            .filter(|m| m["role"] == "user")
+            .any(|m| {
+                let Some((heading, body)) = m["content"].as_str().and_then(|s| s.split_once('\n'))
+                else {
+                    return false;
+                };
+                let full_output = heading == "【执行输出】"
+                    || heading
+                        .strip_prefix("【执行输出 (v")
+                        .and_then(|s| s.strip_suffix(")】"))
+                        .is_some_and(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()));
+                full_output
+                    && body.split_once('\n').is_some_and(|(identity, text)| {
+                        identity.strip_prefix("output_id: ") == Some(output_id)
+                            && text.trim_end() == raw.trim_end()
+                    })
+            })
+    }
+
+    pub(crate) fn contains_system_text(&self, text: &str) -> bool {
+        self.messages.first().is_some_and(|message| {
+            message["role"] == "system"
+                && message["content"]
+                    .as_str()
+                    .is_some_and(|content| content.contains(text))
+        })
+    }
+
+    pub(crate) fn compact_plan_notice(&self, notice: &str) -> Option<String> {
+        let mut state: Value = serde_json::from_str(
+            notice
+                .strip_prefix(PLAN_STATE_HEADING)?
+                .strip_suffix(PLAN_STATE_NOTE)?,
+        )
+        .ok()?;
+        let plan = state.get_mut("submitted_plan")?.as_object_mut()?;
+        let mut latest_fields = serde_json::Map::new();
+        for message in self.messages.iter().rev() {
+            let Some(text) = message["content"].as_str() else {
+                continue;
+            };
+            let inherited_plan = match message["role"].as_str() {
+                Some("assistant") => {
+                    let Ok(action) = serde_json::from_str::<Value>(text) else {
+                        continue;
+                    };
+                    if action.get("submit_plan").is_some() {
+                        action["submit_plan"].clone()
+                    } else if action["tool"] == "submit_plan" {
+                        action["params"].clone()
+                    } else {
+                        continue;
+                    }
+                }
+                Some("user") => {
+                    let text = text.strip_prefix("【❌ 格式或执行错误】\n").unwrap_or(text);
+                    let Some((heading, body)) = text.split_once('\n') else {
+                        continue;
+                    };
+                    if heading != "【本次提交的正式方案】"
+                        && !heading.starts_with("【已保存的待审方案】")
+                    {
+                        continue;
+                    }
+                    let Some(Ok(plan)) = serde_json::Deserializer::from_str(body)
+                        .into_iter::<Value>()
+                        .next()
+                    else {
+                        continue;
+                    };
+                    plan
+                }
+                _ => continue,
+            };
+            if let Value::Object(fields) = inherited_plan {
+                for (key, value) in fields {
+                    latest_fields.entry(key).or_insert(value);
+                }
+            }
+        }
+        let mut covered = Vec::new();
+        plan.retain(|key, value| {
+            if latest_fields.get(key) == Some(value) {
+                covered.push(key.clone());
+                false
+            } else {
+                true
+            }
+        });
+        if covered.is_empty() {
+            return None;
+        }
+        state["submitted_plan_fields_in_parent_history"] = serde_json::json!(covered);
+        let compact = final_review_plan_state_notice(&state);
+        (compact.len() < notice.len()).then_some(compact)
+    }
+
+    pub(crate) fn with_compact_goal(mut self, full: &str, text: String) -> Self {
+        if text.len() < full.len() {
+            self.compact_goal = Some(CompactReviewGoal {
+                full_goal_hash: format!("{:x}", Sha256::digest(full.as_bytes())),
+                text,
+            });
+        }
+        self
+    }
+
+    pub(crate) fn with_compact_system(mut self, full: &str, text: String) -> Self {
+        if text.len() < full.len() {
+            self.compact_system = Some(CompactReviewSystem {
+                full_len: full.len(),
+                full_hash: format!("{:x}", Sha256::digest(full.as_bytes())),
+                text,
+            });
+        }
+        self
+    }
+
+    fn matches_request(&self, config: &ModelConfig, effort: &str) -> bool {
+        Self::supported(config) && self.route == Self::route(config, effort)
+    }
+
+    pub(crate) fn prepend(
+        &self,
+        config: &ModelConfig,
+        effort: &str,
+        messages: &mut Vec<Value>,
+        opening_goal: &str,
+        window: usize,
+    ) -> bool {
+        if !self.matches_request(config, effort) {
+            return false;
+        }
+        // Replace the opening goal only for the exact final review it was built
+        // for. Standalone requests and goals reconstructed during resume keep it.
+        let compact_message = self.compact_goal.as_ref().and_then(|compact| {
+            let first_user =
+                messages.get(1).filter(|m| m["role"] == "user")?["content"].as_str()?;
+            let manifest = first_user
+                .strip_prefix("【任务目标】\n")?
+                .strip_prefix(opening_goal)?;
+            if (!manifest.is_empty() && !manifest.starts_with("\n\n"))
+                || compact.full_goal_hash
+                    != format!("{:x}", Sha256::digest(opening_goal.as_bytes()))
+            {
+                return None;
+            }
+            Some(Value::from(format!(
+                "【任务目标】\n{}{manifest}",
+                compact.text
+            )))
+        });
+        let compact_system = self.compact_system.as_ref().and_then(|compact| {
+            let original =
+                messages.first().filter(|m| m["role"] == "system")?["content"].as_str()?;
+            let full = original.get(..compact.full_len)?;
+            let rest = original.get(compact.full_len..)?;
+            if (!rest.is_empty() && !rest.starts_with('\n'))
+                || compact.full_hash != format!("{:x}", Sha256::digest(full.as_bytes()))
+            {
+                return None;
+            }
+            Some(Value::from(format!("{}{rest}", compact.text)))
+        });
+        let suffix_tokens: usize = messages
+            .iter()
+            .enumerate()
+            .map(|(index, m)| {
+                let content = match index {
+                    0 => compact_system.as_ref().unwrap_or(&m["content"]),
+                    1 => compact_message.as_ref().unwrap_or(&m["content"]),
+                    _ => &m["content"],
+                };
+                conservative_token_estimate(&content.to_string()) + 8
+            })
+            .sum();
+        let output_tokens = config.build_body(&[], effort)["max_tokens"]
+            .as_u64()
+            .unwrap_or(16_384) as usize;
+        if self
+            .prompt_tokens
+            .saturating_add(suffix_tokens)
+            .saturating_add(output_tokens)
+            > window
+        {
+            return false;
+        }
+        if let Some(content) = compact_message {
+            messages[1]["content"] = content;
+        }
+        if let Some(content) = compact_system {
+            messages[0]["content"] = content;
+        }
+        if let Some(system) = messages.first_mut() {
+            let instruction = system["content"].as_str().unwrap_or_default();
+            system["content"] = format!(
+                "【进入独立终审】前面的主任务指令、计划和自评属于执行历史。现在按本条及后续审查要求独立只读核验本次提交。已看到的原始执行回执可以按 output_id 引用；仍需核对的原文和当前产物可用本角色的工具查证。\n{instruction}"
+            ).into();
+        }
+        messages.splice(..0, self.messages.iter().cloned());
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn config() -> ModelConfig {
+        ModelConfig {
+            model_id: "same-model".into(),
+            platform_name: "fixture".into(),
+            base_url: "http://localhost/v1".into(),
+            api_key: "".into(),
+            model_name: "same-name".into(),
+            max_tokens: 16_384,
+            temperature: 0.0,
+            is_ollama: false,
+            is_lmstudio: false,
+            context_window: 100_000,
+            provider_capabilities: r#"{
+                "mid_conversation_system":true,
+                "thinking":{"effort":{"map":{"auto":"auto","high":"high"}}}
+            }"#
+            .into(),
+            timeout_secs: 10,
+            requires_alternating_roles: 0,
+        }
+    }
+
+    #[test]
+    fn plan_notice_reuses_only_exact_plan_fields_from_the_prefix() {
+        let context = SandwichContext::new("system".into(), "goal".into());
+        let plan_summary = "这是主任务已经完整发出的长方案正文。".repeat(10);
+        let current_check = "本次修订已换成新的实际验证命令。".repeat(4);
+        let target_files = json!(["src/one.rs", "src/two.rs"]);
+        let prefix = FinalReviewPrefix::capture(&context, &config(), "auto", 1000, vec![
+            json!({"role":"system","content":"system"}),
+            json!({"role":"assistant","content":json!({"tool":"submit_plan","params":{
+                "plan_summary":plan_summary,"intended_verification":"旧验证方案","target_files":target_files
+            }}).to_string()}),
+            json!({"role":"user","content":format!("其它用户材料只碰巧提到了：{current_check}")}),
+            json!({"role":"user","content":format!("【❌ 格式或执行错误】\n【已保存的待审方案】此前尚未放行。\n{}\n请按本轮要求继续。", json!({"root_cause":"完整保留了已确认的根因说明"}))}),
+            json!({"role":"assistant","content":json!({"tool":"submit_plan","params":{
+                "target_files":["other/one.rs"]
+            }}).to_string()}),
+        ]).unwrap();
+        let notice = final_review_plan_state_notice(
+            &json!({"plan_phase":"Approved","pending_stage_milestones_count":1,"submitted_plan":{
+                "plan_summary":plan_summary,"intended_verification":current_check,"target_files":target_files,
+                "root_cause":"完整保留了已确认的根因说明","open_questions":["仍有待核实项"]
+            }}),
+        );
+        let compact = prefix.compact_plan_notice(&notice).unwrap();
+        assert!(compact.len() < notice.len() && !compact.contains(&plan_summary));
+        let state: Value = serde_json::from_str(
+            compact
+                .strip_prefix(PLAN_STATE_HEADING)
+                .unwrap()
+                .strip_suffix(PLAN_STATE_NOTE)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            state["submitted_plan"]["intended_verification"],
+            current_check
+        );
+        assert_eq!(
+            state["submitted_plan"]["open_questions"],
+            json!(["仍有待核实项"])
+        );
+        assert_eq!(state["submitted_plan"]["target_files"], target_files);
+        let covered = state["submitted_plan_fields_in_parent_history"]
+            .as_array()
+            .unwrap();
+        assert_eq!(covered.len(), 2);
+        assert!(covered.contains(&json!("plan_summary")));
+        assert!(covered.contains(&json!("root_cause")));
+        assert_eq!(state["plan_phase"], "Approved");
+        assert_eq!(state["pending_stage_milestones_count"], 1);
+    }
+
+    #[test]
+    fn final_review_keeps_the_parent_prefix_and_appends_its_own_contract() {
+        let config = config();
+        let context = SandwichContext::new("parent".into(), "goal".into());
+        let original = vec![
+            json!({"role":"system","content":"parent system"}),
+            json!({"role":"user","content":"receipt output_id=proof"}),
+        ];
+        let mut parent = original.clone();
+        parent.push(json!({"role":"user","content":[{"type":"image_url"}]}));
+        parent.push(json!({"role":"user","content":"after the image"}));
+        let prefix = FinalReviewPrefix::capture(&context, &config, "high", 100, parent).unwrap();
+        let delivery = json!({"role":"user","content":"latest submission"});
+        let mut review = vec![
+            json!({"role":"system","content":"review contract"}),
+            delivery.clone(),
+        ];
+        assert!(prefix.for_submission(&context, &config));
+        assert!(prefix.prepend(&config, "high", &mut review, "latest submission", 100_000));
+        assert_eq!(&review[..2], original.as_slice());
+        assert_eq!(review[2]["role"], "system");
+        assert!(review[2]["content"]
+            .as_str()
+            .unwrap()
+            .ends_with("review contract"));
+        assert_eq!(review[3], delivery);
+    }
+
+    #[test]
+    fn final_review_falls_back_for_another_route_or_task_or_insufficient_window() {
+        let config = config();
+        let mut context = SandwichContext::new("parent".into(), "goal".into());
+        let prefix = FinalReviewPrefix::capture(
+            &context,
+            &config,
+            "high",
+            100,
+            vec![
+                json!({"role":"system","content":"parent system"}),
+                json!({"role":"user","content":"parent materials"}),
+            ],
+        )
+        .unwrap();
+        let mut other = config.clone();
+        other.model_id = "another-config-with-the-same-name".into();
+        assert!(!prefix.for_submission(&context, &other));
+        context.resource_scope.revision += 1;
+        assert!(!prefix.for_submission(&context, &config));
+        let standalone = vec![json!({"role":"system","content":"review"})];
+        let mut review = standalone.clone();
+        let mut alternating = config.clone();
+        alternating.requires_alternating_roles = 1;
+        assert!(!prefix.prepend(&alternating, "high", &mut review, "", 100_000));
+        assert!(!prefix.prepend(&config, "auto", &mut review, "", 100_000));
+        assert!(!prefix.prepend(&config, "high", &mut review, "", 100));
+        assert_eq!(review, standalone);
+    }
+}

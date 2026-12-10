@@ -53,6 +53,8 @@ pub(crate) struct ReviewProgram {
     pub parent_session: String,
     pub workspace: std::path::PathBuf,
     pub messages: Vec<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_prefix: Option<crate::agent::task_context::FinalReviewPrefix>,
     pub allowed_refs: Vec<String>,
     pub schema: Option<crate::agent::protocol::ContractSchema>,
     pub has_verify_obligation: Option<bool>,
@@ -595,6 +597,8 @@ fn recover_final_review(
     };
     for (id, status, raw) in candidates {
         let Some(saved) = load(db, &id)? else { continue };
+        // The inherited wire prefix is optional historical context. Recovery
+        // still compares the authoritative review materials and result scope.
         if saved.parent_session != program.parent_session || saved.workspace != program.workspace
             || saved.messages != program.messages || saved.role != program.role
             || saved.role_label != program.role_label || saved.model != program.model
@@ -629,6 +633,7 @@ pub(crate) async fn run_final(
     workspace: &Path,
     config: &ModelConfig,
     messages: &[Value],
+    parent_prefix: Option<crate::agent::task_context::FinalReviewPrefix>,
     fingerprint: &str,
     obligations: Vec<crate::agent::review_contract::ReviewObligation>,
     evidence_since: chrono::DateTime<chrono::Utc>,
@@ -649,10 +654,12 @@ pub(crate) async fn run_final(
             }).count()
         })
     });
+    let effort = parent_prefix.as_ref().map_or("auto", |prefix| prefix.effort.as_str()).to_owned();
     let program = ReviewProgram {
         parent_session: session.into(),
         workspace: workspace.into(),
         messages: messages.into(),
+        parent_prefix,
         allowed_refs: vec![],
         schema,
         has_verify_obligation: None,
@@ -684,7 +691,7 @@ pub(crate) async fn run_final(
         &id,
         parent,
         &config.model_id,
-        "auto".into(),
+        effort,
         program,
         interrupt.clone(),
         Some(progress_member_id),

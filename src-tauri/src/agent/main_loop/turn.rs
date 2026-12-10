@@ -919,6 +919,7 @@ pub(super) async fn turn_main<'a, 'b>(
         let finish_gate_requested = is_finish || is_prepare_finish;
         let completion_generation = *interrupt_rx.borrow();
         let mut finish_challenged = false;
+        let mut finish_observation = None;
         let mut reviewer_warnings_delivered = None;
         let late_messages = if finish_gate_requested && result.success {
             crate::agent::channel::set_supplements_closed(&run_id, true);
@@ -1031,6 +1032,10 @@ pub(super) async fn turn_main<'a, 'b>(
                 }
                 output_text = format!("交付未提交：仍有 {} 项未满足的验收条件。\n{}\n请补正上列事项后重新 prepare_finish 或 finish；确实无法完成时可如实结束为未完成。",
                     receipt.blockers.len(), receipt.blockers.iter().map(|b| format!("- {}", b)).collect::<Vec<_>>().join("\n"));
+                if matches!(receipt.review, crate::agent::finalization::ReceiptReview::Failed { .. }) {
+                    // 宿主反馈已经带回审查意见。完整回执仍用于界面和持久化。
+                    finish_observation = Some("交付未提交。审查结论及修复要求见本轮宿主反馈。");
+                }
                 context.add_host_feedback("预检/交付使用同一检查结果；重试次数不会自动核销阻塞项。修正证据或完成验证后再提交，不必重复发送已保存的全部义务。");
                 context.record_step_outcome(false);
             } else {
@@ -1151,7 +1156,7 @@ pub(super) async fn turn_main<'a, 'b>(
         {
             &final_stdout
         } else {
-            &model_output_text
+            finish_observation.unwrap_or(&model_output_text)
         };
         context.add_step(&instruction, observation, &output_id, step_id);
         let dedup = deduplicate_mcp_output(

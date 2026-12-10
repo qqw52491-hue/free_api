@@ -513,6 +513,8 @@ pub(crate) async fn run_agent_main_loop_in_workspace_inner(
         }
     }
     let mut context = context::SandwichContext::new(system_prompt, goal.clone());
+    context.inherited_final_review_prefix = initial_review.as_ref()
+        .and_then(|review| review.parent_prefix.clone()).map(std::sync::Arc::new);
     if let Some(card) = model_routing
         .mobile_run
         .as_deref()

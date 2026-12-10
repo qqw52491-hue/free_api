@@ -251,7 +251,7 @@ pub(crate) async fn evaluate_completion<R: tauri::Runtime>(
         && review_triage
             .as_ref()
             .is_some_and(|verdict| verdict.final_review_mode.eq_ignore_ascii_case("mechanical_only"));
-    notices.push(format!("【宿主方案与阶段状态】{}。方案讨论、执行结束与最终验收是不同事实；按用户要求及真实回执核验。", json!({
+    notices.push(crate::agent::task_context::final_review_plan_state_notice(&json!({
         "plan_mode":checkpoint.plan_mode,"plan_phase":checkpoint.plan_phase,
         "stages":checkpoint.stages,"submitted_plan":checkpoint.submitted_plan,
         "plan_review_expected_count":checkpoint.plan_review_expected_count,

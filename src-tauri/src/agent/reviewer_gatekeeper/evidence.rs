@@ -4,6 +4,7 @@ use super::*;
 use chrono::Utc;
 use crate::agent::context::SandwichContext;
 use crate::agent::router::{AgentRouter, ModelRoutingConfig, roles};
+use crate::agent::task_context::FinalReviewPrefix;
 use crate::agent::tools::role_manager::resolve_enabled_card;
 use crate::db::DbState;
 use crate::llm::{self, ModelConfig};
@@ -133,7 +134,7 @@ pub(crate) fn sniff_task_file_anomalies(files: &[std::path::PathBuf]) -> Vec<Str
 
 /// 流程审计用的最近记录：包含历史审批/交付状态，供分流复核等场景追溯。
 pub(crate) fn collect_step_trace_digest(db: &DbState, session_id: &str) -> Option<String> {
-    collect_trace_digest(db, session_id, false, None, None).map(|(digest, _)| digest)
+    collect_trace_digest(db, session_id, false, None, None, None).map(|evidence| evidence.full)
 }
 
 /// 终审沿用现有任务起点（续跑不变，新任务重建），只索引本任务工具回执。
@@ -144,7 +145,24 @@ pub(crate) fn collect_execution_evidence_digest(
     session_id: &str,
     task_started_at: chrono::DateTime<Utc>,
 ) -> Option<String> {
-    collect_execution_review_evidence(db, session_id, task_started_at, None).0
+    let evidence = collect_execution_review_evidence(db, session_id, task_started_at, None, None);
+    (!evidence.full.is_empty()).then_some(evidence.full)
+}
+
+#[derive(Default)]
+pub(crate) struct ExecutionReviewEvidence {
+    pub(crate) full: String,
+    pub(crate) compact: Option<String>,
+    pub(crate) recent_refs: Vec<String>,
+}
+
+impl ExecutionReviewEvidence {
+    pub(crate) fn append(&mut self, text: &str) {
+        self.full.push_str(text);
+        if let Some(compact) = self.compact.as_mut() {
+            compact.push_str(text);
+        }
+    }
 }
 
 pub(crate) fn collect_execution_review_evidence(
@@ -152,15 +170,16 @@ pub(crate) fn collect_execution_review_evidence(
     session_id: &str,
     task_started_at: chrono::DateTime<Utc>,
     delivery_text: Option<&str>,
-) -> (Option<String>, Vec<String>) {
-    let (mut digest, recent_refs) =
-        collect_trace_digest(db, session_id, true, Some(task_started_at), delivery_text).unwrap_or_default();
+    inherited: Option<&FinalReviewPrefix>,
+) -> ExecutionReviewEvidence {
+    let mut evidence = collect_trace_digest(db, session_id, true, Some(task_started_at), delivery_text, inherited)
+        .unwrap_or_default();
     match crate::agent::evidence_store::review_digest(db, session_id, task_started_at) {
-        Ok(Some(index)) => digest.push_str(&index),
+        Ok(Some(index)) => evidence.append(&index),
         Ok(None) => {},
-        Err(error) => digest.push_str(&format!("\n\n【可选证据索引读取失败】{error}；不能据此判断此前未取证，可按明确引用回查。")),
+        Err(error) => evidence.append(&format!("\n\n【可选证据索引读取失败】{error}；不能据此判断此前未取证，可按明确引用回查。")),
     }
-    ((!digest.is_empty()).then_some(digest), recent_refs)
+    evidence
 }
 
 /// 仅开放读取/比较，不允许 Reviewer 登记自述；来源沿用实际 output_id 的任务边界。
@@ -265,7 +284,8 @@ fn collect_trace_digest(
     execution_only: bool,
     since: Option<chrono::DateTime<Utc>>,
     delivery_text: Option<&str>,
-) -> Option<(String, Vec<String>)> {
+    inherited: Option<&FinalReviewPrefix>,
+) -> Option<ExecutionReviewEvidence> {
     // 分类依据是宿主保存的 tool/outcome，不根据输出正文里的词语猜测。
     // 先排除流程回执再取窗口，连续 finish 不会挤走取证/验证回执。
     let mut items = {
@@ -308,7 +328,7 @@ fn collect_trace_digest(
     } else {
         None
     };
-    let recent_refs = if execution_only {
+    let (recent_refs, priority_ids) = if execution_only {
         // Match exact IDs only within the host's current-task receipt window.
         let cited_ids: std::collections::HashSet<&str> = delivery_text.unwrap_or_default()
             .split(|ch: char| !(ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_')))
@@ -327,40 +347,65 @@ fn collect_trace_digest(
             }
         });
         candidates.into_iter().take(3).map(|(step, id, at, _, tool, status)| {
-            format!("- step {step} | {at} | tool={} | status={} | output_id={id}",
-                tool.as_deref().unwrap_or("unknown"), status.as_deref().unwrap_or("unknown"))
-        }).collect()
+            (format!("- step {step} | {at} | tool={} | status={} | output_id={id}",
+                tool.as_deref().unwrap_or("unknown"), status.as_deref().unwrap_or("unknown")), id.clone())
+        }).unzip::<_, _, Vec<_>, Vec<_>>()
     } else {
-        Vec::new()
+        (Vec::new(), Vec::new())
     };
     items.reverse();
     let mut lines = Vec::new();
+    let mut compact_lines = inherited.map(|_| Vec::new());
     for (step_id, output_id, at, raw, tool, outcome) in items {
-        let snippet = crate::agent::run_trace::resolve_raw_output(&raw)
+        let original = crate::agent::run_trace::resolve_raw_output(&raw);
+        let snippet = original.as_deref()
             .map(|text| match tool.as_deref() {
-                Some("local_shell" | "shell_exec") => shell_receipt_snippet(&text),
-                Some("pipeline") => pipeline_receipt_snippet(&text, &output_id),
-                _ => step_trace_snippet(&text),
+                Some("local_shell" | "shell_exec") => shell_receipt_snippet(text),
+                Some("pipeline") => pipeline_receipt_snippet(text, &output_id),
+                _ => step_trace_snippet(text),
             })
             .unwrap_or_else(|| {
                 "正文暂不可读取，请按 output_id 核查存储；不能据此判断该操作未执行".into()
             });
-        lines.push(format!(
-            "- step {step_id} | {at} | tool={} | status={} | output_id={output_id}: {snippet}",
+        let identity = format!(
+            "- step {step_id} | {at} | tool={} | status={} | output_id={output_id}",
             tool.as_deref().unwrap_or("unknown"),
             outcome.as_deref().unwrap_or("unknown")
-        ));
+        );
+        let full = format!("{identity}: {snippet}");
+        if let Some(compact) = compact_lines.as_mut() {
+            let reference = "见前缀回执原文";
+            let covered = snippet.len() > reference.len()
+                && inherited.zip(original.as_deref())
+                    .is_some_and(|(prefix, raw)| prefix.contains_receipt(&output_id, raw));
+            let rank = priority_ids.iter().position(|id| id == &output_id).unwrap_or(priority_ids.len());
+            compact.push((rank, if covered { format!("{identity}: {reference}") } else { full.clone() }));
+        }
+        lines.push(full);
     }
     if execution_only {
-        Some((format!(
+        let render = |lines: &[String]| format!(
             "\n\n【工具回执证据索引（{} 条，has_more={}）】\n当前任务起点：{}。仅列起点之后可归类的工具回执；同任务续跑沿用原起点。历史参考不自动并入清单，明确引用的本会话旧 output_id 仍可读取或搜索并标明来源。索引缺项不代表此前未取证，失败回执也不代表命令已执行。\n{}",
             lines.len(), has_more, since.map(|at| at.to_rfc3339()).unwrap_or_default(),
             if lines.is_empty() { "尚无可索引的工具回执".into() } else { lines.join("\n") }
-        ) + older_receipts.as_deref().unwrap_or_default(), recent_refs))
+        ) + older_receipts.as_deref().unwrap_or_default();
+        Some(ExecutionReviewEvidence {
+            full: render(&lines),
+            compact: compact_lines.map(|mut ranked| {
+                ranked.sort_by_key(|(rank, _)| *rank);
+                let ordered: Vec<_> = ranked.into_iter().map(|(_, line)| line).collect();
+                render(&ordered)
+            }),
+            recent_refs,
+        })
     } else if lines.is_empty() {
         None
     } else {
-        Some((format!("\n\n【流程审计记录（{} 条，has_more={}；包括历史审批/交付回执，不是本次验收结论）】\n{}", lines.len(), has_more, lines.join("\n")), recent_refs))
+        Some(ExecutionReviewEvidence {
+            full: format!("\n\n【流程审计记录（{} 条，has_more={}；包括历史审批/交付回执，不是本次验收结论）】\n{}", lines.len(), has_more, lines.join("\n")),
+            recent_refs,
+            compact: None,
+        })
     }
 }
 
@@ -1156,8 +1201,8 @@ mod review_material_regressions {
         let flow = put(&db, "s", 43, &recent, Some("async_result"), "succeeded", "review returned");
         let foreign = put(&db, "other", 44, &recent, Some("local_shell"), "succeeded", "foreign");
         let delivery = format!("References: {read}, {foreign}");
-        let (digest, preview) = collect_execution_review_evidence(&db, "s", start, Some(&delivery));
-        let digest = digest.unwrap();
+        let evidence = collect_execution_review_evidence(&db, "s", start, Some(&delivery), None);
+        let (digest, preview) = (evidence.full, evidence.recent_refs);
         assert!(preview[0].contains(&format!("output_id={read}")));
         assert!(preview[1].contains(&format!("output_id={id}")));
         assert!(!preview.iter().any(|line| line.contains(&flow) || line.contains(&foreign)));
@@ -1181,6 +1226,25 @@ mod review_material_regressions {
         }
         assert_eq!(read_count, 3);
         assert_eq!(crate::agent::run_trace::get_step_output(&db, "s", &id).unwrap(), raw);
+        let mock = MockReviewer::new(vec![json!({})]).await;
+        let mut model = ModelConfig::from_db_state(&mock.db, "mock").unwrap();
+        model.provider_capabilities = r#"{"mid_conversation_system":true}"#.into();
+        let context = SandwichContext::new("system".into(), "goal".into());
+        let prefix = FinalReviewPrefix::capture(&context, &model, "auto", 20_000, vec![
+            json!({"role":"system","content":"parent"}),
+            json!({"role":"user","content":format!("【执行输出 (v3)】\noutput_id: {id}\n{raw}")}),
+            json!({"role":"user","content":format!("【执行输出 (v3)】\noutput_id: {read}\npart of another receipt")}),
+        ]).unwrap();
+        let with_prefix = collect_execution_review_evidence(&db, "s", start, Some(&delivery), Some(&prefix));
+        assert_eq!(with_prefix.full, digest);
+        assert_eq!(with_prefix.recent_refs, preview);
+        let compact = with_prefix.compact.unwrap();
+        assert!(compact.contains(&format!("output_id={id}: 见前缀回执原文")));
+        assert!(compact.contains(&format!("output_id={read}: cited file")));
+        assert!(compact.find(&format!("output_id={read}")).unwrap() < compact.find(&format!("output_id={id}")).unwrap());
+        assert_eq!(compact.matches(&format!("output_id={read}")).count(), 1);
+        assert!(!compact.contains("HTTP/1.1 302 Found"));
+        assert!(compact.len() < digest.len());
         // 长任务的早期 pipeline 只能保留元数据，不把旧正文自动灌入摘要。
         for step in 42..=65 {
             put(&db, "s", step, &(Utc::now() + chrono::Duration::seconds(step)).to_rfc3339(), Some("local_file"), "succeeded", "new receipt");

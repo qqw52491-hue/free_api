@@ -160,8 +160,7 @@
         // 已跟踪文件的修改才会进 git diff HEAD
         std::fs::write(dir.join("big.rs"), "x".repeat(40_000)).unwrap();
 
-        let mut context = SandwichContext::new("system".to_string(), "目标".to_string());
-        context.user_goal = "很长的目标".repeat(50);
+        let mut context = SandwichContext::new("system".into(), "长父任务目标标记".repeat(1300));
         for i in 0..24 {
             context.todo_list.push(crate::agent::types::TodoItem {
                 id: i,
@@ -177,7 +176,8 @@
             "证据包超限会被 child_reviewer 解析层拒绝（实测教训）: {}",
             evidence.chars().count()
         );
-        assert!(evidence.contains("【任务目标】"), "目标必须保留");
+        assert!(!evidence.contains("长父任务目标标记"));
+        assert!(evidence.contains("很长的阶段任务描述"));
         assert!(evidence.contains("前段截断"), "大 diff 应截断保留尾部");
 
         // 小 diff 不截断

@@ -132,6 +132,48 @@ fn reasoning_only() -> Value {
 }
 
 #[tokio::test]
+async fn final_review_branches_from_the_actual_finish_request_on_the_same_route() {
+    let draft = json!({"tool":"finish","params":{"summary":"latest submission"}}).to_string();
+    let verdict = json!({"tool":"finish","params":{"summary":"reviewed","verdict":"rejected"}}).to_string();
+    let fixture = Fixture::new(vec![response(&draft, Some("stop")), response(&verdict, Some("stop"))]).await;
+    {
+        let conn = fixture.data.db.0.lock().unwrap();
+        let capability = r#"{"mid_conversation_system":true}"#;
+        conn.execute("UPDATE models SET provider_capabilities=?1 WHERE id='mock'", [capability]).unwrap();
+        conn.execute("INSERT INTO models (id,platform_id,name,display_name,max_tokens,provider_capabilities,created_at) VALUES ('other','mock','fixture','other',8192,?1,'now')", [capability]).unwrap();
+    }
+    let (_, _, _, _, request) = fixture.run().await.unwrap();
+    let full_goal = "验收 latest submission\n重新附上证据原文";
+    let compact_goal = "验收 latest submission\n见前缀回执";
+    let full_system = "独立终审的系统要求\n前缀中已经给过的工具说明";
+    let compact_system = "独立终审的系统要求";
+    let mut review = SandwichContext::new(format!("{full_system}\n本次实际允许的审查工具"), full_goal.into());
+    review.inherited_final_review_prefix = Some(Arc::new(request.final_review_prefix.unwrap()
+        .with_compact_goal(full_goal, compact_goal.into())
+        .with_compact_system(full_system, compact_system.into())));
+    let app = tauri::test::mock_app();
+    app.manage(fixture.data.db.clone());
+    let (_sender, mut interrupt) = watch::channel(0);
+    for model in ["mock", "other"] {
+        call_llm(&review, &app.state::<DbState>(), model.into(), "flash", None, 1,
+            "final-review", None, false, 0, "auto", false, &mut interrupt).await.unwrap();
+    }
+    let requests = fixture.requests.lock().unwrap();
+    let parent = requests[0]["messages"].as_array().unwrap();
+    let shared = requests[1]["messages"].as_array().unwrap();
+    let standalone = requests[2]["messages"].as_array().unwrap();
+    assert_eq!(&shared[..parent.len()], parent);
+    assert_eq!(shared[parent.len()]["role"], "system");
+    let system = shared[parent.len()]["content"].as_str().unwrap();
+    assert!(system.ends_with("独立终审的系统要求\n本次实际允许的审查工具"));
+    assert!(!system.contains("前缀中已经给过的工具说明"));
+    assert_eq!(shared[parent.len() + 1]["content"], format!("【任务目标】\n{compact_goal}"));
+    assert_eq!(standalone[1]["content"], format!("【任务目标】\n{full_goal}"));
+    assert_eq!(&shared[parent.len() + 2..], &standalone[2..]);
+    assert_eq!(standalone[0]["content"], format!("{full_system}\n本次实际允许的审查工具"));
+}
+
+#[tokio::test]
 async fn current_model_reports_the_request_name_after_the_registry_changes() {
     let instruction = json!({"tool":"current_model","params":{}}).to_string();
     let fixture = Fixture::new(vec![response(&instruction, Some("stop"))]).await;

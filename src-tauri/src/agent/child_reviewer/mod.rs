@@ -502,6 +502,7 @@ pub async fn spawn_child_reviewer(
 
     if let Some(handle) = app.as_ref() {
         let program = main_executor::ReviewProgram {
+            parent_prefix: None,
             parent_session: parent_session_id.into(), workspace: workspace_root.into(),
             messages: messages.clone(), allowed_refs: if ad_hoc { vec![] } else { allowed_refs.clone() }, schema: custom_schema.clone(),
             has_verify_obligation: Some(has_verify_obligation), role: param_role.clone(), role_label: param_role_label.clone(),

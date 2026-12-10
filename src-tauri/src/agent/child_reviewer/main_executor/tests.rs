@@ -44,6 +44,7 @@ impl Fixture {
         )
         .unwrap();
         let program = ReviewProgram {
+            parent_prefix: None,
             parent_session: "owner".into(),
             workspace: root.clone(),
             messages: vec![json!({"role":"system","content":"review"})],
@@ -159,10 +160,20 @@ fn review_program_roundtrips_and_preserves_permission_ceiling_and_legacy_resume_
             params![f.id, json!({"allowed_tools":["read_file"]}).to_string()],
         )
         .unwrap();
-    let goal = prepare(&f.db, &f.id, &f.program).unwrap();
-    assert!(goal.contains("finish"));
-    assert_eq!(load(&f.db, &f.id).unwrap().unwrap().workspace, f.root);
+    let mut program = f.program.clone();
+    program
+        .messages
+        .push(json!({"role":"user","content":"review evidence"}));
+    let goal = prepare(&f.db, &f.id, &program).unwrap();
+    assert!(goal.contains("review evidence"));
+    assert!(!goal.contains("【当前只读审查执行协议】"));
+    let restored = load(&f.db, &f.id).unwrap().unwrap();
+    assert_eq!(restored.workspace, f.root);
     let config = crate::agent::execution::runtime::config(&f.db, &f.id).unwrap();
+    let system =
+        crate::agent::task_context::review_entry(&restored.messages, "", "", &config, 0, false);
+    assert_eq!(system.matches("【当前只读审查执行协议】").count(), 1);
+    assert!(system.contains("\"tool\":\"finish\""));
     assert_eq!(config.allowed_tools, Some(vec!["read_file".into()]));
     assert!(config.stages.for_child(true, None).plan == Some(false));
     assert!(crate::agent::execution::runtime::ExecutionConfig::parse(

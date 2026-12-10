@@ -1,9 +1,8 @@
 use super::*;
 use serde_json::json;
 #[test]
-fn long_goal_and_manifest_cannot_starve_stage_evidence_or_diff() {
+fn long_stage_plan_and_manifest_cannot_starve_stage_evidence_or_diff() {
     let text = stage(
-        &"目标".repeat(10000),
         &"待办".repeat(5000),
         &[
             "文件".repeat(10000),
@@ -26,7 +25,6 @@ fn long_goal_and_manifest_cannot_starve_stage_evidence_or_diff() {
     }
     assert!(
         stage(
-            "目标",
             "待办",
             &vec!["extra".repeat(100); 1000],
             None,
@@ -72,21 +70,24 @@ fn ordinary_material_is_not_repeated_by_role_and_specialization() {
     assert_eq!(goal.matches("UNIQUE").count(), 1);
 }
 #[test]
-fn review_instructions_are_native_system_materials_are_not_relabelled() {
+fn review_protocol_appears_once_in_system_and_the_full_parent_goal_stays_in_materials() {
+    let protocol = super::review::REVIEW_PROTOCOL;
+    let parent_goal = format!("【完整父任务目标】{}用户补充", "父任务目标正文".repeat(1300));
     let messages = vec![
         json!({"role":"system","content":"SYSTEM_UNIQUE"}),
-        json!({"role":"user","content":"GOAL_UNIQUE"}),
+        json!({"role":"user","content":parent_goal}),
         json!({"role":"assistant","content":"OLD_REVIEW"}),
     ];
     let sys = review_system(&messages);
     let goal = review_goal(&messages);
     assert!(sys.contains("SYSTEM_UNIQUE"));
-    assert!(!sys.contains("GOAL_UNIQUE"));
+    assert!(!sys.contains("父任务目标正文"));
     assert!(!goal.contains("SYSTEM_UNIQUE"));
-    assert!(goal.contains("GOAL_UNIQUE"));
-    assert!(goal.contains("OLD_REVIEW"));
-    assert!(sys.contains("不派发子任务"));
-    assert!(goal.contains("finish"));
+    assert_eq!(goal.matches("【完整父任务目标】").count(), 1);
+    assert!(goal.contains(&parent_goal));
+    assert!(goal.contains("【审查材料/历史：assistant】\nOLD_REVIEW\n"));
+    assert_eq!(sys.matches(protocol).count(), 1);
+    assert!(!goal.contains(protocol));
 }
 
 #[test]
@@ -177,11 +178,10 @@ fn review_entry_keeps_project_rules_and_uses_effective_permissions() {
 #[test]
 fn unused_stage_capacity_is_lent_without_losing_required_sections() {
     let diff = "D".repeat(4000);
-    let output = stage("goal", "todo", &[], None, &diff);
+    let output = stage("todo", &[], None, &diff);
     assert!(output.contains(&diff));
     assert!(output.chars().count() <= 6000);
     let output = stage(
-        &"goal".repeat(10000),
         "TODO_REQUIRED",
         &["RECEIPT_REQUIRED".into()],
         None,

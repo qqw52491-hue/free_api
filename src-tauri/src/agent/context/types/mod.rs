@@ -244,6 +244,10 @@ pub struct SandwichContext {
     pub last_execution_model_name: Option<String>,
     #[serde(default)]
     pub(crate) last_request_usage: Option<crate::agent::types::RequestUsageSnapshot>,
+    #[serde(skip)]
+    pub(crate) last_final_review_prefix: Option<std::sync::Arc<crate::agent::task_context::FinalReviewPrefix>>,
+    #[serde(skip)]
+    pub(crate) inherited_final_review_prefix: Option<std::sync::Arc<crate::agent::task_context::FinalReviewPrefix>>,
     // ════════════════════════════════════════════════════════════════════
     // 🍞 1. 顶层面包 (Static Prefix Zone - 100% 静态，锁死前缀缓存)
     // ════════════════════════════════════════════════════════════════════
@@ -490,6 +494,8 @@ impl SandwichContext {
             last_execution_model: None,
             last_execution_model_name: None,
             last_request_usage: None,
+            last_final_review_prefix: None,
+            inherited_final_review_prefix: None,
             system_prompt,
             active_role_context: String::new(),
             current_goal: user_goal.clone(),

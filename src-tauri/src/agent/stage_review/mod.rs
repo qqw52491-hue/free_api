@@ -327,7 +327,7 @@ fn record_stage_dispatch(
     checkpoint.stage_review_baseline_side_effects = context.side_effects.len() as u32;
 }
 
-/// 派发一次阶段审查。证据包由宿主组装（任务目标 + 阶段计划 + 当前累计 diff），
+/// 派发一次阶段审查。宿主分别提供完整父任务目标和阶段证据包，
 /// reviewer 走自适应专家挂载或跨家族异构模型优选。在联合会审模式下，并发唤起多位专家。
 pub async fn dispatch(
     app: &AppHandle,
@@ -562,7 +562,7 @@ pub(crate) fn stage_extra_sections(db: &DbState, session_id: &str) -> Vec<String
 }
 
 /// Collect production materials, then delegate budgeting to task_context.
-/// Goal, stage, each evidence index and diff have independent allocations within
+/// Stage plan, each evidence index and diff have independent allocations within
 /// the existing 6000-character transport. Full parent goal is a separate message;
 /// raw logs and diffs remain available through scoped read-only evidence tools.
 fn build_stage_evidence(
@@ -577,7 +577,7 @@ fn build_stage_evidence(
     let reports: Vec<_> = context.side_effects.iter().skip(context.inherited_side_effects_count)
         .rev().filter_map(|effect| effect.model_report.as_ref()).take(4).collect();
     if reports.is_empty() {
-        return crate::agent::task_context::stage(context.effective_goal(), &todos, extra_sections, focus_context, &diff);
+        return crate::agent::task_context::stage(&todos, extra_sections, focus_context, &diff);
     }
     let mut lines = vec!["执行模型补报的 Shell 变更，请核对引用回执。".to_owned()];
     lines.extend(reports.into_iter().map(|report| format!(
@@ -588,7 +588,7 @@ fn build_stage_evidence(
     )));
     let mut extras = vec![lines.join("\n")];
     extras.extend_from_slice(extra_sections);
-    crate::agent::task_context::stage(context.effective_goal(), &todos, &extras, focus_context, &diff)
+    crate::agent::task_context::stage(&todos, &extras, focus_context, &diff)
 }
 
 /// 阶段审查回执处理结果：模型可见摘要 + 待结算退款标记。
