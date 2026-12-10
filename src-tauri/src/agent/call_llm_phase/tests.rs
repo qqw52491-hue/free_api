@@ -231,6 +231,59 @@ async fn human_reply_decision_uses_the_normal_model_request_and_actual_host_appl
 }
 
 #[tokio::test]
+async fn missing_tool_repair_keeps_the_original_multiline_shell_parameters() {
+    let original = json!({
+        "description": "写入场景文件第一段",
+        "plan_title": "制作动画短片",
+        "params": {
+            "command": "cat > scene.js <<'JS'\nconst title = \"第一幕\";\nJS\n",
+            "cwd": ".",
+        },
+    });
+    let mut corrected = original.clone();
+    corrected["tool"] = json!("local_shell");
+    let f = Fixture::new(vec![
+        response(&original.to_string(), Some("stop")),
+        response(&original.to_string(), Some("stop")),
+        response(&corrected.to_string(), Some("stop")),
+    ])
+    .await;
+
+    let (instruction, _, _, _, _) = f.run().await.unwrap();
+    assert_eq!(instruction.get_tool(), "local_shell");
+    assert_eq!(instruction.params.as_ref(), original.get("params"));
+
+    let requests = f.requests.lock().unwrap();
+    assert_eq!(requests.len(), 3);
+    for request in &requests[1..] {
+        let messages = request["messages"].as_array().unwrap();
+        let candidate = &messages[messages.len() - 2];
+        assert_eq!(candidate["role"], "assistant");
+        assert_eq!(serde_json::from_str::<Value>(candidate["content"].as_str().unwrap()).unwrap(), original);
+        let feedback = messages.last().unwrap()["content"].as_str().unwrap();
+        assert!(feedback.contains("只补齐顶层 tool"));
+        assert!(feedback.contains("原样保留 params 和其余字段的值"));
+        assert!(feedback.contains("只返回补齐后的完整纯文本 JSON 对象"));
+        assert!(!feedback.contains("local_shell"), "工具名由模型明确选择");
+    }
+}
+
+#[tokio::test]
+async fn repeated_missing_tool_stops_after_the_third_attempt() {
+    let f = Fixture::new(vec![response(
+        r#"{"params":{"command":"printf ready","cwd":"."}}"#,
+        Some("stop"),
+    )])
+    .await;
+    let error = f.run().await.unwrap_err();
+    assert!(error.instruction_recovery_exhausted());
+    assert_eq!(f.requests.lock().unwrap().len(), 3);
+    let reasons: Vec<_> = error.message().lines().collect();
+    assert_eq!(reasons.len(), 3);
+    assert!(reasons.iter().all(|reason| reason.contains("已收到顶层 params 对象，缺少可执行入口")));
+}
+
+#[tokio::test]
 async fn generation_exhaustion_does_not_restart_the_inner_budget() {
     for responses in [
         vec![response(&read("evidence.txt"), Some("length")), reasoning_only()],
@@ -238,6 +291,10 @@ async fn generation_exhaustion_does_not_restart_the_inner_budget() {
         vec![response("{", Some("stop"))],
         vec![response("{", Some("stop")), response("", Some("content_filter"))],
         vec![response("", Some("length"))],
+        vec![
+            response(r#"{"params":{"command":"printf ready","cwd":"."}}"#, Some("stop")),
+            response("", Some("length")),
+        ],
         vec![response("{", Some("stop")), json!({
             "choices":[{"delta":{"reasoning_content":"truncated reasoning"},"finish_reason":"length"}]
         })],

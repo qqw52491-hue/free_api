@@ -18,6 +18,8 @@ use tokio::sync::watch;
 // 将格式约束放在每次模型调用的最后一条消息，避免长系统契约被模型的临时计划文本淹没。
 // 它不改变工具参数、会话工作区或任务目标，仅要求最终外层输出可被宿主解析。
 const FINAL_JSON_OUTPUT_ANCHOR: &str = "【本轮最终输出】现在直接输出一个合法 JSON 对象。首字符必须是 `{`；JSON 外不得添加说明文字，也不得用代码围栏包裹整个对象。summary、details 等面向用户的字符串正文可以使用 Markdown（标题、加粗、列表、代码块等）；字符串中的换行、双引号与反斜杠须按 JSON 规则转义。";
+const MISSING_TOOL_WITH_PARAMS: &str =
+    "指令可执行性校验失败: 已收到顶层 params 对象，缺少可执行入口（tool/action）。";
 
 fn append_final_json_output_anchor(api_values: &mut Vec<serde_json::Value>) {
     api_values.push(json!({
@@ -58,6 +60,8 @@ pub(crate) fn instruction_recovery_feedback(error: &str) -> String {
         format!("上一轮没有获得完整可执行的正式回复，本次响应未执行（{}）。保留此前已完成的工作，只提交下一项必要操作的完整 JSON；长脚本可以拆成较小的写入操作，不必重新规划整个任务。", error)
     } else if error.contains("{\"tool\":\"finish\"") {
         format!("上一轮指令未通过协议校验，本次响应未执行（{}）。请直接返回包含合法 \"tool\" 与 \"params\" 的完整 JSON 对象。", error)
+    } else if error == MISSING_TOOL_WITH_PARAMS {
+        "上一轮 JSON 已有顶层 params，但缺少工具名，指令未执行。以原 JSON 为底稿，只补齐顶层 tool，名称从当前工具菜单或已加载的工具 schema 中选择。原样保留 params 和其余字段的值，包括命令、脚本和工作目录。只返回补齐后的完整纯文本 JSON 对象。".to_owned()
     } else {
         format!("上一轮指令未通过协议校验，本次响应未执行（{}）。请按系统契约返回一个完整、可执行的 JSON 指令。", error)
     }
@@ -79,7 +83,10 @@ fn append_json_regeneration_feedback(api_values: &mut Vec<serde_json::Value>, pa
         "role": "user",
         "content": instruction_recovery_feedback(parse_error),
     }));
-    append_final_json_output_anchor(api_values);
+    // 只差工具名时，把精准的补正要求留在最后，已包含完整 JSON 输出要求。
+    if parse_error != MISSING_TOOL_WITH_PARAMS {
+        append_final_json_output_anchor(api_values);
+    }
 }
 
 fn exhausted_instruction_recovery(failures: &[String]) -> StepExecutionError {
@@ -125,9 +132,13 @@ fn parse_executable_instruction(final_json_str: &str) -> Result<AgentInstruction
     let mut instruction: AgentInstruction =
         serde_json::from_value(value).map_err(|error| format!("数据结构转换失败: {}", error))?;
     instruction.validate_executable_shape().map_err(|error| {
-        review_hint
-            .map(str::to_owned)
-            .unwrap_or_else(|| format!("指令可执行性校验失败: {}", error))
+        if let Some(hint) = review_hint {
+            hint.to_owned()
+        } else if instruction.params.as_ref().is_some_and(serde_json::Value::is_object) {
+            MISSING_TOOL_WITH_PARAMS.to_owned()
+        } else {
+            format!("指令可执行性校验失败: {}", error)
+        }
     })?;
     // submit_plan / prepare_finish 与工具调用混发：在进入主循环前就地丢弃夹带的工具入口（不执行），
     // 下游写前门/审计台账都只会看到纯状态动作，免整轮打回重发。
@@ -850,12 +861,18 @@ pub(crate) async fn call_llm(
                     continue;
                 }
 
-                if instruction_attempts >= STANDARD_ATTEMPTS {
+                // 参数已在，补正只需补工具名。这类错误比普通格式错误多一次机会。
+                let instruction_attempt_limit = if e == MISSING_TOOL_WITH_PARAMS {
+                    STANDARD_ATTEMPTS + 1
+                } else {
+                    STANDARD_ATTEMPTS
+                };
+                if instruction_attempts >= instruction_attempt_limit {
                     return Err(exhausted_instruction_recovery(&failures));
                 }
                 println!(
-                    "⚠️ 未获得有效工具指令，按既有额度重试 (第 {} 次 / 共 {} 次): {}",
-                    instruction_attempts, STANDARD_ATTEMPTS, e
+                    "⚠️ 未获得有效工具指令，准备补正 (已用 {} 次，本次上限 {} 次): {}",
+                    instruction_attempts, instruction_attempt_limit, e
                 );
 
                 // 将模型上一轮的原始回复作为 assistant turn 追加，保持对话轮次完整性
