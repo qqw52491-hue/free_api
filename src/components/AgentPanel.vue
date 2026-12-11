@@ -346,6 +346,7 @@ import type { AgentModelOption, FileDiffPayload } from "./agent/types";
 import { formatMs, formatTokens } from "./agent/formatUtils";
 import { useAgentSession } from "../composables/useAgentSession";
 import { stopReviewKey } from "./agent/reviewCancellation";
+import { executionModelLabelKey, resolveExecutionModelLabel } from "./agent/executionModelDisplay";
 
 const props = withDefaults(defineProps<{
     panelId: string;
@@ -379,6 +380,8 @@ const session = useAgentSession(props.panelId, {
     },
 });
 provide(stopReviewKey, session.stopReview);
+const executionModelCatalog = computed(() => new Map(props.allModels.map(model => [model.id, model])));
+provide(executionModelLabelKey, (...values) => resolveExecutionModelLabel(executionModelCatalog.value, ...values));
 
 const savingReviewChange = ref(false);
 async function confirmSavedReviewChange(action: "take_over_saved_final_review" | "disable_saved_stage_review") {

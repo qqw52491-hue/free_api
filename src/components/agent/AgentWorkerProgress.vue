@@ -92,9 +92,10 @@
             <details class="review-diagnostics">
                 <summary>
                     <span>诊断详情</span>
-                    <span v-if="review.model" class="review-model-pill">{{ review.model }}</span>
+                    <span v-if="displayModel" class="review-model-pill">{{ displayModel }}</span>
                 </summary>
                 <div class="review-diagnostic-content">
+                    <p v-if="modelId">模型配置 ID：{{ modelId }}</p>
                     <p v-if="diagnosis" class="diag-banner" :class="`tone-${diagnosis.tone || 'neutral'}`">{{ diagnosis.title }} · {{ diagnosis.detail }}</p>
                     <p v-if="!review.childRunId">第 {{ review.round }} 次逻辑请求 · 取证已用 {{ review.toolSteps }} / 上限 {{ review.toolBudget }} 次</p>
                     <p v-if="!review.childRunId">超时重发 {{ review.timeoutRetries ?? '未知' }} 次 · 格式补正 {{ review.formatCorrections ?? '未知' }} 次</p>
@@ -151,6 +152,7 @@
                 </summary>
                 <div class="review-diagnostic-content">
                     <p v-if="workerModel">执行模型：{{ workerModel }}</p>
+                    <p v-if="modelId">模型配置 ID：{{ modelId }}</p>
                     <p v-if="visibleWorkerTool">子任务类型：{{ visibleWorkerTool }}</p>
                     <p v-if="worker.steps?.length">已上报步骤：{{ worker.steps.length }} 步</p>
                     <p v-if="workerFailureNote" class="diag-notice">异常详情：{{ workerFailureNote }}</p>
@@ -168,6 +170,7 @@ import { deliveryLabel } from './deliveryDisplay';
 import { isReviewTerminal, type ReviewProgressItem } from './reviewProgress';
 import { reviewDiagnosis, reviewStatusLabel } from './reviewDiagnostics';
 import { stopReviewKey } from './reviewCancellation';
+import { executionModelId, useExecutionModelLabel, workerModelReferences } from './executionModelDisplay';
 const props = withDefaults(defineProps<{ worker?: AgentWorkerItem; review?: ReviewProgressItem; isRunning?: boolean }>(), { isRunning: false });
 defineEmits<{ inspect: [] }>();
 const stopReview = inject(stopReviewKey, null);
@@ -216,12 +219,15 @@ watch(() => [reviewActivities.value, expanded.value, workerThoughtPreview.value,
     if (el && followActivity.value && typeof el.scrollHeight === 'number') el.scrollTop = el.scrollHeight;
 }, { flush: 'post', immediate: true });
 const label = computed(() => props.review?.label || props.worker?.roleLabel || props.worker?.name || (props.review ? '终审成员' : '子 Agent'));
-const workerModel = computed(() => props.worker?.model || props.worker?.extra?.model || '');
+const modelLabel = useExecutionModelLabel();
+const workerModelRefs = computed(() => workerModelReferences(props.worker));
+const workerModel = computed(() => modelLabel(...workerModelRefs.value));
+const modelId = computed(() => executionModelId(props.review?.model, ...workerModelRefs.value));
 const visibleWorkerTool = computed(() => {
     const tool = props.worker?.currentTool;
     return tool && tool !== 'child_worker' && tool !== 'child_reviewer' && tool !== 'child_writer' ? tool : '';
 });
-const displayModel = computed(() => props.review?.model || workerModel.value || '');
+const displayModel = computed(() => props.review ? modelLabel(props.review.model) : workerModel.value);
 const durationMs = computed(() => props.review?.elapsedMs ?? props.worker?.durationMs);
 const diagnosis = computed(() => props.review ? reviewDiagnosis(props.review, props.isRunning) : null);
 const rowStatus = computed(() => {

@@ -701,13 +701,13 @@ fn gate_interception(
             } else {
                 let budget_exhausted = checkpoint.plan_reviewer_retry_count
                     >= crate::agent::checkpoint::max_plan_reviewer_rounds();
-                let unwithdrawn_blockings = checkpoint.plan_stage_blockings();
+                let unwithdrawn_blockings = checkpoint.plan_stage_blocking_sources();
                 let blocking_count = checkpoint.plan_stage_blocking_count();
 
                 if blocking_count > 0 {
                     // 🌟 层次 3 核心：门禁以 blocking 阻塞缺陷为首要依据，存在未闭合 blocking 则必须解决（附带详细清单与归属）
                     let mut details = String::new();
-                    for (i, b) in unwithdrawn_blockings.iter().enumerate() {
+                    for (i, (child, b)) in unwithdrawn_blockings.iter().enumerate() {
                         details.push_str(&format!(
                             "{}. [{}] {}: {}\n   💡 建议: {}\n",
                             i + 1,
@@ -716,6 +716,9 @@ fn gate_interception(
                             b.why,
                             if b.suggestion.is_empty() { "请修复该致命设计隐患" } else { &b.suggestion }
                         ));
+                        if let Some(id) = child {
+                            details.push_str(&format!("   原审查续接目标 child_run_id: {id}\n"));
+                        }
                     }
                     Some(DispatchResult { view: None,
                         success: false,

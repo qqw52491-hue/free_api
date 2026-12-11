@@ -535,9 +535,21 @@ impl AgentCheckpoint {
 
     /// 方案写入阶段只认当前阻塞；final_only 仍留在完整发现和待办中，交付前核销。
     pub(crate) fn plan_stage_blockings(&self) -> Vec<crate::agent::child_reviewer::ReviewFinding> {
-        self.aggregate_unwithdrawn_blockings().into_iter().filter(|finding|
+        self.plan_stage_blocking_sources().into_iter().map(|(_, finding)| finding).collect()
+    }
+
+    /// 将阻塞项定位到同一审查任务的最新有效尝试，而不是另开一个 review。
+    pub(crate) fn plan_stage_blocking_sources(
+        &self,
+    ) -> Vec<(Option<String>, crate::agent::child_reviewer::ReviewFinding)> {
+        let current = self.current_review_deliveries(None);
+        self.current_review_findings().into_iter().filter(|(_, finding)|
             !matches!(finding.finality.as_str(), "final_only" | "blocking_if_final")
-        ).collect()
+        ).map(|(source, finding)| {
+            let child = current.iter().rev().find(|(_, attempt, _)| attempt.same_task(&source))
+                .map(|(id, _, _)| id.clone());
+            (child, finding)
+        }).collect()
     }
 
     pub(crate) fn plan_stage_blocking_count(&self) -> u32 {
@@ -601,7 +613,7 @@ impl AgentCheckpoint {
     /// 无 db 访问：批次口径用锚点标量（expected_count）+ 交付内容缓存 + consumed 标志，
     /// 与台账推导口径一致（delivered=已登记交付数，expected=派发时既定成员数）。
     pub fn plan_gate_projection(&self) -> crate::agent::context::types::PlanGateProjection {
-        let unwithdrawn_blockings = self.plan_stage_blockings();
+        let unwithdrawn_blockings = self.plan_stage_blocking_sources();
         let blocking_count = self.plan_stage_blocking_count();
 
         let blocking_summary = if blocking_count > 0 {
@@ -609,9 +621,10 @@ impl AgentCheckpoint {
                 let items: Vec<String> = unwithdrawn_blockings
                     .iter()
                     .take(3)
-                    .map(|b| {
+                    .map(|(child, b)| {
                         let loc = if b.location.is_empty() { "全局" } else { &b.location };
-                        format!("[{}] {}: {}", b.id, loc, b.why.chars().take(40).collect::<String>())
+                        let source = child.as_ref().map(|id| format!(" (child_run_id: {id})")).unwrap_or_default();
+                        format!("[{}] {}: {}{}", b.id, loc, b.why.chars().take(40).collect::<String>(), source)
                     })
                     .collect();
                 Some(items.join("; "))

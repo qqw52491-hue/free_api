@@ -49,6 +49,11 @@ async function main() {
         ...s.teamWorkers.value.map(worker => vue.h(Component, { key: worker.id, worker, isRunning: s.isRunning.value, onInspect: () => inspected = worker.id })),
         ...s.reviewProgress.value.map(review => vue.h(Component, { key: 'final-' + review.id, review, isRunning: s.isRunning.value })),
     ]) });
+    const { executionModelLabelKey, resolveExecutionModelLabel } = load(path.join(base, 'executionModelDisplay.ts'));
+    const configuredId = '4a13493a-5016-4fcf-a34b-238529d71b21';
+    const unknownId = '4a13493a-5016-4fcf-a34b-238529d71b22';
+    const catalog = vue.ref(new Map());
+    app.provide(executionModelLabelKey, (...values) => resolveExecutionModelLabel(catalog.value, ...values));
     const { stopReviewKey } = load(path.join(base, 'reviewCancellation.ts'));
     const stopRequests = [];
     let rejectStop = false;
@@ -63,6 +68,25 @@ async function main() {
     assert(text(cards()[0]).includes('A 独立检查布局'));
     assert(!text(cards()[0]).includes('B 独立检查性能'));
     assert(!text(cards()[0]).includes('代码质量审查员'), 'show the named reviewer once, without a redundant generic title');
+    const brightLabel = card => all(card, el => String(el.props.class).includes('worker-line-model'))[0];
+    progress({ type: 'child_worker_action', child_run_id: 'model-worker', model_id: configuredId, action: 'read_file', step: 1 });
+    progress({ type: 'child_worker_action', child_run_id: 'model-unavailable', model_id: unknownId, action: 'read_file', step: 1 });
+    await vue.nextTick();
+    const modelCard = cards().find(el => el.props['data-worker-id'] === 'model-worker');
+    const unknownCard = cards().find(el => el.props['data-worker-id'] === 'model-unavailable');
+    assert.equal(text(brightLabel(modelCard)), '未记录模型名称');
+    assert.equal(text(brightLabel(unknownCard)), '未记录模型名称');
+    catalog.value = new Map([[configuredId, {display_name:'DeepSeek Flash（配置名）', name:'deepseek-v4.1-flash-1017'}]]);
+    await vue.nextTick();
+    assert.equal(text(brightLabel(modelCard)), 'DeepSeek Flash（配置名）', 'resolve a run configuration ID from the catalog reactively');
+    progress({ type: 'child_worker_stream', child_run_id: 'model-worker', model: 'deepseek-v4.1-flash-1017', stream_type: 'thinking', chunk: '检查中' });
+    await vue.nextTick();
+    assert.equal(text(brightLabel(modelCard)), 'deepseek-v4.1-flash-1017', 'actual runtime model name improves an earlier ID-only row');
+    assert.equal(text(brightLabel(unknownCard)), '未记录模型名称', 'one member must not inherit another member’s model');
+    assert.equal(s.teamWorkers.value.find(w => w.id === 'model-worker').model, configuredId, 'display does not rewrite the model record');
+    assert.equal(resolveExecutionModelLabel(new Map(), '', 'provider/model-20261211'), 'provider/model-20261211');
+    assert.equal(resolveExecutionModelLabel(new Map([[configuredId, {display_name:' ',name:'provider/model'}]]), configuredId), 'provider/model');
+    assert.equal(resolveExecutionModelLabel(new Map(), null, [], undefined), '');
     const childBodies = el => all(el, child => String(child.props.class).includes('worker-live-body'));
     assert.equal(childBodies(cards()[0]).length, 1, 'single/plan reviewer starts expanded just like final review');
     assert.equal(childBodies(cards()[1]).length, 1);

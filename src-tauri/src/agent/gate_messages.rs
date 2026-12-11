@@ -127,8 +127,8 @@ pub fn cross_review_blocking_findings_with_details(
          ```\n\
          用户批准后门禁将立即解除并放行写入。"
     } else {
-        "【解套路径 1（重审确认）】针对每条 blocking 异议给出处理说明（修复 / 证伪 / 设计取舍理由），重新派发 child_reviewer 确认。\n\
-         【解套路径 2（人工仲裁放行）】若审查员坚持维持异议（maintain）但确属过度防御或业务特有设计，请调用 ask_human 工具（设置 kind: 'plan_approval'）将分歧与方案呈报用户，由人工裁决强制放行：\n\
+        "【解套路径 1（续接原审查）】用 resume_child(child_run_id, message) 续接列表中各异议的原审查任务。message 逐条给出发现编号、处理说明和证据；同一 child_run_id 的异议合并追问。用 wait_jobs 收取续接回执；同一审查的有效 withdraw 才能核销相应异议。不要新派 child_reviewer 或 child_task 代替续接，新任务的撤回不生效。若方案实质改变，或无法定位/续接旧审查，完成修订后用 submit_plan 提交新方案并等待正式审查。\n\
+         【解套路径 2（人工仲裁放行）】确有未解决且需用户裁决的分歧时才调用 ask_human（kind: 'plan_approval'）；已在原审查中撤回的异议不必请求人工放行：\n\
          ```json\n\
          {\n  \"tool\": \"ask_human\",\n  \"command\": {\n    \"kind\": \"plan_approval\",\n    \"message\": \"方案与异议分歧呈报：...（申请人工裁决放行）\"\n  }\n}\n\
          ```"

@@ -215,6 +215,24 @@ impl ContextRenderer {
             );
         }
 
+        // 4.3 存在未闭合的 Blocking 阻塞缺陷（红色物理封锁态）
+        if gate.reviewer_dispatched && gate.reviewer_consumed && !gate.batch_incomplete && gate.blocking_count > 0 {
+            let summary_line = if let Some(summary) = &gate.blocking_summary {
+                format!("\n待闭合缺陷: {}", summary)
+            } else {
+                String::new()
+            };
+            let escape = if gate.budget_exhausted {
+                "审查预算已耗尽，请立即调用 ask_human(kind: 'plan_approval') 说明情况并申请人工裁决放行。"
+            } else {
+                "用 resume_child 续接缺陷所属的 child_run_id，提交证据后用 wait_jobs 收取撤回或维持裁决。新派的独立审查不能关闭原异议；只有仍有实际分歧需要用户裁决时才问人。"
+            };
+            return format!(
+                "【方案门禁状态】🔴 门禁封锁中（存在 {} 条未闭合 Blocking 致命缺陷）{}\n指引: 写入工具已被物理封锁，任何写入调用将被门禁当场拦截并丢弃！当前必须：{}\n\n",
+                gate.blocking_count, summary_line, escape
+            );
+        }
+
         if gate.mode == "auto" && gate.plan_required && gate.reviewer_dispatched {
             return "【方案审查】审查按已选择的流程执行。用 wait_jobs 收回已派发的意见，处理需要回应或修订的事项后再推进。初判不合适时可用 request_retriage 或人工仲裁。\n\n".to_string();
         }
@@ -243,24 +261,6 @@ impl ContextRenderer {
             return format!(
                 "【方案门禁状态】⏳ 交叉审查 (cross_review) | 审查: 结论未消费（推演中 {}/{}）\n指引: 审查结论未回收：先 wait_jobs 收取并研判后再写入（问过 ≠ 听过，直接写入将被拦截）。\n\n",
                 delivered, expected
-            );
-        }
-
-        // 4.3 存在未闭合的 Blocking 阻塞缺陷（红色物理封锁态）
-        if gate.blocking_count > 0 {
-            let summary_line = if let Some(summary) = &gate.blocking_summary {
-                format!("\n待闭合缺陷: {}", summary)
-            } else {
-                String::new()
-            };
-            let escape = if gate.budget_exhausted {
-                "审查预算已耗尽，请立即调用 ask_human(kind: 'plan_approval') 说明情况并申请人工裁决放行。"
-            } else {
-                "针对异议完善方案并重新派发 child_reviewer 确认闭合；若审查员意见过度防御，可调用 ask_human(kind: 'plan_approval') 呈报人工仲裁放行。"
-            };
-            return format!(
-                "【方案门禁状态】🔴 门禁封锁中（存在 {} 条未闭合 Blocking 致命缺陷）{}\n指引: 写入工具已被物理封锁，任何写入调用将被门禁当场拦截并丢弃！当前必须：{}\n\n",
-                gate.blocking_count, summary_line, escape
             );
         }
 

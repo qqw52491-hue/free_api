@@ -1650,7 +1650,8 @@ export function useAgentSession(sessionId: string, options?: UseAgentSessionOpti
             const chunk = toText(payload.chunk);
             const childRunId = toText(payload.child_run_id) || (isWorkerStream ? "worker-1" : "reviewer-1");
             const explicitRoleLabel = toText(payload.role_label) || toText(payload.role);
-            const explicitModel = toText(payload.model || payload.model_id);
+            const reportedModel = toText(payload.model);
+            const explicitModel = reportedModel || toText(payload.model_id);
 
             let worker = childRunId ? teamWorkers.value.find((w) => w.id === childRunId) : undefined;
             if (!worker && (!childRunId || childRunId === "reviewer-1" || childRunId === "worker-1")) {
@@ -1677,6 +1678,7 @@ export function useAgentSession(sessionId: string, options?: UseAgentSessionOpti
             }
 
             if (explicitModel && !worker.model) worker.model = explicitModel;
+            if (reportedModel && reportedModel !== worker.extra?.reportedModel) worker.extra = { ...worker.extra, reportedModel };
             if (explicitRoleLabel) worker.roleLabel = explicitRoleLabel;
             if (chunk) {
                 let previews = workerPreviewStreams.get(childRunId);
@@ -1716,7 +1718,8 @@ export function useAgentSession(sessionId: string, options?: UseAgentSessionOpti
             const action = toText(payload.action);
             const params = payload.params;
             const intent = toText(payload.intent || payload.description).trim();
-            const explicitModel = toText(payload.model || payload.model_id);
+            const reportedModel = toText(payload.model);
+            const explicitModel = reportedModel || toText(payload.model_id);
 
             let worker = childRunId ? teamWorkers.value.find((w) => w.id === childRunId) : undefined;
             if (!worker && (!childRunId || childRunId === "worker-1" || childRunId === "reviewer-1")) {
@@ -1740,6 +1743,7 @@ export function useAgentSession(sessionId: string, options?: UseAgentSessionOpti
                 teamWorkers.value.push(worker);
             }
             if (explicitModel && worker && !worker.model) worker.model = explicitModel;
+            if (reportedModel && worker && reportedModel !== worker.extra?.reportedModel) worker.extra = { ...worker.extra, reportedModel };
             if (worker) {
                 if (!worker.steps) {
                     worker.steps = [

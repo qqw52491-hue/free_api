@@ -249,11 +249,18 @@ pub(crate) async fn reduce_child_receipt(
         let findings = receipt.findings();
         let raw_excerpt: String = raw.chars().take(4000).collect();
         let truncated = raw.chars().count() > raw_excerpt.chars().count();
+        let withdrawal_note = if receipt.as_reviewer_delivery().is_some_and(|delivery| {
+            !delivery.withdrawn_findings.is_empty() || !delivery.objection_verdicts.is_empty()
+        }) {
+            "\n这是独立审查；其中的撤回或维持不改变正式审查门禁。要核销原异议，请用 resume_child 续接原正式审查，而不是把本次意见呈报为已放行。"
+        } else {
+            ""
+        };
         return ReceiptEffects {
-            model_text: format!("【主动审查结果 (child_run_id: {})】状态：{}；结论：{}\n发现：{}\n原始结果{}：{}\n可用 child_task.read_agent_result 按任务 ID 分页回查完整结果。",
+            model_text: format!("【主动审查结果 (child_run_id: {})】状态：{}；结论：{}\n发现：{}\n原始结果{}：{}{}\n可用 child_task.read_agent_result 按任务 ID 分页回查完整结果。",
                 receipt.child_run_id, receipt.status, receipt.confidence(),
                 if findings.is_empty() { "（无）".to_string() } else { format_findings(&findings) },
-                if truncated { "（节选）" } else { "" }, raw_excerpt),
+                if truncated { "（节选）" } else { "" }, raw_excerpt, withdrawal_note),
             contract_violation,
             ..Default::default()
         };
@@ -954,6 +961,67 @@ mod tests {
         let f1 = context.todo_list.iter().find(|t| t.description.contains("[F1]")).unwrap();
         assert_eq!(f1.status, "done", "被撤回的异议不应继续挡 finish");
         let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[tokio::test]
+    async fn plan_withdrawal_must_continue_the_binding_review_instead_of_asking_human() {
+        let (base, db) = test_db("plan-withdrawal-continuation");
+        let ws = base.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let env = test_env(&db, &ws);
+        let mut context = SandwichContext::new("sys".into(), "核对两个分支的代码证据".into());
+        let mut cp = AgentCheckpoint::new("run-1".into(), &context);
+        cp.plan_mode = crate::agent::checkpoint::PlanExecutionMode::Auto;
+        cp.plan_reviewer_retry_count = 1;
+        cp.submitted_plan = Some(crate::agent::types::PlanSubmission {
+            plan_summary: "核对两个分支的代码证据".into(),
+            ..Default::default()
+        });
+        cp.set_plan_review_batch("formal-batch", 1);
+        seed_run(&db, "original", "run-1", "formal-batch", "plan_review", "succeeded", true);
+        db.0.lock().unwrap().execute(
+            "UPDATE agent_child_runs SET applied_at=consumed_at WHERE id='original'", [],
+        ).unwrap();
+        let findings = json!({"decision":"rebuttal","confidence":"confirmed","findings":[
+            {"id":"F1","severity":"blocking","finality":"regardless","why":"行号缺少分支"},
+            {"id":"F2","severity":"blocking","finality":"regardless","why":"断言超出分支"}
+        ]});
+        reduce_child_receipt(&env, &mut cp, &mut context, &receipt("review","original",None,findings)).await;
+        let check = |cp: &mut AgentCheckpoint, context: &SandwichContext| {
+            crate::agent::plan_gate::check_pre_write_gatekeeper(cp, context, &db, "run-1", 6, false)
+        };
+        let stop = check(&mut cp, &context).unwrap();
+        assert_eq!(stop.route, "plan_gatekeeper:blocking_findings_open");
+        assert!(stop.stderr.contains("resume_child(child_run_id, message)"));
+        assert!(stop.stderr.contains("child_run_id: original"));
+        assert!(stop.stderr.contains("ask_human"), "真实分歧仍可人工裁决");
+        assert_eq!(cp.plan_stage_blocking_count(), 2);
+
+        let revised = json!({"decision":"approved","confidence":"confirmed","findings":[],
+            "withdrawn_findings":["F1","F2"],"objection_verdicts":[
+                {"finding_id":"F1","verdict":"withdraw","reason":"引用已指向对应分支"},
+                {"finding_id":"F2","verdict":"withdraw","reason":"断言已限定分支"}
+            ]});
+        seed_run(&db, "unrelated", "run-1", "independent-batch", "ad_hoc", "succeeded", true);
+        let mut unrelated = receipt("review","unrelated",None,revised.clone());
+        unrelated.purpose = Some("ad_hoc".into());
+        let effects = reduce_child_receipt(&env, &mut cp, &mut context, &unrelated).await;
+        assert!(effects.model_text.contains("不改变正式审查门禁"));
+        assert_eq!(cp.plan_stage_blocking_count(), 2);
+
+        seed_run(&db, "continuation", "run-1", "formal-batch", "plan_review", "succeeded", true);
+        db.0.lock().unwrap().execute(
+            "UPDATE agent_child_runs SET task_id='original', attempt_id=2, applied_at=consumed_at WHERE id='continuation'", [],
+        ).unwrap();
+        let effects = reduce_child_receipt(
+            &env, &mut cp, &mut context, &receipt("review","continuation",None,revised),
+        ).await;
+        assert!(effects.model_text.contains("本批方案审查已通过"), "{}", effects.model_text);
+        assert_eq!(cp.plan_stage_blocking_count(), 0);
+        assert!(context.todo_list.iter().all(|todo| todo.status == "done"));
+        assert!(check(&mut cp, &context).is_none(), "正式撤回后不需人工放行");
+        assert!(cp.plan_phase.is_approved());
+        std::fs::remove_dir_all(base).unwrap();
     }
 
     #[tokio::test]

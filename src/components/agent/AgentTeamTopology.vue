@@ -56,6 +56,7 @@
 
 <script setup lang="ts">
 import { computed, useTemplateRef, watch } from "vue";
+import { useExecutionModelLabel, workerModelReferences } from "./executionModelDisplay";
 import AgentTeamBranches from "./AgentTeamBranches.vue";
 import AgentAnchoredPreview, { type AgentPreviewDetails } from "./AgentAnchoredPreview.vue";
 import type { AgentTeamReceipt, AgentTeamWait, AgentToolStatus, AgentWorkerItem } from "./types";
@@ -174,6 +175,7 @@ const selectedReceipt = computed(() => {
     return { ...receipt, finishedAt: formatTime(receipt.finishedAt), collectedAt: formatTime(receipt.collectedAt) };
 });
 
+const modelLabel = useExecutionModelLabel();
 function describeNode(id: string): AgentPreviewDetails | undefined {
     const rows: AgentPreviewDetails["rows"] = [];
     if (id === "master") {
@@ -200,7 +202,7 @@ function describeNode(id: string): AgentPreviewDetails | undefined {
         title: worker.name, status: status(worker),
         tone: worker.reviewStopped ? "stopped" : wait ? "waiting" : worker.status,
         subtitle: worker.externalAgent ? `${worker.externalAgent.name} · 外部 Agent`
-            : [worker.roleLabel, worker.model].filter(Boolean).join(" · "), rows,
+            : [worker.roleLabel, modelLabel(...workerModelReferences(worker))].filter(Boolean).join(" · "), rows,
     };
 }
 function status(worker: AgentWorkerItem) {

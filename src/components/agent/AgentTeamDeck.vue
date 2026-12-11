@@ -39,7 +39,7 @@
                                 <strong class="detail-agent-name" :title="selectedWorker.name">{{ formatWorkerName(selectedWorker.name) }} 链路</strong>
                                 <span v-if="selectedWorker.externalAgent" class="detail-agent-tool" :title="selectedWorker.externalAgent.id">{{ selectedWorker.externalAgent.name }} · 外部 Agent</span>
                                 <span v-else class="detail-agent-tool">{{ selectedWorker.roleLabel }}<template v-if="selectedWorker.currentTool"> · {{ getShortToolName(selectedWorker.currentTool) }}</template></span>
-                                <span v-if="selectedWorker.model" class="worker-card-model" :title="`模型: ${selectedWorker.model}`">{{ selectedWorker.model }}</span>
+                                <span v-if="selectedModelLabel" class="worker-card-model" :title="selectedModelLabel">{{ selectedModelLabel }}</span>
                             </div>
                         </div>
                         <div class="detail-header-right">
@@ -317,6 +317,9 @@ import ExtraContractDeck from "./ExtraContractDeck.vue";
 import AgentStepRow from "./AgentStepRow.vue";
 import { deliveryLabel, type DeliveryScope } from "./deliveryDisplay";
 import AgentTeamTopology from "./AgentTeamTopology.vue";
+import { useExecutionModelLabel, workerModelReferences } from "./executionModelDisplay";
+const modelLabel = useExecutionModelLabel();
+const selectedModelLabel = computed(() => modelLabel(...workerModelReferences(selectedWorker.value)));
 
 function computeScorecardAverage(sc?: ReviewScorecard): number {
     if (!sc) return 0;

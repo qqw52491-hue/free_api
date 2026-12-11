@@ -22,6 +22,15 @@ async function main() {
  assert.deepEqual(children.map(w=>[w.id,w.status]),[[a,'succeeded'],[b,'pending']], 'partial return never completes unreturned task');
  assert.equal(children[0].durationMs,10021); assert.equal(children[0].findings.length,1);
  assert.equal(children[1].roleLabel,'目标项目', 'batch branch metadata stays independent');
+ const { resolveExecutionModelLabel, workerModelReferences } = load(path.join(base, 'executionModelDisplay.ts'));
+ const runModelId='4a13493a-5016-4fcf-a34b-238529d71b21';
+ const savedDispatch = step('step-model-1','child_worker',{dispatches:[{task:'source',model_id:runModelId},{task:'target',model_id:runModelId}]},dispatchText);
+ const savedWait = step('step-model-2','wait_jobs',{job_ids:[a,b]},result(a).replace('"confidence":"high"','"model":"provider/model-20261211","confidence":"high"'));
+ const savedWorkers = extractSubagentsFromStep(savedDispatch,[savedDispatch,savedWait]);
+ const modelCatalog = new Map([[runModelId,{display_name:'模型配置名',name:'example'}]]);
+ assert.equal(resolveExecutionModelLabel(modelCatalog,...workerModelReferences(savedWorkers[0])), 'provider/model-20261211','history retains the actual model from the joined receipt');
+ assert.equal(resolveExecutionModelLabel(modelCatalog,...workerModelReferences(savedWorkers[1])), '模型配置名','one historical receipt does not rename an unreturned member');
+
  const timeout = step('step-3','wait_jobs',{job_ids:[b]},'等待结束：仍有后台任务在运行中，本次等待窗口内无新完成。可再次 wait_jobs 挂起等待。');
  assert.equal(parseChildJobReceipts(timeout).length,0); assert.equal(extractSubagentsFromStep(timeout,[dispatch,wait,timeout])[0].status,'pending');
  assert.deepEqual(getStepJobIds(step('step-4','local_shell',{job_ids:[a]},result(a))),[], 'ordinary tools do not inherit child IDs');
