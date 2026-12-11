@@ -27,7 +27,7 @@ assert(pendingTemplate, 'pending status must be mounted in the real template');
 const pendingRender = new Function('Vue', compiler.compile(pendingTemplate, {mode:'function'}).code)(vue);
 const pendingView = (s, overrides={}) => pendingRender({completionPending:s.completionPending.value,
     isRunning:s.isRunning.value,completionMessage:s.completionMessage.value,
-    completionPreview:s.streamingSummary.value,isPreviewStreaming:false,...overrides}, []);
+    ...overrides}, []);
 function viewText(node) {
     if (typeof node === 'string') return node;
     if (Array.isArray(node)) return node.map(viewText).join('');
@@ -95,19 +95,22 @@ async function main() {
     }
     // The UI coalesces streaming chunks; the real final chunk flushes the batch.
     draft(long, true);
+    progress({type:'content_stream',streaming_summary:long,chunk:long,accumulated:long});
+    assert.equal(s.completionPending.value, false, 'unparsed streaming prose is not an acceptance state');
+    const startDraft = {id:7,tool:'finish',description:'提交验收',command:{summary:long}};
+    progress({type:'step_new', step:startDraft});
     assert.equal(s.completionPending.value, true);
     assert.equal(pendingView(s).type, pendingNode.tag);
-    assert(viewText(pendingView(s)).includes('尚未正式交付'));
+    assert(viewText(pendingView(s)).includes('通过后展示最终答复'));
+    assert(!component.includes('completionPreview'), 'the real template has no prose preview');
     assert(!viewText(pendingView(s)).includes(long), 'status never interpolates the long candidate body');
     assert.equal(pendingView(s,{isRunning:false}).type, vue.Comment);
     assert.equal(pendingView(s,{completionMessage:'已提交'}).type, vue.Comment);
     assert.equal(summaryChanges, 0);
     assert.equal(pendingChanges, 1, 'unchanged status must not repaint on every chunk');
-    progress({type:'step_new', step:{id:7,tool:'finish',description:'提交验收',command:{summary:long}}});
     tool({event_type:'started',step_id:7,tool:'finish',params:{summary:long}});
     assert.equal(entries().length,0);
     tool({event_type:'finish_challenged',step_id:7,tool:'finish',success:false,result:'证据不足，补正后重交'});
-    assert.equal(s.streamingSummary.value,'');
     assert.equal(s.completionPending.value,false);
     assert.equal(pendingView(s).type,vue.Comment);
     assert.equal(entries().length,0,'rejection never retracts a previously published final response');
@@ -118,7 +121,7 @@ async function main() {
     assert.equal(s.steps.value.at(-1).status,'challenged','legacy completion of step recording must preserve rejection');
     progress({type:'step_done',step_id:7,status:'finish_challenged',output:'交付未提交，请先 submit_plan'});
     assert.equal(formatStepOperation(s.steps.value.at(-1)).badgeLabel,'交付被拦','recording an attempt must preserve its rejected status');
-    assert.equal(s.steps.value.at(-1).rawParams.summary,long,'attempted draft remains inspectable in tool details');
+    assert.equal(s.steps.value.at(-1).rawParams,undefined,'draft must not leak via live tool parameters');
     stopSummary(); stopPending();
 
     // A non-streaming finish still shows a short pending state.
@@ -154,15 +157,18 @@ async function main() {
     s = await session('succeeded', {traces: [{
         id:'saved-delivery',goal:'跨模块只读调查',status:'succeeded',started_at:'2026-10-13T08:00:00Z',
         completed_at:'2026-10-13T08:01:00Z',completion:{summary:'审查后交付'},
-        steps:[{id:28,tool:'finish',status:'finish_challenged'},{id:29,tool:'submit_plan',status:'succeeded'},
+        steps:[{id:28,tool:'finish',status:'finish_challenged',command:{summary:long},output:'阻塞证据'},{id:29,tool:'submit_plan',status:'succeeded'},
             {id:31,tool:'prepare_finish',status:'succeeded'},{id:32,tool:'core',action:'finish',status:'succeeded'}],
     }, {
-        id:'saved-cancel',goal:'停止在提交前',status:'cancelled',steps:[{id:1,tool:'finish',status:'succeeded'}],
+        id:'saved-cancel',goal:'停止在提交前',status:'cancelled',steps:[{id:1,tool:'finish',status:'succeeded',output:long}],
     }]});
     const delivered = s.historyTurns.value.find(turn => turn.id === 'saved-delivery');
     const cancelled = s.historyTurns.value.find(turn => turn.id === 'saved-cancel');
     assert.deepEqual(delivered.steps.slice(2).map(delivery => formatStepOperation(delivery).badgeLabel),['交付预检','终态交付']);
     assert.equal(deliveryLabel(delivered.steps[0]),'交付被拦');
+    assert.equal(delivered.steps[0].rawParams,undefined);
+    assert.equal(delivered.steps[0].result,'阻塞证据');
+    assert.equal(cancelled.steps[0].result,undefined);
     assert.equal(delivered.steps.filter(step => deliveryLabel(step) === '终态交付').length,1);
     assert.equal(deliveryLabel(cancelled.steps[0]),'提交交付');
     assert.equal(deliveryLabel(delivered.steps.at(-1),'child'),'子任务交接');
@@ -178,7 +184,6 @@ async function main() {
     s = await start(); entries = timeline(s); draft(long);
     progress({type:'fatal_error',message:'审查通道失败，任务未完成',finish:{summary:long}});
     assert.equal(s.finalSummary.value,'','failed completion must not publish an attempted finish payload');
-    assert.equal(s.streamingSummary.value,'');
     assert.equal(entries().length,1);
     assert.equal(entries()[0].summary,'审查通道失败，任务未完成');
     assert.equal(entries()[0].failed,true);
@@ -188,7 +193,6 @@ async function main() {
     assert.equal(await s.requestStop(), true);
     assert.equal(entries().length, 0, 'stop request acknowledgment cannot publish a terminal result');
     await state('cancelled','任务已停止');
-    assert.equal(s.streamingSummary.value,'');
     assert.equal(s.finalSummary.value,'');
     assert.equal(s.completionPending.value,false);
     assert.equal(entries().length,1);
@@ -214,6 +218,19 @@ async function main() {
     progress({type:'complete',success:true,message:'服务已确认完成'});
     assert.equal(s.finalSummary.value,'','missing result body must not promote an unverified stream fallback');
     assert.equal(entries()[0].summary,'服务已确认完成');
+
+    s = await start(); entries = timeline(s);
+    progress({type:'step_new',step:{id:10,tool:'prepare_finish',command:{summary:long}}});
+    assert.equal(s.completionPending.value,true,'preflight can show acceptance status');
+    assert.equal(s.steps.value.at(-1).rawParams,undefined);
+    tool({event_type:'succeeded',step_id:10,tool:'prepare_finish',success:true,result:'预检通过'});
+    assert.equal(s.completionPending.value,false);
+    assert.equal(entries().length,0,'preflight never publishes a response');
+
+    s = await start(); entries = timeline(s);
+    progress({type:'complete',success:true,finish:{summary:'直接回答，不需要独立终审'}});
+    assert.equal(entries().length,1,'unreviewed Q&A still publishes immediately on completion');
+    assert.equal(s.finalSummary.value,'直接回答，不需要独立终审');
 
     for (const output of [JSON.stringify({summary:'旧版结构化结果',details:'完整说明'}),'旧版纯文本结果']) {
         s = await start(); entries = timeline(s);

@@ -4100,8 +4100,3 @@ article:hover .msg-header-actions .msg-fork-btn:disabled {
     font-size: 12px;
     letter-spacing: 0.1px;
 }
-
-.completion-preview {
-    margin: 0 0 14px;
-    overflow-wrap: anywhere;
-}

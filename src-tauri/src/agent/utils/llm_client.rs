@@ -4,7 +4,7 @@ use crate::{
         context::{ChatMessage, SandwichContext},
         types::{AgentInstruction, RequestUsageSnapshot, StepExecutionError, TokenUsage, UsageSource},
         utils::{
-            extract_json_from_text, normalize_raw_instruction_value, streaming_finish_preview,
+            extract_json_from_text, normalize_raw_instruction_value,
             repair_json,
         },
     },
@@ -550,50 +550,20 @@ pub(crate) async fn call_llm(
                                 .ok();
                         }
                     }
-                    StreamEvent::Content {
-                        chunk,
-                        accumulated_content,
-                        ..
-                    } => {
+                    StreamEvent::Content { chunk, .. } => {
                         if last_content_emit_at.is_none_or(|last| now.duration_since(last).as_millis() >= EMIT_THROTTLE_MS) {
                             last_content_emit_at = Some(now);
-                            let streaming_summary = streaming_finish_preview(accumulated_content);
-
-                            app_handle
-                                .emit_agent_progress(
-                                    &session_id,
-                                    json!({
-                                        "type": "content_stream",
-                                        "run_id": run_id,
-                                        "step_id": step_id,
-                                        "chunk": chunk,
-                                        "accumulated": accumulated_content,
-                                        "streaming_summary": streaming_summary,
-                                        "live_tokens": est_tokens,
-                                        "live_speed": live_speed,
-                                        "ttft_ms": ttft_ms
-                                    }),
-                                )
-                                .ok();
-
-                            if let Some(ref summary_text) = streaming_summary {
-                                if !summary_text.is_empty() {
-                                    app_handle
-                                        .emit_agent_progress(
-                                            &session_id,
-                                            json!({
-                                                "type": "summary_stream",
-                                                "run_id": run_id,
-                                                "step_id": step_id,
-                                                "content": summary_text,
-                                                "live_tokens": est_tokens,
-                                                "live_speed": live_speed,
-                                                "ttft_ms": ttft_ms
-                                            }),
-                                        )
-                                        .ok();
-                                }
-                            }
+                            // The accumulated instruction may contain an unapproved answer.
+                            // Only stream metrics; the completion transaction publishes prose.
+                            let _ = app_handle.emit_agent_progress(&session_id, json!({
+                                "type": "content_stream",
+                                "run_id": run_id,
+                                "step_id": step_id,
+                                "content_chars": chunk.chars().count(),
+                                "live_tokens": est_tokens,
+                                "live_speed": live_speed,
+                                "ttft_ms": ttft_ms,
+                            }));
                         }
                     }
                 }
@@ -694,16 +664,6 @@ pub(crate) async fn call_llm(
 
         match parse_result {
             Ok(inst) => {
-                if let (Some(app_handle), Some(content)) = (app, streaming_finish_preview(final_json_str)) {
-                    use tauri::Emitter;
-                    let _ = app_handle.emit_agent_progress(&session_id, json!({
-                        "type": "summary_stream",
-                        "run_id": run_id,
-                        "step_id": step_id,
-                        "content": content,
-                        "done": true,
-                    }));
-                }
                 // 📊 成功行：instruction_ready（含完整/修复两种请求形态，各自成行）
                 crate::agent::telemetry::record_llm_call(
                     state.inner(),

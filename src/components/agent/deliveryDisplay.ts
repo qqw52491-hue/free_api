@@ -7,6 +7,11 @@ export function isFinishStep(step: { tool?: string; action?: string }): boolean 
     return step.tool?.toLowerCase() === "finish" || step.action?.toLowerCase() === "finish";
 }
 
+export function isDeliveryCheckStep(step: { tool?: string; action?: string }): boolean {
+    return isFinishStep(step) || step.tool?.toLowerCase() === "prepare_finish"
+        || step.action?.toLowerCase() === "prepare_finish";
+}
+
 export function deliveryLabel(step: {
     tool?: string;
     action?: string;

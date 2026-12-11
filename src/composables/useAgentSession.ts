@@ -10,7 +10,7 @@ import { legacyPipelineArtifactReferences, mergeRunArtifacts, registeredStepArti
 import { finishSummaryText } from "../utils/agentCompletionText";
 import { activeReviewAnchor, applyReviewProgress, type ReviewProgressItem } from "../components/agent/reviewProgress";
 import { historicalReviewer, updateReviewWorkerSteps } from "../components/agent/reviewWorkerSteps";
-import { isFinishStep, markCommittedDelivery } from "../components/agent/deliveryDisplay";
+import { isDeliveryCheckStep, isFinishStep, markCommittedDelivery } from "../components/agent/deliveryDisplay";
 
 export interface AgentHistoryTurn {
     id: string;
@@ -640,7 +640,6 @@ export function useAgentSession(sessionId: string, options?: UseAgentSessionOpti
     const reviewRunId = ref('');
     const lastRunTelemetry = ref<AgentSessionTelemetry | null>(null);
     const completionMessage = ref("");
-    const streamingSummary = ref("");
     const { conversationMessages, isConversationLoading, loadConversation, invalidateConversationLoad } = usePersistedAgentConversation(
         () => activeSessionId.value,
         (message) => appendLog(`[会话历史加载失败] ${message}`),
@@ -716,28 +715,23 @@ export function useAgentSession(sessionId: string, options?: UseAgentSessionOpti
     let listenerGeneration = 0;
     let streamDisplayTimer: ReturnType<typeof setTimeout> | null = null;
     let pendingThought: string | undefined;
-    let pendingSummary: string | undefined;
 
     function clearStreamDisplay() {
         if (streamDisplayTimer !== null) clearTimeout(streamDisplayTimer);
         streamDisplayTimer = null;
         pendingThought = undefined;
-        pendingSummary = undefined;
     }
 
     function flushStreamDisplay() {
         if (streamDisplayTimer !== null) clearTimeout(streamDisplayTimer);
         streamDisplayTimer = null;
         if (pendingThought !== undefined) thought.value = pendingThought;
-        if (pendingSummary !== undefined) streamingSummary.value = pendingSummary;
         pendingThought = undefined;
-        pendingSummary = undefined;
     }
 
-    function queueStreamDisplay(kind: "thought" | "summary", text: string) {
-        // 两者都是完整文本快照；只合并显示赋值，不合并 chunk、步骤或控制事件。
-        if (kind === "thought") pendingThought = text;
-        else pendingSummary = text;
+    function queueThoughtDisplay(text: string) {
+        // 合并思考显示赋值，不合并步骤或控制事件。
+        pendingThought = text;
         if (streamDisplayTimer === null) streamDisplayTimer = setTimeout(flushStreamDisplay, 32);
     }
     let logSequence = 0;
@@ -834,14 +828,13 @@ export function useAgentSession(sessionId: string, options?: UseAgentSessionOpti
         }
         return combined;
     });
-    // 流式 finish 只是候选草稿；最终正文仅来自 complete 事件中的已提交结果。
-    // 候选正文单独预览，正式交付仍依赖宿主验收。
+    // 运行中只展示验收状态；最终正文仅来自宿主已提交的 complete 事件。
     const completionPending = computed(() => {
         if (!isRunning.value || completionMessage.value) return false;
         const lastStep = steps.value[steps.value.length - 1];
-        return streamingSummary.value.length > 0 || Boolean(
-            lastStep && isFinishStep(lastStep) && !["failed", "challenged"].includes(lastStep.status)
-        );
+        return Boolean(lastStep && isDeliveryCheckStep(lastStep)
+            && (lastStep.status === "pending" || lastStep.status === "running"
+                || (isFinishStep(lastStep) && lastStep.status === "succeeded")));
     });
     const finalArtifacts = computed<ArtifactDescriptor[]>(() => {
         return mergeRunArtifacts([
@@ -899,8 +892,11 @@ export function useAgentSession(sessionId: string, options?: UseAgentSessionOpti
             const tool = toText(step.tool || step.action) || "action";
             const sourcePlanId = toText(step.plan_id || step.planId) || "plan-default";
             const planTitle = sanitizePlanTitle(toText(step.plan_title || step.planTitle), toText(goal));
-            const params = step.command ?? step.params;
-            const result = step.output ?? step.result;
+            const delivery = isDeliveryCheckStep({ tool, action: toText(step.action) });
+            const params = delivery ? undefined : step.command ?? step.params;
+            // Keep diagnostics on blocked checks, not a second copy of the answer.
+            const result = delivery && isFinishStep({ tool, action: toText(step.action) })
+                && traceStepStatus(step.status) === "succeeded" ? undefined : step.output ?? step.result;
             return {
                 id: `history-${runId}-step-${stepId}-${index}`,
                 outputId: toText(step.output_id) || undefined,
@@ -1079,7 +1075,6 @@ export function useAgentSession(sessionId: string, options?: UseAgentSessionOpti
             runTerminal.value = true;
             isRunning.value = false;
             if (nextState !== "succeeded") {
-                streamingSummary.value = "";
                 finishOutput.value = null;
                 completionMessage.value ||= description?.trim()
                     || (nextState === "cancelled" ? "任务已手动停止，尚未交付。" : "任务未能完成。");
@@ -1409,10 +1404,12 @@ export function useAgentSession(sessionId: string, options?: UseAgentSessionOpti
         const name = toText(payload.tool || payload.name) || "内置工具";
         const action = toText(payload.action || payload.operation) || "执行操作";
         const durationMs = numberOrUndefined(payload.duration_ms);
-        const params = payload.params_summary ?? payload.params;
-        const result = payload.result_summary ?? payload.result;
-        const rawParams = payload.params ?? payload.params_summary;
-        const rawResult = payload.result ?? payload.result_summary;
+        const delivery = isDeliveryCheckStep({ tool: name, action });
+        const params = delivery ? undefined : payload.params_summary ?? payload.params;
+        const rawParams = delivery ? undefined : payload.params ?? payload.params_summary;
+        const finished = isFinishStep({ tool: name, action }) && eventType === "succeeded";
+        const result = finished ? "交付已提交，正文见最终回答。" : payload.result_summary ?? payload.result;
+        const rawResult = finished ? result : payload.result ?? payload.result_summary;
         const view = (payload.view && typeof payload.view === "object" ? payload.view : undefined) as AgentStepItem["view"];
 
         const status: AgentToolStatus = eventType === "finish_challenged" || eventType === "challenged"
@@ -1426,7 +1423,6 @@ export function useAgentSession(sessionId: string, options?: UseAgentSessionOpti
                         : "running";
 
         if (eventType === "finish_challenged" || eventType === "challenged") {
-            streamingSummary.value = "";
             finishOutput.value = null;
         }
 
@@ -1453,9 +1449,9 @@ export function useAgentSession(sessionId: string, options?: UseAgentSessionOpti
                 source: sourceFrom(payload.route, name),
                 status,
                 durationMs: durationMs ?? current.durationMs,
-                params: params !== undefined ? params : current.params,
+                params: delivery ? undefined : params !== undefined ? params : current.params,
                 result: result !== undefined ? result : current.result,
-                rawParams: rawParams !== undefined ? rawParams : current.rawParams,
+                rawParams: delivery ? undefined : rawParams !== undefined ? rawParams : current.rawParams,
                 rawResult: rawResult !== undefined ? rawResult : current.rawResult,
                 view: view !== undefined ? view : current.view,
             };
@@ -1551,7 +1547,7 @@ export function useAgentSession(sessionId: string, options?: UseAgentSessionOpti
         if (finishOutput.value && (committedStepId === undefined || finalStep?.stepId === committedStepId)) {
             markCommittedDelivery(finalStep);
         }
-        streamingSummary.value = "";
+
         scheduleResourceRefresh();
         setRunState(succeeded ? "succeeded" : "failed", message);
         appendLog(`[任务结束] ${succeeded ? "✅ 成功" : "❌ 失败"}: ${message}`);
@@ -1561,7 +1557,7 @@ export function useAgentSession(sessionId: string, options?: UseAgentSessionOpti
     function handleProgress(payload: Record<string, unknown>) {
         if (!belongsToActiveRun(payload)) return;
         const displayEvent = String(payload.event_type || payload.type || payload.stage || "").toLowerCase();
-        if (displayEvent !== "thinking" && displayEvent !== "summary_stream") flushStreamDisplay();
+        if (displayEvent !== "thinking" && displayEvent !== "content_stream" && displayEvent !== "summary_stream") flushStreamDisplay();
         // 终态通知可能晚于父任务结束；只允许已知尝试补齐诊断，不能重开任务或引入旧成员。
         const reviewEvent = String(payload.event_type || payload.type || payload.stage || '').toLowerCase() === 'finish_review_progress';
         if (runTerminal.value && (!reviewEvent || !reviewProgress.value.some(item => item.id === payload.review_id))) return;
@@ -1655,13 +1651,13 @@ export function useAgentSession(sessionId: string, options?: UseAgentSessionOpti
             const childRunId = toText(payload.child_run_id) || (isWorkerStream ? "worker-1" : "reviewer-1");
             const explicitRoleLabel = toText(payload.role_label) || toText(payload.role);
             const explicitModel = toText(payload.model || payload.model_id);
-            
+
             let worker = childRunId ? teamWorkers.value.find((w) => w.id === childRunId) : undefined;
             if (!worker && (!childRunId || childRunId === "reviewer-1" || childRunId === "worker-1")) {
                 worker = teamWorkers.value.find((w) => w.id === (isWorkerStream ? "worker-1" : "reviewer-1"));
             }
             if (!worker) {
-                const displayName = explicitRoleLabel 
+                const displayName = explicitRoleLabel
                     ? (isWorkerStream ? `侦察 · ${explicitRoleLabel}` : `审查 · ${explicitRoleLabel}`)
                     : (isWorkerStream ? "后台侦察工作者" : "代码质量审查员");
                 worker = {
@@ -1885,28 +1881,15 @@ export function useAgentSession(sessionId: string, options?: UseAgentSessionOpti
             return;
         }
 
-        if (eventType === "review_format_retry_started") {
-            streamingSummary.value = "";
-            return;
-        }
-
-        // 实时捕获增量流式 Markdown 总结
-        if (eventType === "summary_stream" || payload.streaming_summary) {
-            const content = toText(payload.content || payload.streaming_summary);
-            if (content) {
-                queueStreamDisplay("summary", content);
-            }
-            if (eventType === "summary_stream") {
-                if (payload.done === true) flushStreamDisplay();
-                return;
-            }
-        }
+        // Ignore unfinished prose even when attached to an older runtime.
+        if (eventType === "review_format_retry_started" || eventType === "summary_stream"
+            || eventType === "content_stream") return;
 
         if (eventType === "thinking") {
             const content = toText(payload.content);
             const done = payload.done === true;
             if (content) {
-                queueStreamDisplay("thought", content);
+                queueThoughtDisplay(content);
             }
             if (done) {
                 flushStreamDisplay();
@@ -2090,8 +2073,8 @@ export function useAgentSession(sessionId: string, options?: UseAgentSessionOpti
                 action: toText(rawStep.action) || tool,
                 source: sourceFrom("", tool),
                 status: "pending",
-                params: rawStep.params ?? command,
-                rawParams: rawStep.params ?? command,
+                params: isDeliveryCheckStep({ tool, action: toText(rawStep.action) }) ? undefined : rawStep.params ?? command,
+                rawParams: isDeliveryCheckStep({ tool, action: toText(rawStep.action) }) ? undefined : rawStep.params ?? command,
                 timestamp: Date.now(),
             };
 
@@ -2102,9 +2085,6 @@ export function useAgentSession(sessionId: string, options?: UseAgentSessionOpti
             }
             if (!sessionTitle.value && stepItem.planTitle && stepItem.planTitle !== "执行任务" && stepItem.planTitle !== "分析项目环境") {
                 sessionTitle.value = stepItem.planTitle;
-            }
-            if (!isFinishStep(stepItem)) {
-                streamingSummary.value = "";
             }
             syncWorkersFromStep(stepItem);
             appendLog(`[规划新步骤 #${stepId + 1}] ${description}`);
@@ -2142,7 +2122,6 @@ export function useAgentSession(sessionId: string, options?: UseAgentSessionOpti
                 // A step can finish recording output while its delivery is still rejected.
                 existing.status = payload.status === "finish_challenged" || existing.status === "challenged"
                     ? "challenged" : "succeeded";
-                if (existing.status === "challenged" && isFinishStep(existing)) streamingSummary.value = "";
                 if (payload.finding) existing.finding = toText(payload.finding);
                 if (payload.finding_kind || payload.findingKind) existing.findingKind = (payload.finding_kind || payload.findingKind) as any;
                 if (payload.metrics || payload.token_usage) {
@@ -2273,7 +2252,7 @@ export function useAgentSession(sessionId: string, options?: UseAgentSessionOpti
             reviewRunId.value = '';
         }
         completionMessage.value = "";
-        streamingSummary.value = "";
+
         finishOutput.value = null;
         hasError.value = false;
         currentGoal.value = "";
@@ -2338,7 +2317,7 @@ export function useAgentSession(sessionId: string, options?: UseAgentSessionOpti
         if (goal || !ownStart) currentGoal.value = goal;
         runTerminal.value = false;
         completionMessage.value = "";
-        streamingSummary.value = "";
+
         finishOutput.value = null;
         isRunning.value = true;
         isThinking.value = true;
@@ -3038,7 +3017,6 @@ export function useAgentSession(sessionId: string, options?: UseAgentSessionOpti
         setAutoPilot,
         sessionTelemetry,
         completionMessage,
-        streamingSummary,
         completionPending,
         liveShellOutput,
         conversationMessages,

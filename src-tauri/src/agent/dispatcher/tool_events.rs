@@ -52,6 +52,20 @@ pub fn event_summary(value: &str, limit: usize) -> String {
     }
 }
 
+/// Delivery payloads remain internal until the committed completion event.
+pub(crate) fn delivery_event_kind(inst: &AgentInstruction) -> Option<&'static str> {
+    if super::is_finish_instruction(inst) {
+        Some("finish")
+    } else if inst.prepare_finish.is_some()
+        || inst.get_tool().eq_ignore_ascii_case("prepare_finish")
+        || inst.get_action().eq_ignore_ascii_case("prepare_finish")
+    {
+        Some("prepare_finish")
+    } else {
+        None
+    }
+}
+
 pub fn emit_tool_event(
     app: &AppHandle,
     session_id: &str,
@@ -65,17 +79,20 @@ pub fn emit_tool_event(
     duration_ms: Option<u128>,
     view: Option<&serde_json::Value>,
 ) {
+    let delivery = delivery_event_kind(inst);
     let payload = AgentToolEvent {
         run_id: run_id.to_string(),
         event_type: event_type.to_string(),
         step_id,
         description: inst.description.clone(),
-        tool: inst.get_tool(),
-        action: inst.get_action(),
+        tool: delivery.map(str::to_owned).unwrap_or_else(|| inst.get_tool()),
+        action: delivery.map(str::to_owned).unwrap_or_else(|| inst.get_action()),
         route,
         success,
-        params_summary: event_summary(&inst.get_params().to_string(), 8000),
-        result_summary: event_summary(result, 16000),
+        params_summary: if delivery.is_some() { String::new() } else { event_summary(&inst.get_params().to_string(), 8000) },
+        result_summary: if delivery == Some("finish") && event_type == "succeeded" {
+            "交付已提交，正文见最终回答。".to_string()
+        } else { event_summary(result, 16000) },
         duration_ms,
         timestamp: Utc::now().to_rfc3339(),
         view: view.and_then(|view| {

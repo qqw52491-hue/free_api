@@ -1387,16 +1387,7 @@
                     </svg>
                     <span>交付验收</span>
                 </span>
-                <span class="completion-pending-text">{{ completionPreview ? "回答预览 · 尚未正式交付" : "正在准备交付物并验收，尚未正式交付…" }}</span>
-                <button v-if="isPreviewStreaming" type="button" class="skip-text-reveal" @click="finishTypewriterInstantly(PREVIEW_STREAM_ID, completionPreview)">跳过渐显</button>
-            </div>
-
-            <div
-                v-if="completionPending && completionPreview && isRunning && !completionMessage"
-                class="completion-preview summary-rich"
-                :class="{ 'is-streaming-text': isPreviewStreaming }"
-            >
-                <RichContentRenderer :content="completionPreviewDisplay" :compact-html="true" :streaming="isPreviewStreaming" markdown-preview />
+                <span class="completion-pending-text">正在验收，通过后展示最终答复…</span>
             </div>
 
             <!-- 人工干预/交互选择卡片 (单选/多选/确认/传文件/补充输入) -->
@@ -1801,7 +1792,6 @@ const props = withDefaults(
         isRunning: boolean;
         completionMessage: string;
         completionPending?: boolean;
-        completionPreview?: string;
         finalSummary: string;
         finalArtifacts: AgentArtifactInput[];
         hasError: boolean;
@@ -2142,13 +2132,11 @@ function handleActionCardClick(step: AgentStepItem) {
 }
 
 // 🌟 终态交付 Markdown 丝滑流式打字渐显 (Typewriter Stream Reveal)
-const PREVIEW_STREAM_ID = '__completion-preview__';
 const typewriterTexts = reactive<Record<string, string>>({});
 const typewriterDoneIds = new Set<string>();
 const typewriterSkippedIds = new Set<string>();
 const typewriterAnimFrames = new Map<string, number>();
 const typewriterTargets = new Map<string, string>();
-let lastPreviewShown = '';
 
 function updateSmoothStream(id: string, targetText: string) {
     typewriterTargets.set(id, targetText);
@@ -2187,7 +2175,6 @@ function updateSmoothStream(id: string, targetText: string) {
             typewriterTexts[id] = target;
             typewriterAnimFrames.delete(id);
             typewriterDoneIds.add(id);
-            if (id === PREVIEW_STREAM_ID) lastPreviewShown = target;
             return;
         }
 
@@ -2207,10 +2194,6 @@ function updateSmoothStream(id: string, targetText: string) {
 
         const nextLen = Math.min(target.length, current.length + step);
         typewriterTexts[id] = target.slice(0, nextLen);
-        if (id === PREVIEW_STREAM_ID) {
-            lastPreviewShown = typewriterTexts[id];
-            if (followLiveTail.value && props.isRunning) followLatest();
-        }
 
         if (nextLen < target.length) {
             const handle = requestAnimationFrame(tick);
@@ -2224,55 +2207,6 @@ function updateSmoothStream(id: string, targetText: string) {
     const handle = requestAnimationFrame(tick);
     typewriterAnimFrames.set(id, handle);
 }
-
-const completionPreviewDisplay = computed(() => {
-    const preview = props.completionPreview || '';
-    if (!preview) return '';
-    if (!props.viewActive || typewriterSkippedIds.has(PREVIEW_STREAM_ID)) return preview;
-    return typewriterTexts[PREVIEW_STREAM_ID] || preview.slice(0, Math.min(2, preview.length));
-});
-
-const isPreviewStreaming = computed(() => {
-    if (!props.completionPending || !props.completionPreview || !props.isRunning || props.completionMessage) return false;
-    if (!props.viewActive || typewriterSkippedIds.has(PREVIEW_STREAM_ID) || typewriterDoneIds.has(PREVIEW_STREAM_ID)) return false;
-    const target = typewriterTargets.get(PREVIEW_STREAM_ID) || props.completionPreview;
-    const current = typewriterTexts[PREVIEW_STREAM_ID] || '';
-    return current.length < target.length || typewriterAnimFrames.has(PREVIEW_STREAM_ID);
-});
-
-watch(() => props.completionPreview, (next) => {
-    if (!next) {
-        const frame = typewriterAnimFrames.get(PREVIEW_STREAM_ID);
-        if (frame !== undefined) {
-            cancelAnimationFrame(frame);
-            typewriterAnimFrames.delete(PREVIEW_STREAM_ID);
-        }
-        if (props.completionMessage) {
-            lastPreviewShown = typewriterTexts[PREVIEW_STREAM_ID] || lastPreviewShown;
-        } else {
-            lastPreviewShown = '';
-        }
-        typewriterDoneIds.delete(PREVIEW_STREAM_ID);
-        typewriterSkippedIds.delete(PREVIEW_STREAM_ID);
-        typewriterTargets.delete(PREVIEW_STREAM_ID);
-        delete typewriterTexts[PREVIEW_STREAM_ID];
-        return;
-    }
-    const current = typewriterTexts[PREVIEW_STREAM_ID] || '';
-    if (current && !next.startsWith(current)) {
-        if (next.includes(current)) {
-            typewriterTexts[PREVIEW_STREAM_ID] = next;
-            typewriterTargets.set(PREVIEW_STREAM_ID, next);
-            typewriterDoneIds.add(PREVIEW_STREAM_ID);
-            lastPreviewShown = next;
-            return;
-        }
-        delete typewriterTexts[PREVIEW_STREAM_ID];
-        typewriterDoneIds.delete(PREVIEW_STREAM_ID);
-        typewriterSkippedIds.delete(PREVIEW_STREAM_ID);
-    }
-    updateSmoothStream(PREVIEW_STREAM_ID, next);
-}, { immediate: true });
 
 function getCompletionDisplayText(entry: { id: string; summary?: string; title?: string; timestamp?: number }): string {
     const fullText = entry.summary || entry.title || '';
@@ -2288,22 +2222,7 @@ function getCompletionDisplayText(entry: { id: string; summary?: string; title?:
         return fullText;
     }
 
-    if (entry.id === 'live-completion' && !typewriterTargets.has(entry.id)) {
-        const shown = lastPreviewShown || typewriterTexts[PREVIEW_STREAM_ID] || '';
-        lastPreviewShown = '';
-        if (shown && fullText === shown) {
-            typewriterTexts[entry.id] = fullText;
-            typewriterTargets.set(entry.id, fullText);
-            typewriterDoneIds.add(entry.id);
-            typewriterSkippedIds.add(entry.id);
-            return fullText;
-        }
-        if (shown && fullText.startsWith(shown)) {
-            typewriterTexts[entry.id] = shown;
-        }
-    }
-
-    // 已提交的新回答保留渐显效果；若预览已显示前缀，从断点平滑续写。
+    // 渐显只使用已提交的回答，不接续未验收的草稿。
     updateSmoothStream(entry.id, fullText);
     return typewriterTexts[entry.id] || fullText.slice(0, 1);
 }
@@ -3770,7 +3689,6 @@ watch(() => props.viewActive, async (active) => {
         for (const id of [...typewriterAnimFrames.keys()]) finishTypewriterInstantly(id, typewriterTargets.get(id));
         return;
     }
-    typewriterSkippedIds.delete(PREVIEW_STREAM_ID);
     await nextTick();
     if (!props.viewActive) return;
     scheduleQuestionPosition();
@@ -3821,7 +3739,7 @@ function getStepMetricsTooltip(step: AgentStepItem): string {
 // isStreamingSummary 已移除：解耦光标与富文本内容，避免末尾方块符号与二次全量重绘卡顿
 
 watch(
-    () => [props.steps.length, props.isRunning, props.completionPending, props.completionPreview, props.finalSummary, props.thought],
+    () => [props.steps.length, props.isRunning, props.completionPending, props.finalSummary, props.thought],
     () => {
         if (props.isRunning) {
             // 思考窗格始终自追尾——外层向上翻历史不该把它钉在第一行
@@ -4264,8 +4182,7 @@ watch(() => [timelineEntries.value.length, props.completionMessage, props.histor
 watch(reviewLocationKey, () => { if (props.isRunning && followLiveTail.value) followLatest(); }, { flush: "post" });
 watch(() => props.isRunning, (running, wasRunning) => {
     if (running && !wasRunning) {
-        lastPreviewShown = '';
-        for (const id of ['live-completion', PREVIEW_STREAM_ID]) {
+        for (const id of ['live-completion']) {
             const frame = typewriterAnimFrames.get(id);
             if (frame !== undefined) {
                 cancelAnimationFrame(frame);

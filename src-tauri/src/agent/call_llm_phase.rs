@@ -676,6 +676,8 @@ pub async fn run_call_llm_and_run_tool_phases(
             format!("🤖 AI 规划了新动作: {}", inst.description),
         )
         .map_err(|e| e.to_string())?;
+        let delivery = crate::agent::dispatcher::delivery_event_kind(&inst);
+        let displayed_params = if delivery.is_some() { serde_json::Value::Null } else { inst.get_params() };
         app.emit_agent_progress(
             &final_session_id,
             json!({
@@ -689,11 +691,11 @@ pub async fn run_call_llm_and_run_tool_phases(
                     "finding": inst.finding.clone(),
                     "finding_kind": inst.finding_kind.clone(),
                     "thinking": crate::agent::run_trace::clip_thinking_for_trace(&thinking_text),
-                    "tool": inst.get_tool(),
-                    "action": inst.get_action(),
+                    "tool": delivery.map(str::to_owned).unwrap_or_else(|| inst.get_tool()),
+                    "action": delivery.map(str::to_owned).unwrap_or_else(|| inst.get_action()),
                     "declared_action": inst.declared_action(),
-                    "command": inst.get_params(),
-                    "params": inst.get_params(),
+                    "command": displayed_params,
+                    "params": displayed_params,
                     "plan_id": plan_id,
                     "plan_title": plan_title,
                     "model_tier": model_tier,

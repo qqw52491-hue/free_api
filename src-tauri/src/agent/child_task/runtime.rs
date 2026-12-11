@@ -189,7 +189,8 @@ impl ReviewProgressBridge {
                 }
             }
             "content_stream" => {
-                let delta = payload["chunk"].as_str().map(|s| s.chars().count()).unwrap_or(0);
+                let delta = payload["content_chars"].as_u64().map(|n| n as usize)
+                    .or_else(|| payload["chunk"].as_str().map(|s| s.chars().count())).unwrap_or(0);
                 if delta > 0 {
                     self.progress.observe_stream_activity("content", delta);
                 }
