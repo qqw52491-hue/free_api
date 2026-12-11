@@ -353,7 +353,15 @@ pub async fn handle_submit_plan(
     };
     // Keep the original dispatch input for incompatible members and resume.
     let parent_prefix = context.last_parent_request_prefix.as_deref()
-        .filter(|prefix| prefix.for_plan(context, final_session_id, workspace_dir));
+        .ok_or("no_parent_candidate").and_then(|prefix| {
+            prefix.plan_dispatch_check(context, final_session_id, workspace_dir)?;
+            Ok(prefix)
+        });
+    crate::agent::telemetry::record_plan_prefix(
+        db, final_session_id, Some(parent_run_id), Some(step_id), None, "dispatch",
+        parent_prefix.as_ref().map_or_else(|reason| *reason, |_| "eligible"),
+    );
+    let parent_prefix = parent_prefix.ok();
     let (specialized_context, plan_reuse) = {
         let anchor_text = format!(
             "{}\n{}\n{}",

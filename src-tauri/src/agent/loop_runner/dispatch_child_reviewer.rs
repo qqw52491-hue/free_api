@@ -409,6 +409,31 @@ pub(super) async fn dispatch_child_reviewer(
                 ctx.final_session_id,
                 "child_reviewer:scope_done",
             );
+            let preference = effective_params.get("inherit_parent_context");
+            let reuse = if !crate::agent::task_context::prefer_parent_context(preference) {
+                Err(if preference == Some(&Value::Bool(false)) { "explicit_opt_out" } else { "invalid_preference" })
+            } else {
+                ctx.context.last_parent_request_prefix.as_deref()
+                    .ok_or("no_parent_candidate")
+                    .and_then(|prefix| {
+                        let execution = crate::agent::execution::runtime::ExecutionConfig::parse(&effective_params, "reviewer")
+                            .map_err(|_| "member_execution_config_invalid")?;
+                        if execution.allowed_tools.is_some() || execution.workspace.is_some() {
+                            return Err("member_isolated_execution");
+                        }
+                        prefix.for_direct_review_dispatch(
+                            ctx.context, ctx.final_session_id, ctx.workspace_dir, &execution, ad_hoc,
+                        ).ok_or("parent_workspace_or_history_mismatch")
+                    })
+            };
+            if !ad_hoc {
+                crate::agent::telemetry::record_plan_prefix(
+                    ctx.state.inner(), ctx.final_session_id, Some(ctx.parent_run_id),
+                    Some(ctx.step_id), None, "dispatch_direct",
+                    reuse.as_ref().map_or_else(|reason| *reason, |_| "eligible"),
+                );
+            }
+            snapshot.plan_reuse = reuse.ok().map(std::sync::Arc::new);
             if let Some(schema) = reviewer_custom_schema {
                 snapshot = snapshot.with_custom_schema(schema);
             }

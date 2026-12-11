@@ -1015,7 +1015,10 @@ async fn evaluate_finish_diff_once<R: tauri::Runtime>(
             crate::agent::child_reviewer::main_executor::parent_run(),
         ) {
             progress.phase("preparing", "终审 Agent 正在准备");
-            let parent_prefix = inherited_candidate.filter(|prefix| prefix.for_submission(context, &model_config))
+            let parent_prefix = inherited_candidate.filter(|prefix| {
+                role_execution.as_ref().is_none_or(|execution| execution.workspace.is_none() && execution.allowed_tools.is_none())
+                    && prefix.for_submission(context, &model_config)
+            })
                 .map(|prefix| {
                     let goal = context.effective_goal();
                     let goal_reference = "见前缀中的任务目标。";

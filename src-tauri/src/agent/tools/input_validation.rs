@@ -221,6 +221,7 @@ fn validate_child_item_with_role(db: &DbState, tool: &str, params: &Value, valid
     crate::agent::execution::runtime::ExecutionConfig::parse(params, if tool=="child_task" {"task"}else{tool})?;
     optional(tool, params, "role", "string")?;
     optional(tool, params, "custom_inputs", "object")?;
+    optional(tool, params, "inherit_parent_context", "boolean")?;
     if tool == "child_reviewer" {
         crate::agent::child_task::models::requested(params)?;
     }

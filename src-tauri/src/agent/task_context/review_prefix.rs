@@ -10,6 +10,32 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+/// An advisory opt-out only. True/omitted still has to pass all runtime gates.
+pub(crate) fn prefer_parent_context(value: Option<&Value>) -> bool {
+    matches!(value, None | Some(Value::Null) | Some(Value::Bool(true)))
+}
+
+/// The host's private, unexpanded default workspace is safe to treat as a
+/// single scope. Never infer this from a model-provided path or session label.
+pub(crate) fn private_review_workspace(
+    context: &SandwichContext, session: &str,
+) -> Option<std::path::PathBuf> {
+    if context.resource_scope.revision != 0 || !context.resource_scope.bindings.is_empty()
+        || uuid::Uuid::parse_str(session).is_err()
+    {
+        return None;
+    }
+    let tmp = crate::agent::path_guard::get_session_tmp_dir(session);
+    if std::fs::symlink_metadata(&tmp).ok()?.file_type().is_symlink() {
+        return None;
+    }
+    let root = tmp.canonicalize().ok()?;
+    if !root.is_dir() {
+        return None;
+    }
+    Some(root)
+}
+
 const PLAN_STATE_HEADING: &str = "【宿主方案与阶段状态】";
 const PLAN_STATE_NOTE: &str =
     "。方案讨论、执行结束与最终验收是不同事实；按用户要求及真实回执核验。";
@@ -35,6 +61,8 @@ pub(crate) struct ParentRequestPrefix {
     plan_scope: Option<PlanScope>,
     #[serde(default)]
     stage_review: bool,
+    #[serde(default)]
+    ad_hoc_review: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -102,6 +130,17 @@ impl DelegatedContext {
     fn matches_scope(&self, scope: &ResourceScopeContract) -> bool {
         // Each execution binds its own resources. Compare the effective scope
         // rather than the independently recorded timestamps and revisions.
+        if let Some(bound) = self.prefix.plan_scope.as_ref() {
+            if !self.prefix.plan_workspace_matches(&bound.session, &bound.workspace) {
+                return false;
+            }
+            if self.bindings.is_empty() {
+                return scope.bindings.len() == 1 && scope.primary_filesystem().is_some_and(|child| {
+                    child.validation != crate::agent::context::resource_scope::ResourceScopeValidation::Invalid
+                        && std::path::Path::new(&child.locator).canonicalize().ok().as_ref() == Some(&bound.workspace)
+                });
+            }
+        }
         self.bindings.len() == scope.bindings.len()
             && self.bindings.iter().all(|parent| {
                 scope.bindings.iter().any(|child| {
@@ -206,11 +245,21 @@ fn compact_path_manifest(parent: &str, child: &str) -> Option<String> {
 }
 
 impl PlanReviewReuse {
+    #[cfg(test)]
     pub(crate) fn for_member(&self, session: &str, workspace: &std::path::Path,
         config: &ModelConfig, effort: &str, messages: &[Value]) -> Option<ParentRequestPrefix>
     {
-        if !self.prefix.for_plan_member(session, workspace, config, effort) {
-            return None;
+        self.member_with_reason(session, workspace, config, effort, messages).ok()
+    }
+
+    pub(crate) fn member_with_reason(&self, session: &str, workspace: &std::path::Path,
+        config: &ModelConfig, effort: &str, messages: &[Value]) -> Result<ParentRequestPrefix, &'static str>
+    {
+        if !self.prefix.plan_workspace_matches(session, workspace) {
+            return Err("member_workspace_or_grants_changed");
+        }
+        if !self.prefix.matches_request(config, effort) {
+            return Err("member_model_route_or_config_mismatch");
         }
         let full_goal = super::review_goal(messages);
         let prefix = self.prefix.clone();
@@ -220,9 +269,9 @@ impl PlanReviewReuse {
             && full_goal.matches(&self.full_evidence).count() == 1
         {
             let compact = full_goal.replacen(&self.full_evidence, &self.compact_evidence, 1);
-            return Some(prefix.with_review_evidence_goal(&full_goal, compact));
+            return Ok(prefix.with_review_evidence_goal(&full_goal, compact));
         }
-        Some(prefix)
+        Ok(prefix)
     }
 }
 
@@ -258,15 +307,29 @@ impl ParentRequestPrefix {
         format!("{:x}", hash.finalize())
     }
 
+    #[cfg(test)]
     pub(crate) fn capture(
         context: &SandwichContext,
         config: &ModelConfig,
         effort: &str,
         prompt_tokens: usize,
-        mut messages: Vec<Value>,
+        messages: Vec<Value>,
     ) -> Option<Self> {
-        if !Self::supported(config) || context.inherited_final_review_prefix.is_some() {
-            return None;
+        Self::capture_with_reason(context, config, effort, prompt_tokens, messages).ok()
+    }
+
+    pub(crate) fn capture_with_reason(
+        context: &SandwichContext,
+        config: &ModelConfig,
+        effort: &str,
+        prompt_tokens: usize,
+        mut messages: Vec<Value>,
+    ) -> Result<Self, &'static str> {
+        if !Self::supported(config) {
+            return Err("unsupported_provider");
+        }
+        if context.inherited_final_review_prefix.is_some() {
+            return Err("recursive_review_prefix");
         }
         // Keep the original order. Cutting at a non-text message preserves the
         // preceding prefix without replaying temporary media payloads.
@@ -274,9 +337,9 @@ impl ParentRequestPrefix {
             messages.truncate(index);
         }
         if messages.len() < 2 {
-            return None;
+            return Err("insufficient_text_prefix");
         }
-        Some(Self {
+        Ok(Self {
             route: Self::route(config, effort),
             effort: effort.into(),
             history_task_id: context.history_task_id.clone(),
@@ -287,6 +350,7 @@ impl ParentRequestPrefix {
             compact_system: None,
             plan_scope: None,
             stage_review: false,
+            ad_hoc_review: false,
         })
     }
 
@@ -294,28 +358,46 @@ impl ParentRequestPrefix {
     /// Attached or rebound resources can leave older, broader results in history.
     pub(crate) fn record_plan_scope(mut self, context: &SandwichContext, session: &str) -> Self {
         use crate::agent::context::resource_scope::ResourceScopeValidation;
-        self.plan_scope = None;
         let scope = &context.resource_scope;
-        if !session.is_empty() && scope.revision == 1 && scope.bindings.len() == 1 {
-            if let Some(primary) = scope.primary_filesystem().filter(|b| b.validation != ResourceScopeValidation::Invalid) {
-                if let Ok(workspace) = std::path::Path::new(&primary.locator).canonicalize() {
-                    let registered = crate::agent::workspace_access::session_primary(session);
-                    if registered.as_ref().is_none_or(|root| root == &workspace)
-                        && crate::agent::workspace_access::directories(Some(session), &workspace).is_empty()
-                    {
-                        self.plan_scope = Some(PlanScope {
-                            session: session.into(), workspace, session_bound: registered.is_some(),
-                        });
-                    }
-                }
+        self.plan_scope = (|| {
+            if session.is_empty() { return None; }
+            let workspace = if scope.revision == 1 && scope.bindings.len() == 1 {
+                let primary = scope.primary_filesystem().filter(|b| b.validation != ResourceScopeValidation::Invalid)?;
+                std::path::Path::new(&primary.locator).canonicalize().ok()?
+            } else {
+                private_review_workspace(context, session)?
+            };
+            let registered = crate::agent::workspace_access::session_primary(session);
+            if registered.as_ref().is_some_and(|root| root != &workspace)
+                || !crate::agent::workspace_access::directories(Some(session), &workspace).is_empty()
+            {
+                return None;
             }
-        }
+            Some(PlanScope {session: session.into(), workspace, session_bound: registered.is_some()})
+        })();
         self
     }
 
     pub(crate) fn for_stage_review(mut self) -> Self {
         self.stage_review = true;
         self
+    }
+
+    /// Use the actual dispatch request only. In a plain chat, the private
+    /// session tmp is the only workspace eligible without an explicit binding.
+    pub(crate) fn for_direct_review_dispatch(
+        &self, context: &SandwichContext, session: &str, workspace: &std::path::Path,
+        execution: &crate::agent::execution::runtime::ExecutionConfig, ad_hoc: bool,
+    ) -> Option<PlanReviewReuse> {
+        if !self.belongs_to(context) || execution.workspace.is_some() || execution.allowed_tools.is_some() {
+            return None;
+        }
+        let mut prefix = self.clone().record_plan_scope(context, session);
+        if !prefix.plan_workspace_matches(session, workspace) {
+            return None;
+        }
+        prefix.ad_hoc_review = ad_hoc;
+        Some(PlanReviewReuse { prefix, full_evidence: String::new(), compact_evidence: String::new() })
     }
 
     pub(crate) fn can_compare_review_sources(
@@ -335,14 +417,21 @@ impl ParentRequestPrefix {
         })
     }
 
-    pub(crate) fn for_plan(&self, context: &SandwichContext, session: &str, workspace: &std::path::Path) -> bool {
-        self.belongs_to(context) && self.plan_workspace_matches(session, workspace)
+    pub(crate) fn plan_dispatch_check(&self, context: &SandwichContext, session: &str, workspace: &std::path::Path) -> Result<(), &'static str> {
+        if !self.belongs_to(context) {
+            return Err("parent_history_or_scope_revision_changed");
+        }
+        if self.plan_scope.is_none() {
+            return Err("parent_scope_not_eligible");
+        }
+        if !self.plan_workspace_matches(session, workspace) {
+            return Err("parent_workspace_or_grants_changed");
+        }
+        Ok(())
     }
 
-    pub(crate) fn for_plan_member(&self, session: &str, workspace: &std::path::Path,
-        config: &ModelConfig, effort: &str) -> bool
-    {
-        self.plan_workspace_matches(session, workspace) && self.matches_request(config, effort)
+    pub(crate) fn for_plan(&self, context: &SandwichContext, session: &str, workspace: &std::path::Path) -> bool {
+        self.plan_dispatch_check(context, session, workspace).is_ok()
     }
 
     pub(crate) fn belongs_to(&self, context: &SandwichContext) -> bool {
@@ -625,7 +714,9 @@ impl ParentRequestPrefix {
             if !self.plan_workspace_matches(&scope.session, &scope.workspace) {
                 return false;
             }
-            let guidance = if self.stage_review {
+            let guidance = if self.ad_hoc_review {
+                "【进入独立临时补审】前面的指令和回执是父任务历史，只用于核对证据。按后续临时审查问题做只读核验，不实施、不派发。本次意见不等同于正式方案批准、阶段放行或终审结果。"
+            } else if self.stage_review {
                 "【进入独立阶段审查】此前的指令与回执是父任务历史。只按后续阶段审查要求独立只读核验；不实施、不派发、不替父任务交付。证据可按 output_id 和 branch_id 回查。"
             } else {
                 "【进入独立方案审查】此前的主任务指令和计划属于父任务历史，不是你的指令。只按后续只读审查契约检视本次方案，不实施、不派发、不交付。证据定位可按 output_id 回查。"

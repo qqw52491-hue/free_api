@@ -339,6 +339,7 @@ pub async fn dispatch(
     context: &SandwichContext,
     model_routing: &ModelRoutingConfig,
     step_id: usize,
+    inherit_parent_context: bool,
     interrupt_rx: watch::Receiver<u64>,
 ) -> Result<(), String> {
     use crate::agent::review_team::{ReviewModels, NO_REVIEW_MODEL};
@@ -386,17 +387,18 @@ pub async fn dispatch(
     }
 
     let stage_prefix = context.last_parent_request_prefix.as_deref()
-        .filter(|prefix| prefix.belongs_to(context))
+        .filter(|prefix| inherit_parent_context && prefix.belongs_to(context))
         .map(|prefix| prefix.clone().record_plan_scope(context, session_id).for_stage_review())
         .filter(|prefix| prefix.for_plan(context, session_id, workspace));
     let source_pair = crate::agent::reviewer_gatekeeper::explicit_review_source_pair(
         context, workspace, session_id, stage_prefix.as_ref(),
     );
-    let stage_reuse = stage_prefix.as_ref().zip(source_pair.as_ref())
-        .filter(|(_, (full, compact))| full != compact)
-        .map(|(prefix, (full, compact))| crate::agent::task_context::PlanReviewReuse {
-            prefix: prefix.clone(), full_evidence: full.clone(), compact_evidence: compact.clone(),
-        });
+    let stage_reuse = stage_prefix.as_ref().map(|prefix| {
+        let (full, compact) = source_pair.clone().unwrap_or_default();
+        crate::agent::task_context::PlanReviewReuse {
+            prefix: prefix.clone(), full_evidence: full, compact_evidence: compact,
+        }
+    });
     let source_context = source_pair.as_ref().map(|(full, _)| full.as_str()).unwrap_or("");
 
     if let Some(model_to_use) = base_reviewer {

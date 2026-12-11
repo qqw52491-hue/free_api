@@ -825,6 +825,9 @@ pub(super) async fn turn_main<'a, 'b>(
                 &context,
                 &model_routing,
                 step_id,
+                crate::agent::task_context::prefer_parent_context(
+                    instruction.stage_review_inherit_parent_context.as_ref(),
+                ),
                 interrupt_rx.clone(),
             )
             .await

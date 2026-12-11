@@ -993,10 +993,13 @@ pub(crate) fn explicit_review_source_pair(
     inherited: Option<&ParentRequestPrefix>,
 ) -> Option<(String, String)> {
     let root = workspace.canonicalize().ok()?;
-    let binding = context.resource_scope.primary_filesystem()?;
-    if binding.validation == crate::agent::context::resource_scope::ResourceScopeValidation::Invalid
-        || Path::new(&binding.locator).canonicalize().ok()? != root
-    {
+    if let Some(binding) = context.resource_scope.primary_filesystem() {
+        if binding.validation == crate::agent::context::resource_scope::ResourceScopeValidation::Invalid
+            || Path::new(&binding.locator).canonicalize().ok()? != root
+        {
+            return None;
+        }
+    } else if crate::agent::task_context::private_review_workspace(context, session_id).as_ref() != Some(&root) {
         return None;
     }
     let verification = context.change_verification.iter().filter(|v| v.status == "verified")

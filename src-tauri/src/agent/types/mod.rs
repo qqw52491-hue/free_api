@@ -632,6 +632,9 @@ pub struct AgentInstruction {
     /// 必须单独成步（不与工具调用混发）。
     #[serde(default)]
     pub prepare_finish: Option<PrepareFinishRequest>,
+    /// Optional handoff context choice for the automatic stage review triggered by this step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage_review_inherit_parent_context: Option<serde_json::Value>,
     /// 按义务 id 合并申报更新；未提交项保留。已有项可省略 question/范围/冻结字段；申报不等于验收。
     #[serde(default)]
     pub review_contract_update: Option<ReviewContract>,

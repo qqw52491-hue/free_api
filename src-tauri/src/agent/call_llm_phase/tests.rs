@@ -207,6 +207,11 @@ async fn plan_review_cache_uses_the_actual_submit_plan_prefix_and_keeps_full_fal
         &session, None, false, 0, "auto", false, &mut interrupt,
     ).await.unwrap();
     assert!(inst.submit_plan.is_some());
+    let capture_reason: String = fixture.data.db.0.lock().unwrap().query_row(
+        "SELECT reason FROM agent_review_prefix_diagnostics WHERE session_id=?1 AND phase='capture'",
+        [&session], |row| row.get(0),
+    ).unwrap();
+    assert_eq!(capture_reason, "captured");
     let prefix = actual_request.parent_request_prefix.expect("正式方案请求应捕获前缀");
     assert!(prefix.for_plan(&parent, &session, root));
     assert!(!prefix.for_plan(&parent, "another-session", root));
@@ -228,9 +233,11 @@ async fn plan_review_cache_uses_the_actual_submit_plan_prefix_and_keeps_full_fal
     let mut changed_scope = parent.clone();
     changed_scope.resource_scope.revision += 1;
     assert!(!reuse.prefix.for_plan(&changed_scope, &session, root));
-    assert!(reuse.for_member(&session, root, &changed, "auto", &messages).is_none());
+    assert_eq!(reuse.member_with_reason(&session, root, &changed, "auto", &messages).unwrap_err(),
+        "member_model_route_or_config_mismatch");
     assert!(reuse.for_member(&session, root, &other, "auto", &messages).is_none());
-    assert!(reuse.for_member(&session, &root.join("missing"), &good, "auto", &messages).is_none());
+    assert_eq!(reuse.member_with_reason(&session, &root.join("missing"), &good, "auto", &messages).unwrap_err(),
+        "member_workspace_or_grants_changed");
 
     let mut reviewer = SandwichContext::new("独立只读审查契约".into(), review_goal(&messages));
     reviewer.inherited_final_review_prefix = reuse.for_member(&session, root, &good, "auto", &messages).map(Arc::new);
@@ -266,6 +273,144 @@ async fn plan_review_cache_uses_the_actual_submit_plan_prefix_and_keeps_full_fal
     let cold = requests[2]["messages"].as_array().unwrap();
     assert_eq!(cold[0]["content"], "独立只读审查契约");
     assert!(cold[1]["content"].as_str().unwrap().contains(&receipt));
+}
+
+#[tokio::test]
+async fn ad_hoc_review_inherits_actual_dispatch_with_same_model_and_private_tmp() {
+    use crate::agent::execution::runtime::ExecutionConfig;
+    use crate::agent::task_context::review_goal;
+    let dispatch = json!({"tool":"child_reviewer", "params":{
+        "review_purpose":"ad_hoc", "question":"independently review the fixture"
+    }}).to_string();
+    let review = json!({"tool":"finish","params":{"summary":"reviewed"}}).to_string();
+    let fixture = Fixture::new(vec![response(&dispatch, Some("stop")), response(&review, Some("stop"))]).await;
+    {
+        let conn = fixture.data.db.0.lock().unwrap();
+        let capability = r#"{"mid_conversation_system":true}"#;
+        conn.execute("UPDATE models SET provider_capabilities=?1 WHERE id='mock'", [capability]).unwrap();
+        conn.execute("INSERT INTO models (id,platform_id,name,display_name,max_tokens,provider_capabilities,created_at) VALUES ('other','mock','different','other',8192,?1,'now')", [capability]).unwrap();
+    }
+    let app = tauri::test::mock_app();
+    app.manage(fixture.data.db.clone());
+    let session = uuid::Uuid::new_v4().to_string();
+    let root = crate::agent::path_guard::get_session_tmp_dir(&session);
+    std::fs::create_dir_all(&root).unwrap();
+    let mut parent = SandwichContext::new("父执行要求".into(), "补审临时文件".into());
+    let receipt = "旧回执中的真实文本";
+    parent.turns_history.push(ChatMessage {
+        role:"user".into(), content:json!(format!("【执行输出】\noutput_id: old\n{receipt}")),
+    });
+    let (_tx, mut interrupt) = watch::channel(0);
+    let (inst, _, _, _, actual) = call_llm(
+        &parent, &app.state::<DbState>(), "mock".into(), "flash", None, 1,
+        &session, None, false, 0, "auto", false, &mut interrupt,
+    ).await.unwrap();
+    assert_eq!(inst.get_tool(), "child_reviewer");
+    let prefix = actual.parent_request_prefix.expect("capture the actual ad hoc dispatch");
+    let execution = ExecutionConfig::default();
+    assert!(prefix.for_direct_review_dispatch(&parent, &session, &fixture.data.root, &execution, true).is_none());
+    let mut restricted = execution.clone();
+    restricted.allowed_tools = Some(vec![]);
+    assert!(prefix.for_direct_review_dispatch(&parent, &session, &root, &restricted, true).is_none());
+    assert!(prefix.clone().record_plan_scope(&parent, &session).for_plan(&parent, &session, &root));
+    assert!(prefix.for_direct_review_dispatch(&parent, &session, &root, &execution, false).is_some());
+    let reuse = prefix.for_direct_review_dispatch(&parent, &session, &root, &execution, true).unwrap();
+    let messages = [
+        json!({"role":"system","content":"补审自己的只读契约"}),
+        json!({"role":"user","content":"本轮问题和完整独立材料"}),
+    ];
+    let good = crate::llm::ModelConfig::from_db_state(&fixture.data.db, "mock").unwrap();
+    let other = crate::llm::ModelConfig::from_db_state(&fixture.data.db, "other").unwrap();
+    assert!(reuse.for_member(&session, &root, &other, "auto", &messages).is_none());
+    let mut changed = good.clone();
+    changed.max_tokens += 8_192;
+    assert!(reuse.for_member(&session, &root, &changed, "auto", &messages).is_none());
+    let mut reviewer = SandwichContext::new("补审自己的只读契约".into(), review_goal(&messages));
+    reviewer.inherited_final_review_prefix = reuse.for_member(&session, &root, &good, "auto", &messages).map(Arc::new);
+    for model in ["mock", "other"] {
+        call_llm(&reviewer, &app.state::<DbState>(), model.into(), "flash", None, 1,
+            "ad-hoc-review", None, false, 0, "auto", false, &mut interrupt).await.unwrap();
+    }
+    let requests = fixture.requests.lock().unwrap();
+    let prior = requests[0]["messages"].as_array().unwrap();
+    let shared = requests[1]["messages"].as_array().unwrap();
+    assert_eq!(&shared[..prior.len()], prior);
+    let guard = shared[prior.len()]["content"].as_str().unwrap();
+    assert!(guard.contains("独立临时补审") && guard.contains("不等同于正式方案批准"));
+    assert!(guard.contains("补审自己的只读契约"));
+    let cold = requests[2]["messages"].as_array().unwrap();
+    assert_eq!(cold[0]["content"], "补审自己的只读契约");
+    assert!(cold[1]["content"].as_str().unwrap().contains("完整独立材料"));
+    assert!(!cold.iter().any(|msg| msg["content"].as_str().is_some_and(|v| v.contains(receipt))));
+    std::fs::remove_dir(root).unwrap();
+}
+
+
+#[tokio::test]
+async fn plan_and_finish_aliases_capture_the_actual_parent_request() {
+    let proposal = json!({"tool":"submit_plan","command":{
+        "plan_summary":"review the evidence","target_files":[]}});
+    let independent = json!({"tool":"submit_plan","params":{
+        "plan_summary":"standalone review","target_files":[],"inherit_parent_context":false}});
+    let finish = json!({"tool":"prepare_finish","params":{"summary":"ready for review"}});
+    assert!(serde_json::from_value::<AgentInstruction>(finish.clone()).unwrap().unwrap_standalone_tool_alias().is_some());
+    let f = Fixture::new(vec![
+        response(&proposal.to_string(), Some("stop")),
+        response(&independent.to_string(), Some("stop")),
+        response(&finish.to_string(), Some("stop")),
+    ]).await;
+    f.data.db.0.lock().unwrap().execute("UPDATE models SET provider_capabilities=?1 WHERE id='mock'",
+        [r#"{"mid_conversation_system":true}"#]).unwrap();
+    let (inst, _, _, _, req) = f.run().await.unwrap();
+    assert!(inst.unwrap_standalone_tool_alias().unwrap().submit_plan.is_some());
+    assert!(req.parent_request_prefix.is_some());
+    let (_, _, _, _, req) = f.run().await.unwrap();
+    assert!(req.parent_request_prefix.is_none());
+    let (_, _, _, _, req) = f.run().await.unwrap();
+    assert!(req.parent_request_prefix.is_some());
+    let conn = f.data.db.0.lock().unwrap();
+    let reasons = conn.prepare("SELECT reason FROM agent_review_prefix_diagnostics WHERE phase='capture' ORDER BY id")
+        .unwrap().query_map([], |r| r.get::<_,String>(0)).unwrap().collect::<Result<Vec<_>,_>>().unwrap();
+    assert_eq!(reasons, ["parent_scope_not_eligible", "explicit_opt_out"]);
+}
+
+#[tokio::test]
+async fn formal_plan_opt_out_records_only_the_reason_code() {
+    let proposal = json!({"inherit_parent_context":false,
+        "submit_plan":{"plan_summary":"private fixture marker", "target_files":[]}}).to_string();
+    let fixture = Fixture::new(vec![response(&proposal, Some("stop"))]).await;
+    fixture.data.db.0.lock().unwrap().execute("UPDATE models SET provider_capabilities=?1 WHERE id='mock'",
+        [r#"{"mid_conversation_system":true}"#]).unwrap();
+    let (_, _, _, _, request) = fixture.run().await.unwrap();
+    assert!(request.parent_request_prefix.is_none());
+    let row: (String, String) = fixture.data.db.0.lock().unwrap().query_row(
+        "SELECT phase, reason FROM agent_review_prefix_diagnostics",
+        [], |r| Ok((r.get(0)?, r.get(1)?)),
+    ).unwrap();
+    assert_eq!(row, ("capture".into(), "explicit_opt_out".into()));
+}
+
+#[tokio::test]
+async fn model_opt_out_keeps_child_handoff_standalone() {
+    let request = |setting: Option<bool>| {
+        let mut action = json!({"tool":"child_reviewer", "params":{
+            "question":"Review this standalone plan", "evidence_refs":["src/lib.rs:1-4"]
+        }});
+        if let Some(value) = setting {
+            action["params"]["inherit_parent_context"] = json!(value);
+        }
+        response(&action.to_string(), Some("stop"))
+    };
+    let fixture = Fixture::new(vec![request(None), request(Some(false))]).await;
+    {
+        let conn = fixture.data.db.0.lock().unwrap();
+        conn.execute("UPDATE models SET provider_capabilities=?1 WHERE id='mock'",
+            [r#"{"mid_conversation_system":true}"#]).unwrap();
+    }
+    let (_, _, _, _, eligible) = fixture.run().await.unwrap();
+    assert!(eligible.parent_request_prefix.is_some());
+    let (_, _, _, _, independent) = fixture.run().await.unwrap();
+    assert!(independent.parent_request_prefix.is_none());
 }
 
 #[tokio::test]
@@ -722,4 +867,96 @@ async fn interrupt_remains_distinct_from_exhausted_generation_and_is_not_retried
     assert_eq!(error.message(), crate::llm::STREAM_INTERRUPTED_ERROR);
     assert!(!error.instruction_recovery_exhausted());
     assert_eq!(f.requests.lock().unwrap().len(), 1);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "uses the desktop runtime; run explicitly with a Linux display"]
+fn desktop_direct_plan_batch_inherits_only_for_the_selected_member() {
+    use crate::agent::{checkpoint::{AgentCheckpoint, PlanExecutionMode},
+        context::resource_scope::{ResourceScopeContract, ResourceScopeSource},
+        mcp::PluginRegistry, router::ModelRoutingConfig, run_state::AgentRunMachine, workspace_access};
+
+    tauri::async_runtime::block_on(async {
+        let action = json!({"tool":"child_reviewer",
+            "stage_review_inherit_parent_context":false,
+            "dispatches":[
+                {"role":"review_0","question":"Review fixture A", "evidence_excerpt":"Synthetic A", "inherit_parent_context":true},
+                {"role":"review_1","question":"Review fixture B", "evidence_excerpt":"Synthetic B", "inherit_parent_context":false}
+            ]});
+        let finish = json!({"tool":"finish","params":{"summary":"mock review","decision":"approved",
+            "findings":[],"confidence":"supported","evidence_refs":[],"missing_evidence":[],"root_cause_verdict":"na"}});
+        let f = Fixture::new(vec![response(&action.to_string(), Some("stop")), response(&finish.to_string(), Some("stop"))]).await;
+        f.data.db.0.lock().unwrap().execute("UPDATE models SET provider_capabilities=?1 WHERE id='mock'",
+            [r#"{"mid_conversation_system":true}"#]).unwrap();
+        f.data.db.0.lock().unwrap().execute_batch("UPDATE mcp_plugins SET enabled=0").unwrap();
+        crate::agent::review_team::tests::seed_cards(&f.data.db, 2);
+        let app: tauri::App = tauri::Builder::default().any_thread()
+            .manage(f.data.db.clone())
+            .manage(Arc::new(tokio::sync::Mutex::new(PluginRegistry::new())))
+            .build(tauri::test::mock_context(tauri::test::noop_assets())).unwrap();
+        let handle=app.handle().clone();
+        let session = uuid::Uuid::new_v4().to_string();
+        let run = uuid::Uuid::new_v4().to_string();
+        let root = &f.data.root;
+        let mut context = SandwichContext::new("parent rules".into(), "check fake evidence".into());
+        context.resource_scope = ResourceScopeContract::bind_primary_filesystem(
+            &root.to_string_lossy(), ResourceScopeSource::SessionSelected);
+        workspace_access::bind_conversation(&session, root, vec![]);
+        let canary = "synthetic parent history only";
+        context.turns_history.push(ChatMessage { role: "user".into(), content: json!(canary) });
+        let (stop, mut interrupts) = watch::channel(0);
+        let (_human, mut controls) = tokio::sync::mpsc::channel(2);
+        let state = handle.state::<DbState>();
+        let registry = handle.state::<Arc<tokio::sync::Mutex<PluginRegistry>>>();
+        let (inst, _, _, _, request) = call_llm(&context, &state, "mock".into(), "flash",
+            None, 4, &session, Some(&run), false, 0, "high", false, &mut interrupts).await.unwrap();
+        context.last_execution_model = Some("mock".into());
+        context.last_parent_request_prefix = Some(Arc::new(request.parent_request_prefix.expect("actual parent prefix")));
+        let mut cp = AgentCheckpoint::new(session.clone(), &context);
+        cp.set_execution_mode(PlanExecutionMode::CrossReview);
+        let mut routing = ModelRoutingConfig::default();
+        crate::agent::execution::runtime::bind_primary_model(&mut routing, "mock");
+        routing.pro_reasoning_effort="high".into();
+        routing.flash_reasoning_effort="high".into();
+        let mut machine = AgentRunMachine::new();
+        let result = crate::agent::loop_runner::run_tool_phase(
+            &handle, &state, &registry, &routing, &run, root, &session, 4, &inst,
+            &mut context, &mut cp, &mut machine, &mut controls, &mut interrupts,
+        ).await.unwrap();
+        assert!(result.success, "{}", result.stderr);
+        let records: Vec<(String, bool)> = {
+            let conn = state.0.lock().unwrap();
+            let mut stmt = conn.prepare("SELECT id, execution_checkpoint_json FROM agent_child_runs WHERE parent_run_id=?1 AND purpose='plan_review'").unwrap();
+            stmt.query_map([&run], |row| {
+                let id: String = row.get(0)?;
+                let raw: String = row.get(1)?;
+                let checkpoint: Value = serde_json::from_str(&raw).unwrap();
+                let state=&checkpoint["state"];
+                assert!(state["dispatch_input"]["params"].get("plan_review").is_none());
+                assert!(state["main_review"].get("can_finalize").is_none() || state["main_review"]["can_finalize"].is_null());
+                let opt = state["dispatch_input"]["params"]["inherit_parent_context"].as_bool().unwrap();
+                Ok((id, opt))
+            }).unwrap().collect::<Result<_,_>>().unwrap()
+        };
+        assert_eq!(records.len(), 2);
+        for (id, should_inherit) in &records {
+            let program = crate::agent::child_reviewer::main_executor::load(&f.data.db, id).unwrap().unwrap();
+            assert_eq!(program.parent_prefix.is_some(), *should_inherit);
+        }
+        for _ in 0..200 {
+            if f.requests.lock().unwrap().len() >= 3 { break; }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        {
+            let requests = f.requests.lock().unwrap();
+            let parent = requests[0]["messages"].as_array().unwrap();
+            assert!(requests.len() >= 3, "both reviewers must actually send a request");
+            let first_two = &requests[1..3];
+            assert_eq!(first_two.iter().filter(|req| req["messages"].as_array().unwrap().starts_with(parent)).count(), 1);
+            assert_eq!(first_two.iter().filter(|req| req["messages"].as_array().unwrap().iter().any(|m|m["content"].as_str().is_some_and(|s|s.contains(canary)))).count(),1);
+        }
+        let _ = stop.send(1);
+        workspace_access::revoke_session(&session);
+    });
 }

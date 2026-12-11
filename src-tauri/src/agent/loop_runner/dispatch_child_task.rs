@@ -470,8 +470,10 @@ async fn dispatch_inner(
     };
     let parent_prefix = ctx.context.last_parent_request_prefix.as_deref().filter(|prefix| {
         existing.is_none() && effective == "dispatch" && model_selection.model_id == parent_model
-            && prefix.belongs_to(ctx.context)
-    });
+            && crate::agent::task_context::prefer_parent_context(params.get("inherit_parent_context"))
+            && execution.allowed_tools.is_none() && prefix.belongs_to(ctx.context)
+    }).map(|prefix| prefix.clone().record_plan_scope(ctx.context, ctx.final_session_id))
+        .filter(|prefix| prefix.for_plan(ctx.context, ctx.final_session_id, ctx.workspace_dir));
     let id = match existing {
         Some(id) => id,
         None => crate::agent::child_reviewer::begin_child_run_extended(
@@ -512,7 +514,7 @@ async fn dispatch_inner(
         &params, &role_context, parent_goal, &investigation_reference, &parent_tmp, &id, prefix,
     );
     let goal = build_goal(&parent_goal, None);
-    let delegated_context = parent_prefix.map(|prefix| {
+    let delegated_context = parent_prefix.as_ref().map(|prefix| {
         let parent_goal = if prefix.contains_goal(ctx.context) { "" } else { &parent_goal };
         let compact = build_goal(parent_goal, Some(prefix));
         crate::agent::task_context::DelegatedContext::new(ctx.context, prefix, &goal, compact)

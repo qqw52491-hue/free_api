@@ -173,7 +173,7 @@ impl ContextRenderer {
     }
 
     fn render_plan_gate_status(gate: Option<&PlanGateProjection>) -> String {
-        const SUBMIT_PLAN_HINT: &str = r#"单独输出 {"submit_plan":{"plan_summary":"实际方案","evidence_refs":["实际读取的路径或回执"]}}。派发方案审查时，证据策略为 code_refs、operational_probes 或无分流判决，须填写实际证据引用。"#;
+        const SUBMIT_PLAN_HINT: &str = r#"单独输出 {"submit_plan":{"plan_summary":"实际方案","evidence_refs":["实际读取的路径或回执"]}}。派发方案审查时，证据策略为 code_refs、operational_probes 或无分流判决，须填写实际证据引用。通常复用兼容父上下文；仅当材料完全自包含或旧历史会干扰时，可在 submit_plan 同级写 "inherit_parent_context":false，不改变审查门槛。"#;
         let Some(gate) = gate else {
             return String::new();
         };

@@ -252,7 +252,7 @@ pub(crate) async fn spawn_child_reviewer_with_plan_reuse(
     let current_params = retire_consumer_params(params);
     let params = &current_params;
     crate::agent::control::mark_stage(parent_session_id, "child_spawn:parse_request");
-    crate::agent::execution::runtime::ExecutionConfig::parse(params,"reviewer")?;
+    let execution = crate::agent::execution::runtime::ExecutionConfig::parse(params,"reviewer")?;
     let mut effective_identity=identity.clone();
     effective_identity.dispatch_input=Some(json!({"params":params,"persona":persona}).to_string());
     if let Some(value)=params.get("execution") {effective_identity.execution_config=Some(value.to_string());}
@@ -532,17 +532,32 @@ pub(crate) async fn spawn_child_reviewer_with_plan_reuse(
     if let Some(handle) = app.as_ref() {
         // The desktop executor uses the normal model configuration (the reduced
         // max_tokens above applies only to the legacy headless adapter).
-        let parent_prefix = if (is_plan_review && identity.purpose.as_deref() == Some("plan_review"))
-            || (!is_plan_review && identity.purpose.as_deref() == Some("stage_review"))
+        // Purpose comes from the host dispatch, not from tool arguments. The
+        // plan_review flag controls plan-specific output/finalization rights;
+        // direct formal reviewers intentionally lack it but may share evidence.
+        let purpose = identity.purpose.as_deref();
+        let formal_plan = purpose == Some("plan_review");
+        let parent_prefix = if execution.workspace.is_some() || execution.allowed_tools.is_some() {
+            Err("member_isolated_execution")
+        } else if formal_plan
+            || (!is_plan_review && matches!(purpose, Some("stage_review" | "ad_hoc")))
         {
-            plan_reuse.and_then(|reuse| {
-                let wire_config = ModelConfig::from_db_state(db, model_id).ok()?;
-                reuse.for_member(parent_session_id, workspace_root, &wire_config,
+            plan_reuse.ok_or("no_dispatch_candidate").and_then(|reuse| {
+                let wire_config = ModelConfig::from_db_state(db, model_id)
+                    .map_err(|_| "member_config_unavailable")?;
+                reuse.member_with_reason(parent_session_id, workspace_root, &wire_config,
                     reasoning_effort.as_str(), &messages)
             })
         } else {
-            None
+            Err("ineligible_review_purpose")
         };
+        if formal_plan {
+            crate::agent::telemetry::record_plan_prefix(
+                db, parent_session_id, Some(parent_run_id), None, Some(&child_run_id), "member",
+                parent_prefix.as_ref().map_or_else(|reason| *reason, |_| "inherited"),
+            );
+        }
+        let parent_prefix = parent_prefix.ok();
         let program = main_executor::ReviewProgram {
             parent_prefix,
             parent_session: parent_session_id.into(), workspace: workspace_root.into(),

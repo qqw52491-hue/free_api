@@ -233,6 +233,19 @@ pub fn init_db(path: &PathBuf) -> Result<Connection> {
             updated_at TEXT NOT NULL
         );
 
+        CREATE TABLE IF NOT EXISTS agent_review_prefix_diagnostics (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            session_id TEXT NOT NULL,
+            run_id TEXT,
+            step_id INTEGER,
+            child_run_id TEXT,
+            phase TEXT NOT NULL,
+            reason TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_agent_review_prefix_diagnostics_session
+            ON agent_review_prefix_diagnostics(session_id, id);
+
         CREATE TABLE IF NOT EXISTS agent_card_sections (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             session_id TEXT NOT NULL,

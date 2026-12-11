@@ -749,27 +749,56 @@ pub(crate) async fn call_llm(
                 }
                 let calibration_history_estimate =
                     (uses_primary_prompt && !inherited_prefix).then_some(history_estimate_at_request);
-                let parent_request_prefix = if uses_primary_prompt
-                    && (crate::agent::dispatcher::is_finish_instruction(&inst)
-                        || inst.prepare_finish.is_some()
-                        || (inst.submit_plan.is_some() && !inherited_prefix)
-                        || (!inherited_prefix && (!inst.todo_update.is_empty() || inst.review_contract_update.is_some()))
-                        || crate::agent::child_task::is_dispatch_instruction(&inst))
+                // Follow the same alias recognition as the dispatcher without
+                // rewriting the returned instruction or losing its opt-out flag.
+                let normalized = inst.unwrap_standalone_tool_alias();
+                let dispatch_inst = normalized.as_ref().unwrap_or(&inst);
+                let plan_submission = dispatch_inst.submit_plan.is_some();
+                let direct_reviewer = inst.get_tool().eq_ignore_ascii_case("child_reviewer");
+                let preference = |value: Option<&serde_json::Value>| {
+                    if crate::agent::task_context::prefer_parent_context(value) { Ok(()) }
+                    else if value == Some(&serde_json::Value::Bool(false)) { Err("explicit_opt_out") }
+                    else { Err("invalid_preference") }
+                };
+                let capture = if !uses_primary_prompt {
+                    Err("regeneration_request")
+                } else if let Err(reason) = preference(inst.extra_fields.get("inherit_parent_context"))
+                    .and_then(|()| preference(inst.get_params().get("inherit_parent_context")))
                 {
-                    crate::agent::task_context::ParentRequestPrefix::capture(
+                    Err(reason)
+                } else if crate::agent::dispatcher::is_finish_instruction(&inst)
+                        || dispatch_inst.prepare_finish.is_some()
+                        || (plan_submission && !inherited_prefix)
+                        || (!inherited_prefix && (!inst.todo_update.is_empty() || inst.review_contract_update.is_some()))
+                        || (!inherited_prefix && direct_reviewer)
+                        || (!inherited_prefix && messages.side_effects.len() > messages.inherited_side_effects_count)
+                        || crate::agent::child_task::is_dispatch_instruction(&inst)
+                {
+                    crate::agent::task_context::ParentRequestPrefix::capture_with_reason(
                         messages, &config, reasoning_effort, token_usage.prompt_tokens.max(0) as usize, api_values,
-                    ).map(|prefix| if inst.submit_plan.is_some() {
+                    ).map(|prefix| if plan_submission || direct_reviewer {
                         prefix.record_plan_scope(messages, session_id)
                     } else {
                         prefix
                     })
                 } else {
-                    None
+                    Err(if inherited_prefix { "already_inherited" } else { "ineligible_action" })
                 };
+                if plan_submission || direct_reviewer {
+                    let reason = match &capture {
+                        Ok(prefix) if prefix.is_plan_scope() => "captured",
+                        Ok(_) => "parent_scope_not_eligible",
+                        Err(reason) => reason,
+                    };
+                    crate::agent::telemetry::record_plan_prefix(
+                        state.inner(), session_id, run_id, Some(step_id), None,
+                        if plan_submission { "capture" } else { "capture_direct" }, reason,
+                    );
+                }
                 let request = InstructionRequest {
                     model_name: config.model_name,
                     usage: RequestUsageSnapshot::new(&token_usage, usage_source),
-                    parent_request_prefix,
+                    parent_request_prefix: capture.ok(),
                 };
                 return Ok((
                     inst,

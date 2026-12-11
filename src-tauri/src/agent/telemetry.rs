@@ -89,6 +89,24 @@ pub fn record_llm_call(db: &DbState, record: &LlmCallRecord) {
     }
 }
 
+/// 正式方案审查前缀的纯观测。仅写宿主 ID 与固定原因码，不记录请求内容。
+pub(crate) fn record_plan_prefix(
+    db: &DbState, session: &str, run: Option<&str>, step: Option<usize>,
+    child: Option<&str>, phase: &'static str, reason: &'static str,
+) {
+    if let Ok(conn) = db.0.lock() {
+        if conn.execute(
+            "INSERT INTO agent_review_prefix_diagnostics
+             (session_id, run_id, step_id, child_run_id, phase, reason, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            rusqlite::params![session, run, step.map(|s| s as i64), child, phase, reason,
+                chrono::Utc::now().to_rfc3339()],
+        ).is_err() {
+            eprintln!("[plan-prefix] diagnosis persistence failed: {phase}/{reason}");
+        }
+    }
+}
+
 /// 记录一次尾部状态卡的分段字节量（审计四问前置取证：先量后裁）。
 /// 尽力写入、失败只打日志——观测不许影响被观测的循环。
 pub fn record_card_sections(

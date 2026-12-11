@@ -89,6 +89,7 @@ const SESSION_SCOPED_TABLES: &[(&str, SessionKey)] = &[
     ("agent_memory_nodes", SessionKey::SessionId),
     ("agent_lesson_recalls", SessionKey::SessionId),
     ("agent_card_sections", SessionKey::SessionId),
+    ("agent_review_prefix_diagnostics", SessionKey::SessionId),
     ("agent_gate_fires", SessionKey::SessionId),
     ("agent_stage_marks", SessionKey::SessionId),
     ("chat_messages", SessionKey::SessionId),
@@ -452,6 +453,8 @@ mod tests {
              VALUES ('s1', 'done', '2026-01-01'), ('s2', 'done', '2026-01-01');
              INSERT INTO agent_card_sections (session_id, step_id, card_level, sections_json, total_bytes, created_at)
              VALUES ('s1', 1, 'full', '{}', 10, '2026-01-01');
+             INSERT INTO agent_review_prefix_diagnostics (session_id, phase, reason, created_at)
+             VALUES ('s1', 'capture', 'captured', '2026-01-01');
              INSERT INTO agent_gate_fires (run_id, session_id, step_id, gate, route, created_at)
              VALUES ('r1', 's1', 1, 'g', 'r', '2026-01-01');
              INSERT INTO agent_run_traces (id, session_id, goal, status, steps_json, started_at, updated_at)
