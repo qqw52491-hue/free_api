@@ -650,6 +650,17 @@ async fn evaluate_finish_diff_once<R: tauri::Runtime>(
             .unwrap_or_else(|e|format!("查询失败：{e}；不能据此判断没有子任务。"));
         execution_evidence.append(&format!("\n【宿主子执行状态目录（可翻页）】\n{children}\n按需用 read_child_result 和 list_execution_steps 核对原文；本目录不认证子任务自述。"));
     }
+    let uses_main_executor = finish_review_uses_main_executor(app);
+    if uses_main_executor && !triage.is_some_and(|hint| hint.final_review_mode.eq_ignore_ascii_case("artifact_quality")) {
+        let source_prefix = inherited_candidate.filter(|prefix| {
+            prefix.can_compare_review_sources(context, session_id, workspace)
+        });
+        if let Some((full, compact)) = explicit_review_source_pair(context, workspace, session_id, source_prefix) {
+            let inherited_text = execution_evidence.compact.get_or_insert_with(|| execution_evidence.full.clone());
+            inherited_text.push_str(&compact);
+            execution_evidence.full.push_str(&full);
+        }
+    }
     let evidence_start = review_material.len();
     review_material.push_str(&execution_evidence.full);
     let evidence_end = review_material.len();
@@ -873,7 +884,6 @@ async fn evaluate_finish_diff_once<R: tauri::Runtime>(
     // 取证预算必须在组 prompt 前读取：预算为 0 时工具段要整体裁掉——
     // 否则审查者被邀请使用注定被拒的工具，白烧调用还可能触发 fail-open。
     let forensic_budget = crate::agent::review_tools::forensic_budget();
-    let uses_main_executor = finish_review_uses_main_executor(app);
     let render_system_prompt = |inherited: Option<&crate::agent::task_context::ParentRequestPrefix>| {
         let mut prompt = build_finish_review_system_prompt(
             uses_main_executor, forensic_budget, verify_obligations.len(), &persona_extra, inherited,
@@ -1025,7 +1035,7 @@ async fn evaluate_finish_diff_once<R: tauri::Runtime>(
                         &compact_material,
                         compact_note,
                     );
-                    prefix.clone().with_compact_goal(
+                    prefix.clone().with_review_evidence_goal(
                         &crate::agent::task_context::review_goal(&messages),
                         crate::agent::task_context::review_goal(&[json!({"role":"user","content":compact})]),
                     ).with_compact_system(

@@ -23,6 +23,7 @@ pub(crate) fn review_retry_allowed() -> bool {
 
 mod baseline;
 mod evidence;
+pub(crate) use evidence::explicit_review_source_pair;
 mod execution_history;
 pub(crate) use execution_history::{execution_steps_page, recent_execution_steps, review_history_tool, review_run_session};
 mod task_files;

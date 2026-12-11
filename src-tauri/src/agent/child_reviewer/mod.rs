@@ -532,7 +532,9 @@ pub(crate) async fn spawn_child_reviewer_with_plan_reuse(
     if let Some(handle) = app.as_ref() {
         // The desktop executor uses the normal model configuration (the reduced
         // max_tokens above applies only to the legacy headless adapter).
-        let parent_prefix = if is_plan_review && identity.purpose.as_deref() == Some("plan_review") {
+        let parent_prefix = if (is_plan_review && identity.purpose.as_deref() == Some("plan_review"))
+            || (!is_plan_review && identity.purpose.as_deref() == Some("stage_review"))
+        {
             plan_reuse.and_then(|reuse| {
                 let wire_config = ModelConfig::from_db_state(db, model_id).ok()?;
                 reuse.for_member(parent_session_id, workspace_root, &wire_config,

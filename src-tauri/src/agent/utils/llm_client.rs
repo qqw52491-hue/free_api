@@ -753,6 +753,7 @@ pub(crate) async fn call_llm(
                     && (crate::agent::dispatcher::is_finish_instruction(&inst)
                         || inst.prepare_finish.is_some()
                         || (inst.submit_plan.is_some() && !inherited_prefix)
+                        || (!inherited_prefix && (!inst.todo_update.is_empty() || inst.review_contract_update.is_some()))
                         || crate::agent::child_task::is_dispatch_instruction(&inst))
                 {
                     crate::agent::task_context::ParentRequestPrefix::capture(

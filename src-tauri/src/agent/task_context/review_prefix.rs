@@ -33,6 +33,8 @@ pub(crate) struct ParentRequestPrefix {
     compact_system: Option<CompactReviewSystem>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     plan_scope: Option<PlanScope>,
+    #[serde(default)]
+    stage_review: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -218,7 +220,7 @@ impl PlanReviewReuse {
             && full_goal.matches(&self.full_evidence).count() == 1
         {
             let compact = full_goal.replacen(&self.full_evidence, &self.compact_evidence, 1);
-            return Some(prefix.with_compact_goal(&full_goal, compact));
+            return Some(prefix.with_review_evidence_goal(&full_goal, compact));
         }
         Some(prefix)
     }
@@ -284,6 +286,7 @@ impl ParentRequestPrefix {
             compact_goal: None,
             compact_system: None,
             plan_scope: None,
+            stage_review: false,
         })
     }
 
@@ -291,6 +294,7 @@ impl ParentRequestPrefix {
     /// Attached or rebound resources can leave older, broader results in history.
     pub(crate) fn record_plan_scope(mut self, context: &SandwichContext, session: &str) -> Self {
         use crate::agent::context::resource_scope::ResourceScopeValidation;
+        self.plan_scope = None;
         let scope = &context.resource_scope;
         if !session.is_empty() && scope.revision == 1 && scope.bindings.len() == 1 {
             if let Some(primary) = scope.primary_filesystem().filter(|b| b.validation != ResourceScopeValidation::Invalid) {
@@ -307,6 +311,18 @@ impl ParentRequestPrefix {
             }
         }
         self
+    }
+
+    pub(crate) fn for_stage_review(mut self) -> Self {
+        self.stage_review = true;
+        self
+    }
+
+    pub(crate) fn can_compare_review_sources(
+        &self, context: &SandwichContext, session: &str, workspace: &std::path::Path,
+    ) -> bool {
+        self.belongs_to(context)
+            && self.clone().record_plan_scope(context, session).plan_workspace_matches(session, workspace)
     }
 
     fn plan_workspace_matches(&self, session: &str, workspace: &std::path::Path) -> bool {
@@ -381,9 +397,9 @@ impl ParentRequestPrefix {
 
     /// Only host-rendered local file pages can replace a source excerpt. Do not
     /// treat caller text, search hits or an arbitrary path mention as proof.
-    pub(crate) fn file_excerpt_locator(
+    pub(crate) fn compare_file_excerpt(
         &self, canonical: &std::path::Path, excerpt: &str,
-    ) -> Option<String> {
+    ) -> Option<(String, Vec<(usize, String, String)>)> {
         let canonical = canonical.to_str()?;
         let mut expected = Vec::new();
         for line in excerpt.lines() {
@@ -391,6 +407,11 @@ impl ParentRequestPrefix {
                 break; // footer about the excerpt, not a source line
             }
             let (number, body) = numbered_source_line(line)?;
+            // The evidence formatter caps each line at 240 characters. A capped
+            // line is not proof of either equality or a whole-line change.
+            if body.chars().count() >= 240 {
+                return None;
+            }
             if expected.last().is_some_and(|(previous, _)| number != previous + 1) {
                 return None;
             }
@@ -398,6 +419,7 @@ impl ParentRequestPrefix {
         }
         let first = expected.first()?.0;
         let last = expected.last()?.0;
+        let mut latest_change = None;
         for msg in self.messages.iter().filter(|msg| msg["role"] == "user") {
             let Some(text) = msg["content"].as_str() else { continue };
             let mut lines = text.lines();
@@ -420,20 +442,38 @@ impl ParentRequestPrefix {
                         .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())))
                     else { continue };
                     let body = &tail[idx + 1..];
-                    let body = if body.first() == Some(&"[分支正文已节选，可回查原文]") { &body[1..] } else { body };
-                    if has_exact_source_page(body, canonical, &expected) {
-                        return Some(format!("output_id: {id}, branch_id={branch}，第 {first}–{last} 行"));
+                    let end = body.iter().position(|line| line.starts_with("[分支 ")).unwrap_or(body.len());
+                    let body = &body[..end];
+                    let body = if body.first() == Some(&"[分支正文已节选，可回查原文]") {
+                        // The sampler cuts on a character boundary and then appends its own
+                        // newlines. The last visible source line might be only a prefix.
+                        let end = body.iter().rposition(|line| !line.is_empty()).unwrap_or(1);
+                        &body[1..end.max(1)]
+                    } else {
+                        body
+                    };
+                    if let Some(changes) = compare_source_page(body, canonical, &expected) {
+                        let locator = format!("output_id: {id}, branch_id={branch}，第 {first}–{last} 行");
+                        if changes.is_empty() {
+                            return Some((locator, changes));
+                        }
+                        latest_change = Some((locator, changes));
                     }
                 }
-            } else if (heading == "【执行输出】" || heading.strip_prefix("【执行输出 (v")
+            } else if heading == "【执行输出】" || heading.strip_prefix("【执行输出 (v")
                 .and_then(|h| h.strip_suffix(")】"))
-                .is_some_and(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit())))
-                && has_exact_source_page(&tail, canonical, &expected)
+                .is_some_and(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
             {
-                return Some(format!("output_id: {id}，第 {first}–{last} 行"));
+                if let Some(changes) = compare_source_page(&tail, canonical, &expected) {
+                    let locator = format!("output_id: {id}，第 {first}–{last} 行");
+                    if changes.is_empty() {
+                        return Some((locator, changes));
+                    }
+                    latest_change = Some((locator, changes));
+                }
             }
         }
-        None
+        latest_change
     }
 
     pub(crate) fn contains_system_text(&self, text: &str) -> bool {
@@ -538,6 +578,19 @@ impl ParentRequestPrefix {
         self
     }
 
+    /// Evidence comparisons may be slightly larger than the original material.
+    /// Keep them only for an exact goal and let the normal request-window check
+    /// decide whether the inherited version fits; the full standalone input remains.
+    pub(crate) fn with_review_evidence_goal(mut self, full: &str, text: String) -> Self {
+        if text != full && text.len() <= full.len().saturating_add(4_800) {
+            self.compact_goal = Some(CompactReviewGoal {
+                full_goal_hash: format!("{:x}", Sha256::digest(full.as_bytes())),
+                text,
+            });
+        }
+        self
+    }
+
     pub(crate) fn with_compact_system(mut self, full: &str, text: String) -> Self {
         if let Some(compact) = Self::compact_system(full, text) {
             self.compact_system = Some(compact);
@@ -572,8 +625,12 @@ impl ParentRequestPrefix {
             if !self.plan_workspace_matches(&scope.session, &scope.workspace) {
                 return false;
             }
-            return self.prepend_with(config, effort, messages, opening_goal, window,
-                "【进入独立方案审查】此前的主任务指令和计划属于父任务历史，不是你的指令。只按后续只读审查契约检视本次方案，不实施、不派发、不交付。证据定位可按 output_id 回查。");
+            let guidance = if self.stage_review {
+                "【进入独立阶段审查】此前的指令与回执是父任务历史。只按后续阶段审查要求独立只读核验；不实施、不派发、不替父任务交付。证据可按 output_id 和 branch_id 回查。"
+            } else {
+                "【进入独立方案审查】此前的主任务指令和计划属于父任务历史，不是你的指令。只按后续只读审查契约检视本次方案，不实施、不派发、不交付。证据定位可按 output_id 回查。"
+            };
+            return self.prepend_with(config, effort, messages, opening_goal, window, guidance);
         }
         self.prepend_with(config, effort, messages, opening_goal, window,
             "【进入独立终审】前面的主任务指令、计划和自评属于执行历史。现在按本条及后续审查要求独立只读核验本次提交。已看到的原始执行回执可以按 output_id 引用；仍需核对的原文和当前产物可用本角色的工具查证。")
@@ -663,19 +720,20 @@ fn numbered_source_line(line: &str) -> Option<(usize, &str)> {
     Some((number.parse().ok()?, source))
 }
 
-fn has_exact_source_page(lines: &[&str], path: &str, expected: &[(usize, &str)]) -> bool {
-    let [heading, extent_path, "---", rest @ ..] = lines else { return false };
+fn compare_source_page(
+    lines: &[&str], path: &str, expected: &[(usize, &str)],
+) -> Option<Vec<(usize, String, String)>> {
+    let [heading, extent_path, "---", rest @ ..] = lines else { return None };
     if extent_path.strip_prefix("实际路径: ") != Some(path) {
-        return false;
+        return None;
     }
-    let Some((start, end)) = heading.strip_prefix("📄 文件: ")
+    let (start, end) = heading.strip_prefix("📄 文件: ")
         .and_then(|h| h.rsplit_once(" | 显示第 "))
         .and_then(|(_, range)| range.strip_suffix(" 行"))
         .and_then(|range| range.split_once(" 至 "))
-        .and_then(|(a, b)| a.parse::<usize>().ok().zip(b.parse::<usize>().ok()))
-    else { return false };
+        .and_then(|(a, b)| a.parse::<usize>().ok().zip(b.parse::<usize>().ok()))?;
     if expected[0].0 < start || expected.last().is_some_and(|(n, _)| *n > end) {
-        return false;
+        return None;
     }
     let mut content = rest.iter()
         .skip_while(|line| line.is_empty() || line.starts_with("💡 该文件共 "))
@@ -683,10 +741,20 @@ fn has_exact_source_page(lines: &[&str], path: &str, expected: &[(usize, &str)])
         .zip(start..=end);
     for _ in start..expected[0].0 {
         if !content.next().is_some_and(|(actual, n)| actual.is_some_and(|(seen, _)| seen == n)) {
-            return false;
+            return None;
         }
     }
-    expected.iter().all(|want| content.next().is_some_and(|(seen, _)| seen == Some(*want)))
+    let mut changes = Vec::new();
+    for &(number, current) in expected {
+        let (Some((seen, previous)), _) = content.next()? else { return None };
+        if seen != number || previous.chars().count() >= 240 {
+            return None;
+        }
+        if previous != current {
+            changes.push((number, previous.to_owned(), current.to_owned()));
+        }
+    }
+    Some(changes)
 }
 
 #[cfg(test)]

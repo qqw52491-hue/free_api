@@ -385,6 +385,20 @@ pub async fn dispatch(
         extras.push(write_context.clone());
     }
 
+    let stage_prefix = context.last_parent_request_prefix.as_deref()
+        .filter(|prefix| prefix.belongs_to(context))
+        .map(|prefix| prefix.clone().record_plan_scope(context, session_id).for_stage_review())
+        .filter(|prefix| prefix.for_plan(context, session_id, workspace));
+    let source_pair = crate::agent::reviewer_gatekeeper::explicit_review_source_pair(
+        context, workspace, session_id, stage_prefix.as_ref(),
+    );
+    let stage_reuse = stage_prefix.as_ref().zip(source_pair.as_ref())
+        .filter(|(_, (full, compact))| full != compact)
+        .map(|(prefix, (full, compact))| crate::agent::task_context::PlanReviewReuse {
+            prefix: prefix.clone(), full_evidence: full.clone(), compact_evidence: compact.clone(),
+        });
+    let source_context = source_pair.as_ref().map(|(full, _)| full.as_str()).unwrap_or("");
+
     if let Some(model_to_use) = base_reviewer {
         let evidence = build_stage_evidence(context, workspace, None, &extras);
         let question = "阶段级写入审查：审查当前阶段变更是否满足阶段目标且无 blocking 缺陷".to_string();
@@ -394,6 +408,7 @@ pub async fn dispatch(
             "model": &model_to_use,
             "question": question,
             "evidence_excerpt": evidence,
+            "specialized_context": source_context,
             "parent_workflow_context": crate::agent::review_team::parent_workflow_context(checkpoint),
             "parent_task_goal": context.effective_goal(),
         });
@@ -412,7 +427,7 @@ pub async fn dispatch(
         .with_effort(model_routing.reasoning_effort_for(&routing.tier));
 
         let child_run_id = envelope
-            .dispatch(Some(app.clone()), db, workspace, interrupt_rx)
+            .dispatch_with_plan_reuse(Some(app.clone()), db, workspace, interrupt_rx, stage_reuse.as_ref())
             .await?;
 
         record_stage_dispatch(checkpoint, context, &stage_batch_id, &child_run_id, &envelope);
@@ -459,6 +474,7 @@ pub async fn dispatch(
             "model": &model_to_use,
             "question": question,
             "evidence_excerpt": evidence,
+            "specialized_context": source_context,
             "parent_workflow_context": crate::agent::review_team::parent_workflow_context(checkpoint),
             "parent_task_goal": context.effective_goal(),
         });
@@ -492,7 +508,7 @@ pub async fn dispatch(
             envelope = envelope.with_custom_schema(schema);
         }
 
-        let child_run_id = match envelope.dispatch(Some(app.clone()), db, workspace, interrupt_rx.clone()).await {
+        let child_run_id = match envelope.dispatch_with_plan_reuse(Some(app.clone()), db, workspace, interrupt_rx.clone(), stage_reuse.as_ref()).await {
             Ok(id) => id,
             Err(error) => {
                 let notice = format!("{} 未启动：{error}", card.label);

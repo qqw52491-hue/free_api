@@ -985,6 +985,42 @@ pub(crate) fn resolve_evidence_refs(
         .map(|(full, _)| full)
 }
 
+/// Resolve only explicitly cited code ranges for stage and final review.
+pub(crate) fn explicit_review_source_pair(
+    context: &SandwichContext,
+    workspace: &Path,
+    session_id: &str,
+    inherited: Option<&ParentRequestPrefix>,
+) -> Option<(String, String)> {
+    let root = workspace.canonicalize().ok()?;
+    let binding = context.resource_scope.primary_filesystem()?;
+    if binding.validation == crate::agent::context::resource_scope::ResourceScopeValidation::Invalid
+        || Path::new(&binding.locator).canonicalize().ok()? != root
+    {
+        return None;
+    }
+    let verification = context.change_verification.iter().filter(|v| v.status == "verified")
+        .flat_map(|v| &v.evidence_refs);
+    let claims = context.review_contract.iter().flat_map(|c| &c.obligations)
+        .filter(|o| o.status == "evidenced").flat_map(|o| &o.evidence_refs);
+    let mut seen = std::collections::HashSet::new();
+    let refs: Vec<_> = verification.chain(claims).filter_map(|reference| {
+        let (path, range) = parse_ref_range(reference);
+        let (first, last) = range?;
+        if first == 0 || last < first { return None; }
+        let target = Path::new(path);
+        let ext = target.extension()?.to_str()?.to_ascii_lowercase();
+        if !matches!(ext.as_str(), "rs" | "py" | "js" | "jsx" | "ts" | "tsx" | "vue" | "svelte"
+            | "go" | "java" | "kt" | "c" | "h" | "cc" | "cpp" | "hpp" | "cs" | "rb" | "php"
+            | "swift" | "sql" | "sh" | "lua" | "html" | "css" | "scss" | "zig" | "ex" | "exs" | "scala" | "sol")
+        { return None; }
+        let canon = crate::agent::review_tools::resolve_read_path(workspace, None, session_id, target)?;
+        if !canon.starts_with(&root) || !canon.is_file() { return None; }
+        seen.insert((canon, first, last)).then(|| reference.clone())
+    }).take(6).collect();
+    resolve_evidence_refs_pair(workspace, session_id, &refs, &[], 3_600, inherited)
+}
+
 pub(crate) fn resolve_evidence_refs_pair(
     workspace: &Path,
     session_id: &str,
@@ -997,6 +1033,8 @@ pub(crate) fn resolve_evidence_refs_pair(
     let mut blocks: Vec<String> = Vec::new();
     let mut compact_blocks: Vec<String> = Vec::new();
     let mut used = 0usize;
+    // Optional comparison notes must not displace any of the current evidence.
+    let mut diff_budget = budget_chars.min(1_200);
     for r in refs {
         let (path_str, range) = parse_ref_range(r);
         if path_str.is_empty()
@@ -1016,16 +1054,14 @@ pub(crate) fn resolve_evidence_refs_pair(
         } else {
             std::fs::read_to_string(&canon).ok()
         };
-        let (block, reference) = match text {
+        let (block, comparison) = match text {
             Some(t) => {
                 let ex = render_ref_excerpt(&t, range, anchors);
                 if ex.trim().is_empty() {
                     continue;
                 }
-                let reference = inherited.and_then(|prefix| prefix.file_excerpt_locator(&canon, &ex))
-                    .map(|locator| format!("- {}（实际路径：{}；已在父前缀提供相同源码，可按 {} 回查）",
-                        r.trim(), canon.display(), locator));
-                (format!("- {}（实际路径：{}）\n```\n{}```", r.trim(), canon.display(), ex), reference)
+                let comparison = inherited.and_then(|prefix| prefix.compare_file_excerpt(&canon, &ex));
+                (format!("- {}（实际路径：{}）\n```\n{}```", r.trim(), canon.display(), ex), comparison)
             }
             None => (format!(
                 "- {}（{} 字节，非文本或过大，未摘录；审查员可用工具按需查看）",
@@ -1037,14 +1073,44 @@ pub(crate) fn resolve_evidence_refs_pair(
             continue;
         }
         used += n;
-        compact_blocks.push(reference.filter(|text| text.len() < block.len()).unwrap_or_else(|| block.clone()));
+        let compact = match comparison {
+            Some((locator, changes)) if changes.is_empty() => {
+                let reference = format!("- {}（实际路径：{}；已在父前缀提供相同源码，可按 {} 回查）",
+                    r.trim(), canon.display(), locator);
+                if reference.len() < block.len() { reference } else { block.clone() }
+            }
+            Some((locator, changes)) => {
+                let heading = format!(
+                    "\n父回执对照（{}，按行号比较，不判定插入或删除）：{} 行不同；以上当前摘录为准。",
+                    locator, changes.len()
+                );
+                let heading_len = heading.chars().count();
+                let mut with_diff = block.clone();
+                if heading_len <= diff_budget {
+                    with_diff.push_str(&heading);
+                    diff_budget -= heading_len;
+                    // JSON string syntax keeps source text on one inert display line.
+                    for (number, old, new) in &changes {
+                        let line = format!("\n  第 {number} 行：旧 {} → 当前 {}",
+                            serde_json::Value::from(old.as_str()), serde_json::Value::from(new.as_str()));
+                        let len = line.chars().count();
+                        if len > diff_budget { break; }
+                        with_diff.push_str(&line);
+                        diff_budget -= len;
+                    }
+                }
+                with_diff
+            }
+            None => block.clone(),
+        };
+        compact_blocks.push(compact);
         blocks.push(block);
     }
     if blocks.is_empty() {
         return None;
     }
     let render = |blocks: Vec<String>| format!(
-        "\n\n【📎 方案引用的证据原文（宿主按引用的 文件:行号 取出，非执行者转述）】\n{}",
+        "\n\n【📎 引用的证据原文（宿主按引用的 文件:行号 取出，非执行者转述）】\n{}",
         blocks.join("\n")
     );
     Some((render(blocks), render(compact_blocks)))
@@ -1103,7 +1169,8 @@ mod evidence_ref_tests {
             branch("$1", page("b.rs","let source = \"old version\";")),
             branch("$2", page("a.rs",&repeated)),
             branch("$3", page("same.rs",&same_basename)),
-            branch("$4", page("clip.rs","let source =").lines().take(6).collect::<Vec<_>>().join("\n")),
+            branch("$4", format!("[分支正文已节选，可回查原文]\n{}",
+                page("clip.rs", &clipped).lines().take(7).collect::<Vec<_>>().join("\n"))),
         );
         let direct = format!("【执行输出 (v4)】\noutput_id: direct\n{}", page("a.rs",&repeated));
         let parent = SandwichContext::new("fixture".into(), "test".into());
@@ -1118,12 +1185,71 @@ mod evidence_ref_tests {
         assert!(full.contains(&repeated));
         assert!(!compact.contains(&repeated));
         assert!(compact.contains("output_id: batch-1, branch_id=$2"));
-        assert!(!compact.contains("branch_id=$1") && !compact.contains("branch_id=$4"));
+        assert!(compact.contains("branch_id=$1") && !compact.contains("branch_id=$4"));
+        assert!(compact.contains("第 2 行：旧") && compact.contains("old version"));
+        assert!(compact.contains("以上当前摘录为准"));
+        assert!(!full.contains("父回执对照") && !full.contains("old version"));
         assert!(compact.contains(&changed) && compact.contains(&clipped) && compact.contains(&same_basename));
-        assert!(compact.len() < full.len());
         let (standalone, fallback) = resolve_evidence_refs_pair(root, "fixture", &refs, &[], 8000, None).unwrap();
         assert_eq!(full, standalone);
         assert_eq!(standalone, fallback);
+    }
+
+    #[test]
+    fn stage_and_final_only_expand_named_source_ranges() {
+        use crate::agent::context::resource_scope::{ResourceScopeContract, ResourceScopeSource};
+        let fixture = crate::agent::review_team::tests::TestDb::new();
+        let root = fixture.root.canonicalize().unwrap();
+        std::fs::write(root.join("a.rs"), "let count = 20;\n").unwrap();
+        std::fs::write(root.join("data.xlsx"), "office material").unwrap();
+        std::fs::write(root.join("note.txt"), "not code").unwrap();
+        let mut c = SandwichContext::new("system".into(), "goal".into());
+        c.resource_scope = ResourceScopeContract::bind_primary_filesystem(
+            &root.to_string_lossy(), ResourceScopeSource::SessionSelected);
+        c.review_contract = Some(serde_json::from_value(json!({"obligations":[{
+            "id":"test", "status":"evidenced",
+            "evidence_refs":["a.rs:1", "data.xlsx:1", "note.txt:1", "a.rs", "output_id:read"]
+        }]})).unwrap());
+        let (full, fallback) = explicit_review_source_pair(&c, &root, "fixture", None).unwrap();
+        assert_eq!(full, fallback);
+        assert!(full.contains("let count = 20;"));
+        assert!(!full.contains("office material") && !full.contains("not code"));
+        crate::agent::review_team::tests::seed_review_model(&fixture.db, "pro", "fixture-model", true);
+        let mut model = crate::llm::ModelConfig::from_db_state(&fixture.db, "pro").unwrap();
+        model.provider_capabilities = r#"{"mid_conversation_system":true}"#.into();
+        let prior = format!("【执行输出 (v4)】\noutput_id: read\n📄 文件: a.rs | 共 1 行 | 显示第 1 至 1 行\n实际路径: {}\n---\n   1: let count = 10;", root.join("a.rs").display());
+        let prefix = ParentRequestPrefix::capture(&c, &model, "auto", 100, vec![
+            json!({"role":"system", "content":"parent"}),
+            json!({"role":"user", "content":prior})
+        ]).unwrap();
+        assert!(prefix.can_compare_review_sources(&c, "fixture", &root));
+        let (full, compact) = explicit_review_source_pair(&c, &root, "fixture", Some(&prefix)).unwrap();
+        assert!(!full.contains("let count = 10;"));
+        assert!(compact.contains("output_id: read") && compact.contains("let count = 10;") && compact.contains("let count = 20;"));
+
+        let messages = vec![json!({"role":"system","content":"review rules"}), json!({"role":"user","content":full})];
+        let goal = crate::agent::task_context::review_goal(&messages);
+        let wire = vec![messages[0].clone(), json!({"role":"user","content":format!("【任务目标】\n{goal}")})];
+        for stage in [false, true] {
+            let prefix = if stage {
+                prefix.clone().record_plan_scope(&c,"fixture").for_stage_review()
+            } else { prefix.clone() };
+            let goal_with_diff = crate::agent::task_context::review_goal(&[json!({"role":"user","content":compact})]);
+            let prefix = prefix.with_review_evidence_goal(&goal, goal_with_diff);
+            let mut compatible = wire.clone();
+            assert!(prefix.prepend(&model, "auto", &mut compatible, &goal, 100_000));
+            let actual = compatible.last().unwrap()["content"].as_str().unwrap();
+            assert!(actual.contains("父回执对照") && actual.contains("let count = 20;"));
+            let guidance = compatible[2]["content"].as_str().unwrap();
+            assert!(guidance.contains(if stage {"独立阶段审查"} else {"独立终审"}));
+            assert!(guidance.contains("review rules"));
+            let mut fallback = wire.clone();
+            let mut other = model.clone();
+            other.model_id = "different".to_owned();
+            assert!(!prefix.prepend(&other, "auto", &mut fallback, &goal, 100_000));
+            assert!(!prefix.prepend(&model, "auto", &mut fallback, &goal, 1));
+            assert_eq!(fallback, wire);
+        }
     }
 
     #[test]
