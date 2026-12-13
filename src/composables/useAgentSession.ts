@@ -11,8 +11,20 @@ import { finishSummaryText } from "../utils/agentCompletionText";
 import { activeReviewAnchor, applyReviewProgress, type ReviewProgressItem } from "../components/agent/reviewProgress";
 import { historicalReviewer, updateReviewWorkerSteps } from "../components/agent/reviewWorkerSteps";
 import { isDeliveryCheckStep, isFinishStep, markCommittedDelivery } from "../components/agent/deliveryDisplay";
+import type { DeliveryFacts } from "../components/agent/types";
+
+function committedFacts(output: Record<string, unknown> | null): DeliveryFacts | undefined {
+    const facts = output?.delivery_facts as DeliveryFacts | undefined;
+    if (!facts || typeof facts.receipt !== "string" || !facts.receipt || facts.receipt !== output?.finalization_receipt
+        || typeof facts.verification?.status !== "string" || typeof facts.review?.status !== "string"
+        || !Array.isArray(facts.notices) || !facts.notices.every(note => typeof note === "string")
+        || (facts.host && (!Array.isArray(facts.host.checks) || !Number.isInteger(facts.host.step)
+            || !facts.host.checks.every(check => typeof check?.id === "string" && typeof check.exit === "string")))) return;
+    return facts;
+}
 
 export interface AgentHistoryTurn {
+    deliveryFacts?: DeliveryFacts;
     id: string;
     goal: string;
     goalMessageId?: string;
@@ -946,6 +958,7 @@ export function useAgentSession(sessionId: string, options?: UseAgentSessionOpti
             goalMessageId: toText(trace.goal_message_id) || undefined,
             status: toText(trace.status) || "running",
             steps,
+            deliveryFacts: trace.status === "succeeded" ? committedFacts(completion) : undefined,
             reviewers: Array.isArray(trace.reviewers) ? trace.reviewers.flatMap(value => historicalReviewer(value) ?? []) : [],
             summary: (() => {
                 const s = finishSummaryText(toText(completion.summary || completion.message || completion.result || completion.content));
@@ -957,6 +970,24 @@ export function useAgentSession(sessionId: string, options?: UseAgentSessionOpti
             startedAt,
             completedAt,
         };
+    }
+    // Only resolve sessions returned by the host for this conversation's child tree.
+    async function loadWorkerTrace(childId: string) {
+        const sessionId = activeSessionId.value;
+        if (!childTaskSnapshots.value.some(task => task.child_run_id === childId)) return;
+        const result = await invoke<{ child_run_id: string; child_session_id: string; delivery?: { output?: string; summary?: string } }>(
+            "control_child_task", { sessionId, action: "result", params: { child_run_id: childId } },
+        );
+        if (sessionId !== activeSessionId.value || result.child_run_id !== childId
+            || result.child_session_id !== "task-" + childId) return;
+        const traces = await invoke<{ id: string }[]>("get_session_run_traces", { sessionId: result.child_session_id });
+        if (sessionId !== activeSessionId.value) return;
+        const raw = traces.find(trace => trace.id === childId);
+        if (!raw) return;
+        const trace = normalizeRunTrace(raw);
+        const summary = result.delivery?.output || trace.summary || result.delivery?.summary;
+        return { steps: trace.steps, summary: typeof summary === "string" ? summary : "",
+            goal: trace.goal.split("【宿主提供")[0].trim() };
     }
     function isMessageInsideRun(message: PersistedConversationMessage, run: HistoryRunSnapshot) {
         return isMessageInsideRunInterval(traceTimestamp(message.created_at, 0), run);
@@ -1536,6 +1567,8 @@ export function useAgentSession(sessionId: string, options?: UseAgentSessionOpti
             } catch {
                 finishOutput.value = { summary: output };
             }
+            // 旧协议的 output 是模型原文，不接纳其中的宿主字段。
+            if (finishOutput.value) delete finishOutput.value.delivery_facts;
         }
         const finalStep = currentSteps.at(-1);
         const committedStepId = numberOrUndefined(payload.step_id);
@@ -3030,12 +3063,14 @@ export function useAgentSession(sessionId: string, options?: UseAgentSessionOpti
         teamState,
         teamWorkers,
         childTaskSnapshots,
+        loadWorkerTrace,
         isWaitingForHuman,
         humanWaitKey,
         canStart,
         completedToolCount,
         failedToolCount,
         finalSummary,
+        deliveryFacts: computed(() => committedFacts(finishOutput.value)),
         finalArtifacts,
         resources,
         isResourcesLoading,

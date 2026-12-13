@@ -532,7 +532,7 @@ watch(userInput, () => { nextTick(() => { const el = inputRef.value; if (el) { e
 .sidebar-empty { display: flex; flex-direction: column; align-items: center; gap: 8px; padding: 32px 16px; color: var(--text-4); font-size: 13px; }
 .session-item { display: flex; align-items: center; gap: 4px; padding: 10px 12px; border-radius: var(--radius-sm); cursor: pointer; transition: all 0.15s; }
 .session-item:hover { background: var(--surface-2); }
-.session-item.active { background: rgba(108,99,255,0.1); border: 1px solid rgba(108,99,255,0.15); }
+.session-item.active { background: rgba(var(--highlight-rgb, 108,99,255),0.1); border: 1px solid rgba(var(--highlight-rgb, 108,99,255),0.15); }
 .session-item-content { flex: 1; min-width: 0; }
 .session-title { font-size: 13px; font-weight: 500; color: var(--text-1); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .session-rename-input { background: var(--bg-2); border: 1px solid var(--accent); border-radius: 4px; color: var(--text-1); font-size: 13px; padding: 2px 6px; width: 100%; outline: none; font-family: var(--font); }
@@ -556,22 +556,22 @@ watch(userInput, () => { nextTick(() => { const el = inputRef.value; if (el) { e
 .welcome-desc { color: var(--text-3); font-size: 14px; }
 .welcome-tips { display: flex; gap: 14px; margin-top: 28px; }
 .tip-card { display: flex; flex-direction: column; align-items: center; gap: 10px; padding: 20px 28px; background: var(--bg-1); border: 1px solid var(--border-1); border-radius: var(--radius-lg); cursor: pointer; transition: all 0.18s; min-width: 140px; }
-.tip-card:hover { border-color: var(--accent); background: rgba(108,99,255,0.06); transform: translateY(-3px); box-shadow: var(--shadow-accent); }
+.tip-card:hover { border-color: var(--accent); background: rgba(var(--highlight-rgb, 108,99,255),0.06); transform: translateY(-3px); box-shadow: var(--shadow-accent); }
 .tip-icon { font-size: 24px; }
 .tip-text { font-size: 13px; color: var(--text-2); text-align: center; }
 
 .messages-list { padding: 20px 0; }
 .message-row { display: flex; gap: 14px; padding: 16px 28px; transition: background 0.15s; content-visibility: auto; contain-intrinsic-size: auto 84px; }
 .message-row:hover { background: var(--surface-1); }
-.message-row.assistant { background: rgba(108,99,255,0.03); }
-.message-row.assistant:hover { background: rgba(108,99,255,0.06); }
+.message-row.assistant { background: rgba(var(--highlight-rgb, 108,99,255),0.03); }
+.message-row.assistant:hover { background: rgba(var(--highlight-rgb, 108,99,255),0.06); }
 .message-avatar { width: 32px; height: 32px; border-radius: var(--radius-sm); background: var(--bg-2); border: 1px solid var(--border-2); display: flex; align-items: center; justify-content: center; font-size: 15px; flex-shrink: 0; }
 .message-row.assistant .message-avatar { background: linear-gradient(135deg, var(--bg-3), var(--bg-4)); border-color: var(--accent-glow); }
 .message-body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 6px; }
 .message-header { display: flex; align-items: center; gap: 8px; }
 .message-role { font-size: 12px; font-weight: 600; color: var(--text-2); }
 .message-time { font-size: 11px; color: var(--text-4); }
-.message-model { font-size: 10px; color: var(--accent-light); background: rgba(108,99,255,0.1); padding: 1px 6px; border-radius: 99px; }
+.message-model { font-size: 10px; color: var(--accent-light); background: rgba(var(--highlight-rgb, 108,99,255),0.1); padding: 1px 6px; border-radius: 99px; }
 .message-attachments { display: flex; flex-wrap: wrap; gap: 6px; }
 .attach-chip { display: inline-flex; align-items: center; gap: 4px; padding: 3px 10px; background: var(--surface-2); border: 1px solid var(--border-2); border-radius: 6px; font-size: 11px; color: var(--text-2); }
 .message-content { font-size: 14px; line-height: 1.7; }
@@ -680,8 +680,8 @@ watch(userInput, () => { nextTick(() => { const el = inputRef.value; if (el) { e
 
 /* 🧠 思考过程展示 */
 .thinking-block {
-  background: rgba(108, 99, 255, 0.04);
-  border: 1px solid rgba(108, 99, 255, 0.15);
+  background: rgba(var(--highlight-rgb, 108, 99, 255), 0.04);
+  border: 1px solid rgba(var(--highlight-rgb, 108, 99, 255), 0.15);
   border-left: 3px solid var(--accent);
   border-radius: 8px;
   overflow: hidden;
@@ -689,8 +689,8 @@ watch(userInput, () => { nextTick(() => { const el = inputRef.value; if (el) { e
   margin-bottom: 8px;
 }
 .thinking-block.collapsed {
-  border-color: rgba(108, 99, 255, 0.08);
-  background: rgba(108, 99, 255, 0.02);
+  border-color: rgba(var(--highlight-rgb, 108, 99, 255), 0.08);
+  background: rgba(var(--highlight-rgb, 108, 99, 255), 0.02);
 }
 .thinking-header {
   display: flex;
@@ -702,7 +702,7 @@ watch(userInput, () => { nextTick(() => { const el = inputRef.value; if (el) { e
   transition: background 0.15s;
 }
 .thinking-header:hover {
-  background: rgba(108, 99, 255, 0.06);
+  background: rgba(var(--highlight-rgb, 108, 99, 255), 0.06);
 }
 .thinking-icon {
   font-size: 14px;

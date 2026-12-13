@@ -116,6 +116,8 @@ pub(crate) fn commit_completed_run(
         }
     }
     if let Some(ref receipt) = checkpoint.pending_finalization {
+        // 覆盖模型同名字段，实时通知与历史记录共用同一份宿主投影。
+        emitted_finish["delivery_facts"] = receipt.delivery_facts(run_id);
         emitted_finish["handoff"]=json!(receipt.handoff);
         if let serde_json::Value::Object(ref mut map) = emitted_finish {
             map.insert(

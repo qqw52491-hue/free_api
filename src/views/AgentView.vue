@@ -1,5 +1,5 @@
 <template>
-    <div class="app-layout">
+    <div class="app-layout" data-appearance="v3">
         <!-- 移动端抽屉遮罩 -->
         <div
             v-if="mobileSidebarOpen"
@@ -8,10 +8,22 @@
         ></div>
 
         <!-- 侧边栏：集成对话、项目树、LLM 平台管理、插件、定时任务与技能库 -->
-        <aside class="app-sidebar" :class="{ collapsed: sidebarCollapsed, 'mobile-open': mobileSidebarOpen }">
+        <aside class="app-sidebar" :style="{ '--nav-width': navigation.width + 'px' }"
+            :class="{ collapsed: sidebarCollapsed, resizing: sidebarDrag !== null, 'mobile-open': mobileSidebarOpen }">
+            <div v-if="!sidebarCollapsed" class="nav-divider" role="separator" tabindex="0"
+                aria-label="导航栏宽度" aria-orientation="vertical"
+                :aria-valuemin="navigationMin" :aria-valuemax="navigation.max" :aria-valuenow="navigation.width"
+                title="拖动或按左右方向键调整导航栏，双击或按 Home 恢复默认宽度"
+                @pointerdown="startSidebarDrag" @pointermove="moveSidebarDrag"
+                @pointerup="endSidebarDrag" @lostpointercapture="endSidebarDrag"
+                @dblclick="sidebarWidth = navigationDefault"
+                @keydown.home.prevent="sidebarWidth = navigationDefault"
+                @keydown.left.prevent="sidebarWidth = Math.max(navigationMin, navigation.width - 16)"
+                @keydown.right.prevent="sidebarWidth = Math.min(navigation.max, navigation.width + 16)"
+            ></div>
             <header class="sidebar-brand-row">
                 <div v-if="!sidebarCollapsed" class="brand-lockup">
-                    <span class="brand-symbol">⚡</span>
+                    <span class="brand-symbol"><svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><path d="M14 2 4 14h7l-1 8 10-12h-7z"/></svg></span>
                     <strong>free api</strong>
                 </div>
                 <button
@@ -33,7 +45,7 @@
                     title="展开侧边栏"
                     @click="sidebarCollapsed = false"
                 >
-                    <span class="brand-symbol">⚡</span>
+                    <span class="brand-symbol"><svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><path d="M14 2 4 14h7l-1 8 10-12h-7z"/></svg></span>
                     <span class="expand-icon-wrap" aria-label="展开侧边栏">
                         <svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/></svg>
                     </span>
@@ -209,8 +221,6 @@
             <footer class="sidebar-footer">
                 <AppUpdateControl :collapsed="sidebarCollapsed" />
                 <ThemeToggle />
-                <span class="profile-dot">⚡</span>
-                <span v-if="!sidebarCollapsed" class="profile-name">free_api</span>
             </footer>
         </aside>
 
@@ -353,6 +363,8 @@
 </template>
 
 <script setup lang="ts">
+import { useStorage, useWindowSize } from "@vueuse/core";
+import { navigationDefault, navigationLayout, navigationMin } from "../components/agent/workbenchLayout";
 import { computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, reactive, ref, watch } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
@@ -384,6 +396,27 @@ const selectedProjectId = ref<string>("");
 const externalAgentsOpenedFromProject = ref(false);
 const allModels = ref<ModelOption[]>([]);
 const sidebarCollapsed = ref(false);
+const sidebarWidth = useStorage("agent.navigation-width", navigationDefault);
+const { width: viewportWidth } = useWindowSize();
+const sidebarDrag = ref<{ pointer: number; offset: number; width: number } | null>(null);
+const navigation = computed(() => navigationLayout(viewportWidth.value, sidebarDrag.value?.width ?? sidebarWidth.value));
+
+function startSidebarDrag(event: PointerEvent) {
+    if (!event.isPrimary || event.button !== 0 || sidebarDrag.value) return;
+    (event.currentTarget as HTMLElement).setPointerCapture(event.pointerId);
+    const width = navigation.value.width;
+    sidebarDrag.value = { pointer: event.pointerId, offset: event.clientX - width, width };
+}
+function moveSidebarDrag(event: PointerEvent) {
+    const drag = sidebarDrag.value;
+    if (drag?.pointer === event.pointerId) drag.width = event.clientX - drag.offset;
+}
+function endSidebarDrag(event: PointerEvent) {
+    if (sidebarDrag.value?.pointer !== event.pointerId) return;
+    sidebarWidth.value = navigation.value.width;
+    sidebarDrag.value = null;
+}
+
 const mobileSidebarOpen = ref(false);
 const renamingId = ref<string | null>(null);
 const renameText = ref("");
@@ -985,8 +1018,10 @@ onUnmounted(() => {
 /* ── 侧边栏 ── */
 .app-sidebar {
     display: flex;
-    width: 254px;
-    flex: 0 0 254px;
+    width: var(--nav-width);
+    flex: 0 0 var(--nav-width);
+    position: relative;
+    min-width: 0;
     flex-direction: column;
     border-right: 1px solid rgba(var(--theme-foreground-rgb), 0.08);
     background: var(--theme-bg-panel, #18181b);
@@ -994,6 +1029,24 @@ onUnmounted(() => {
     z-index: 10;
 }
 
+.app-sidebar.resizing { transition: none; user-select: none; }
+.nav-divider {
+    position: absolute;
+    inset: 0 -4px 0 auto;
+    width: 9px;
+    z-index: 5;
+    touch-action: none;
+    cursor: col-resize;
+}
+.nav-divider::after {
+    content: "";
+    position: absolute;
+    inset: 0 3px;
+    background: transparent;
+}
+.nav-divider:is(:hover, :focus-visible)::after, .resizing .nav-divider::after {
+    background: var(--theme-status-info);
+}
 .app-sidebar.collapsed {
     width: 64px;
     flex: 0 0 64px;
@@ -1002,6 +1055,7 @@ onUnmounted(() => {
 .sidebar-brand-row {
     display: flex;
     height: 52px;
+    flex-shrink: 0;
     align-items: center;
     justify-content: space-between;
     padding: 0 14px;
@@ -1349,7 +1403,7 @@ onUnmounted(() => {
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
-    font-size: 12.5px;
+    font-size: 13px;
 }
 
 .task-close,
@@ -1373,7 +1427,7 @@ onUnmounted(() => {
 .task-row:hover .task-close, .task-row:focus-within .task-close { display: block; }
 .task-row:hover .task-action-btn, .task-row:focus-within .task-action-btn { display: inline-flex; }
 .task-close:hover { color: var(--theme-text-primary, #fff); background: rgba(var(--theme-foreground-rgb), 0.15); }
-.task-action-btn:hover { color: var(--theme-status-accent, #a5b4fc); background: rgba(129, 140, 248, 0.15); }
+.task-action-btn:hover { color: var(--theme-status-accent, #a5b4fc); background: rgba(var(--highlight-rgb, 129, 140, 248), 0.15); }
 .task-action-btn.task-delete:hover { color: var(--theme-status-danger, #ed9caa); }
 
 .task-rename-box {
@@ -1392,8 +1446,8 @@ onUnmounted(() => {
 .sidebar-footer {
     display: flex;
     align-items: center;
-    gap: 10px;
-    padding: 12px 14px;
+    gap: 7px;
+    padding: 12px 10px;
     border-top: 1px solid rgba(var(--theme-foreground-rgb), 0.06);
     color: var(--theme-text-secondary, #a1a1aa);
     font-size: 12px;
@@ -1406,30 +1460,6 @@ onUnmounted(() => {
     justify-content: center;
     gap: 8px;
     padding: 12px 0 16px;
-}
-
-.app-sidebar.collapsed .profile-dot {
-    width: 26px;
-    height: 26px;
-    font-size: 13px;
-    border-radius: 7px;
-}
-
-.profile-dot {
-    display: grid;
-    width: 22px;
-    height: 22px;
-    place-items: center;
-    border-radius: 6px;
-    color: var(--theme-status-warning, #fbbf24);
-    background: rgba(251, 191, 36, 0.1);
-    border: 1px solid rgba(251, 191, 36, 0.2);
-    font-size: 11px;
-    font-weight: 800;
-}
-
-.profile-name {
-    font-weight: 500;
 }
 
 /* 主内容区域 */
@@ -1498,6 +1528,7 @@ onUnmounted(() => {
         padding-bottom: var(--safe-area-bottom);
     }
     /* 手机端彻底隐藏桌面常驻侧边栏，释放 100% 屏幕宽度给工作区 */
+    .nav-divider { display: none; }
     .app-sidebar {
         position: fixed;
         top: 0;
@@ -1581,21 +1612,21 @@ onUnmounted(() => {
     text-align: center;
     padding: 36px 48px;
     background: linear-gradient(135deg, rgba(var(--theme-rgb-raised, 30, 41, 59), 0.85), rgba(var(--theme-rgb-panel, 15, 23, 42), 0.92));
-    border: 2px dashed rgba(99, 102, 241, 0.65);
+    border: 2px dashed rgba(var(--highlight-rgb, 99, 102, 241), 0.65);
     border-radius: 20px;
-    box-shadow: var(--theme-shadow, 0 20px 50px rgba(0, 0, 0, 0.6), 0 0 30px rgba(99, 102, 241, 0.2));
+    box-shadow: var(--theme-shadow, 0 20px 50px rgba(0, 0, 0, 0.6), 0 0 30px rgba(var(--highlight-rgb, 99, 102, 241), 0.2));
     animation: dragPulseBorder 2s ease-in-out infinite alternate;
     max-width: 520px;
 }
 
 @keyframes dragPulseBorder {
     0% {
-        border-color: rgba(99, 102, 241, 0.5);
-        box-shadow: var(--theme-shadow, 0 20px 50px rgba(0, 0, 0, 0.6), 0 0 20px rgba(99, 102, 241, 0.15));
+        border-color: rgba(var(--highlight-rgb, 99, 102, 241), 0.5);
+        box-shadow: var(--theme-shadow, 0 20px 50px rgba(0, 0, 0, 0.6), 0 0 20px rgba(var(--highlight-rgb, 99, 102, 241), 0.15));
     }
     100% {
-        border-color: rgba(129, 140, 248, 0.9);
-        box-shadow: var(--theme-shadow, 0 20px 50px rgba(0, 0, 0, 0.6), 0 0 40px rgba(129, 140, 248, 0.35));
+        border-color: rgba(var(--highlight-rgb, 129, 140, 248), 0.9);
+        box-shadow: var(--theme-shadow, 0 20px 50px rgba(0, 0, 0, 0.6), 0 0 40px rgba(var(--highlight-rgb, 129, 140, 248), 0.35));
     }
 }
 
@@ -1603,7 +1634,7 @@ onUnmounted(() => {
     font-size: 48px;
     line-height: 1;
     margin-bottom: 16px;
-    filter: drop-shadow(0 4px 12px rgba(99, 102, 241, 0.5));
+    filter: drop-shadow(0 4px 12px rgba(var(--highlight-rgb, 99, 102, 241), 0.5));
 }
 
 .drag-text-group h3 {
@@ -1707,4 +1738,7 @@ onUnmounted(() => {
     opacity: 0;
     transform: translate(-50%, -16px);
 }
+
 </style>
+
+<style src="../components/agent/workbench-v3.css"></style>

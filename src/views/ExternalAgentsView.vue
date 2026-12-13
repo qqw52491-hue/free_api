@@ -177,7 +177,7 @@ p, code { color: var(--theme-text-muted, #9399a8); font-size: 13px; line-height:
   flex: 0 0 34px;
   height: 34px;
   border-radius: 8px;
-  background: rgba(129, 140, 248, .16);
+  background: rgba(var(--highlight-rgb, 129, 140, 248), .16);
   color: var(--theme-status-accent, #b6bcff);
 }
 svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
@@ -201,7 +201,7 @@ svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width:
   border-radius: 8px;
 }
 .checkbox-field { gap: 7px; width: fit-content; font-size: 13px; }
-.checkbox-field input { accent-color: #7265df; }
+.checkbox-field input { accent-color: var(--primary-fill, #7265df); }
 .editor-actions { justify-content: flex-end; gap: 9px; }
 button {
   display: inline-flex;
@@ -217,8 +217,8 @@ button {
   white-space: nowrap;
   cursor: pointer;
 }
-.primary-button { background: #5948cf; color: #fff; }
-.primary-button:hover:not(:disabled) { background: #4d3abf; }
+.primary-button { background: var(--primary-fill, #5948cf); color: var(--on-accent); }
+.primary-button:hover:not(:disabled) { background: var(--primary-hover, #4d3abf); }
 .secondary-button {
   background: rgba(var(--theme-foreground-rgb, 255, 255, 255), .05);
   border-color: rgba(var(--theme-foreground-rgb, 255, 255, 255), .14);

@@ -226,6 +226,29 @@ impl FinalizationReceipt {
                 if model_id == ReviewResult::MECHANICAL_MODEL_ID)
     }
 
+    /// 只投影本次提交的收据。避免把冻结脚本、环境路径和输出再复制到完成消息。
+    pub(crate) fn delivery_facts(&self, run_id: &str) -> serde_json::Value {
+        let host = self.frozen_verification_run.as_ref()
+            .filter(|run| run.run_id == run_id && !run.results.is_empty())
+            .map(|run| serde_json::json!({
+                "step": run.executed_step_id,
+                "at": run.executed_at,
+                "checks": run.results.iter().map(|result| serde_json::json!({
+                    "id": result.obligation_id,
+                    "exit": result.exit_code,
+                })).collect::<Vec<_>>(),
+            }));
+        serde_json::json!({
+            "receipt": self.receipt_id,
+            "verification": self.verification,
+            "review": self.review,
+            "host": host,
+            "notices": self.material_notices,
+            "handoff": self.handoff,
+        })
+    }
+
+
     /// 结束后仍在变化时披露未知，不把未审版本标为可复用，也不合成质量缺陷。
     pub(crate) fn note_later_material_change(&mut self, current_hash: &str) {
         if self.diff_hash != current_hash {
@@ -662,6 +685,32 @@ mod tests {
             finish_payload: Value::Null,
             created_at: "2026-09-25T00:00:00Z".to_string(),
         }
+    }
+
+    #[test]
+    fn delivery_facts_keep_claim_and_host_exits_separate() {
+        let mut r = receipt("hash", 1, "fp");
+        let facts = r.delivery_facts("run");
+        assert_eq!(facts["verification"]["status"], "verified");
+        assert!(facts["host"].is_null());
+        assert_eq!(facts["review"]["status"], "passed");
+        r.frozen_verification_run = Some(FrozenVerificationRun {
+            executor_version: 1, run_id: "run".into(), workspace_root: String::new(),
+            material_fingerprint: "hash".into(), contract_fingerprint: "fp".into(),
+            scope_revision: 1, effects_fingerprint: String::new(),
+            executed_at: "now".into(), executed_step_id: 3,
+            results: vec![crate::agent::host_verify::ObligationVerifyResult {
+                obligation_id: "build".into(), command: "private-command".into(),
+                working_dir: "/private-path".into(), exit_code: "0".into(),
+                output_tail: "private-output".into(), passed: true,
+            }],
+        });
+        r.note_later_material_change("next");
+        let facts = r.delivery_facts("run");
+        assert_eq!(facts["host"]["checks"][0]["exit"], "0");
+        assert_eq!(facts["notices"].as_array().unwrap().len(), 1);
+        assert!(!facts.to_string().contains("private-"));
+        assert!(r.delivery_facts("other")["host"].is_null());
     }
 
     #[test]

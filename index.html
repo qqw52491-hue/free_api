@@ -6,9 +6,19 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Free API Chat — 免费API智能对话</title>
     <meta name="description" content="高性能本地AI对话工具，支持多个免费API管理与切换" />
+    <script>
+      const root = document.documentElement;
+      root.dataset.appearance = "v3";
+      root.dataset.theme = "dark";
+      try {
+        if (localStorage.getItem("free-api-theme") === "light") root.dataset.theme = "light";
+      } catch { /* 使用默认外观 */ }
+    </script>
     <style>
+      html[data-appearance="v3"] { --boot-bg: #202020; --boot-panel: #141414; }
+      html[data-theme="light"] { --boot-bg: #fff; --boot-panel: #f3f5f5; --boot-ink: 0,0,0; }
       html, body {
-        background-color: #141416 !important;
+        background-color: var(--theme-bg-base, var(--boot-bg, #141416));
         color: #f4f4f5;
         margin: 0;
         padding: 0;
@@ -24,14 +34,14 @@
         display: flex;
         width: 100%;
         height: 100%;
-        background-color: #141416;
+        background-color: var(--boot-bg, #141416);
         user-select: none;
       }
       .skeleton-sidebar {
         width: 260px;
         height: 100%;
-        background: #19191d;
-        border-right: 1px solid rgba(255, 255, 255, 0.06);
+        background: var(--boot-panel, #19191d);
+        border-right: 1px solid rgba(var(--boot-ink, 255, 255, 255), 0.06);
         padding: 18px 14px;
         box-sizing: border-box;
         display: flex;
@@ -41,30 +51,30 @@
       .skeleton-brand {
         height: 28px;
         width: 110px;
-        background: rgba(255, 255, 255, 0.08);
+        background: rgba(var(--boot-ink, 255, 255, 255), 0.08);
         border-radius: 6px;
         margin-bottom: 8px;
       }
       .skeleton-btn {
         height: 38px;
-        background: rgba(108, 99, 255, 0.15);
+        background: rgba(var(--boot-ink, 255, 255, 255), 0.1);
         border-radius: 8px;
         margin-bottom: 6px;
       }
       .skeleton-item {
         height: 32px;
-        background: rgba(255, 255, 255, 0.03);
+        background: rgba(var(--boot-ink, 255, 255, 255), 0.03);
         border-radius: 6px;
       }
       .skeleton-main {
         flex: 1;
         display: flex;
         flex-direction: column;
-        background: #141416;
+        background: var(--boot-bg, #141416);
       }
       .skeleton-header {
         height: 52px;
-        border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+        border-bottom: 1px solid rgba(var(--boot-ink, 255, 255, 255), 0.06);
       }
       .skeleton-body {
         flex: 1;
@@ -78,23 +88,23 @@
         width: 44px;
         height: 44px;
         border-radius: 50%;
-        background: rgba(255, 255, 255, 0.05);
+        background: rgba(var(--boot-ink, 255, 255, 255), 0.05);
       }
       .skeleton-line {
         width: 160px;
         height: 16px;
-        background: rgba(255, 255, 255, 0.05);
+        background: rgba(var(--boot-ink, 255, 255, 255), 0.05);
         border-radius: 4px;
       }
       .skeleton-sub {
         width: 240px;
         height: 12px;
-        background: rgba(255, 255, 255, 0.03);
+        background: rgba(var(--boot-ink, 255, 255, 255), 0.03);
         border-radius: 4px;
       }
     </style>
   </head>
-  <body style="background-color: #141416;">
+  <body>
     <div id="app">
       <div class="app-skeleton">
         <aside class="skeleton-sidebar">

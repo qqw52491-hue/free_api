@@ -286,7 +286,7 @@ function handleClick() {
 .thumb-overlay svg {
     width: 14px;
     height: 14px;
-    stroke: var(--on-accent);
+    stroke: #fff;
     stroke-width: 2;
     fill: none;
 }

@@ -734,7 +734,7 @@ async function copyOutput(text?: string) {
 }
 
 .detail-agent-name {
-    font-size: 11px;
+    font-size: var(--agent-secondary, 13px);
     color: var(--theme-text-primary, #f4f4f5);
     white-space: nowrap;
     overflow: hidden;
@@ -829,7 +829,7 @@ async function copyOutput(text?: string) {
     margin-bottom: 6px;
 }
 .scorecard-icon { font-size: 13px; }
-.scorecard-title { font-size: 11px; font-weight: 600; color: var(--theme-text-primary, #e2e8f0); }
+.scorecard-title { font-size: var(--agent-secondary, 13px); font-weight: 600; color: var(--theme-text-primary, #e2e8f0); }
 .scorecard-badge {
     margin-left: auto;
     font-size: 9.5px;
@@ -850,7 +850,7 @@ async function copyOutput(text?: string) {
 .item-label-row {
     display: flex;
     justify-content: space-between;
-    font-size: 10px;
+    font-size: var(--agent-caption, 12px);
 }
 .dim-name { color: var(--theme-status-info, #94a3b8); }
 .dim-val { color: var(--theme-text-primary, #f1f5f9); font-weight: 600; font-family: monospace; }
@@ -994,7 +994,7 @@ async function copyOutput(text?: string) {
     display: flex;
     align-items: center;
     gap: 5px;
-    font-size: 10.5px;
+    font-size: var(--agent-caption, 12px);
     font-weight: 650;
     color: var(--theme-text-primary, #e4e4e7);
 }
@@ -1059,7 +1059,7 @@ async function copyOutput(text?: string) {
 }
 
 .step-seq-tag {
-    font-size: 8px;
+    font-size: var(--agent-caption, 12px);
     font-family: ui-monospace, SFMono-Regular, monospace;
     font-weight: 700;
     color: var(--theme-text-muted, #71717a);
@@ -1080,7 +1080,7 @@ async function copyOutput(text?: string) {
 }
 
 .step-tool-badge {
-    font-size: 8px;
+    font-size: var(--agent-caption, 12px);
     font-family: ui-monospace, SFMono-Regular, monospace;
     padding: 1px 5px;
     border-radius: 3px;
@@ -1091,7 +1091,7 @@ async function copyOutput(text?: string) {
 }
 
 .step-intent-title {
-    font-size: 10px;
+    font-size: var(--agent-secondary, 13px);
     font-weight: 650;
     color: var(--theme-text-primary, #f4f4f5);
     white-space: nowrap;
@@ -1105,7 +1105,7 @@ async function copyOutput(text?: string) {
     align-items: center;
     gap: 4px;
     padding-left: 18px;
-    font-size: 8.5px;
+    font-size: var(--agent-code, 13px);
     font-family: ui-monospace, SFMono-Regular, monospace;
     color: var(--theme-text-muted, #71717a);
     line-height: 1.25;
@@ -1140,7 +1140,7 @@ async function copyOutput(text?: string) {
     display: flex;
     align-items: flex-start;
     gap: 4px;
-    font-size: 9px;
+    font-size: var(--agent-secondary, 13px);
     color: var(--theme-status-warning, #fef08a);
     background: rgba(234, 179, 8, 0.08);
     border: 1px solid rgba(234, 179, 8, 0.2);
@@ -1189,7 +1189,7 @@ async function copyOutput(text?: string) {
 
 /* 描述层级：具体执行内容 */
 .step-desc-box {
-    font-size: 9.5px;
+    font-size: var(--agent-body, 14px);
     color: var(--theme-text-secondary, #a1a1aa);
     line-height: 1.45;
     background: rgba(var(--theme-foreground-rgb), 0.03);
@@ -1204,7 +1204,7 @@ async function copyOutput(text?: string) {
     display: flex;
     align-items: flex-start;
     gap: 5px;
-    font-size: 9.5px;
+    font-size: var(--agent-body, 14px);
     color: var(--theme-status-warning, #fef08a);
     background: rgba(234, 179, 8, 0.08);
     border: 1px solid rgba(234, 179, 8, 0.2);
@@ -1256,7 +1256,7 @@ async function copyOutput(text?: string) {
 .terminal-body {
     margin: 0;
     padding: 6px;
-    font-size: 8.5px;
+    font-size: var(--agent-code, 13px);
     font-family: ui-monospace, SFMono-Regular, monospace;
     color: var(--theme-text-primary, #e4e4e7);
     white-space: pre-wrap;
@@ -1287,7 +1287,7 @@ async function copyOutput(text?: string) {
 
 .standby-desc {
     margin: 0;
-    font-size: 9px;
+    font-size: var(--agent-secondary, 13px);
     color: var(--theme-text-muted, #71717a);
     line-height: 1.4;
     max-width: 220px;
@@ -1387,7 +1387,7 @@ async function copyOutput(text?: string) {
 }
 
 .ambient-live-scroll-text {
-    font-size: 11.5px;
+    font-size: var(--agent-secondary, 13px);
     font-weight: 500;
     line-height: 20px;
     height: 20px;
@@ -1496,13 +1496,13 @@ async function copyOutput(text?: string) {
 }
 
 .thought-char-count {
-    font-size: 10px;
+    font-size: var(--agent-caption, 12px);
     color: var(--theme-status-info, #64748b);
     font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
 }
 
 .thought-expanded-body {
-    font-size: 11.5px;
+    font-size: var(--agent-body, 14px);
     line-height: 1.6;
     color: var(--theme-text-primary, #e2e8f0);
     white-space: pre-wrap;
@@ -1563,7 +1563,7 @@ async function copyOutput(text?: string) {
 }
 
 .inline-step-num {
-    font-size: 9.5px;
+    font-size: var(--agent-caption, 12px);
     font-weight: 600;
     color: var(--theme-status-info, #38bdf8);
     background: rgba(56, 189, 248, 0.12);
@@ -1573,13 +1573,13 @@ async function copyOutput(text?: string) {
 }
 
 .inline-step-title {
-    font-size: 11px;
+    font-size: var(--agent-secondary, 13px);
     font-weight: 600;
     color: var(--theme-text-primary, #f1f5f9);
 }
 
 .inline-step-dur {
-    font-size: 10px;
+    font-size: var(--agent-caption, 12px);
     color: var(--theme-status-info, #94a3b8);
     font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
 }
@@ -1645,7 +1645,7 @@ async function copyOutput(text?: string) {
     margin: 0;
     padding: 6px 8px;
     font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-    font-size: 10px;
+    font-size: var(--agent-code, 13px);
     line-height: 1.45;
     color: var(--theme-text-primary, #e2e8f0);
     background: var(--theme-inset-bg, rgba(0, 0, 0, 0.35));
@@ -1661,7 +1661,7 @@ async function copyOutput(text?: string) {
 
 .sec-text {
     margin: 0;
-    font-size: 10.5px;
+    font-size: var(--agent-body, 14px);
     line-height: 1.5;
     color: var(--theme-text-primary, #cbd5e1);
 }
@@ -1672,7 +1672,7 @@ async function copyOutput(text?: string) {
     border-left: 2px solid #38bdf8;
     border-radius: 3px;
     color: var(--theme-text-primary, #e2e8f0);
-    font-size: 11px;
+    font-size: var(--agent-body, 14px);
     line-height: 1.55;
     white-space: pre-wrap;
     word-break: break-word;

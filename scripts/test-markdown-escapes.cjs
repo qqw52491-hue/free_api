@@ -76,3 +76,18 @@ const previewHtml = renderMarkdown(streamedMarkdown, { cache: false });
 assert.equal(renderMarkdown(streamedMarkdown), previewHtml, 'bypassing the cache preserves the formatted HTML');
 assert.equal(markdownCache.get(streamedMarkdown), previewHtml, 'the published message can still be cached');
 console.log('PASS streamed Markdown bypasses the formatter cache and preserves the final HTML');
+
+// Real GFM renderer, cached and streaming paths. Keep the scroll region local to the table.
+const wideTable = [
+  '| 步骤 | 操作 | 检查内容 | 运行结果 | 说明 | 状态 |',
+  '| --- | --- | --- | --- | --- | ---: |',
+  '| 1 | 配置检查 | 核对开发服务监听地址 | 成功 | `' + 'long-path/'.repeat(20) + '` | ✅ |',
+].join('\n');
+for (const cache of [true, false]) {
+  const html = renderMarkdown('前文\n\n' + wideTable + '\n\n后文', {cache});
+  assert.match(html, /前文[\s\S]*<div class="md-table-scroll"[^>]*><table>[\s\S]*<\/table>\s*<\/div>[\s\S]*后文/);
+  assert.equal((html.match(/<td\b/g) || []).length, 6);
+  assert.match(html, /<td align="right"><span class="codex-check-badge is-pass"/);
+  assert.ok(!renderMarkdown('```md\n' + wideTable + '\n```', {cache}).includes('md-table-scroll'));
+}
+console.log('PASS: Chinese wide tables, status cells and code examples');

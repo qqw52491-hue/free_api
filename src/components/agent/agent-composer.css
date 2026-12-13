@@ -1,6 +1,6 @@
 /* 从 AgentComposer.vue 原样抽出，仅文件位置变化 */
 .manus-composer-wrap {
-    padding: 0 clamp(16px, 4vw, 48px) 12px;
+    padding: 0 var(--agent-gutter, 24px) 12px;
     background: linear-gradient(0deg, var(--theme-bg-base, #141416) 85%, transparent);
 }
 
@@ -102,7 +102,7 @@
 .thumb-overlay svg {
     width: 14px;
     height: 14px;
-    stroke: var(--on-accent);
+    stroke: #fff;
     stroke-width: 2;
     fill: none;
 }
@@ -384,7 +384,7 @@ textarea {
     color: var(--theme-text-primary, #f4f4f5);
     background: transparent;
     font: inherit;
-    font-size: 13.5px;
+    font-size: var(--agent-body, 14px);
     line-height: 1.5;
     outline: none;
     overflow-y: auto;
@@ -559,7 +559,7 @@ textarea::placeholder {
 }
 
 .plan-mode-label {
-    font-size: 11.5px;
+    font-size: var(--agent-caption, 12px);
     font-weight: 550;
     line-height: 1;
 }
@@ -854,7 +854,7 @@ textarea::placeholder {
     border-radius: 5px !important;
     background: transparent !important;
     color: var(--theme-text-secondary, #a1a1aa) !important;
-    font-size: 11.5px !important;
+    font-size: var(--agent-caption, 12px);
     line-height: 1 !important;
     font-weight: 600 !important;
     cursor: pointer;
@@ -1578,12 +1578,12 @@ textarea::placeholder {
 }
 .submit-control.is-interrupt-submit {
     background: linear-gradient(135deg, #ef4444, #dc2626);
-    color: var(--on-accent);
+    color: #fff;
     box-shadow: 0 2px 8px rgba(239, 68, 68, 0.35);
 }
 .submit-control.is-queue-submit {
     background: linear-gradient(135deg, #f59e0b, #d97706);
-    color: var(--on-accent);
+    color: #fff;
     box-shadow: 0 2px 8px rgba(245, 158, 11, 0.35);
 }
 
@@ -2876,7 +2876,7 @@ textarea::placeholder {
         border-radius: 14px !important;
     }
     .manus-composer textarea {
-        font-size: 14px !important;
+        font-size: var(--agent-body, 14px) !important;
         max-height: 120px !important;
         min-height: 38px !important;
         line-height: 1.45 !important;
@@ -3003,7 +3003,7 @@ textarea::placeholder {
 .composer-input-surface textarea {
     min-height: 44px;
     padding: 2px 2px 6px;
-    font-size: 14px;
+    font-size: var(--agent-body, 14px);
     line-height: 1.55;
 }
 .composer-bottom-row {

@@ -846,7 +846,7 @@ function handleCustomHtmlCancel(reason: string) {
 .checkbox-box svg {
   width: 11px;
   height: 11px;
-  stroke: var(--theme-text-primary, #fff);
+  stroke: var(--on-accent);
   stroke-width: 2.5;
   fill: none;
 }
@@ -1096,7 +1096,7 @@ function handleCustomHtmlCancel(reason: string) {
   flex: 1;
   min-width: 200px;
   background: linear-gradient(135deg, #10b981 0%, #059669 100%) !important;
-  color: var(--on-accent) !important;
+  color: #fff !important;
   border: none !important;
   font-weight: 650;
   padding: 10px 18px;

@@ -1,6 +1,7 @@
 <template>
     <article class="worker-progress" :class="[`status-${rowStatus}`, { 'is-review': !!review, 'review-live': memberActive }]" :data-worker-id="worker?.id" :data-review-id="review?.id">
-        <div class="worker-progress-line">
+        <div class="worker-progress-line" :class="{ inspectable: worker && !review }"
+            @click="worker && !review && !($event.target as Element).closest('button') && $emit('inspect')">
             <span class="worker-status" :aria-label="statusText">
                 <span v-if="rowStatus === 'running'" class="worker-spinner-ring" aria-hidden="true"></span>
                 <svg v-else-if="rowStatus === 'succeeded'" class="worker-status-svg is-success" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -277,6 +278,7 @@ const hasWorkerActivityPane = computed(() =>
     container-type: inline-size;
 }
 
+.worker-progress-line.inspectable { cursor: pointer; }
 .worker-progress-line {
     display: flex;
     align-items: center;

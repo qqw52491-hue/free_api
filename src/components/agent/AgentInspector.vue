@@ -1,5 +1,29 @@
 <template>
     <aside class="manus-inspector" :class="{ 'pure-preview-mode': activeTab === 'preview' }" aria-label="执行详情与成果画布">
+        <div v-if="opened.length" class="inspector-global-agent-nav">
+            <button type="button" class="agent-nav-pill" :class="{ active: !currentTab }"
+                @click="switchTab('detail')">主调度</button>
+            <nav ref="tabStrip" class="agent-nav-scroll-list" aria-label="执行详情标签">
+                <div v-for="tab in tabs" :key="tab.key" class="worker-tab" :class="{ active: activeKey === tab.key }">
+                    <button type="button" class="agent-nav-pill" :aria-pressed="activeKey === tab.key"
+                        :title="tab.title" @click="activate(tab.key)" @keydown.delete="closeTab(tab.key)">
+                        <span class="pill-label">{{ tab.label }}</span>
+                        <template v-if="tab.member">
+                            <span class="pill-status-badge" :class="`status-${tab.member.worker.status}`">{{ tab.member.status }}</span>
+                            <span v-if="tab.member.count">{{ tab.member.count }} 步</span>
+                        </template>
+                    </button>
+                    <button class="worker-tab-close" type="button" :aria-label="'关闭标签 ' + tab.label"
+                        title="关闭标签，任务继续运行" @click="closeTab(tab.key)">×</button>
+                </div>
+            </nav>
+            <div class="agent-nav-actions">
+                <button type="button" class="btn-close-topbar" title="收起面板" @click="$emit('close')">
+                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+                </button>
+            </div>
+        </div>
+
         <!-- 模式 A：纯净成果画布模式 (仅在用户显式点击“展开预览”时进入) -->
         <template v-if="activeTab === 'preview'">
             <header class="canvas-top-bar">
@@ -57,7 +81,7 @@
                     </button>
 
                     <!-- 返回详情 -->
-                    <button type="button" class="btn-exit-canvas" @click="activeTab = 'detail'" title="退出画布并返回调用详情">
+                    <button type="button" class="btn-exit-canvas" @click="switchTab('detail')" title="退出画布并返回调用详情">
                         <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
                         <span>返回详情</span>
                     </button>
@@ -85,52 +109,16 @@
 
         <!-- 模式 B：标准调用详情与执行状态模式 (专注思维链、参数、报错与上下文) -->
         <template v-else>
-            <!-- 🌟 0. 顶置 Agent 协同导航栏 (仅当有子 Agent 参与协同或派发时出现，置于第一行，永远在右侧最顶部) -->
-            <div v-if="activeTab !== 'team' && displayedWorkersList.length > 0" class="inspector-global-agent-nav">
-                <nav class="agent-nav-scroll-list">
-                    <!-- 👑 主调度 Master -->
-                    <button
-                        type="button"
-                        class="agent-nav-pill"
-                        :class="{ active: selectedAgentId === 'master', 'is-running': teamState?.masterStatus === 'running' }"
-                        title="查看主调度全局运行详情、参数与思维链"
-                        @click="switchTab('detail')"
-                    >
-                        <span class="pill-icon">👑</span>
-                        <span class="pill-label">主调度</span>
-                        <span class="pill-status-dot" :class="`status-${teamState?.masterStatus || runState}`"></span>
-                    </button>
-
-                    <!-- 🤖 子 Agent Tabs -->
-                    <button
-                        v-for="worker in displayedWorkersList"
-                        :key="worker.id"
-                        type="button"
-                        class="agent-nav-pill"
-                        :class="{ active: selectedAgentId === worker.id, 'is-running': worker.status === 'running' }"
-                        :title="worker.name"
-                        @click="selectWorker(worker.id)"
-                    >
-                        <span class="pill-icon">{{ getRoleIcon(worker.role) }}</span>
-                        <span class="pill-label">{{ formatWorkerName(worker.name) }}</span>
-                        <span class="pill-status-badge" :class="`status-${worker.status}`">
-                            {{ worker.waitingForHuman ? '等待回答' : workerStatusText(worker.status) }}
-                        </span>
-                    </button>
-                </nav>
-
-                <div class="agent-nav-actions">
-                    <button type="button" class="btn-close-topbar" title="收起面板" @click="$emit('close')">
-                        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
-                    </button>
-                </div>
-            </div>
-
             <!-- 🌟 当选中的是子 Agent 时：覆盖右侧，直接全高展示该子 Agent 专属流程工作台 -->
-            <section v-if="activeTab === 'team'" class="inspector-scroll team-pane">
+            <AgentWorkerStream v-if="activeWorkerTab && focusedWorker && !collapsed"
+                :key="activeWorkerTab.id" :worker="focusedWorker" :task="activeWorkerTab.task"
+                :load-trace="loadWorkerTrace" :position="activeWorkerTab.view" :session-id="sessionId" :count="activeWorkerTab.count"
+                @open-preview="$emit('open-preview', $event)" @open-diff="openWorkerDiff"
+                :children="childWorkers" @inspect-step="openStep" @inspect-worker="selectWorker" />
+            <section v-else-if="activeTab === 'team' && !collapsed" class="inspector-scroll team-pane">
                 <div class="team-toolbar">
                     <button type="button" @click="switchTab('detail')">返回执行详情</button>
-                    <button type="button" @click="$emit('close')">收起面板</button>
+                    <button v-if="!opened.length" type="button" @click="$emit('close')">收起面板</button>
                 </div>
                 <AgentTeamDeck
                     :team-state="teamState"
@@ -140,22 +128,23 @@
                     :active-worker-id="selectedAgentId"
                     @clear-selected-step="clearTeamStep"
                     @open-diff="$emit('open-diff', $event)"
-                    @select-worker="selectedAgentId = $event"
+                    @select-worker="selectWorker"
                 />
             </section>
 
             <!-- 🌟 当选中的是主调度 Master 时：展示主调度的标准调试与调用详情 -->
-            <template v-else>
-                <header class="inspector-top">
-                    <div>
-                        <span>EXECUTION &amp; DEBUG</span>
-                        <h2>{{ stateMeta.category }}</h2>
-                        <p>{{ statusDescription }}</p>
-                    </div>
+            <template v-else-if="!activeWorkerTab && activeTab !== 'team'">
+                <header v-if="!currentTab" class="inspector-top">
+                    <h2>执行详情</h2>
                     <div class="inspector-top-controls">
-                        <span class="state-badge" :class="`state-${runState}`">{{ stateMeta.label }}</span>
+                        <button type="button" class="status-toggle" aria-label="展开或收起运行指标" :aria-expanded="showMetrics"
+                            :title="statusDescription" @click="showMetrics = !showMetrics">
+                            <span>{{ stateMeta.label }}</span>
+                            <span class="elapsed">{{ elapsedLabel }}</span>
+                            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" aria-hidden="true"><path d="m4 6 4 4 4-4"/></svg>
+                        </button>
                         <button
-                            v-if="displayedWorkersList.length === 0"
+                            v-if="!opened.length"
                             type="button"
                             class="btn-close-inspector"
                             title="收起面板"
@@ -166,11 +155,11 @@
                     </div>
                 </header>
 
-            <div class="inspector-metrics">
-                <div><span>运行</span><strong>{{ elapsedLabel }}</strong></div>
+            <div v-if="showMetrics" class="inspector-metrics">
+                <p>{{ stateMeta.category }} · {{ statusDescription }}</p>
                 <div><span>完成</span><strong>{{ completedToolCount }}</strong></div>
                 <div v-if="tokenUsage && tokenUsage.tokens_per_second !== undefined && tokenUsage.tokens_per_second > 0" :title="`吐字速率: ${tokenUsage.tokens_per_second.toFixed(1)} tok/s, 首字: ${tokenUsage.ttft_ms ?? 0}ms`">
-                    <span>速率</span><strong style="color:var(--theme-status-info, #38bdf8)">{{ tokenUsage.tokens_per_second.toFixed(1) }} <small style="font-size:9px;color:var(--theme-text-muted, #71717a)">t/s</small></strong>
+                    <span>速率</span><strong style="color:var(--theme-status-info, #38bdf8)">{{ tokenUsage.tokens_per_second.toFixed(1) }} <small style="font-size:.85em;color:var(--theme-text-muted, #71717a)">t/s</small></strong>
                 </div>
                 <div v-if="tokenUsage && tokenUsage.cache_hit_rate !== undefined && tokenUsage.cache_hit_rate > 0" :title="`前缀缓存命中: ${tokenUsage.cached_tokens ?? 0} / ${tokenUsage.prompt_tokens} tokens`">
                     <span>缓存</span><strong style="color:var(--theme-status-success, #4ade80)">{{ tokenUsage.cache_hit_rate.toFixed(0) }}%</strong>
@@ -178,37 +167,37 @@
                 <div v-if="tokenUsage" :title="`已用 ${tokenUsage.total_tokens} / 窗口 ${tokenUsage.context_window > 0 ? tokenUsage.context_window : '-'}`">
                     <span>上下文</span><strong>{{ tokenUsage.usage_percent.toFixed(1) }}%</strong>
                 </div>
-                <div v-else-if="failedToolCount"><span>异常</span><strong class="danger">{{ failedToolCount }}</strong></div>
+                <div v-if="failedToolCount"><span>异常</span><strong class="danger">{{ failedToolCount }}</strong></div>
             </div>
 
-            <nav class="detail-tabs">
-                <button type="button" :class="{ active: activeTab === 'detail' }" @click="activeTab = 'detail'">调用详情</button>
+            <nav v-if="!currentTab" class="detail-tabs">
+                <button type="button" :class="{ active: activeTab === 'detail' }" @click="switchTab('detail')">详情</button>
                 <button
                     v-if="effectiveDiffPayload"
                     type="button"
                     :class="{ active: activeTab === 'diff' }"
-                    @click="activeTab = 'diff'"
+                    @click="effectiveDiffPayload && openDiff(effectiveDiffPayload, activeStep?.owner?.id, activeStep?.run)"
                 >
-                    代码 Diff
+                    变更
                     <span v-if="diffStatsBadge" class="tab-badge-diff">
                         <span v-if="diffStatsBadge.additions > 0" class="stat-add">+{{ diffStatsBadge.additions }}</span>
                         <span v-if="diffStatsBadge.deletions > 0" class="stat-del">−{{ diffStatsBadge.deletions }}</span>
                     </span>
                 </button>
                 <button type="button" @click="switchTab('team')">
-                    团队协作
+                    团队
                     <i v-if="teamState?.workers?.length">({{ teamState.workers.length }})</i>
                     <span v-else-if="teamState && teamState.activeWorkerCount > 0" class="team-tab-pulse"></span>
                 </button>
-                <button type="button" :class="{ active: activeTab === 'context' }" @click="activeTab = 'context'">
-                    上下文调试 <i v-if="contextTurnsCount">({{ contextTurnsCount }})</i>
+                <button type="button" :class="{ active: activeTab === 'context' }" @click="switchTab('context')">
+                    上下文 <i v-if="contextTurnsCount">({{ contextTurnsCount }})</i>
                 </button>
-                <button type="button" :class="{ active: activeTab === 'resources' }" @click="activeTab = 'resources'">资源 <i>{{ resources.length }}</i></button>
+                <button type="button" :class="{ active: activeTab === 'resources' }" @click="switchTab('resources')">资源 <i>{{ resources.length }}</i></button>
             </nav>
 
             <!-- 1. 调用详情 Tab (默认) -->
-            <section v-if="activeTab === 'detail'" class="inspector-scroll">
-                <div v-if="selectedHuman" class="narrative-detail">
+            <section v-if="activeTab === 'detail'" :key="activeKey" class="inspector-scroll" ref="stepPane">
+                <div v-if="!activeStep && selectedHuman" class="narrative-detail">
                     <div class="selected-step-heading">
                         <span>人工交互</span>
                         <h3>你补充了说明</h3>
@@ -227,7 +216,7 @@
                         <p class="narrative-copy">{{ selectedHuman.message }}</p>
                     </div>
                 </div>
-                <div v-else-if="selectedActiveThought" class="narrative-detail">
+                <div v-else-if="!activeStep && selectedActiveThought" class="narrative-detail">
                     <div class="selected-step-heading">
                         <span>实时思考</span>
                         <h3>正在思考</h3>
@@ -250,7 +239,7 @@
                         <h3>{{ selectedStep.description || '执行步骤' }}</h3>
                         <div class="step-meta">
                             <b class="thought">已分析</b>
-                            <em>{{ formatClock(selectedStep.timestamp) }}</em>
+                            <em v-if="selectedStep.timestamp">{{ formatClock(selectedStep.timestamp) }}</em>
                         </div>
                     </div>
                     <div class="data-section">
@@ -277,13 +266,13 @@
                         <div class="step-meta">
                             <b :class="`status-${selectedStep.status}`">{{ statusLabel(selectedStep.status) }}</b>
                             <em v-if="selectedStep.durationMs != null">{{ formatMilliseconds(selectedStep.durationMs) }}</em>
-                            <em>{{ formatClock(selectedStep.timestamp) }}</em>
+                            <em v-if="selectedStep.timestamp">{{ formatClock(selectedStep.timestamp) }}</em>
                         </div>
 
                         <!-- 代码改动快速横幅（点击直达代码 Diff 视口） -->
-                        <div v-if="stepDiffPayload" class="step-diff-banner" @click="activeTab = 'diff'">
+                        <div v-if="stepDiffPayload" class="step-diff-banner" @click="effectiveDiffPayload && openDiff(effectiveDiffPayload, activeStep?.owner?.id, activeStep?.run)">
                             <div class="banner-left">
-                                <span class="banner-icon">✏️</span>
+                                <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" aria-hidden="true"><path d="M2 11 11 2l3 3-9 9H2zM9 4l3 3"/></svg>
                                 <span class="banner-file">{{ stepDiffPayload.fileName }}</span>
                                 <span v-if="(stepDiffPayload.additions || 0) > 0" class="banner-add">+{{ stepDiffPayload.additions }}</span>
                                 <span v-if="(stepDiffPayload.deletions || 0) > 0" class="banner-del">−{{ stepDiffPayload.deletions }}</span>
@@ -328,7 +317,7 @@
                                 <span class="deck-icon">🤖</span>
                                 <h4>本步骤关联的子 Agent ({{ currentStepSubagents.length }})</h4>
                             </div>
-                            <button type="button" class="btn-jump-team-deck" @click="activeTab = 'team'">
+                            <button v-if="!activeStep?.owner" type="button" class="btn-jump-team-deck" @click="switchTab('team')">
                                 查看完整协作拓扑与执行流 →
                             </button>
                         </div>
@@ -340,6 +329,7 @@
                                     <span class="sub-status-pill" :class="`status-${sub.status}`">{{ sub.status }}</span>
                                 </div>
                                 <p class="sub-task-text">{{ sub.currentStep }}</p>
+                                <button type="button" class="btn-jump-team-deck" @click="selectWorker(sub.id, sub)">查看详情 →</button>
                                 <div v-if="sub.findings && sub.findings.length && formatFinding(sub.findings[0])" class="sub-finding-highlight">
                                     <span class="highlight-icon">🎯</span>
                                     <span class="highlight-text">{{ formatFinding(sub.findings[0]) }}</span>
@@ -352,7 +342,7 @@
                     <!-- 调用输入 -->
                     <details :key="`request-${selectedStep.id}`" class="data-section payload-accordion" open>
                         <summary class="section-title-row" style="cursor: pointer; list-style: none; user-select: none;">
-                            <h4>调用输入 (Request Payload)</h4>
+                            <h4>调用输入</h4>
                             <button type="button" class="btn-copy" @click.stop="copyText(formattedInput, '调用输入')">
                                 {{ copiedKey === '调用输入' ? '已复制 ✓' : '复制参数' }}
                             </button>
@@ -363,7 +353,7 @@
                     <!-- 执行输出 -->
                     <details :key="`output-${selectedStep.id}`" class="data-section payload-accordion" open>
                         <summary class="section-title-row" style="cursor: pointer; list-style: none; user-select: none;">
-                            <h4>执行输出 (Execution Output)</h4>
+                            <h4>执行输出</h4>
                             <button type="button" class="btn-copy" @click.stop="copyText(formattedOutput, '执行输出')">
                                 {{ copiedKey === '执行输出' ? '已复制 ✓' : '复制结果' }}
                             </button>
@@ -377,7 +367,7 @@
             <section v-else-if="activeTab === 'context'" class="inspector-scroll context-pane">
                 <div class="context-heading">
                     <div>
-                        <h3>运行时上下文 (Context Debugger)</h3>
+                        <h3>运行时上下文</h3>
                         <p>大模型在每一轮规划时接收的完整上下文与三明治状态卡。</p>
                     </div>
                     <span v-if="logContext" class="log-disk-badge" title="调试模式开启时，日志将自动同步写入本地 agent_logs/ 目录">📁 已同步落盘</span>
@@ -611,6 +601,9 @@
 
 <script setup lang="ts">
 import { computed, ref, watch } from "vue";
+import AgentWorkerStream from "./AgentWorkerStream.vue";
+import type { AgentWorkerItem, WorkerTraceLoader } from "./types";
+import { historicalWorkerSnapshot, type ChildTaskSnapshot } from "./delegatedTaskState";
 import type { AgentHumanIntervention, AgentRunState, AgentRunStateMeta, AgentStepItem, AgentTaskResource, AgentTeamState, AgentTokenUsage, AgentToolStatus, FileDiffPayload, FileChangeChip, LlmParseErrorItem } from "./types";
 import type { AgentArtifactInput } from "../../types/artifact";
 import { formatClock, formatMilliseconds, formatNumber, formatPayload, renderMarkdown } from "./format";
@@ -619,11 +612,16 @@ import HtmlPreviewBlock from "../charts/HtmlPreviewBlock.vue";
 import AgentTeamDeck from "./AgentTeamDeck.vue";
 import FileDiffViewer from "./FileDiffViewer.vue";
 import { toolViewComponents } from "./views";
-import { extractDiffFromStep, parseStepFileChanges, aggregateFileChips, diffPayloadFromChip } from "./diffUtils";
-import { extractSubagentsFromStep, formatFinding, getRoleIcon, formatWorkerName, workerStatusText } from "./workerUtils";
+import { formatStepOperation, extractDiffFromStep, parseStepFileChanges, aggregateFileChips, diffPayloadFromChip } from "./diffUtils";
+import { extractSubagentsFromStep, formatFinding, formatWorkerName, workerStatusText } from "./workerUtils";
 
 const props = withDefaults(
     defineProps<{
+        sessionId?: string;
+        mainRunId?: string | null;
+        childTasks?: ChildTaskSnapshot[];
+        loadWorkerTrace?: WorkerTraceLoader;
+        collapsed?: boolean;
         runState: AgentRunState;
         stateMeta: AgentRunStateMeta;
         statusDescription: string;
@@ -670,14 +668,17 @@ const emit = defineEmits<{
     "select-step": [id: string];
     "clear-team-step": [];
     "open-diff": [diffPayload: any];
+    "open-preview": [code: string];
     "close": [];
 }>();
 
 const selectedAgentId = ref("master");
+const showMetrics = ref(false);
 const activeTab = ref<"preview" | "detail" | "diff" | "team" | "context" | "resources">("detail");
 const renderedActiveThought = computed(() => renderMarkdown(props.activeThoughtText, { cache: false }));
 const displayedWorkersList = computed(() => props.teamState?.workers || []);
-const currentStepSubagents = computed(() => extractSubagentsFromStep(props.selectedStep, props.steps, displayedWorkersList.value));
+const currentStepSubagents = computed(() => activeStep.value?.members
+    ?? extractSubagentsFromStep(selectedStep.value, props.steps, displayedWorkersList.value));
 
 function clearTeamStep() {
     selectedAgentId.value = "master";
@@ -687,7 +688,7 @@ function clearTeamStep() {
 const customDiffPayload = ref<FileDiffPayload | null>(null);
 
 const stepDiffPayload = computed<FileDiffPayload | null>(() => {
-    return extractDiffFromStep(props.selectedStep);
+    return extractDiffFromStep(selectedStep.value);
 });
 
 const allFilesFromSteps = computed<FileDiffPayload[]>(() => {
@@ -732,50 +733,165 @@ function handleDiffFileSelect(file: FileDiffPayload) {
         allFiles: customDiffPayload.value?.allFiles || allFilesFromSteps.value,
         viewAll: false,
     };
-    if (file.stepId) {
+    if (currentTab.value?.kind === "diff") currentTab.value.diff = customDiffPayload.value;
+    if (file.stepId && !(currentTab.value?.kind === "diff" && currentTab.value.owner)) {
         props.selectedStep?.id !== file.stepId && emit("select-step", file.stepId);
     }
 }
 
-watch(
-    () => props.selectedStep?.id,
-    (newId, oldId) => {
-        if (newId !== oldId) {
-            // 只有在非 Diff 标签页下，切换步骤才清理 customDiffPayload，避免正在看 Diff 时被干扰
-            if (activeTab.value !== "diff" && customDiffPayload.value && customDiffPayload.value.stepId !== newId) {
-                customDiffPayload.value = null;
-            }
-        }
-    }
-);
-
-function switchTab(tab: "preview" | "detail" | "diff" | "team" | "context" | "resources") {
-    activeTab.value = tab;
-    if (tab !== "diff") {
-        customDiffPayload.value = null;
-    }
-    selectedAgentId.value = "master";
+type WorkerView = { top?: number; plans: Record<string, boolean> };
+type WorkerTab = { kind: "worker"; key: string; id: string; source?: AgentWorkerItem; view: WorkerView };
+type StepTab = {
+    kind: "step"; key: string; step: AgentStepItem; part: "thought" | "tool";
+    owner?: AgentWorkerItem; run?: string | null; members: AgentWorkerItem[]; top: number;
+};
+type PanelTab = { kind: "context" | "resources" | "team" | "preview" | "diff"; key: string;
+    label: string; diff?: FileDiffPayload; owner?: string; preview?: string };
+type InspectorTab = WorkerTab | StepTab | PanelTab;
+const opened = ref<InspectorTab[]>([]);
+const activeKey = ref("");
+const currentTab = computed(() => opened.value.find(t => t.key === activeKey.value));
+const activeStep = computed(() => currentTab.value?.kind === "step" ? currentTab.value : undefined);
+const selectedStep = computed(() => {
+    const tab = activeStep.value;
+    if (!tab) return props.selectedStep;
+    if (!tab.owner && tab.run && tab.run === props.mainRunId)
+        return props.steps.find(step => step.id === tab.step.id) ?? tab.step;
+    return tab.step;
+});
+const selectedSubpart = computed(() => activeStep.value?.part ?? props.selectedSubpart);
+const stepPane = ref<HTMLElement>();
+const tabStrip = ref<HTMLElement>();
+let previewSerial = 0;
+const tabNames = { context: "上下文", resources: "资源", team: "协作总览", preview: "成果预览", diff: "代码变更" };
+function activate(key: string) {
+    const next = opened.value.find(tab => tab.key === key);
+    if (activeStep.value && stepPane.value) activeStep.value.top = stepPane.value.scrollTop;
+    activeKey.value = next?.key ?? "";
+    selectedAgentId.value = next?.kind === "worker" ? next.id : "master";
+    activeTab.value = !next || next.kind === "step" ? "detail" : next.kind === "worker" ? "team" : next.kind;
+    customDiffPayload.value = next?.kind === "diff" ? next.diff ?? null : null;
 }
-
-function openDiff(payload: FileDiffPayload) {
-    customDiffPayload.value = payload;
-    activeTab.value = "diff";
+function showTab(tab: InspectorTab) {
+    const existing = opened.value.find(t => t.key === tab.key);
+    if (!existing) opened.value.push(tab);
+    else if (existing.kind === "step" && tab.kind === "step") {
+        existing.step = tab.step;
+        existing.members = tab.members;
+    } else if (existing.kind === "worker" && tab.kind === "worker") {
+        if (tab.source) existing.source = tab.source;
+    } else Object.assign(existing, tab);
+    activate(tab.key);
 }
-
+function switchTab(tab: "detail" | PanelTab["kind"]) {
+    if (tab === "detail") return activate("");
+    if (tab === "diff" && effectiveDiffPayload.value) return openDiff(effectiveDiffPayload.value);
+    if (tab === "preview") {
+        const preview = props.activePreviewContent;
+        const existing = opened.value.find(t => t.kind === "preview" && t.preview === preview);
+        if (existing) return activate(existing.key);
+        const serial = ++previewSerial;
+        return showTab({ kind: tab, key: "preview-" + serial, label: tabNames.preview + " " + serial, preview });
+    }
+    showTab({ kind: tab, key: tab, label: tabNames[tab] });
+}
+function openStep(step: AgentStepItem, part: StepTab["part"], owner?: AgentWorkerItem, run?: string | null, steps: AgentStepItem[] = []) {
+    const key = JSON.stringify(["step", owner?.id, run, step.id, part]);
+    const members = extractSubagentsFromStep(step, steps, displayedWorkersList.value);
+    showTab({ kind: "step", step, part, owner, run, key, members, top: 0 });
+}
+function openWorkerDiff(payload: FileDiffPayload) {
+    openDiff(payload, activeWorkerTab.value?.id);
+}
+function openDiff(payload: FileDiffPayload, owner?: string, run?: string | null) {
+    const key = JSON.stringify(["diff", owner, run ?? owner ?? props.mainRunId, payload.stepId, payload.filePath, payload.viewAll]);
+    const label = payload.viewAll ? "全部变更" : "变更 · " + (payload.fileName || payload.filePath?.split("/").pop() || "代码");
+    const diff = owner && !payload.allFiles ? { ...payload, allFiles: [payload] } : payload;
+    showTab({ kind: "diff", key, label, diff, owner });
+}
 function handleCloseDiff() {
-    customDiffPayload.value = null;
-    activeTab.value = "detail";
+    closeTab(activeKey.value);
 }
-
-function selectWorker(workerId: string) {
-    activeTab.value = "team";
-    selectedAgentId.value = workerId || "master";
+const workerTabs = computed(() => {
+    if (!opened.value.length) return [];
+    const live = new Map(displayedWorkersList.value.map(w => [w.id, w]));
+    const tasks = new Map(props.childTasks?.map(t => [t.child_run_id, t]));
+    return opened.value.filter((tab): tab is WorkerTab => tab.kind === "worker").map(tab => {
+        const task = tasks.get(tab.id);
+        const source: AgentWorkerItem = live.get(tab.id) ?? tab.source ?? {
+            id: tab.id, name: task?.task || task?.role_label || "子任务", role: "worker",
+            roleLabel: task?.role_label || "子任务", status: "pending", progress: 0, startedAt: 0,
+        };
+        const worker = task && !live.has(tab.id) ? historicalWorkerSnapshot(source, task) : source;
+        const count = Math.max(task?.total_steps ?? 0, worker.steps?.length ?? 0, task?.recent_steps?.length ?? 0);
+        const status = task?.execution_status === "cancelled" ? "已停止"
+            : worker.waitingForHuman || task?.human_request ? "等待回答"
+            : worker.externalWaitReason ? "等待中" : worker.extra?.hostTaskState || workerStatusText(worker.status);
+        return { ...tab, worker, task, count, status };
+    });
+});
+const activeWorkerTab = computed(() => workerTabs.value.find(t => t.key === activeKey.value));
+const childWorkers = computed(() => {
+    const id = activeWorkerTab.value?.id;
+    return id ? displayedWorkersList.value.filter(w => w.parentWorkerId === id && w.id !== id) : [];
+});
+const tabs = computed(() => {
+    const members = new Map(workerTabs.value.map(t => [t.key, t]));
+    return opened.value.map(t => {
+        const member = members.get(t.key);
+        if (member) return { key: t.key, label: formatWorkerName(member.worker.name), title: member.worker.name, member };
+        if (t.kind === "step") {
+            const name = t.owner ? formatWorkerName(t.owner.name) : "主";
+            const action = t.part === "thought" ? "思考" : formatStepOperation(t.step).badgeLabel || t.step.tool;
+            const label = name + " · " + (t.step.stepId + 1) + " " + action;
+            return { key: t.key, label, title: label + " · " + t.step.description, member };
+        }
+        const label = t.kind === "worker" ? t.id : t.label;
+        return { key: t.key, label, title: label, member };
+    });
+});
+const focusedWorker = computed(() => {
+    const tab = activeWorkerTab.value;
+    if (!tab) return;
+    const { worker, task } = tab;
+    const recorded = worker.steps ?? [];
+    const last = recorded[recorded.length - 1]?.stepNumber ?? 0;
+    const recent = task?.recent_steps?.filter(st => st.seq > last);
+    if (!recent?.length) return worker;
+    return { ...worker, steps: [...recorded, ...recent.map(st => ({
+        stepNumber: st.seq, title: st.description || st.tool, tool: st.tool,
+        description: st.target || undefined,
+        status: (["succeeded","running","failed","challenged"].includes(st.status || "") ? st.status : "pending") as AgentToolStatus,
+    }))] };
+});
+watch([activeKey, () => props.collapsed], () => {
+    if (props.collapsed) return;
+    if (activeStep.value && stepPane.value) stepPane.value.scrollTop = activeStep.value.top;
+    tabStrip.value?.querySelector(".worker-tab.active")?.scrollIntoView({ block: "nearest", inline: "nearest" });
+}, { flush: "post" });
+watch(() => props.sessionId, () => {
+    opened.value = [];
+    previewSerial = 0;
+    activate("");
+});
+function selectWorker(workerId: string, source?: AgentWorkerItem) {
+    if (!workerId || workerId === "master") return switchTab("team");
+    const worker = source ?? displayedWorkersList.value.find(w => w.id === workerId)
+        ?? (props.teamStep ? extractSubagentsFromStep(props.teamStep, props.steps, displayedWorkersList.value).find(w => w.id === workerId) : undefined);
+    showTab({ kind: "worker", key: JSON.stringify(["worker", workerId]), id: workerId, source: worker, view: { plans: {} } });
+}
+function closeTab(key: string) {
+    const index = opened.value.findIndex(t => t.key === key);
+    if (index < 0) return;
+    opened.value.splice(index, 1);
+    if (activeKey.value === key) activate((opened.value[index] ?? opened.value[index - 1])?.key ?? "");
 }
 
 defineExpose({
     setTab: switchTab,
     switchTab,
     selectWorker,
+    openStep,
     openDiff,
     activeTab,
 });
@@ -797,18 +913,18 @@ async function copyText(text: string, label: string) {
 }
 
 const formattedInput = computed(() => {
-    if (!props.selectedStep) return "";
-    return formatPayload(props.selectedStep.rawParams ?? props.selectedStep.params ?? {});
+    if (!selectedStep.value) return "";
+    return formatPayload(selectedStep.value.rawParams ?? selectedStep.value.params ?? {});
 });
 
 const formattedOutput = computed(() => {
-    if (!props.selectedStep) return "";
-    return formatPayload(props.selectedStep.rawResult ?? props.selectedStep.result ?? {});
+    if (!selectedStep.value) return "";
+    return formatPayload(selectedStep.value.rawResult ?? selectedStep.value.result ?? {});
 });
 
 const stepErrorText = computed(() => {
-    if (!props.selectedStep) return "";
-    const step = props.selectedStep;
+    if (!selectedStep.value) return "";
+    const step = selectedStep.value;
     const raw = step.rawResult ?? step.result;
     if (typeof raw === "object" && raw !== null) {
         const obj = raw as Record<string, unknown>;
@@ -964,9 +1080,8 @@ function copyAllMessages() {
 }
 
 const combinedPreviewContent = computed(() => {
-    if (props.activePreviewContent && props.activePreviewContent.trim()) {
-        return props.activePreviewContent;
-    }
+    const content = currentTab.value?.kind === "preview" ? currentTab.value.preview : props.activePreviewContent;
+    if (content?.trim()) return content;
     const parts: string[] = [];
     if (props.finalSummary) parts.push(props.finalSummary);
     if (props.finalArtifacts && props.finalArtifacts.length) {
@@ -1184,26 +1299,6 @@ async function handleSaveCanvas() {
     }
 }
 
-// 仅当用户在左侧点击了“展开预览”传入 activePreviewContent 时，才切换到 preview 模式
-watch(
-    () => props.activePreviewContent,
-    (val) => {
-        if (val && val.trim()) {
-            activeTab.value = "preview";
-        }
-    }
-);
-
-// 当用户在左侧对话流中点击了人工介入或全局思维链时，切换回详情视图 (步骤点击由 handleStepSelect 显式调用 switchTab('detail'))
-watch(
-    () => [props.selectedHuman, props.selectedActiveThought],
-    ([human, thought]) => {
-        if ((human || thought) && activeTab.value !== "diff") {
-            activeTab.value = "detail";
-        }
-    }
-);
-
 function statusLabel(status: AgentToolStatus) { return { pending: "等待", running: "执行中", succeeded: "完成", failed: "失败", challenged: "验证未闭合" }[status] || "未知"; }
 </script>
 
@@ -1223,6 +1318,8 @@ function statusLabel(status: AgentToolStatus) { return { pending: "等待", runn
     display: flex;
     min-width: 0;
     min-height: 0;
+    container: inspector / inline-size;
+    font-size: var(--agent-body, 14px);
     height: 100%;
     max-height: 100%;
     flex-direction: column;
@@ -1235,10 +1332,12 @@ function statusLabel(status: AgentToolStatus) { return { pending: "等待", runn
 /* 纯净画布顶栏 */
 .canvas-top-bar {
     display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
     align-items: center;
     justify-content: space-between;
     padding: 0 12px;
-    height: 38px;
+    min-height: 40px;
     border-bottom: 1px solid rgba(var(--theme-foreground-rgb), 0.08);
     background: var(--theme-bg-panel, #18181b);
 }
@@ -1256,7 +1355,7 @@ function statusLabel(status: AgentToolStatus) { return { pending: "等待", runn
     border: 1px solid rgba(var(--theme-foreground-rgb), 0.12);
     background: rgba(var(--theme-foreground-rgb), 0.05);
     color: var(--theme-text-primary, #e4e4e7);
-    font-size: 11px;
+    font-size: var(--agent-secondary, 13px);
     font-weight: 500;
     cursor: pointer;
     transition: all 0.15s ease;
@@ -1275,7 +1374,7 @@ function statusLabel(status: AgentToolStatus) { return { pending: "等待", runn
     border: 1px solid rgba(var(--theme-foreground-rgb), 0.12);
     background: rgba(var(--theme-foreground-rgb), 0.06);
     color: var(--theme-text-primary, #d4d4d8);
-    font-size: 11px;
+    font-size: var(--agent-secondary, 13px);
     font-weight: 550;
     cursor: pointer;
     transition: all 0.15s ease;
@@ -1288,13 +1387,13 @@ function statusLabel(status: AgentToolStatus) { return { pending: "等待", runn
     display: flex;
     align-items: center;
     gap: 6px;
-    font-size: 12px;
+    font-size: var(--agent-body, 14px);
     font-weight: 650;
     color: var(--theme-text-primary, #f4f4f5);
 }
 .pulse-dot {
     color: var(--theme-status-warning, #fbbf24);
-    font-size: 10px;
+    font-size: var(--agent-caption, 12px);
     animation: pulse 2s infinite;
 }
 @keyframes pulse {
@@ -1323,27 +1422,39 @@ function statusLabel(status: AgentToolStatus) { return { pending: "等待", runn
 .canvas-scroll-content {
     height: 100%;
     overflow-y: auto;
-    padding: 14px;
+    padding: 16px 18px;
 }
 
 /* 标准详情顶栏 */
-.inspector-top { display: flex; justify-content: space-between; gap: 12px; padding: 14px 16px 12px; border-bottom: 1px solid rgba(var(--theme-foreground-rgb), 0.06); background: rgba(var(--theme-foreground-rgb), 0.015); }
-.inspector-top span { color: var(--theme-text-muted, #71717a); font-size: 9px; font-weight: 800; letter-spacing: .1em; }
-.inspector-top h2 { margin: 4px 0 2px; color: var(--theme-text-primary, #f4f4f5); font-size: 15px; font-weight: 650; }
-.inspector-top p { 
-    max-width: 210px; 
-    margin: 0; 
-    color: var(--theme-text-secondary, #a1a1aa);
-    font-size: 11px; 
-    line-height: 1.45; 
-    display: -webkit-box;
-    -webkit-line-clamp: 2;
-    -webkit-box-orient: vertical;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    word-break: break-all;
+.inspector-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 12px 16px 4px;
+    gap: 8px;
+    flex: none;
 }
-.inspector-top-controls { display: flex; align-items: center; gap: 8px; }
+.inspector-top h2 { margin: 0; font-size: var(--agent-heading, 16px); font-weight: 650; white-space: nowrap; }
+.inspector-top-controls { display: flex; min-width: 0; align-items: center; gap: 8px; }
+.status-toggle {
+    display: flex;
+    align-items: center;
+    min-width: 0;
+    gap: 7px;
+    padding: 6px 8px;
+    border: 0;
+    border-radius: 7px;
+    font: inherit;
+    font-size: var(--agent-caption);
+    background: transparent;
+    color: var(--theme-text-secondary);
+    cursor: pointer;
+}
+.status-toggle:hover, .status-toggle[aria-expanded="true"] { background: var(--theme-bg-raised); }
+.status-toggle[aria-expanded="true"] svg { transform: rotate(180deg); }
+.status-toggle span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.status-toggle .elapsed { font-variant-numeric: tabular-nums; }
+.status-toggle svg, .btn-close-inspector { flex: none; }
 .btn-close-inspector {
     display: grid;
     width: 22px;
@@ -1362,40 +1473,66 @@ function statusLabel(status: AgentToolStatus) { return { pending: "等待", runn
     color: var(--theme-text-primary, #ffffff);
     background: rgba(var(--theme-foreground-rgb), 0.12);
 }
-.state-badge { align-self: center; padding: 3px 6px; border: 1px solid rgba(var(--theme-foreground-rgb), 0.12); border-radius: 5px; color: var(--theme-text-secondary, #a1a1aa) !important; font-size: 9.5px !important; }
-
-.inspector-metrics { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); border-bottom: 1px solid rgba(var(--theme-foreground-rgb), 0.06); background: var(--theme-inset-bg, rgba(0, 0, 0, 0.15)); }
-.inspector-metrics div { display: grid; gap: 2px; padding: 8px 6px; text-align: center; border-right: 1px solid rgba(var(--theme-foreground-rgb), 0.05); }
-.inspector-metrics div:last-child { border-right: 0; }
-.inspector-metrics span { color: var(--theme-text-muted, #71717a); font-size: 9px; }
-.inspector-metrics strong { color: var(--theme-text-primary, #f4f4f5); font-size: 11.5px; font-weight: 600; }
+.inspector-metrics {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(76px, 1fr));
+    gap: 10px;
+    margin: 6px 14px;
+    padding: 12px;
+    background: var(--theme-bg-base);
+    border-radius: 9px;
+    flex: none;
+    max-height: 25vh;
+    overflow: auto;
+    font-variant-numeric: tabular-nums;
+}
+.inspector-metrics p {
+    grid-column: 1/-1;
+    margin: 0;
+    overflow-wrap: anywhere;
+    color: var(--theme-text-secondary);
+    line-height: 1.55;
+    font-size: var(--agent-secondary);
+}
+.inspector-metrics div { display: grid; gap: 3px; white-space: nowrap; }
+.inspector-metrics span { color: var(--theme-text-secondary); font-size: var(--agent-secondary, 13px); }
+.inspector-metrics strong { color: var(--theme-text-primary); font-size: var(--agent-body, 14px); font-weight: 600; }
 .inspector-metrics .danger { color: var(--theme-status-danger, #ff4757); }
 
 .detail-tabs {
     display: flex;
     gap: 4px;
-    padding: 6px 8px;
-    border-bottom: 1px solid rgba(var(--theme-foreground-rgb), 0.06);
-    background: var(--theme-bg-base, #141416);
+    padding: 0 10px;
+    flex: none;
+    flex-wrap: nowrap;
     overflow-x: auto;
+    border-bottom: 1px solid rgba(var(--theme-foreground-rgb), 0.09);
     scrollbar-width: none;
 }
-.detail-tabs::-webkit-scrollbar {
-    display: none;
+.detail-tabs i { font-style: normal; font-size: var(--agent-caption); }
+@container inspector (max-width: 480px) {
+    .detail-tabs .tab-badge-diff, .detail-tabs i { display: none; }
+    .detail-tabs { gap: 0; padding-inline: 6px; }
+    .detail-tabs button { flex: 1 0 auto; }
+}
+@container inspector (max-width: 355px) {
+    .inspector-top { padding-inline: 10px; }
+    .status-toggle .elapsed { display: none; }
+    .detail-tabs button { font-size: 12px; }
 }
 .detail-tabs button {
     display: inline-flex;
     align-items: center;
     justify-content: center;
     gap: 4px;
-    padding: 6px 8px;
+    padding: 10px 6px;
     border: 0;
-    border-radius: 5px;
+    border-radius: 5px 5px 0 0;
     color: var(--theme-text-secondary, #a1a1aa);
     cursor: pointer;
     background: transparent;
     font: inherit;
-    font-size: 11px;
+    font-size: var(--agent-secondary, 13px);
     font-weight: 550;
     white-space: nowrap;
     transition: all 0.15s;
@@ -1406,15 +1543,16 @@ function statusLabel(status: AgentToolStatus) { return { pending: "等待", runn
     background: rgba(var(--theme-foreground-rgb), 0.04);
 }
 .detail-tabs button.active {
-    color: var(--theme-text-primary, #ffffff);
-    background: rgba(var(--theme-foreground-rgb), 0.09);
+    color: var(--theme-text-primary);
+    box-shadow: inset 0 -2px var(--theme-status-info, #38bdf8);
+    font-weight: 650;
 }
 
 .tab-badge-diff {
     display: inline-flex;
     align-items: center;
     gap: 3px;
-    font-size: 10px;
+    font-size: var(--agent-caption, 12px);
     font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
     font-weight: 600;
     margin-left: 2px;
@@ -1455,7 +1593,7 @@ function statusLabel(status: AgentToolStatus) { return { pending: "等待", runn
     display: flex;
     align-items: center;
     gap: 6px;
-    font-size: 11.5px;
+    font-size: var(--agent-secondary, 13px);
     font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 }
 .step-diff-banner .banner-file {
@@ -1475,14 +1613,14 @@ function statusLabel(status: AgentToolStatus) { return { pending: "等待", runn
     align-items: center;
     gap: 3px;
     color: var(--theme-status-info, #38bdf8);
-    font-size: 11px;
+    font-size: var(--agent-secondary, 13px);
     font-weight: 550;
 }
 .inspector-scroll {
     min-height: 0;
     flex: 1 1 0%;
     height: 0;
-    padding: 14px;
+    padding: 16px clamp(12px, 4cqw, 20px);
     overflow-y: auto !important;
     overflow-x: hidden !important;
     scrollbar-gutter: stable;
@@ -1505,14 +1643,14 @@ function statusLabel(status: AgentToolStatus) { return { pending: "等待", runn
 }
 
 .detail-placeholder { display: grid; min-height: 240px; place-content: center; text-align: center; }
-.placeholder-glyph { margin-bottom: 8px; color: var(--theme-text-muted, #71717a); font-size: 24px; }
-.detail-placeholder h3 { margin: 0; color: var(--theme-text-primary, #e4e4e7); font-size: 13px; font-weight: 600; }
-.detail-placeholder p { max-width: 240px; margin: 6px auto 0; color: var(--theme-text-muted, #71717a); font-size: 11.5px; line-height: 1.6; }
+.placeholder-glyph { margin-bottom: 8px; color: var(--theme-text-secondary, #a1a1aa); font-size: 24px; }
+.detail-placeholder h3 { margin: 0; color: var(--theme-text-primary, #e4e4e7); font-size: var(--agent-body, 14px); font-weight: 600; }
+.detail-placeholder p { max-width: 240px; margin: 6px auto 0; color: var(--theme-text-secondary, #a1a1aa); font-size: var(--agent-secondary, 13px); line-height: 1.6; }
 
 .selected-step-heading { padding: 2px 0 16px; border-bottom: 1px solid rgba(var(--theme-foreground-rgb), 0.08); }
-.selected-step-heading > span { color: var(--theme-text-muted, #71717a); font-size: 10px; font-weight: 700; }
-.selected-step-heading h3 { margin: 6px 0 4px; color: var(--theme-text-primary, #f4f4f5); font-size: 14px; font-weight: 600; word-break: break-word; }
-.selected-step-heading p { margin: 0; color: var(--theme-text-secondary, #a1a1aa); font-size: 11px; line-height: 1.6; }
+.selected-step-heading > span { color: var(--theme-text-secondary, #a1a1aa); font-size: var(--agent-caption, 12px); font-weight: 700; }
+.selected-step-heading h3 { margin: 6px 0 4px; color: var(--theme-text-primary, #f4f4f5); font-size: var(--agent-heading, 16px); font-weight: 600; word-break: break-word; }
+.selected-step-heading p { margin: 0; color: var(--theme-text-secondary, #a1a1aa); font-size: var(--agent-secondary, 13px); line-height: 1.6; }
 
 /* 🤖 本步骤派发的子 Agent 概览卡片 */
 .subagents-step-deck {
@@ -1540,12 +1678,12 @@ function statusLabel(status: AgentToolStatus) { return { pending: "等待", runn
 }
 
 .deck-icon {
-    font-size: 14px;
+    font-size: var(--agent-heading, 16px);
 }
 
 .deck-title-box h4 {
     margin: 0;
-    font-size: 11px;
+    font-size: var(--agent-secondary, 13px);
     font-weight: 700;
     color: var(--theme-status-info, #38bdf8);
 }
@@ -1554,7 +1692,7 @@ function statusLabel(status: AgentToolStatus) { return { pending: "等待", runn
     background: rgba(56, 189, 248, 0.12);
     border: 1px solid rgba(56, 189, 248, 0.3);
     color: var(--theme-status-info, #38bdf8);
-    font-size: 9px;
+    font-size: var(--agent-caption, 12px);
     font-weight: 600;
     padding: 2px 7px;
     border-radius: 4px;
@@ -1590,7 +1728,7 @@ function statusLabel(status: AgentToolStatus) { return { pending: "等待", runn
 }
 
 .sub-role-pill {
-    font-size: 8px;
+    font-size: var(--agent-caption, 12px);
     font-weight: 700;
     padding: 1px 4px;
     border-radius: 3px;
@@ -1599,7 +1737,7 @@ function statusLabel(status: AgentToolStatus) { return { pending: "等待", runn
 }
 
 .sub-name-text {
-    font-size: 10px;
+    font-size: var(--agent-caption, 12px);
     color: var(--theme-text-primary, #f4f4f5);
     flex: 1;
     white-space: nowrap;
@@ -1608,7 +1746,7 @@ function statusLabel(status: AgentToolStatus) { return { pending: "等待", runn
 }
 
 .sub-status-pill {
-    font-size: 8px;
+    font-size: var(--agent-caption, 12px);
     padding: 1px 5px;
     border-radius: 3px;
     text-transform: capitalize;
@@ -1626,7 +1764,7 @@ function statusLabel(status: AgentToolStatus) { return { pending: "等待", runn
 
 .sub-task-text {
     margin: 0;
-    font-size: 9px;
+    font-size: var(--agent-caption, 12px);
     color: var(--theme-text-secondary, #a1a1aa);
     line-height: 1.35;
 }
@@ -1635,7 +1773,7 @@ function statusLabel(status: AgentToolStatus) { return { pending: "等待", runn
     display: flex;
     align-items: flex-start;
     gap: 4px;
-    font-size: 8.5px;
+    font-size: var(--agent-caption, 12px);
     color: var(--theme-status-warning, #fef08a);
     background: rgba(234, 179, 8, 0.08);
     border: 1px solid rgba(234, 179, 8, 0.15);
@@ -1644,7 +1782,7 @@ function statusLabel(status: AgentToolStatus) { return { pending: "等待", runn
 }
 
 .highlight-icon {
-    font-size: 10px;
+    font-size: var(--agent-caption, 12px);
 }
 
 .highlight-text {
@@ -1653,7 +1791,7 @@ function statusLabel(status: AgentToolStatus) { return { pending: "等待", runn
 }
 
 .highlight-count-tag {
-    font-size: 7.5px;
+    font-size: var(--agent-caption, 12px);
     font-weight: 700;
     color: var(--theme-status-warning, #fef08a);
     background: rgba(234, 179, 8, 0.2);
@@ -1663,7 +1801,7 @@ function statusLabel(status: AgentToolStatus) { return { pending: "等待", runn
     margin-left: 2px;
 }
 
-.step-meta { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-top: 8px; color: var(--theme-text-secondary, #a1a1aa); font-size: 10.5px; }
+.step-meta { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-top: 8px; color: var(--theme-text-secondary, #a1a1aa); font-size: var(--agent-caption, 12px); }
 .step-meta b { padding: 2px 7px; border-radius: 5px; font-weight: 500; }
 .step-meta .status-running { color: var(--theme-text-primary, #f4f4f5); background: var(--theme-bg-raised, #27272a); }
 .step-meta .status-succeeded { color: var(--theme-status-success, #2ed573); background: rgba(46, 213, 115, 0.12); }
@@ -1671,8 +1809,8 @@ function statusLabel(status: AgentToolStatus) { return { pending: "等待", runn
 .step-meta .status-challenged { color: var(--theme-status-warning, #e6a23c); background: rgba(230, 162, 60, 0.14); border: 1px solid rgba(230, 162, 60, 0.28); }
 .step-meta em { font-style: normal; }
 
-.step-explanation { margin: 12px 0; color: var(--theme-text-secondary, #a1a1aa); font-size: 12px; line-height: 1.65; }
-.narrative-copy { margin: 8px 0 0; color: var(--theme-text-primary, #d4d4d8); font-size: 12px; line-height: 1.7; white-space: pre-wrap; word-break: break-word; }
+.step-explanation { margin: 12px 0; color: var(--theme-text-secondary, #a1a1aa); font-size: var(--agent-body, 14px); line-height: 1.65; }
+.narrative-copy { margin: 8px 0 0; color: var(--theme-text-primary, #d4d4d8); font-size: var(--agent-body, 14px); line-height: 1.7; white-space: pre-wrap; word-break: break-word; }
 .step-meta .thought { color: var(--theme-status-accent, #a78bfa); background: rgba(167, 139, 250, 0.12); }
 .step-meta .human { color: var(--theme-status-warning, #fbbf24); background: rgba(251, 191, 36, 0.12); }
 
@@ -1692,15 +1830,15 @@ function statusLabel(status: AgentToolStatus) { return { pending: "等待", runn
 }
 .error-badge {
     color: var(--theme-status-danger, #ff4757);
-    font-size: 11px;
+    font-size: var(--agent-secondary, 13px);
     font-weight: 650;
 }
 .error-pre {
     margin: 0;
     color: var(--theme-status-danger, #ff6b81);
-    font: 11px/1.6 ui-monospace, SFMono-Regular, Menlo, monospace;
+    font: var(--agent-code, 13px)/1.65 ui-monospace, SFMono-Regular, Menlo, monospace;
     white-space: pre-wrap;
-    word-break: break-word;
+    overflow-wrap: anywhere;
     max-height: 200px;
     overflow-y: auto;
 }
@@ -1718,8 +1856,8 @@ function statusLabel(status: AgentToolStatus) { return { pending: "等待", runn
 .section-title-row h4 {
     margin: 0;
     color: var(--theme-text-secondary, #a1a1aa);
-    font-size: 10.5px;
-    font-weight: 750;
+    font-size: var(--agent-secondary, 13px);
+    font-weight: 600;
     letter-spacing: .04em;
 }
 .btn-copy {
@@ -1731,7 +1869,7 @@ function statusLabel(status: AgentToolStatus) { return { pending: "等待", runn
     border-radius: 4px;
     background: rgba(var(--theme-foreground-rgb), 0.05);
     color: var(--theme-text-primary, #d4d4d8);
-    font-size: 10px;
+    font-size: var(--agent-caption, 12px);
     font-weight: 550;
     cursor: pointer;
     transition: all 0.15s ease;
@@ -1751,21 +1889,20 @@ function statusLabel(status: AgentToolStatus) { return { pending: "等待", runn
 }
 .btn-copy.small {
     padding: 2px 6px;
-    font-size: 9.5px;
+    font-size: var(--agent-caption, 12px);
 }
 
 .code-pre {
-    max-height: 320px;
+    max-height: clamp(200px, 36vh, 480px);
     margin: 0;
-    padding: 10px;
+    padding: 12px 14px;
     overflow: auto;
-    border: 1px solid rgba(var(--theme-foreground-rgb), 0.08);
-    border-radius: 7px;
+    border-radius: 8px;
     color: var(--theme-text-primary, #d4d4d8);
     background: var(--theme-bg-base, #141416);
-    font: 11px/1.6 ui-monospace, SFMono-Regular, Menlo, monospace;
+    font: var(--agent-code, 13px)/1.65 ui-monospace, SFMono-Regular, Menlo, monospace;
     white-space: pre-wrap;
-    word-break: break-word;
+    overflow-wrap: anywhere;
 }
 
 /* 上下文调试面板样式 */
@@ -1777,13 +1914,13 @@ function statusLabel(status: AgentToolStatus) { return { pending: "等待", runn
 .context-heading h3 {
     margin: 0;
     color: var(--theme-text-primary, #f4f4f5);
-    font-size: 13px;
+    font-size: var(--agent-body, 14px);
     font-weight: 650;
 }
 .context-heading p {
     margin: 3px 0 0;
-    color: var(--theme-text-muted, #71717a);
-    font-size: 10.5px;
+    color: var(--theme-text-secondary, #a1a1aa);
+    font-size: var(--agent-caption, 12px);
 }
 
 .context-card {
@@ -1808,16 +1945,16 @@ function statusLabel(status: AgentToolStatus) { return { pending: "等待", runn
     display: flex;
     align-items: center;
     gap: 6px;
-    font-size: 11px;
+    font-size: var(--agent-secondary, 13px);
     color: var(--theme-text-primary, #f4f4f5);
 }
 .budget-icon {
-    font-size: 12px;
+    font-size: var(--agent-body, 14px);
 }
 .budget-tag {
     padding: 2px 7px;
     border-radius: 10px;
-    font-size: 9.5px;
+    font-size: var(--agent-caption, 12px);
     font-weight: 650;
 }
 .budget-tag.safe {
@@ -1854,8 +1991,8 @@ function statusLabel(status: AgentToolStatus) { return { pending: "等待", runn
     display: flex;
     align-items: center;
     justify-content: space-between;
-    font-size: 10px;
-    color: var(--theme-text-muted, #71717a);
+    font-size: var(--agent-caption, 12px);
+    color: var(--theme-text-secondary, #a1a1aa);
 }
 .budget-meta-row b {
     color: var(--theme-text-primary, #d4d4d8);
@@ -1867,7 +2004,7 @@ function statusLabel(status: AgentToolStatus) { return { pending: "等待", runn
     background: rgba(251, 191, 36, 0.08);
     border: 1px solid rgba(251, 191, 36, 0.18);
     color: var(--theme-status-warning, #fbbf24);
-    font-size: 10px;
+    font-size: var(--agent-caption, 12px);
     line-height: 1.45;
 }
 
@@ -1878,7 +2015,7 @@ function statusLabel(status: AgentToolStatus) { return { pending: "等待", runn
     margin-bottom: 6px;
 }
 .tag-badge {
-    font-size: 10.5px;
+    font-size: var(--agent-caption, 12px);
     font-weight: 650;
     color: var(--theme-status-info, #38bdf8);
 }
@@ -1888,10 +2025,10 @@ function statusLabel(status: AgentToolStatus) { return { pending: "等待", runn
 .card-text {
     margin: 0;
     color: var(--theme-text-primary, #d4d4d8);
-    font-size: 11.5px;
+    font-size: var(--agent-secondary, 13px);
     line-height: 1.6;
     white-space: pre-wrap;
-    word-break: break-word;
+    overflow-wrap: anywhere;
 }
 
 .failure-list {
@@ -1906,13 +2043,13 @@ function statusLabel(status: AgentToolStatus) { return { pending: "等待", runn
 }
 .failure-item strong {
     color: var(--theme-status-danger, #ff6b81);
-    font-size: 11px;
+    font-size: var(--agent-secondary, 13px);
     display: block;
 }
 .failure-item p {
     margin: 3px 0 0;
     color: var(--theme-text-secondary, #a1a1aa);
-    font-size: 10.5px;
+    font-size: var(--agent-caption, 12px);
     line-height: 1.45;
 }
 
@@ -1928,17 +2065,17 @@ function statusLabel(status: AgentToolStatus) { return { pending: "等待", runn
 }
 .mem-key {
     color: var(--theme-status-warning, #fbbf24);
-    font-size: 10.5px;
+    font-size: var(--agent-caption, 12px);
     font-weight: 600;
     display: block;
 }
 .mem-val {
     margin: 2px 0 0;
     color: var(--theme-text-primary, #d4d4d8);
-    font-size: 11px;
+    font-size: var(--agent-secondary, 13px);
     line-height: 1.45;
     white-space: pre-wrap;
-    word-break: break-word;
+    overflow-wrap: anywhere;
 }
 
 .context-turns-section {
@@ -1948,8 +2085,8 @@ function statusLabel(status: AgentToolStatus) { return { pending: "等待", runn
 }
 .empty-context-tip {
     padding: 16px 0;
-    color: var(--theme-text-muted, #71717a);
-    font-size: 11px;
+    color: var(--theme-text-secondary, #a1a1aa);
+    font-size: var(--agent-secondary, 13px);
     text-align: center;
     line-height: 1.6;
 }
@@ -1991,7 +2128,7 @@ function statusLabel(status: AgentToolStatus) { return { pending: "等待", runn
     border-radius: 12px;
     background: rgba(var(--theme-foreground-rgb), 0.03);
     color: var(--theme-text-secondary, #a1a1aa);
-    font-size: 10px;
+    font-size: var(--agent-caption, 12px);
     font-weight: 500;
     cursor: pointer;
     transition: all 0.15s ease;
@@ -2022,15 +2159,15 @@ function statusLabel(status: AgentToolStatus) { return { pending: "等待", runn
     background: rgba(var(--theme-foreground-rgb), 0.04);
 }
 .collapse-arrow {
-    font-size: 8px;
-    color: var(--theme-text-muted, #71717a);
+    font-size: var(--agent-caption, 12px);
+    color: var(--theme-text-secondary, #a1a1aa);
     width: 10px;
     display: inline-block;
 }
 .turn-body-snippet {
     padding: 7px 10px;
-    color: var(--theme-text-muted, #71717a);
-    font: 10.5px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace;
+    color: var(--theme-text-secondary, #a1a1aa);
+    font: var(--agent-code, 13px)/1.65 ui-monospace, SFMono-Regular, Menlo, monospace;
     cursor: pointer;
     background: var(--theme-inset-bg, rgba(0, 0, 0, 0.2));
     transition: background 0.15s ease;
@@ -2041,22 +2178,22 @@ function statusLabel(status: AgentToolStatus) { return { pending: "等待", runn
 }
 .snippet-expand {
     color: var(--theme-status-info, #38bdf8);
-    font-size: 10px;
+    font-size: var(--agent-caption, 12px);
 }
 .role-badge {
     display: flex;
     align-items: center;
     gap: 6px;
-    font-size: 10px;
-    font-weight: 750;
+    font-size: var(--agent-secondary, 13px);
+    font-weight: 600;
 }
 .badge-system span { color: var(--theme-status-accent, #a78bfa); }
 .badge-user span { color: var(--theme-status-info, #38bdf8); }
 .badge-assistant span { color: var(--theme-status-success, #4ade80); }
 .badge-archive span { color: var(--theme-status-warning, #fbbf24); font-weight: 800; }
 .role-badge small {
-    color: var(--theme-text-muted, #71717a);
-    font-size: 9px;
+    color: var(--theme-text-secondary, #a1a1aa);
+    font-size: var(--agent-caption, 12px);
     font-weight: normal;
 }
 
@@ -2066,26 +2203,26 @@ function statusLabel(status: AgentToolStatus) { return { pending: "等待", runn
     max-height: 280px;
     overflow-y: auto;
     color: var(--theme-text-primary, #d4d4d8);
-    font: 11px/1.6 ui-monospace, SFMono-Regular, Menlo, monospace;
+    font: var(--agent-code, 13px)/1.65 ui-monospace, SFMono-Regular, Menlo, monospace;
     white-space: pre-wrap;
-    word-break: break-word;
+    overflow-wrap: anywhere;
 }
 
 /* 资源面板样式 */
 .resources-heading { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; }
-.resources-heading h3 { margin: 0; color: var(--theme-text-primary, #f4f4f5); font-size: 13px; font-weight: 650; }
-.resources-heading p { margin: 3px 0 0; color: var(--theme-text-muted, #71717a); font-size: 10.5px; }
-.resources-heading button, .resource-row button { border: 1px solid rgba(var(--theme-foreground-rgb), 0.12); border-radius: 5px; padding: 4px 8px; color: var(--theme-text-primary, #d4d4d8); cursor: pointer; background: var(--theme-bg-raised, #27272a); font: inherit; font-size: 10.5px; }
+.resources-heading h3 { margin: 0; color: var(--theme-text-primary, #f4f4f5); font-size: var(--agent-body, 14px); font-weight: 650; }
+.resources-heading p { margin: 3px 0 0; color: var(--theme-text-secondary, #a1a1aa); font-size: var(--agent-caption, 12px); }
+.resources-heading button, .resource-row button { border: 1px solid rgba(var(--theme-foreground-rgb), 0.12); border-radius: 5px; padding: 4px 8px; color: var(--theme-text-primary, #d4d4d8); cursor: pointer; background: var(--theme-bg-raised, #27272a); font: inherit; font-size: var(--agent-caption, 12px); }
 .resources-heading button:hover, .resource-row button:hover { background: var(--theme-bg-muted, #3f3f46); color: var(--theme-text-primary, #fff); }
 .resources-heading button:disabled { cursor: wait; opacity: .55; }
-.resource-error { color: var(--theme-status-danger, #ff4757); font-size: 11px; line-height: 1.6; }
-.resource-placeholder { padding: 22px 0; color: var(--theme-text-muted, #71717a); font-size: 11px; line-height: 1.7; }
+.resource-error { color: var(--theme-status-danger, #ff4757); font-size: var(--agent-secondary, 13px); line-height: 1.6; }
+.resource-placeholder { padding: 22px 0; color: var(--theme-text-secondary, #a1a1aa); font-size: var(--agent-secondary, 13px); line-height: 1.7; }
 .resource-row { margin-top: 10px; padding: 10px; border: 1px solid rgba(var(--theme-foreground-rgb), 0.08); border-radius: 7px; background: var(--theme-bg-panel, #1f1f23); }
-.resource-row > span { color: var(--theme-text-muted, #71717a); font-size: 9.5px; font-weight: 700; }
-.resource-row h4 { margin: 4px 0 3px; color: var(--theme-text-primary, #f4f4f5); font-size: 12.5px; font-weight: 600; }
-.resource-row p { margin: 0; color: var(--theme-text-secondary, #a1a1aa); font-size: 10.5px; line-height: 1.5; }
+.resource-row > span { color: var(--theme-text-secondary, #a1a1aa); font-size: var(--agent-caption, 12px); font-weight: 700; }
+.resource-row h4 { margin: 4px 0 3px; color: var(--theme-text-primary, #f4f4f5); font-size: var(--agent-body, 14px); font-weight: 600; }
+.resource-row p { margin: 0; color: var(--theme-text-secondary, #a1a1aa); font-size: var(--agent-caption, 12px); line-height: 1.5; }
 .resource-row footer { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 8px; }
-.resource-row small { color: var(--theme-text-muted, #71717a); font-size: 9.5px; }
+.resource-row small { color: var(--theme-text-secondary, #a1a1aa); font-size: var(--agent-caption, 12px); }
 
 /* 模型解析异常卡片样式 */
 .parse-error-card {
@@ -2111,11 +2248,11 @@ function statusLabel(status: AgentToolStatus) { return { pending: "等待", runn
     display: flex;
     align-items: center;
     justify-content: space-between;
-    font-size: 11px;
+    font-size: var(--agent-secondary, 13px);
     color: var(--theme-status-danger, #fca5a5);
 }
 .parse-error-reason {
-    font-size: 11px;
+    font-size: var(--agent-secondary, 13px);
     color: var(--theme-status-danger, #ef4444);
     line-height: 1.5;
 }
@@ -2125,7 +2262,7 @@ function statusLabel(status: AgentToolStatus) { return { pending: "等待", runn
 .parse-error-thinking b,
 .parse-error-raw b {
     display: block;
-    font-size: 10.5px;
+    font-size: var(--agent-caption, 12px);
     color: var(--theme-text-secondary, #a1a1aa);
     margin-bottom: 4px;
 }
@@ -2151,30 +2288,34 @@ function statusLabel(status: AgentToolStatus) { return { pending: "等待", runn
     flex-shrink: 0;
 }
 
+.worker-tab { display: flex; flex: none; align-items: center; border-radius: 7px; }
+.worker-tab.active { background: var(--theme-bg-raised); box-shadow: inset 0 -2px var(--theme-status-info); }
+.worker-tab .agent-nav-pill { border: 0; padding: 8px 4px 8px 9px; font-size: 12px; }
+.worker-tab .pill-label { max-width: min(164px, 38cqi); }
+.worker-tab-close { border: 0; background: transparent; color: var(--theme-text-secondary); font-size: 16px; cursor: pointer; padding: 4px 7px; }
+.worker-tab-close:hover { color: var(--theme-text-primary); background: rgba(var(--theme-foreground-rgb),.08); }
 .agent-nav-scroll-list {
     display: flex;
     align-items: center;
     gap: 6px;
     overflow-x: auto;
-    scrollbar-width: none;
+    scrollbar-width: thin;
     min-width: 0;
     flex: 1;
 }
 
-.agent-nav-scroll-list::-webkit-scrollbar {
-    display: none;
-}
+.agent-nav-scroll-list::-webkit-scrollbar { height: 4px; }
 
 .agent-nav-pill {
     display: inline-flex;
     align-items: center;
     gap: 5px;
-    padding: 3px 8px;
-    background: rgba(var(--theme-foreground-rgb), 0.04);
+    padding: 6px 9px;
+    background: transparent;
     border: 1px solid rgba(var(--theme-foreground-rgb), 0.08);
     border-radius: 5px;
     color: var(--theme-status-info, #94a3b8);
-    font-size: 11px;
+    font-size: var(--agent-secondary, 13px);
     font-weight: 500;
     cursor: pointer;
     white-space: nowrap;
@@ -2193,16 +2334,15 @@ function statusLabel(status: AgentToolStatus) { return { pending: "等待", runn
     background: rgba(56, 189, 248, 0.12);
     border-color: rgba(56, 189, 248, 0.4);
     color: var(--theme-status-info, #38bdf8);
-    box-shadow: 0 0 8px rgba(56, 189, 248, 0.12);
+
 }
 
 .pill-icon {
-    font-size: 12px;
-    line-height: 1;
+    width: 15px; height: 15px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.5;
 }
 
 .pill-label {
-    max-width: 120px;
+    max-width: 158px;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
@@ -2225,7 +2365,7 @@ function statusLabel(status: AgentToolStatus) { return { pending: "等待", runn
 }
 
 .pill-status-badge {
-    font-size: 9px;
+    font-size: var(--agent-caption, 12px);
     padding: 0.5px 4px;
     border-radius: 3px;
     background: rgba(var(--theme-foreground-rgb), 0.06);
@@ -2255,7 +2395,7 @@ function statusLabel(status: AgentToolStatus) { return { pending: "等待", runn
     background: transparent;
     border: none;
     border-radius: 4px;
-    color: var(--theme-text-muted, #71717a);
+    color: var(--theme-text-secondary, #a1a1aa);
     cursor: pointer;
     transition: all 0.12s ease;
     flex-shrink: 0;
@@ -2272,5 +2412,9 @@ function statusLabel(status: AgentToolStatus) { return { pending: "等待", runn
     overflow-y: auto;
 }
 
-@media (max-width: 980px) { .manus-inspector { min-height: 460px; border-top: 1px solid rgba(var(--theme-foreground-rgb), 0.08); border-left: 0; } }
+@media (max-width: 768px) {
+    .inspector-top { padding-top: 18px; }
+    .inspector-global-agent-nav { padding-top: 15px; }
+    .inspector-scroll { padding: 14px; }
+}
 </style>

@@ -5,11 +5,25 @@
                 <div>
                     <span>AGENT SETTINGS</span>
                     <h2>系统与运行配置</h2>
-                    <p>管理 MCP 连接、工具发现与调试记录。</p>
+                    <p>调整工作台显示，管理连接和运行配置。</p>
                 </div>
                 <button type="button" @click="$emit('close')">关闭</button>
             </header>
             <div class="settings-scroll">
+                <section>
+                    <div class="section-heading">
+                        <h3>工作台显示</h3>
+                        <button type="button" class="reset-width" @click="$emit('reset-width')">恢复自动栏宽</button>
+                    </div>
+                    <div class="reading-sizes" role="group" aria-label="对话与执行详情字号">
+                        <button v-for="option in readingSizes" :key="option.value" type="button"
+                            :aria-pressed="readingSize(readingMode) === option.size"
+                            @click="$emit('update:readingMode', option.value)">
+                            {{ option.label }} <small>{{ option.size }}px</small>
+                        </button>
+                    </div>
+                    <p class="section-description">字号用于对话和执行详情。拖动分隔线可调整右栏宽度，偏好会在本机保存。</p>
+                </section>
                 <ProjectDirectoryAccess v-if="sessionId && !projectId" :session-id="sessionId" />
                 <p v-else-if="projectId" class="section-description">目录权限随项目保存，请在项目页面的“附加目录权限”中配置。</p>
                 <section class="mcp-connection-section">
@@ -141,10 +155,12 @@
 import { computed, ref, watch } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import ModelSelectDropdown from "../common/ModelSelectDropdown.vue";
+import { readingSize, readingSizes } from "./workbenchLayout";
 import ProjectDirectoryAccess from "../ProjectDirectoryAccess.vue";
 
 const props = withDefaults(defineProps<{
     open: boolean;
+    readingMode: string;
     sessionId?: string;
     projectId?: string;
     logContext: boolean;
@@ -156,6 +172,8 @@ const props = withDefaults(defineProps<{
 
 const emit = defineEmits<{
     close: [];
+    "update:readingMode": [value: string];
+    "reset-width": [];
     "update:log-context": [value: boolean];
     "update:retry-attempts": [value: number];
     "open-plugins": [];
@@ -333,6 +351,12 @@ watch(() => props.open, (open) => {
 </script>
 
 <style scoped>
+.reading-sizes { display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px; padding: 4px; border-radius: 10px; background: var(--theme-bg-base); margin-bottom: 10px; }
+.reading-sizes button, .reset-width { padding: 7px 2px; color: var(--theme-text-secondary); font: inherit; font-size: 13px; background: transparent; border: none; border-radius: 7px; cursor: pointer; }
+.reading-sizes button:hover, .reset-width:hover { color: var(--theme-text-primary); }
+.reading-sizes [aria-pressed="true"] { color: var(--theme-text-primary); font-weight: 600; background: var(--theme-bg-raised); box-shadow: 0 1px 4px #0002; }
+.reset-width { font-size: 12px; padding: 0; }
+
 .settings-backdrop { position: fixed; z-index: 45; inset: 0; display: flex; justify-content: flex-end; background: rgba(var(--theme-rgb-deep, 3, 7, 15), 0.48); backdrop-filter: blur(2px); }
 .settings-drawer { display: grid; width: min(420px, 100%); height: 100%; grid-template-rows: auto minmax(0,1fr); border-left: 1px solid var(--chat-line-strong); background: var(--theme-bg-panel, #101722); box-shadow: -20px 0 60px rgba(0,0,0,.26); }
 .settings-drawer header { display: flex; justify-content: space-between; gap: 16px; padding: 21px 20px 17px; border-bottom: 1px solid var(--chat-line); }

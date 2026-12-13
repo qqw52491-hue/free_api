@@ -55,7 +55,9 @@ assert(highlightReadText('<button class="run">运行</button>', 'canvas.vue').in
 const descriptor = parse(fs.readFileSync('src/components/agent/AgentInspector.vue', 'utf8')).descriptor;
 const component = evaluate(compileScript(descriptor, { id: 'read-inspector-regression' }).content, name => {
     if (name === 'vue') return vue;
-    if (name === './workerUtils') return { extractSubagentsFromStep: () => [] };
+    if (name === './workerUtils') return { extractSubagentsFromStep: () => [], workerStatusText: s => s, formatWorkerName: s => s };
+    if (name === './diffUtils') return { formatStepOperation: s => ({badgeLabel:s.tool}) };
+    if (name === './delegatedTaskState') return evaluate(fs.readFileSync('src/components/agent/delegatedTaskState.ts', 'utf8'), require);
     return {}; // Child rendering and backend calls are outside this setup regression.
 }).default;
 
@@ -65,10 +67,78 @@ async function main() {
     const state = scope.run(() => component.setup(props, { expose() {} }));
     assert.equal(state.activeTab.value, 'detail');
     assert.equal(state.selectedAgentId.value, 'master');
-    state.activeTab.value = 'team';
-    props.selectedStep = { id: 'read-next', stepId: 1, tool: 'local_file' };
+    // Passive data refreshes must not steal the user's tab. A user click goes through AgentPanel.
+    state.switchTab('team');
+    props.selectedStep = { id: 'refreshed', stepId: 1, tool: 'local_file' };
     await vue.nextTick();
+    assert.equal(state.activeTab.value, 'team');
+    const panel = parse(fs.readFileSync('src/components/AgentPanel.vue', 'utf8')).descriptor.scriptSetup.content;
+    const ast = ts.createSourceFile('panel.ts', panel, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+    const clickHandlers = ast.statements.filter(n => ts.isFunctionDeclaration(n)
+        && ['clearNarrativeSelection', 'handleStepSelect'].includes(n.name?.text));
+    const inspectorCollapsed = vue.ref(true);
+    const panelActions = evaluate(clickHandlers.map(fn => fn.getText(ast)).join('\n') + '\nexport { handleStepSelect };',
+        require, { inspectorRef: vue.shallowRef(state), inspectorCollapsed, selectedSubpart: vue.ref(null),
+            selectedHumanEventId: vue.ref(null), selectedActiveThought: vue.ref(false),
+            session: { selectedStep:vue.toRef(props,'selectedStep'), liveStepsRunId:vue.ref('root'), steps:vue.ref([]),
+                selectStep(id) { props.selectedStep = { id, stepId: 2, tool: 'local_file' }; } } });
+    panelActions.handleStepSelect('read-next');
+    await vue.nextTick();
+    assert.equal(props.selectedStep.id, 'read-next');
+    assert.equal(inspectorCollapsed.value, false);
     assert.equal(state.activeTab.value, 'detail', 'selecting an ordinary step exits the team tab');
+    const mainKey = state.activeKey.value;
+    assert.equal(state.activeStep.value.step.id, 'read-next');
+    panelActions.handleStepSelect('read-next');
+    assert.equal(state.tabs.value.length, 2, 'team and one tool detail');
+    // Identical labels and repeated step numbers belong to distinct child runs.
+    props.teamState = { workers: ['a','b','c'].map(id => ({id, name:'检查', status:'running', steps:[]})) };
+    state.selectWorker('a');
+    state.activeWorkerTab.value.view.top = 132;
+    state.selectWorker('b');
+    state.selectWorker('a');
+    assert.equal(state.workerTabs.value.length, 2);
+    assert.equal(state.activeWorkerTab.value.view.top, 132);
+    props.teamState.workers[1].steps.push({stepNumber: 1});
+    props.teamState.workers[1].status = 'succeeded';
+    assert.equal(state.workerTabs.value[1].count, 1);
+    assert.equal(state.workerTabs.value[1].status, 'succeeded');
+    state.selectWorker('c');
+    state.closeTab(state.workerTabs.value.find(t=>t.id==='b').key);
+    assert.equal(state.activeWorkerTab.value.id, 'c');
+    state.closeTab(state.workerTabs.value.find(t=>t.id==='c').key);
+    assert.equal(state.activeWorkerTab.value.id, 'a');
+    state.closeTab(state.workerTabs.value.find(t=>t.id==='a').key);
+    assert.equal(state.activeTab.value, 'detail');
+    assert.equal(props.teamState.workers.length, 3);
+    assert.equal(state.activeKey.value, mainKey);
+    const tool = { id: 'read-next', stepId:2, tool:'read', result:'child A' };
+    state.openStep(tool, 'tool', props.teamState.workers[0], 'a');
+    const firstChild = state.activeKey.value;
+    state.openStep({...tool,result:'child B'}, 'tool', props.teamState.workers[1], 'b');
+    assert.equal(state.selectedStep.value.result,'child B');
+    assert.equal(state.tabs.value.length,4);
+    state.activate(firstChild);
+    assert.equal(state.selectedStep.value.result,'child A');
+    state.openStep(tool, 'thought', props.teamState.workers[0], 'a');
+    assert.equal(state.selectedSubpart.value,'thought');
+    state.switchTab('context');
+    state.switchTab('resources');
+    state.switchTab('context');
+    assert.equal(state.tabs.value.length,7);
+    state.openDiff({filePath:'f',stepId:'1'}, 'a');
+    state.openDiff({filePath:'f',stepId:'1'}, 'b');
+    assert.equal(state.tabs.value.length,9);
+    state.activate(mainKey);
+    assert.equal(state.selectedStep.value.tool,'local_file');
+    props.childTasks = [{child_run_id:'history',total_steps:12,execution_ended:true,handoff_accepted:true,
+        recent_steps:[{seq:12,description:'核验',tool:'read',status:'succeeded'}]}];
+    state.selectWorker('history');
+    assert.equal(state.activeWorkerTab.value.count,12);
+    assert.equal(state.focusedWorker.value.steps[0].stepNumber,12);
+    props.sessionId = 'other';
+    await vue.nextTick();
+    assert.equal(state.tabs.value.length, 0);
     scope.stop();
 
     // Use the real copy handler; visual common-indent folding must not alter copied evidence.

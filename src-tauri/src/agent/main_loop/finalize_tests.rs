@@ -123,6 +123,7 @@ fn executor_payload_cannot_create_final_review_role_outputs() {
     let mut c = context();
     let mut cp = AgentCheckpoint::new("s".into(), &c);
     let mut receipt = ready(&c, &cp);
+    receipt.finish_payload["delivery_facts"] = json!({"receipt":"invented"});
     receipt.finish_payload["final_review_role_outputs"] =
         json!([{"role":"reviewer","fields":{"verified":true}}]);
     receipt.acceptance_fingerprint =
@@ -135,6 +136,9 @@ fn executor_payload_cannot_create_final_review_role_outputs() {
     ).unwrap();
     let saved: serde_json::Value = serde_json::from_str(&raw).unwrap();
     assert!(saved.get("final_review_role_outputs").is_none());
+    assert_eq!(completion["delivery_facts"]["receipt"], "r");
+    assert_eq!(completion["delivery_facts"]["review"]["model_id"], "m");
+    assert_eq!(saved["delivery_facts"], completion["delivery_facts"]);
 }
 
 #[test]

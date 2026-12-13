@@ -3,6 +3,9 @@ import type { AgentExternalWorker, AgentTeamReceipt, AgentTeamWait } from './typ
 // 子任务面板与对话流共用的纯状态逻辑：终态单向、自动展开只认新事件、刷新串行补查、结算重试。
 export interface ChildTaskSnapshot {
     child_run_id: string;
+    total_steps?: number;
+    latest_step?: string;
+    recent_steps?: { seq: number; tool: string; target?: string | null; description?: string | null; status?: string }[];
     parent_session_id?: string;
     root_run_id?: string;
     task?: string;
@@ -16,6 +19,8 @@ export interface ChildTaskSnapshot {
     human_request?: unknown;
     external_agent?: AgentExternalWorker;
     external_wait_reason?: string | null;
+    started_at?: string;
+    finished_at?: string;
     updated_at?: string;
 }
 

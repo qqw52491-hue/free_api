@@ -1128,3 +1128,31 @@ a.markdown-anchor-link:hover {
 .soft-scrollbar::-webkit-scrollbar-thumb:hover {
   background-color: rgba(var(--theme-foreground-rgb), 0.38);
 }
+
+/* 多列 Markdown 表格自己滚动，避免长路径将相邻中文列压成单字。 */
+.md-table-scroll {
+  min-width: 0;
+  max-width: 100%;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  scrollbar-width: thin;
+}
+.md-table-scroll:focus-visible {
+  outline: 2px solid var(--accent-light);
+  outline-offset: -2px;
+}
+.md-table-scroll > table {
+  width: 100%;
+  table-layout: auto;
+}
+.md-table-scroll :is(th, td) {
+  min-width: 8em;
+  max-width: 32em;
+  white-space: normal;
+  word-break: normal;
+  overflow-wrap: anywhere;
+}
+.md-table-scroll :is(th, td) code:not(pre code) {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}

@@ -44,7 +44,7 @@ const code = ts.transpileModule(liveVisibility.getText(ast) + '\n' + projection.
 }).outputText;
 function timeline(s, {historyTurns = [], liveRunId} = {}) {
     const props = {historyTurns, liveRunId, humanInterventions: []};
-    for (const key of ['steps','currentGoal','isRunning','completionMessage','finalSummary','finalArtifacts','hasError','runState','isThinking','thought']) {
+    for (const key of ['deliveryFacts','steps','currentGoal','isRunning','completionMessage','finalSummary','finalArtifacts','hasError','runState','isThinking','thought']) {
         Object.defineProperty(props, key, {get: () => s[key].value});
     }
     const current = vm.runInNewContext(code, {
@@ -65,6 +65,18 @@ async function start() {
 }
 function draft(text, done = false) { progress({type:'summary_stream', content:text, done}); }
 async function main() {
+    const receipt = {receipt:'r1', review:{status:'passed',model_id:'none'}, verification:{status:'verified'}, notices:[]};
+    const committed = {summary:'done', finalization_receipt:'r1', delivery_facts:receipt};
+    const history = await session('succeeded', {traces:[
+        {id:'old',goal:'one',status:'succeeded',started_at:'2026-10-01T01:00:00Z',steps:[],completion:committed},
+        {id:'new',goal:'two',status:'succeeded',started_at:'2026-10-01T02:00:00Z',steps:[],completion:{...committed,finalization_receipt:'r2'}},
+    ]});
+    assert.equal(history.historyTurns.value.find(t => t.id === 'old').deliveryFacts.receipt,'r1');
+    assert.equal(history.historyTurns.value.find(t => t.id === 'new').deliveryFacts,undefined);
+    const legacy = await start();
+    progress({type:'complete',success:true,output:JSON.stringify(committed)});
+    assert.equal(legacy.deliveryFacts.value,undefined);
+
     const fixtures = JSON.parse(fs.readFileSync(path.resolve(__dirname, '../test/fixtures/finish-summary-fragments.json'), 'utf8'));
     for (const fixture of fixtures) {
         let s = await start();
@@ -132,7 +144,7 @@ async function main() {
     tool({event_type:'succeeded',step_id:8,tool:'finish',success:true,result:'submitted'});
     assert.equal(entries().length,0,'a tool event alone cannot publish the final response');
     assert.equal(formatStepOperation(s.steps.value.at(-1)).badgeLabel,'提交交付');
-    progress({type:'complete',step_id:8,success:true,message:'任务已通过验收并提交',finish:{summary:'修正后交付',details:'完整验收后说明',artifacts:['tmp/result.md']}});
+    progress({type:'complete',step_id:8,success:true,message:'任务已通过验收并提交',finish:{...committed,summary:'修正后交付',details:'完整验收后说明',artifacts:['tmp/result.md']}});
     assert.equal(formatStepOperation(s.steps.value.at(-1)).badgeLabel,'终态交付');
     assert.equal(formatStepOperation(s.steps.value.find(step => step.stepId === 7)).badgeLabel,'交付被拦');
     assert.equal(s.finalSummary.value,'修正后交付\n\n完整验收后说明');
@@ -141,6 +153,9 @@ async function main() {
     assert.equal(entries()[0].summary,s.finalSummary.value);
     assert.equal(entries()[0].failed,false);
     assert.equal(entries()[0].artifacts.length,1);
+    assert.equal(entries()[0].facts.receipt,'r1');
+    assert.equal(entries()[0].evidenceSteps,s.steps.value);
+    assert.equal(entries()[0].evidenceSteps.some(step => step.status === 'challenged'),true);
     progress({type:'complete',step_id:8,success:true,finish:{summary:'同一提交的重复通知'}});
     assert.equal(entries().length,1);
     assert.equal(s.steps.value.filter(step => deliveryLabel(step) === '终态交付').length,1);

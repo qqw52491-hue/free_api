@@ -180,8 +180,8 @@
 
 .platform-item.active {
   background: var(--theme-bg-raised, #27272a);
-  border-color: rgba(99, 102, 241, 0.5);
-  box-shadow: 0 0 0 1px rgba(99, 102, 241, 0.25);
+  border-color: rgba(var(--highlight-rgb, 99, 102, 241), 0.5);
+  box-shadow: 0 0 0 1px rgba(var(--highlight-rgb, 99, 102, 241), 0.25);
 }
 
 .p-header-row {
@@ -360,8 +360,8 @@
   align-items: center;
   gap: 8px;
   padding: 6px 12px;
-  background: rgba(129, 140, 248, 0.08);
-  border: 1px solid rgba(129, 140, 248, 0.2);
+  background: rgba(var(--highlight-rgb, 129, 140, 248), 0.08);
+  border: 1px solid rgba(var(--highlight-rgb, 129, 140, 248), 0.2);
   border-radius: 6px;
   font-size: 12px;
 }
@@ -519,7 +519,7 @@
 .hint-glow {
   width: 80px;
   height: 80px;
-  background: linear-gradient(135deg, rgba(108,99,255,0.1), rgba(0,212,170,0.1));
+  background: linear-gradient(135deg, rgba(var(--highlight-rgb, 108,99,255),0.1), rgba(0,212,170,0.1));
   border-radius: 50%;
   display: flex;
   align-items: center;
@@ -1011,8 +1011,8 @@
   gap: 4px;
   padding: 1px 7px;
   border-radius: 4px;
-  background: rgba(108, 99, 255, 0.16);
-  border: 1px solid rgba(108, 99, 255, 0.35);
+  background: rgba(var(--highlight-rgb, 108, 99, 255), 0.16);
+  border: 1px solid rgba(var(--highlight-rgb, 108, 99, 255), 0.35);
   color: var(--theme-status-accent, #a5b4fc);
   font-size: 11px;
   font-weight: 550;
@@ -1020,7 +1020,7 @@
   transition: all 0.15s ease;
 }
 .btn-diag-badge:hover {
-  background: rgba(108, 99, 255, 0.3);
+  background: rgba(var(--highlight-rgb, 108, 99, 255), 0.3);
   color: var(--theme-text-primary, #ffffff);
   border-color: #818cf8;
 }
@@ -1129,9 +1129,9 @@
 
 /* ---- 远程拉取模型弹窗样式 ---- */
 .btn-accent {
-  background: rgba(99, 102, 241, 0.16);
+  background: rgba(var(--highlight-rgb, 99, 102, 241), 0.16);
   color: var(--theme-status-accent, #a5b4fc);
-  border: 1px solid rgba(99, 102, 241, 0.35);
+  border: 1px solid rgba(var(--highlight-rgb, 99, 102, 241), 0.35);
   display: inline-flex;
   align-items: center;
   gap: 6px;
@@ -1140,7 +1140,7 @@
 }
 
 .btn-accent:hover:not(:disabled) {
-  background: rgba(99, 102, 241, 0.28);
+  background: rgba(var(--highlight-rgb, 99, 102, 241), 0.28);
   border-color: #818cf8;
   color: var(--theme-text-primary, #fff);
 }
@@ -1371,8 +1371,8 @@
 }
 
 .remote-model-row.is-selected {
-  background: rgba(99, 102, 241, 0.09);
-  border-color: rgba(99, 102, 241, 0.4);
+  background: rgba(var(--highlight-rgb, 99, 102, 241), 0.09);
+  border-color: rgba(var(--highlight-rgb, 99, 102, 241), 0.4);
 }
 
 .remote-model-row.is-existing {
@@ -1447,7 +1447,7 @@
 
 .spec-match-tag {
   color: var(--theme-status-accent, #818cf8);
-  background: rgba(99, 102, 241, 0.1);
+  background: rgba(var(--highlight-rgb, 99, 102, 241), 0.1);
   padding: 1px 6px;
   border-radius: 4px;
 }

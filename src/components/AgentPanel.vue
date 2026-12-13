@@ -1,120 +1,24 @@
 <template>
-    <section class="manus-agent-shell">
-        <header class="manus-chat-header">
-            <div class="model-spec-info-row" data-testid="agent-model-routing-trigger">
-                <span class="spec-tag pro-tag"><i class="spec-dot"></i>推理 · {{ activeProModelName }}</span>
-                <span class="spec-divider">·</span>
-                <span class="spec-tag flash-tag">快速 · {{ activeFlashModelName }}</span>
-                <span class="spec-divider">·</span>
+    <section class="manus-agent-shell" :style="{ '--agent-body': readingSize(readingMode) + 'px' }">
+        <header ref="headerElement" class="manus-chat-header" @keydown.esc="closeHeaderMenu">
+            <div class="model-spec-info-row" data-testid="agent-model-routing-trigger"
+                :title="`推理 · ${activeProModelName}\n执行 · ${activeFlashModelName}\n档位 · ${activeReasoningProfileLabel}`">
+                <span class="spec-tag pro-tag">推理 · {{ activeProModelName }}</span>
+                <span class="spec-tag flash-tag">执行 · {{ activeFlashModelName }}</span>
                 <span class="spec-tag policy-tag" data-testid="active-reasoning-policy">档位 · {{ activeReasoningProfileLabel }}</span>
             </div>
-
-            <!-- 顶置实时性能流式状态栏 (单色线性 SVG + 与左侧同构胶囊容器，融入顶栏视觉) -->
-            <div class="header-telemetry-bar" aria-label="实时性能指标">
-                <span class="telemetry-node" title="任务总运行耗时">
-                    <span v-if="session.isRunning.value" class="dot-running"></span>
-                    <svg v-else class="t-svg" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15 15"/></svg>
-                    <span class="t-label">耗时</span>
-                    <span class="t-val">{{ telemetry?.elapsedLabel || '00:00' }}</span>
-                </span>
-                <span class="t-sep">·</span>
-                <span class="telemetry-node" title="模型实时生成速率 (tok/s)">
-                    <svg class="t-svg" viewBox="0 0 24 24"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
-                    <span class="t-label">速率</span>
-                    <span class="t-val">{{ (telemetry?.tokensPerSecond && telemetry.tokensPerSecond > 0) ? `${telemetry.tokensPerSecond.toFixed(1)} tok/s` : '--' }}</span>
-                </span>
-                <span class="t-sep">·</span>
-                <span class="telemetry-node" title="首字到达延迟 (TTFT)">
-                    <svg class="t-svg" viewBox="0 0 24 24"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
-                    <span class="t-label">首次</span>
-                    <span class="t-val">{{ (telemetry?.lastTtftMs && telemetry.lastTtftMs > 0) ? `${telemetry.lastTtftMs}ms` : '--' }}</span>
-                </span>
-                <span class="t-sep">·</span>
-                <span class="telemetry-node" title="前缀缓存命中率">
-                    <svg class="t-svg" viewBox="0 0 24 24"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M21 12c0 1.66-4 3-9 3s-9-1.34-9-3"/><path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"/></svg>
-                    <span class="t-label">缓存</span>
-                    <span class="t-val">{{ (telemetry?.cacheHitRate !== undefined && telemetry.cacheHitRate > 0) ? `${telemetry.cacheHitRate.toFixed(1)}%` : '--%' }}</span>
-                </span>
-                <span class="t-sep">·</span>
-                <span class="telemetry-node" title="当前上下文占用 / 窗口上限">
-                    <svg class="t-svg" viewBox="0 0 24 24"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>
-                    <span class="t-label">上下文</span>
-                    <span class="t-val">{{ (telemetry?.totalTokens && telemetry.totalTokens > 0) ? `${formatTokens(telemetry.totalTokens)}/${(telemetry?.contextWindow && telemetry.contextWindow > 0) ? formatTokens(telemetry.contextWindow) : '-'}` : '-/-' }}</span>
-                    <span v-if="telemetry?.totalTokens && telemetry.totalTokens > 0" class="t-tag" :class="headerContextLevelClass">({{ (telemetry?.contextUsagePercent ?? 0).toFixed(0) }}%)</span>
-                </span>
-                <span class="t-sep">·</span>
-                <span class="telemetry-node" title="工具执行耗时">
-                    <svg class="t-svg" viewBox="0 0 24 24"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/></svg>
-                    <span class="t-label">工具</span>
-                    <span class="t-val">{{ (telemetry?.lastToolDurationMs !== undefined && telemetry.lastToolDurationMs >= 0) ? formatMs(telemetry.lastToolDurationMs) : '--' }}</span>
-                </span>
-                <span class="t-sep">·</span>
-                <span
-                    class="telemetry-node"
-                    :title="`会话总体轮次：当前第 ${currentTurnIndex || 1} 回合 (总计开启 ${totalTurnsCount || 1} 轮任务)`"
-                >
-                    <svg class="t-svg" viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
-                    <span class="t-val">{{ session.isRunning.value ? `第 ${currentTurnIndex || 1}/${totalTurnsCount || 1} 轮` : `共 ${totalTurnsCount || 1} 回合` }}</span>
-                </span>
-                <span class="t-sep">·</span>
-                <span
-                    class="telemetry-node"
-                    :title="`会话总体进度：累计执行 ${totalAllStepsCount || telemetry?.stepCount || 0} 个步骤，跨越 ${totalAllStagesCount || 1} 个大阶段`"
-                >
-                    <svg class="t-svg" viewBox="0 0 24 24"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
-                    <span class="t-val">{{ session.isRunning.value ? `第 ${telemetry?.stepCount || 1} 步 · 累${totalAllStepsCount || telemetry?.stepCount || 0}` : `累计 ${totalAllStepsCount || telemetry?.stepCount || 0} 步` }}</span>
-                </span>
-            </div>
-
-            <div class="header-actions">
+            <button class="stats-toggle" type="button" aria-label="模型与运行指标" title="模型与运行指标"
+                :aria-expanded="headerMenu === 'stats'" @click="toggleHeaderMenu('stats', $event)">
+                <svg width="16" height="16" viewBox="0 0 20 20" stroke="currentColor" fill="none" stroke-width="1.6" aria-hidden="true"><path d="M2 10h4l3-7 3 14 3-7h3"/></svg>
+                <span>{{ telemetry?.elapsedLabel || '00:00' }}</span>
+                <span class="quick-cache" v-if="telemetry?.cacheHitRate != null && telemetry.cacheHitRate > 0">缓存 {{ telemetry.cacheHitRate.toFixed(0) }}%</span>
+                <svg width="12" height="12" viewBox="0 0 12 12" stroke="currentColor" fill="none" aria-hidden="true"><path d="m2 4 4 4 4-4"/></svg>
+            </button>
+            <div class="header-actions" @click="headerMenu = null">
                 <span class="session-status" :class="`state-${session.runState.value}`"><i></i>{{ session.stateMeta.value.category }}</span>
                 <button v-if="session.isRunning.value || session.stopRequested.value" class="icon-control stop" type="button" :disabled="session.stopRequested.value" :title="session.stopRequested.value ? '正在停止，请等待当前任务结束' : '停止执行'" @click="session.requestStop()"><span>■</span></button>
                 <button class="icon-control" type="button" :disabled="session.isRunning.value || session.stopRequested.value" title="新建对话" @click="emit('new-session')">
                     <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 5v14M5 12h14" /></svg>
-                </button>
-                <button
-                    class="icon-control"
-                    :class="{ 'is-forking': forking }"
-                    type="button"
-                    :disabled="session.isRunning.value || session.stopRequested.value || panelId.startsWith('draft-') || forking"
-                    title="分叉当前会话（完整克隆当前对话全部历史与状态为新会话）"
-                    data-testid="fork-current-session"
-                    @click="handleFork()"
-                >
-                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                        <circle cx="6" cy="6" r="2.5" />
-                        <circle cx="18" cy="6" r="2.5" />
-                        <circle cx="6" cy="18" r="2.5" />
-                        <path d="M6 8.5v7" />
-                        <path d="M18 8.5c0 4-4 4-8.5 5.5" />
-                    </svg>
-                </button>
-                <button
-                    class="icon-control"
-                    type="button"
-                    :disabled="session.isRunning.value"
-                    data-testid="run-readonly-regression"
-                    title="运行约 30 分钟的只读 Agent 回归评测，并自动生成本地报告"
-                    @click="session.runReadOnlyRegression()"
-                >
-                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 3h6"/><path d="M10 3v5.5l-4.7 7.8A3.2 3.2 0 0 0 8 21h8a3.2 3.2 0 0 0 2.7-4.7L14 8.5V3"/><path d="M8.5 16h7"/></svg>
-                </button>
-                <button
-                    class="icon-control"
-                    type="button"
-                    title="查看当前会话完整系统提示词与上下文流水 (Prompt & Context Debugger)"
-                    @click="openPromptContextInspector"
-                >
-                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/><polyline points="10 9 9 9 8 9"/></svg>
-                </button>
-                <button
-                    class="icon-control"
-                    :class="{ active: session.logContext.value }"
-                    type="button"
-                    :title="session.logContext.value ? '调试模式已开启 (记录并展示完整上下文)' : '开启调试模式 (记录并展示完整上下文)'"
-                    @click="session.logContext.value = !session.logContext.value"
-                >
-                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m8 2 1.88 1.88"/><path d="M14.12 3.88 16 2"/><path d="M9 7.13v-1a3.003 3.003 0 1 1 6 0v1"/><path d="M12 20c-3.3 0-6-2.7-6-6v-3a4 4 0 0 1 4-4h4a4 4 0 0 1 4 4v3c0 3.3-2.7 6-6 6"/><path d="M12 20v-9"/><path d="M6.53 9C4.6 8.8 3 7.1 3 5"/><path d="M6 13H2"/><path d="M3 21c0-2.1 1.7-3.9 3.8-4"/><path d="M20.97 5c0 2.1-1.6 3.8-3.5 4"/><path d="M22 13h-4"/><path d="M17.2 17c2.1.1 3.8 1.9 3.8 4"/></svg>
                 </button>
                 <!-- 👥 多 Agent 协同快捷入口 (存在 Worker 时亮起) -->
                 <button
@@ -145,13 +49,121 @@
                 <button class="icon-control" type="button" title="设置" @click="openSettings">
                     <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.6 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.6a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9c.14.37.5.62.9.62H21a2 2 0 0 1 0 4h-.7c-.4 0-.76.25-.9.62Z" /></svg>
                 </button>
+                <button class="icon-control" type="button" title="更多操作" :aria-expanded="headerMenu === 'actions'"
+                    @click.stop="toggleHeaderMenu('actions', $event)">
+                    <svg width="18" height="18" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true"><circle cx="4" cy="10" r="1.6"/><circle cx="10" cy="10" r="1.6"/><circle cx="16" cy="10" r="1.6"/></svg>
+                </button>
+            </div>
+            <div v-if="headerMenu === 'actions'" class="header-popover action-list" @click="headerMenu = null">
+                <button
+                    class="menu-action"
+                    :class="{ 'is-forking': forking }"
+                    type="button"
+                    :disabled="session.isRunning.value || session.stopRequested.value || panelId.startsWith('draft-') || forking"
+                    title="分叉当前会话（完整克隆当前对话全部历史与状态为新会话）"
+                    data-testid="fork-current-session"
+                    @click="handleFork()"
+                >
+                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                        <circle cx="6" cy="6" r="2.5" />
+                        <circle cx="18" cy="6" r="2.5" />
+                        <circle cx="6" cy="18" r="2.5" />
+                        <path d="M6 8.5v7" />
+                        <path d="M18 8.5c0 4-4 4-8.5 5.5" />
+                    </svg>
+                    <span>分叉当前会话</span>
+                </button>
+                <button
+                    class="menu-action"
+                    type="button"
+                    :disabled="session.isRunning.value"
+                    data-testid="run-readonly-regression"
+                    title="运行约 30 分钟的只读 Agent 回归评测，并自动生成本地报告"
+                    @click="session.runReadOnlyRegression()"
+                >
+                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 3h6"/><path d="M10 3v5.5l-4.7 7.8A3.2 3.2 0 0 0 8 21h8a3.2 3.2 0 0 0 2.7-4.7L14 8.5V3"/><path d="M8.5 16h7"/></svg>
+                    <span>只读回归评测 · 约 30 分钟</span>
+                </button>
+                <button
+                    class="menu-action"
+                    type="button"
+                    title="查看当前会话完整系统提示词与上下文流水 (Prompt & Context Debugger)"
+                    @click="openPromptContextInspector"
+                >
+                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/><polyline points="10 9 9 9 8 9"/></svg>
+                    <span>查看上下文</span>
+                </button>
+                <button
+                    class="menu-action"
+                    :class="{ active: session.logContext.value }"
+                    type="button"
+                    :title="session.logContext.value ? '调试模式已开启 (记录并展示完整上下文)' : '开启调试模式 (记录并展示完整上下文)'"
+                    @click="session.logContext.value = !session.logContext.value"
+                >
+                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m8 2 1.88 1.88"/><path d="M14.12 3.88 16 2"/><path d="M9 7.13v-1a3.003 3.003 0 1 1 6 0v1"/><path d="M12 20c-3.3 0-6-2.7-6-6v-3a4 4 0 0 1 4-4h4a4 4 0 0 1 4 4v3c0 3.3-2.7 6-6 6"/><path d="M12 20v-9"/><path d="M6.53 9C4.6 8.8 3 7.1 3 5"/><path d="M6 13H2"/><path d="M3 21c0-2.1 1.7-3.9 3.8-4"/><path d="M20.97 5c0 2.1-1.6 3.8-3.5 4"/><path d="M22 13h-4"/><path d="M17.2 17c2.1.1 3.8 1.9 3.8 4"/></svg>
+                    <span>记录调试上下文 {{ session.logContext.value ? "✓" : "" }}</span>
+                </button>
+            </div>
+            <div v-else-if="headerMenu === 'stats'" class="header-popover header-telemetry-bar" aria-label="模型与运行指标">
+                <div class="model-summary">
+                    <strong>推理 · {{ activeProModelName }}</strong>
+                    <strong>执行 · {{ activeFlashModelName }}</strong>
+                    <span>{{ activeReasoningProfileLabel }}</span>
+                </div>
+                <span class="telemetry-node" title="任务总运行耗时">
+                    <span v-if="session.isRunning.value" class="dot-running"></span>
+                    <svg v-else class="t-svg" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15 15"/></svg>
+                    <span class="t-label">耗时</span>
+                    <span class="t-val">{{ telemetry?.elapsedLabel || '00:00' }}</span>
+                </span>
+                <span class="telemetry-node" title="模型实时生成速率 (tok/s)">
+                    <svg class="t-svg" viewBox="0 0 24 24"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+                    <span class="t-label">速率</span>
+                    <span class="t-val">{{ (telemetry?.tokensPerSecond && telemetry.tokensPerSecond > 0) ? `${telemetry.tokensPerSecond.toFixed(1)} tok/s` : '--' }}</span>
+                </span>
+                <span class="telemetry-node" title="首字到达延迟 (TTFT)">
+                    <svg class="t-svg" viewBox="0 0 24 24"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
+                    <span class="t-label">首字</span>
+                    <span class="t-val">{{ (telemetry?.lastTtftMs && telemetry.lastTtftMs > 0) ? `${telemetry.lastTtftMs}ms` : '--' }}</span>
+                </span>
+                <span class="telemetry-node" title="前缀缓存命中率">
+                    <svg class="t-svg" viewBox="0 0 24 24"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M21 12c0 1.66-4 3-9 3s-9-1.34-9-3"/><path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"/></svg>
+                    <span class="t-label">缓存</span>
+                    <span class="t-val">{{ (telemetry?.cacheHitRate !== undefined && telemetry.cacheHitRate > 0) ? `${telemetry.cacheHitRate.toFixed(1)}%` : '--%' }}</span>
+                </span>
+                <span class="telemetry-node" title="当前上下文占用 / 窗口上限">
+                    <svg class="t-svg" viewBox="0 0 24 24"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>
+                    <span class="t-label">上下文</span>
+                    <span class="t-val">{{ (telemetry?.totalTokens && telemetry.totalTokens > 0) ? `${formatTokens(telemetry.totalTokens)}/${(telemetry?.contextWindow && telemetry.contextWindow > 0) ? formatTokens(telemetry.contextWindow) : '-'}` : '-/-' }}</span>
+                    <span v-if="telemetry?.totalTokens && telemetry.totalTokens > 0" class="t-tag" :class="headerContextLevelClass">({{ (telemetry?.contextUsagePercent ?? 0).toFixed(0) }}%)</span>
+                </span>
+                <span class="telemetry-node" title="工具执行耗时">
+                    <svg class="t-svg" viewBox="0 0 24 24"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/></svg>
+                    <span class="t-label">工具</span>
+                    <span class="t-val">{{ (telemetry?.lastToolDurationMs !== undefined && telemetry.lastToolDurationMs >= 0) ? formatMs(telemetry.lastToolDurationMs) : '--' }}</span>
+                </span>
+                <span
+                    class="telemetry-node"
+                    :title="`会话总体轮次：当前第 ${currentTurnIndex || 1} 回合 (总计开启 ${totalTurnsCount || 1} 轮任务)`"
+                >
+                    <svg class="t-svg" viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+                    <span class="t-val">{{ session.isRunning.value ? `第 ${currentTurnIndex || 1}/${totalTurnsCount || 1} 轮` : `共 ${totalTurnsCount || 1} 回合` }}</span>
+                </span>
+                <span
+                    class="telemetry-node"
+                    :title="`会话总体进度：累计执行 ${totalAllStepsCount || telemetry?.stepCount || 0} 个步骤，跨越 ${totalAllStagesCount || 1} 个大阶段`"
+                >
+                    <svg class="t-svg" viewBox="0 0 24 24"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+                    <span class="t-val">{{ session.isRunning.value ? `第 ${telemetry?.stepCount || 1} 步 · 累${totalAllStepsCount || telemetry?.stepCount || 0}` : `累计 ${totalAllStepsCount || telemetry?.stepCount || 0} 步` }}</span>
+                </span>
             </div>
         </header>
 
         <div
+            ref="gridElement"
             class="manus-agent-grid"
-            :class="{ 'is-resizing': isResizing, 'is-collapsed': inspectorCollapsed }"
-            :style="{ gridTemplateColumns: inspectorCollapsed ? 'minmax(0, 1fr) 0px 0px' : `minmax(0, 1fr) 6px ${inspectorWidth}px` }"
+            :class="{ 'is-resizing': isResizing, 'is-collapsed': inspectorCollapsed, 'is-overlay': layout.overlay }"
+            :style="{ gridTemplateColumns: inspectorCollapsed || layout.overlay ? 'minmax(0, 1fr) 0px 0px' : `minmax(0, 1fr) 6px ${layout.width}px` }"
         >
             <main class="chat-column">
                 <!-- 💬 全宽主对话流 (无左侧狭窄侧栏挤压) -->
@@ -176,6 +188,7 @@
                         :is-running="session.isRunning.value"
                         :completion-message="session.completionMessage.value"
                         :completion-pending="session.completionPending.value"
+                        :delivery-facts="session.deliveryFacts.value"
                         :final-summary="session.finalSummary.value"
                         :final-artifacts="session.finalArtifacts.value"
                         :has-error="session.hasError.value"
@@ -195,6 +208,7 @@
                         @submit-human="(answer, waitKey) => session.answerHuman(answer, undefined, waitKey)"
                         @open-preview="handleOpenPreview"
                         @open-team-deck="handleOpenTeamDeck"
+                        @inspect-worker="handleInspectWorker"
                         @open-diff="handleOpenDiff"
                         @fork="handleFork"
                     />
@@ -263,14 +277,25 @@
             <div
                 class="grid-resizer"
                 :class="{ dragging: isResizing, 'is-hidden': inspectorCollapsed }"
-                title="按住左右拖拽调节工作台宽度 / 双击切换宽屏 (580px)"
+                role="separator" aria-orientation="vertical" aria-label="执行侧栏宽度"
+                :tabindex="inspectorCollapsed || layout.overlay ? -1 : 0"
+                :aria-valuemin="layout.min" :aria-valuemax="layout.max" :aria-valuenow="layout.width"
+                title="拖动或按左右键调节宽度，双击切换宽屏，按 Home 恢复自动宽度"
+                @keydown.left.prevent="nudgeWidth(24)" @keydown.right.prevent="nudgeWidth(-24)"
+                @keydown.home.prevent="resetWidth"
                 @mousedown="startResize"
                 @dblclick="toggleInspectorWide"
             ></div>
 
-            <div class="inspector-wrapper" :class="{ 'is-hidden': inspectorCollapsed }">
+            <div class="inspector-wrapper" :inert="inspectorCollapsed" :class="{ 'is-hidden': inspectorCollapsed }">
                 <AgentInspector
                     ref="inspectorRef"
+                    :session-id="session.activeSessionId.value"
+                    :child-tasks="session.childTaskSnapshots.value"
+                    :main-run-id="session.liveStepsRunId.value || session.activeRunId.value"
+                    :collapsed="inspectorCollapsed || !viewActive"
+                    :load-worker-trace="session.loadWorkerTrace"
+                    @open-preview="handleOpenPreview"
                     :run-state="session.runState.value"
                     :state-meta="session.stateMeta.value"
                     :status-description="session.statusDescription.value"
@@ -318,6 +343,8 @@
         />
         <AgentSettingsDrawer
             :open="settingsOpen"
+            v-model:reading-mode="readingMode"
+            @reset-width="resetWidth"
             :session-id="session.activeSessionId.value"
             :project-id="projectId"
             :log-context="session.logContext.value"
@@ -332,7 +359,9 @@
 </template>
 
 <script setup lang="ts">
-import { computed, nextTick, provide, ref, watch } from "vue";
+import { computed, nextTick, onBeforeUnmount, provide, ref, watch } from "vue";
+import { onClickOutside, useElementSize, useStorage } from "@vueuse/core";
+import { inspectorLayout, readingSize } from "./agent/workbenchLayout";
 import { invoke } from "@tauri-apps/api/core";
 import { ask } from "@tauri-apps/plugin-dialog";
 import AgentChatStream from "./agent/AgentChatStream.vue";
@@ -342,7 +371,7 @@ import AgentProgressDeck from "./agent/AgentProgressDeck.vue";
 import AgentInspector from "./agent/AgentInspector.vue";
 import AgentRecordPreview from "./agent/AgentRecordPreview.vue";
 import AgentSettingsDrawer from "./agent/AgentSettingsDrawer.vue";
-import type { AgentModelOption, FileDiffPayload } from "./agent/types";
+import type { AgentModelOption, FileDiffPayload, AgentWorkerItem } from "./agent/types";
 import { formatMs, formatTokens } from "./agent/formatUtils";
 import { useAgentSession } from "../composables/useAgentSession";
 import { stopReviewKey } from "./agent/reviewCancellation";
@@ -408,6 +437,21 @@ async function confirmSavedReviewChange(action: "take_over_saved_final_review" |
         savingReviewChange.value = false;
     }
 }
+
+const headerElement = ref<HTMLElement | null>(null);
+const headerMenu = ref<"stats" | "actions" | null>(null);
+let menuTrigger: HTMLElement | null = null;
+function toggleHeaderMenu(menu: "stats" | "actions", event: MouseEvent) {
+    menuTrigger = event.currentTarget as HTMLElement;
+    headerMenu.value = headerMenu.value === menu ? null : menu;
+}
+function closeHeaderMenu() {
+    if (!headerMenu.value) return;
+    headerMenu.value = null;
+    menuTrigger?.focus();
+}
+onClickOutside(headerElement, () => { headerMenu.value = null; });
+watch(() => props.viewActive, () => { headerMenu.value = null; });
 
 const telemetry = computed(() => session.sessionTelemetry.value);
 const headerContextLevelClass = computed(() => {
@@ -630,19 +674,19 @@ async function handleFork(payload: {
         forking.value = false;
     }
 }
-function handleStepSelect(id: string) {
+function handleStepSelect(id: string, part: "tool" | "thought" = "tool") {
     clearNarrativeSelection();
-    selectedSubpart.value = "tool";
+    selectedSubpart.value = part;
     session.selectStep(id);
     inspectorCollapsed.value = false;
-    inspectorRef.value?.switchTab("detail");
+    const step = session.selectedStep.value;
+    if (!step) return inspectorRef.value?.switchTab("detail");
+    const turn = id.startsWith("history-") ? session.historyTurns.value.find(t => t.steps.includes(step)) : undefined;
+    const run = turn?.id || session.liveStepsRunId.value || session.activeRunId.value;
+    inspectorRef.value?.openStep(step, part, undefined, run, turn?.steps || session.steps.value);
 }
 function handleStepThought(id: string) {
-    clearNarrativeSelection();
-    selectedSubpart.value = "thought";
-    session.selectStep(id);
-    inspectorCollapsed.value = false;
-    inspectorRef.value?.switchTab("detail");
+    handleStepSelect(id, "thought");
 }
 function handleHumanSelect(id: string) {
     selectedHumanEventId.value = id;
@@ -665,10 +709,10 @@ function handleOpenTeamDeck(stepId?: string) {
     inspectorCollapsed.value = false;
     inspectorRef.value?.switchTab("team");
 }
-function handleInspectWorker(workerId: string) {
+function handleInspectWorker(workerId: string, worker?: AgentWorkerItem) {
     teamStepId.value = null;
     inspectorCollapsed.value = false;
-    inspectorRef.value?.selectWorker(workerId);
+    inspectorRef.value?.selectWorker(workerId, worker);
 }
 function handleOpenDiff(payload: FileDiffPayload) {
     if (payload.stepId && !payload.viewAll) {
@@ -709,63 +753,73 @@ function openPluginManager() {
 }
 
 const inspectorRef = ref<InstanceType<typeof AgentInspector> | null>(null);
-const inspectorWidth = ref(380);
+const readingMode = useStorage("agent.v3.reading-mode", "comfortable");
+const preferredWidth = useStorage("agent.inspector-width", 0);
+const gridElement = ref<HTMLElement | null>(null);
+const { width: availableWidth } = useElementSize(gridElement);
+const wide = ref(false);
+const dragWidth = ref<number | null>(null);
+const layout = computed(() => inspectorLayout(availableWidth.value, dragWidth.value ?? preferredWidth.value, wide.value));
 const inspectorCollapsed = ref(true);
 const isResizing = ref(false);
 const activePreviewContent = ref("");
 
+function resetWidth() {
+    preferredWidth.value = 0;
+    wide.value = false;
+}
+
+function nudgeWidth(delta: number) {
+    preferredWidth.value = Math.max(layout.value.min, Math.min(layout.value.max, layout.value.width + delta));
+    wide.value = false;
+}
+
+let stopResize: (() => void) | undefined;
+onBeforeUnmount(() => stopResize?.());
+
 function startResize(e: MouseEvent) {
-    if (inspectorCollapsed.value) return;
+    if (e.button !== 0 || inspectorCollapsed.value || layout.value.overlay) return;
     e.preventDefault();
-    e.stopPropagation();
+    stopResize?.();
+    const startWidth = layout.value.width;
+    const { cursor, userSelect } = document.body.style;
     isResizing.value = true;
     document.body.style.userSelect = "none";
     document.body.style.cursor = "col-resize";
-
-    const startX = e.clientX;
-    const startWidth = inspectorWidth.value;
-
-    const onMouseMove = (moveEvent: MouseEvent) => {
-        moveEvent.preventDefault();
-        const delta = startX - moveEvent.clientX;
-        const newWidth = Math.min(Math.max(startWidth + delta, 280), window.innerWidth - 380);
-        inspectorWidth.value = newWidth;
+    const move = (event: MouseEvent) => {
+        const delta = e.clientX - event.clientX;
+        if (dragWidth.value === null && Math.abs(delta) < 3) return;
+        wide.value = false;
+        dragWidth.value = Math.max(layout.value.min, Math.min(layout.value.max, startWidth + delta));
     };
-
-    const onMouseUp = (upEvent: MouseEvent) => {
-        upEvent.preventDefault();
+    const end = () => {
+        if (dragWidth.value !== null) preferredWidth.value = dragWidth.value;
+        dragWidth.value = null;
         isResizing.value = false;
-        document.body.style.userSelect = "";
-        document.body.style.cursor = "";
-        window.removeEventListener("mousemove", onMouseMove);
-        window.removeEventListener("mouseup", onMouseUp);
+        document.body.style.userSelect = userSelect;
+        document.body.style.cursor = cursor;
+        window.removeEventListener("mousemove", move);
+        window.removeEventListener("mouseup", end);
+        window.removeEventListener("blur", end);
+        stopResize = undefined;
     };
-
-    window.addEventListener("mousemove", onMouseMove);
-    window.addEventListener("mouseup", onMouseUp);
+    stopResize = end;
+    window.addEventListener("mousemove", move);
+    window.addEventListener("mouseup", end);
+    window.addEventListener("blur", end);
 }
 
 function toggleInspectorCollapse() {
     inspectorCollapsed.value = !inspectorCollapsed.value;
-    if (!inspectorCollapsed.value && inspectorWidth.value < 280) {
-        inspectorWidth.value = 380;
-    }
 }
 
 function toggleInspectorWide() {
-    if (inspectorCollapsed.value) {
-        inspectorCollapsed.value = false;
-        inspectorWidth.value = 580;
-    } else {
-        inspectorWidth.value = inspectorWidth.value >= 540 ? 380 : 580;
-    }
+    wide.value = !wide.value;
 }
 
 function openPromptContextInspector() {
     inspectorCollapsed.value = false;
-    if (inspectorWidth.value < 460) {
-        inspectorWidth.value = 520;
-    }
+    wide.value = true;
     nextTick(() => {
         inspectorRef.value?.switchTab("context");
     });
@@ -778,9 +832,7 @@ function handleOpenPreview(code?: string) {
     if (inspectorCollapsed.value) {
         inspectorCollapsed.value = false;
     }
-    if (inspectorWidth.value < 540) {
-        inspectorWidth.value = 580;
-    }
+    wide.value = true;
     nextTick(() => {
         inspectorRef.value?.switchTab("preview");
     });
@@ -822,16 +874,28 @@ defineExpose({
 
 <style scoped>
 .manus-agent-shell {
-    display: grid;
+    container: workbench / inline-size;
+    --agent-secondary: clamp(12px, calc(var(--agent-body) - 1px), 14px);
+    --agent-caption: clamp(11px, calc(var(--agent-body) - 2px), 13px);
+    --agent-code: var(--agent-secondary);
+    --agent-heading: calc(var(--agent-body) + 2px);
+    --agent-gutter: clamp(16px, 3%, 36px);
+    display: flex;
+    flex-direction: column;
     height: 100%;
     min-height: 0;
-    grid-template-rows: 52px minmax(0, 1fr);
+    min-width: 0;
     overflow: hidden;
     color: var(--theme-text-primary, #e4e4e7);
     background: var(--theme-bg-base, #141416);
 }
 
 .manus-chat-header {
+    position: relative;
+    z-index: 36;
+    min-width: 0;
+    min-height: 52px;
+    flex: none;
     display: flex;
     align-items: center;
     justify-content: space-between;
@@ -841,32 +905,58 @@ defineExpose({
     background: var(--theme-bg-panel, #18181b);
 }
 
-.header-telemetry-bar {
+.stats-toggle, .menu-action {
+    cursor: pointer;
     display: inline-flex;
     align-items: center;
-    flex-wrap: nowrap;
-    gap: 8px;
-    padding: 4px 12px;
-    margin: 4px 0;
-    border: 1px solid rgba(var(--theme-foreground-rgb), 0.08);
+    gap: 9px;
+    padding: 7px 9px;
     border-radius: 7px;
-    background: rgba(var(--theme-foreground-rgb), 0.025);
-    font-size: 11.5px;
-    line-height: 1.5;
-    color: var(--theme-text-secondary, #a1a1aa);
-    overflow-x: auto;
-    scrollbar-width: none;
+    border: 0;
+    font: inherit;
+    font-size: 12px;
+    color: var(--theme-text-secondary);
+    background: transparent;
     white-space: nowrap;
-    user-select: none;
-    min-width: 0;
+    font-variant-numeric: tabular-nums;
 }
-.header-telemetry-bar::-webkit-scrollbar {
-    display: none;
+.stats-toggle { flex: none; }
+.stats-toggle:hover, .menu-action:hover, .manus-chat-header [aria-expanded="true"] {
+    background: var(--theme-bg-raised);
+    color: var(--theme-text-primary);
 }
+.header-popover {
+    position: absolute;
+    top: calc(100% - 3px);
+    right: 12px;
+    padding: 6px;
+    max-height: min(65vh, 420px);
+    overflow: auto;
+    border-radius: 12px;
+    border: 1px solid var(--theme-border, #8884);
+    background: var(--theme-bg-panel);
+    box-shadow: 0 10px 32px #0003;
+}
+.action-list { display: grid; width: min(250px, calc(100% - 24px)); }
+.menu-action { font-size: 13px; padding: 10px; }
+.menu-action:disabled { opacity: .45; cursor: not-allowed; }
+.menu-action.active { color: var(--theme-status-info); }
+.header-telemetry-bar {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(165px,100%),1fr));
+    width: min(414px, calc(100% - 24px));
+    padding: 14px 16px;
+    gap: 12px;
+    color: var(--theme-text-secondary);
+    font-size: 13px;
+}
+.model-summary { display: grid; grid-column: 1/-1; gap: 6px; overflow-wrap: anywhere; border-bottom: 1px solid var(--theme-border, #8884); padding-bottom: 12px; }
+.model-summary strong { color: var(--theme-text-primary); font-weight: 550; }
 .header-telemetry-bar .telemetry-node {
     display: inline-flex;
     align-items: center;
-    gap: 4.5px;
+    gap: 5px;
+    flex-wrap: wrap;
 }
 .header-telemetry-bar .t-svg {
     width: 12px;
@@ -888,11 +978,6 @@ defineExpose({
     font-weight: 500;
     font-size: 11.5px;
 }
-.header-telemetry-bar .t-sep {
-    color: rgba(var(--theme-foreground-rgb), 0.18);
-    font-size: 11px;
-    margin: 0 1px;
-}
 .header-telemetry-bar .t-tag {
     font-size: 10.5px;
     font-variant-numeric: tabular-nums;
@@ -912,56 +997,17 @@ defineExpose({
 }
 
 .model-spec-info-row {
-    display: inline-flex;
+    display: flex;
     align-items: center;
-    flex-wrap: nowrap;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    gap: 10px;
-    padding: 4px 12px;
-    margin: 4px 0;
-    border: 1px solid rgba(var(--theme-foreground-rgb), 0.08);
-    border-radius: 7px;
-    color: var(--theme-text-secondary, #a1a1aa);
-    background: rgba(var(--theme-foreground-rgb), 0.025);
-    font-size: 11.5px;
-    line-height: 1.5;
-    user-select: none;
-    cursor: default;
+    min-width: 0;
+    flex: 1;
+    font-size: 13px;
+    gap: 14px;
 }
-.model-spec-info-row .spec-tag {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-}
-.model-spec-info-row .pro-tag {
-    color: var(--theme-text-primary, #f4f4f5);
-    font-weight: 550;
-}
-.model-spec-info-row .spec-dot {
-    display: inline-block;
-    width: 6.5px;
-    height: 6.5px;
-    border-radius: 50%;
-    background: #38bdf8;
-    box-shadow: 0 0 6px rgba(56, 189, 248, 0.7);
-}
-.model-spec-info-row .flash-tag {
-    color: var(--theme-text-secondary, #a1a1aa);
-}
-.model-spec-info-row .policy-tag {
-    color: var(--theme-text-muted, #71717a);
-    font-size: 11px;
-}
-.model-spec-info-row .spec-divider {
-    color: rgba(var(--theme-foreground-rgb), 0.18);
-    font-weight: 400;
-    font-size: 11px;
-    margin: 0 2px;
-    user-select: none;
-}
-
+.spec-tag { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pro-tag { color: var(--theme-text-primary); font-weight: 600; }
+.flash-tag, .policy-tag { color: var(--theme-text-secondary); }
+.policy-tag { font-size: 12px; }
 .session-picker-btn {
     display: inline-flex;
     align-items: center;
@@ -997,7 +1043,8 @@ defineExpose({
 .header-actions {
     display: flex;
     align-items: center;
-    gap: 8px;
+    gap: 5px;
+    flex: none;
 }
 
 .session-status {
@@ -1027,11 +1074,11 @@ defineExpose({
     width: 30px;
     height: 30px;
     place-items: center;
-    border: 1px solid rgba(var(--theme-foreground-rgb), 0.08);
-    border-radius: 6px;
-    color: var(--theme-text-secondary, #a1a1aa);
+    border: 1px solid transparent;
+    border-radius: 7px;
+    color: var(--theme-text-secondary);
     cursor: pointer;
-    background: rgba(var(--theme-foreground-rgb), 0.03);
+    background: transparent;
     transition: all 0.15s;
 }
 .icon-control:hover {
@@ -1053,7 +1100,7 @@ defineExpose({
     cursor: not-allowed;
     opacity: 0.4;
 }
-.icon-control.is-forking {
+.menu-action.is-forking {
     opacity: 0.8;
     color: var(--theme-status-accent, #a5b4fc);
     border-color: rgba(129, 140, 248, 0.4);
@@ -1065,14 +1112,6 @@ defineExpose({
     50% { transform: scale(1.08); opacity: 1; }
 }
 
-.manus-agent-shell {
-    display: flex;
-    flex-direction: column;
-    height: 100%;
-    overflow: hidden;
-    background: var(--theme-bg-base, #141416);
-}
-
 .manus-agent-grid {
     display: grid;
     flex: 1;
@@ -1080,7 +1119,7 @@ defineExpose({
     min-width: 0;
     position: relative;
     overflow: hidden;
-    transition: grid-template-columns 0.35s cubic-bezier(0.16, 1, 0.3, 1);
+    transition: grid-template-columns 0.2s ease;
     will-change: grid-template-columns;
 }
 .manus-agent-grid.is-resizing {
@@ -1114,7 +1153,7 @@ defineExpose({
     pointer-events: none;
 }
 .grid-resizer:hover, .grid-resizer.dragging {
-    background: rgba(251, 191, 36, 0.25);
+    background: rgba(var(--theme-foreground-rgb), 0.09);
 }
 .grid-resizer::after {
     content: "";
@@ -1170,6 +1209,9 @@ defineExpose({
 
 /* 顶部协作按钮与徽标 */
 .team-toggle-btn {
+    width: auto;
+    min-width: 30px;
+    justify-content: center;
     position: relative;
     display: inline-flex;
     align-items: center;
@@ -1190,73 +1232,47 @@ defineExpose({
     font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 }
 
-/* 窄屏自适应：禁止向下堆叠！保持 100% 满高单列，展开时以抽屉浮层覆盖在右侧 */
-@media (max-width: 900px) {
-    .manus-agent-shell {
-        height: 100% !important;
-        overflow: hidden !important;
-    }
-    .manus-agent-grid {
-        grid-template-columns: 1fr 0px 0px !important;
-        position: relative !important;
-    }
-    .grid-resizer {
-        display: none !important;
-    }
-    .chat-column {
-        height: 100% !important;
-        min-height: 0 !important;
-    }
-    .session-status {
-        display: none;
-    }
-    .manus-agent-grid:not(.is-collapsed) :deep(.agent-inspector) {
-        position: absolute !important;
-        top: 0 !important;
-        right: 0 !important;
-        bottom: 0 !important;
-        width: min(520px, 94vw) !important;
-        z-index: 35 !important;
-        box-shadow: var(--theme-shadow, -16px 0 40px rgba(0, 0, 0, 0.75)) !important;
-        border-left: 1px solid rgba(var(--theme-foreground-rgb), 0.15) !important;
-        background: var(--theme-bg-panel, #121824) !important;
-    }
+/* 依据工作区可用宽度切换覆盖模式，侧栏折叠后也能重新分栏。 */
+.manus-agent-grid.is-overlay .grid-resizer { display: none; }
+.manus-agent-grid.is-overlay .inspector-wrapper {
+    position: absolute;
+    inset: 0 0 0 auto;
+    width: min(520px, 100%);
+    z-index: 35;
+    box-shadow: -10px 0 32px rgba(0,0,0,.18);
 }
+.inspector-wrapper.is-hidden { visibility: hidden; }
+.grid-resizer:focus-visible { outline: 2px solid var(--theme-status-info, #38bdf8); outline-offset: -2px; }
 
-/* ==========================================================================
-   📱 移动端专属工作台 Bottom Sheet 抽屉化 (AgentPanel <= 768px)
-   ========================================================================== */
+
+@container workbench (max-width: 920px) {
+    .session-status, .quick-cache { display: none; }
+    .manus-chat-header { gap: 6px; padding-inline: 10px; }
+}
+@container workbench (max-width: 680px) {
+    .policy-tag { display: none; }
+    .header-actions { gap: 2px; }
+}
+@container workbench (max-width: 510px) {
+    .flash-tag, .stats-toggle span, .stats-toggle svg:last-child { display: none; }
+    .manus-chat-header { padding-inline: 6px; gap: 2px; }
+    .team-badge-num { display: none; }
+    .team-toggle-btn { padding-inline: 3px; }
+}
 @media (max-width: 768px) {
-    .manus-chat-header {
-        padding: 6px 10px !important;
-        gap: 6px !important;
-    }
-    .model-spec-info-row {
-        max-width: 140px !important;
-        padding: 3px 6px !important;
-        font-size: 11px !important;
-    }
-    .model-spec-info-row .spec-divider,
-    .model-spec-info-row .policy-tag {
-        display: none !important;
-    }
-    .icon-control {
-        width: 30px !important;
-        height: 30px !important;
-    }
     /* 手机端团队侧栏收起隐藏，避免挤占单列 */
     .team-rail-column {
         display: none !important;
     }
     /* 协同检查器在手机端以原生触控质感的底部抽屉 (Bottom Sheet) 呈现 */
-    .manus-agent-grid:not(.is-collapsed) :deep(.agent-inspector) {
-        position: fixed !important;
+    .manus-agent-grid.is-overlay:not(.is-collapsed) .inspector-wrapper {
+        position: absolute !important;
         top: auto !important;
         bottom: 0 !important;
         left: 0 !important;
         right: 0 !important;
-        width: 100vw !important;
-        max-height: 85vh !important;
+        width: 100% !important;
+        max-height: 100% !important;
         height: 85vh !important;
         z-index: 95 !important;
         border-radius: 20px 20px 0 0 !important;
@@ -1268,7 +1284,8 @@ defineExpose({
         animation: sheet-slide-up 0.28s cubic-bezier(0.16, 1, 0.3, 1) !important;
     }
     /* 顶部触控把手 (Drag Handle) */
-    .manus-agent-grid:not(.is-collapsed) :deep(.agent-inspector)::before {
+    .manus-agent-grid.is-overlay:not(.is-collapsed) .inspector-wrapper::before {
+        pointer-events: none;
         content: "";
         position: absolute;
         top: 8px;
@@ -1285,5 +1302,8 @@ defineExpose({
 @keyframes sheet-slide-up {
     from { transform: translateY(100%); }
     to { transform: translateY(0); }
+}
+@media (prefers-reduced-motion: reduce) {
+    .manus-agent-grid, .inspector-wrapper { transition: none; animation: none !important; }
 }
 </style>

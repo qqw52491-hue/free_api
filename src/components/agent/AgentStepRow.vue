@@ -307,7 +307,7 @@ function handleLeadClick() {
     padding: 2px 6px;
     min-height: 22px;
     border-radius: 4px;
-    font-size: 11px;
+    font-size: var(--agent-secondary, 13px);
     line-height: 1.4;
     color: var(--theme-status-info, #94a3b8);
     background: transparent;
@@ -413,7 +413,7 @@ function handleLeadClick() {
 /* 文件名 (等宽内敛，悬浮高亮) */
 .chip-file-name {
     font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-    font-size: 11.5px;
+    font-size: var(--agent-secondary, 13px);
     font-weight: 500;
     color: var(--theme-text-primary, #cbd5e1);
     letter-spacing: -0.2px;
@@ -501,7 +501,7 @@ function handleLeadClick() {
 /* 说明文字 (如: 为审计日志注入做准备) */
 .ambient-text-body {
     color: var(--theme-status-info, #94a3b8);
-    font-size: 11.5px;
+    font-size: var(--agent-secondary, 13px);
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
@@ -513,7 +513,7 @@ function handleLeadClick() {
 /* 右侧时钟时间戳 */
 .ambient-text-time {
     font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-    font-size: 10.5px;
+    font-size: var(--agent-caption, 12px);
     color: var(--theme-status-info, #64748b);
     flex-shrink: 0;
     margin-left: auto;

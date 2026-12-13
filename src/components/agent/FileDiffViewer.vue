@@ -1032,7 +1032,7 @@ async function handleCopyCardDiff(file: FileDiffPayload, idx: number) {
     flex: 1;
     overflow-y: auto;
     font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-    font-size: 12px;
+    font-size: var(--agent-code, 13px);
     line-height: 1.5;
     background: var(--theme-bg-base, #141416);
 }

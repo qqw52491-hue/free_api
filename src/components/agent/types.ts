@@ -447,6 +447,12 @@ export interface RoleCard {
     input_schema?: string;
 }
 
+export type WorkerTraceLoader = (id: string) => Promise<{
+    goal: string;
+    summary: string;
+    steps: AgentStepItem[];
+} | undefined>;
+
 export interface AgentWorkerStep {
     outputId?: string;
     stepNumber: number;
@@ -553,7 +559,15 @@ export interface AgentTeamReceipt {
 }
 
 export type StageState = "pending" | "running" | "collapsed" | "manual_expanded";
-export type StageFailureState = "none" | "recovered" | "retrying" | "unrecovered";
+
+export interface DeliveryFacts {
+    receipt: string;
+    handoff: boolean;
+    verification: { status: string; evidence?: string; reason?: string };
+    review: { status: string; model_id?: string; summary?: string; blocking_count?: number };
+    host?: { step: number; at: string; checks: { id: string; exit: string }[] } | null;
+    notices: string[];
+}
 
 export interface ReviewerVerdict {
     verdict: "pass" | "fail";

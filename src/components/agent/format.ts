@@ -596,6 +596,10 @@ export function renderMarkdown(content: string, { cache = true }: { cache?: bool
     try {
         const sanitizedContent = normalizeStreamingMarkdown(content);
         const renderer = new marked.Renderer();
+        // 保留 marked 的表格语义、列对齐和单元格解析，只让宽表独立滚动。
+        const renderTable = renderer.table.bind(renderer);
+        renderer.table = token =>
+            `<div class="md-table-scroll" role="region" aria-label="表格" tabindex="0">${renderTable(token)}</div>\n`;
         renderer.code = function ({ text, lang }: { text: string; lang?: string }) {
             const normalizedLang = (lang || "").trim().toLowerCase();
 
@@ -630,7 +634,7 @@ export function renderMarkdown(content: string, { cache = true }: { cache?: bool
                     return `<div class="diff-line diff-ctx"><span class="diff-sign"> </span><span class="diff-content">${escaped}</span></div>`;
                 }).join("");
 
-                return `<div class="code-block-wrapper diff-block-wrapper">
+                return `<div class="md-code-container"><div class="code-block-wrapper diff-block-wrapper">
                     <div class="code-block-header diff-block-header">
                         <div class="diff-header-left">
                             <span class="code-lang-label diff-label">DIFF 变更对比</span>
@@ -640,7 +644,7 @@ export function renderMarkdown(content: string, { cache = true }: { cache?: bool
                         <button class="code-copy-btn" data-code="${encodeURIComponent(text)}">复制补丁</button>
                     </div>
                     <div class="diff-code-body">${renderedLines}</div>
-                </div>`;
+                </div></div>`;
             }
 
             const validLang = lang && hljs.getLanguage(lang) ? lang : "";
@@ -653,13 +657,13 @@ export function renderMarkdown(content: string, { cache = true }: { cache?: bool
                 highlighted = text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
             }
             const langLabel = validLang || "code";
-            return `<div class="code-block-wrapper">
+            return `<div class="md-code-container"><div class="code-block-wrapper">
                 <div class="code-block-header">
                     <span class="code-lang-label">${langLabel}</span>
                     <button class="code-copy-btn" data-code="${encodeURIComponent(text)}">复制</button>
                 </div>
                 <pre><code class="hljs language-${langLabel}">${highlighted}</code></pre>
-            </div>`;
+            </div></div>`;
         };
 
         // 2. GitHub Alerts 规范呼出提示块 (> [!NOTE] / > [!TIP] / > [!IMPORTANT] / > [!WARNING] / > [!CAUTION])

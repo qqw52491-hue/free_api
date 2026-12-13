@@ -340,6 +340,7 @@ function getBlockHtml(block: ContentBlock, idx: number): string {
 
 <style scoped>
 .rich-content-stream {
+  min-width: 0;
   display: flex;
   flex-direction: column;
   gap: 10px;
@@ -347,10 +348,11 @@ function getBlockHtml(block: ContentBlock, idx: number): string {
 }
 
 .markdown-segment {
+  min-width: 0;
   width: 100%;
   color: var(--theme-md-body, #cccccc);
   line-height: 1.7;
-  font-size: 14px;
+  font-size: var(--agent-body, 14px);
   font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
   letter-spacing: 0.004em;
   -webkit-font-smoothing: antialiased;
@@ -429,10 +431,10 @@ function getBlockHtml(block: ContentBlock, idx: number): string {
 .markdown-segment :deep(h4:first-child) {
   margin-top: 2px;
 }
-.markdown-segment :deep(h1) { font-size: 19px; font-weight: 650; }
-.markdown-segment :deep(h2) { font-size: 17px; font-weight: 620; }
-.markdown-segment :deep(h3) { font-size: 15.5px; font-weight: 600; }
-.markdown-segment :deep(h4) { font-size: 14px; font-weight: 600; }
+.markdown-segment :deep(h1) { font-size: calc(var(--agent-body, 14px) + 5px); font-weight: 650; }
+.markdown-segment :deep(h2) { font-size: calc(var(--agent-body, 14px) + 3px); font-weight: 620; }
+.markdown-segment :deep(h3) { font-size: calc(var(--agent-body, 14px) + 1.5px); font-weight: 600; }
+.markdown-segment :deep(h4) { font-size: calc(var(--agent-body, 14px) + 0px); font-weight: 600; }
 
 /* 分割线 (弱化水平分割线) */
 .markdown-segment :deep(hr) {
@@ -496,14 +498,14 @@ function getBlockHtml(block: ContentBlock, idx: number): string {
   border-collapse: collapse;
   border-spacing: 0;
   border: none;
-  font-size: 13.5px;
+  font-size: var(--agent-secondary, 13.5px);
 }
 .markdown-segment :deep(th) {
   padding: 9px 12px 9px 0;
   background: transparent;
   color: var(--theme-text-secondary, #a1a1aa);
   font-weight: 600;
-  font-size: 12.5px;
+  font-size: var(--agent-secondary, 12.5px);
   text-align: left;
   border-bottom: 1px solid rgba(var(--theme-foreground-rgb), 0.12);
   border-right: none;

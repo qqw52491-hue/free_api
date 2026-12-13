@@ -1,10 +1,10 @@
 <template>
     <div ref="streamShell" class="agent-stream-shell" @click.capture="stopSelectionClick">
-        <AgentQuestionNav :marks="questionMarks" :active-id="activeQuestionId" @select="jumpToQuestion" />
+        <AgentQuestionNav v-if="!workerPosition" :marks="questionMarks" :active-id="activeQuestionId" @select="jumpToQuestion" />
     <div ref="streamElement" class="process-tree" data-preview-viewport :class="{ 'is-running': isRunning }" aria-label="Agent 分层执行过程" @scroll.passive="onStreamScroll">
         <div class="stream-sticky-actions">
             <button v-if="isRunning && !followLiveTail" type="button" class="follow-latest" @click="resumeLiveFollow">跟随最新输出</button>
-            <div class="stream-view-toggle floating-view-toggle" @click.stop>
+            <div v-if="!workerPosition" class="stream-view-toggle floating-view-toggle" @click.stop>
                 <button
                     type="button"
                     class="toggle-btn"
@@ -46,7 +46,7 @@
                     :ref="el => setQuestionAnchor(`legacy-${message.id}`, el)" :data-tl="`legacy-${message.id}`" class="saved-message" :class="message.role === 'user' ? 'from-user' : 'from-agent'">
                     <template v-if="message.role === 'agent' || message.role === 'assistant'">
                         <div class="agent-msg-header">
-                            <span class="agent-logo-pill">⚡ Free API</span>
+                            <span class="agent-logo-pill"><span class="agent-mark" aria-hidden="true">⚡</span> Free API</span>
                             <time class="msg-clock">{{ formatConversationTime(message.created_at) }}</time>
                             <div class="msg-header-actions">
                                 <button
@@ -143,7 +143,7 @@
             <AgentTimelineSections ref="timelineSectionsRef" :history="timelineSections.history" :live="timelineSections.live"
                 :scroll-element="streamElement" :view-active="viewActive" @before-expand="pauseLiveFollow">
             <template #default="{ entry }">
-                <article v-if="entry.type === 'user'" :ref="el => setQuestionAnchor(entry.id, el)" class="user-message" :data-tl="entry.id">
+                <article v-if="entry.type === 'user'" :ref="el => setQuestionAnchor(entry.id, el)" class="user-message" v-live-entry="entry.id" :data-tl="entry.id">
                     <div class="user-message-bubble">
                         <!-- 📎 附件缩略图与文件卡片预览托盘 (完全复用 AttachmentCard) -->
                         <div v-if="parseUserMessageAttachments(entry.content).attachments.length > 0" class="stream-attachments-tray">
@@ -163,7 +163,7 @@
                         />
                     </div>
                     <div class="msg-side-actions">
-                        <time class="msg-clock">{{ formatClock(entry.timestamp) }}</time>
+                        <time v-if="!workerPosition || workerStart" class="msg-clock">{{ formatClock(workerPosition && workerStart || entry.timestamp) }}</time>
                         <button
                             type="button"
                             class="msg-fork-btn"
@@ -220,7 +220,7 @@
                 <article v-else-if="entry.type === 'message'" :ref="el => setQuestionAnchor(entry.id, el)" :data-tl="entry.id" class="saved-message" :class="entry.role === 'user' ? 'from-user' : 'from-agent'" @click="entry.isHuman && $emit('select-human', entry.id)">
                     <template v-if="entry.role === 'agent' || entry.role === 'assistant'">
                         <div class="agent-msg-header">
-                            <span class="agent-logo-pill">⚡ Free API</span>
+                            <span class="agent-logo-pill"><span class="agent-mark" aria-hidden="true">⚡</span> Free API</span>
                             <time class="msg-clock">{{ formatClock(entry.timestamp) }}</time>
                             <div class="msg-header-actions">
                                 <button
@@ -321,7 +321,7 @@
                         </span>
                     </div>
                     <AgentWorkerProgress v-for="review in entry.workers ? [] : unplacedReviews" :key="review.id" :review="review" :is-running="isRunning" />
-                    <AgentWorkerProgress v-for="worker in entry.workers || unplacedLiveReviewers" :key="worker.id" :worker="worker" :is-running="!entry.workers && isRunning" />
+                    <AgentWorkerProgress v-for="worker in entry.workers || unplacedLiveReviewers" :key="worker.id" :worker="worker" :is-running="!entry.workers && isRunning" @inspect="$emit('inspect-worker', worker.id, worker)" />
                 </div>
                 <article
                     v-else-if="entry.type === 'plan'"
@@ -362,6 +362,7 @@
                             <template v-else-if="item.type === 'step'">
                             <article
                                 class="ambient-text-row"
+                                v-live-entry="entry.id"
                                 :class="[
                                     `status-${item.step.status}`,
                                     `action-${item.action.actionKind}`,
@@ -582,7 +583,7 @@
                                 >
                                     <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9" /></svg>
                                 </button>
-                                <time class="ambient-text-time">{{ formatClock(item.step.timestamp) }}</time>
+                                <time v-if="item.step.timestamp" class="ambient-text-time">{{ formatClock(item.step.timestamp) }}</time>
                             </article>
 
                             <!-- 1.1 简报模式下并发 Workers 与子代理展开行 (每个 Agent 独立一行，与全量模式保持内容对齐) -->
@@ -595,7 +596,7 @@
                                     :key="worker.id"
                                     :worker="worker"
                                     :is-running="isRunning"
-                                    @inspect="$emit('open-team-deck', item.step.id)"
+                                    @inspect="$emit('inspect-worker', worker.id, worker)"
                                 />
                             </div>
 
@@ -609,7 +610,7 @@
                                     </span>
                                 </div>
                                 <AgentWorkerProgress v-for="review in getStepReviewRows(item.step)" :key="review.id" :review="review" :is-running="isRunning" />
-                                <AgentWorkerProgress v-for="worker in getStepHistoricalReviews(item.step)" :key="worker.id" :worker="worker" :is-running="false" />
+                                <AgentWorkerProgress v-for="worker in getStepHistoricalReviews(item.step)" :key="worker.id" :worker="worker" :is-running="false" @inspect="$emit('inspect-worker', worker.id, worker)" />
                             </div>
 
                             <!-- 命令输出：执行中自动展开实时输出，结束后自动收起；可用箭头手动展开/收起 -->
@@ -639,7 +640,7 @@
                             </button>
 
                             <div v-else-if="item.type === 'repeat-group'" class="ambient-action-group">
-                                <div class="ambient-action-group-header" @click="toggleRepeatGroup(item.id)">
+                                <div class="ambient-action-group-header" v-live-entry="entry.id" @click="toggleRepeatGroup(item.id)">
                                     <div class="action-group-left">
                                         <span class="action-tag" :class="item.kind === 'wait' ? 'action-tag-human' : item.kind === 'search' ? 'action-tag-search' : 'action-tag-read'">
                                             {{ item.kind === 'wait' ? '后台等待' : item.kind === 'search' ? '检索' : '读取' }} · {{ item.steps.length }} 次
@@ -767,12 +768,13 @@
                     >
                         <span class="stage-spinner-ring manus-spinner mini"></span>
                         <span class="plan-title-bold">{{ getStageDisplayTitle(entry) }}</span>
+                        <span v-if="getPlanDigest(entry.steps).failedCount" class="plan-fail-tag">{{ getPlanDigest(entry.steps).failedCount }} 步曾失败</span>
                         <span :key="getRunningProgressText(entry)" class="plan-running-badge badge-step-switch">{{ getRunningProgressText(entry) }}</span>
                         <div class="plan-row-spacer"></div>
                         <time class="plan-running-time">{{ formatClock(entry.timestamp) }}</time>
                     </div>
 
-                    <!-- 🌟 已结束阶段卡片顶栏 (Image 1: ▶ ✓ 阶段 N · 标题  1 失败已重试  4 步 · 读 3 · 728 tok · 14s) -->
+                    <!-- 已结束阶段卡片顶栏 -->
                     <div
                         v-else
                         class="plan-row"
@@ -788,18 +790,13 @@
                             </svg>
                         </span>
                         <span v-if="entry.status === 'succeeded'" class="stage-status-check">✓</span>
-                        <span v-else-if="entry.status === 'failed'" class="stage-status-fail">✕</span>
+                        <span v-else-if="entry.status === 'challenged'" class="plan-fail-tag">曾被打回</span>
 
                         <span class="plan-title-bold">{{ getStageDisplayTitle(entry) }}</span>
 
-                        <span v-if="getPlanDigest(entry.steps).failureState === 'recovered'" class="plan-fail-tag tag-recovered" title="阶段内曾有步骤失败，已自动重试恢复成功">
-                            {{ getPlanDigest(entry.steps).failedCount }} 失败已重试
-                        </span>
-                        <span v-else-if="getPlanDigest(entry.steps).failureState === 'retrying'" class="plan-fail-tag tag-retrying" title="此阶段有步骤失败，正在重试中">
-                            失败重试中
-                        </span>
-                        <span v-else-if="getPlanDigest(entry.steps).failureState === 'unrecovered'" class="plan-fail-tag tag-unrecovered" title="此阶段包含未恢复的失败">
-                            失败未恢复
+                        <span v-if="getPlanDigest(entry.steps).failedCount" class="plan-fail-tag"
+                            title="按失败步骤计数，后续步骤成功不代表原问题已解决">
+                            {{ getPlanDigest(entry.steps).failedCount }} 步曾失败
                         </span>
 
                         <div class="plan-row-spacer"></div>
@@ -1032,7 +1029,7 @@
                                             {{ getStepMetricsPill(step) }}
                                         </span>
                                         <span class="row-status" :class="`status-tag-${step.status}`">{{ isSubAgentTool(step.tool) && step.status === 'running' ? '后台协同中' : (isWaitJobsTool(step.tool) && step.status === 'running' ? '挂起等待' : statusLabel(step.status)) }}</span>
-                                        <time>{{ formatClock(step.timestamp) }}</time>
+                                        <time v-if="step.timestamp">{{ formatClock(step.timestamp) }}</time>
                                     </button>
                                     <div v-if="getStepReviewRows(step).length || getStepHistoricalReviews(step).length" class="ambient-workers-list review-step-members" :data-review-step="step.id" aria-label="终审成员进度">
                                         <div v-if="(getStepReviewRows(step).length + getStepHistoricalReviews(step).length) > 1" class="review-panel-header">
@@ -1044,7 +1041,7 @@
                                             </span>
                                         </div>
                                         <AgentWorkerProgress v-for="review in getStepReviewRows(step)" :key="review.id" :review="review" :is-running="isRunning" />
-                                        <AgentWorkerProgress v-for="worker in getStepHistoricalReviews(step)" :key="worker.id" :worker="worker" :is-running="false" />
+                                        <AgentWorkerProgress v-for="worker in getStepHistoricalReviews(step)" :key="worker.id" :worker="worker" :is-running="false" @inspect="$emit('inspect-worker', worker.id, worker)" />
                                     </div>
                                     <div class="node-children">
                                         <!-- 1. 思考行 (如果有思考过程) -->
@@ -1142,7 +1139,7 @@
                                     </div>
                                     <!-- 与简报共用同一身份归属和紧凑实时成员行，不在等待步骤重复挂载。 -->
                                     <div v-if="getAmbientWorkerRows(step).length" class="ambient-workers-list" aria-label="子 Agent 进度">
-                                        <AgentWorkerProgress v-for="worker in getAmbientWorkerRows(step)" :key="worker.id" :worker="worker" :is-running="isRunning" @inspect="$emit('open-team-deck', step.id)" />
+                                        <AgentWorkerProgress v-for="worker in getAmbientWorkerRows(step)" :key="worker.id" :worker="worker" :is-running="isRunning" @inspect="$emit('inspect-worker', worker.id, worker)" />
                                     </div>
                                     <button v-else-if="(isSubAgentTool(step.tool) || isWaitJobsTool(step.tool)) && !getStepActiveWorkers(step).length" class="child-row" type="button" :title="extractSubagentTask(step)" @click="$emit('open-team-deck', step.id)">
                                         <span class="child-mark"></span><span>{{ getOrchestrationTitle(step) }}</span><em>查看协作详情</em>
@@ -1306,6 +1303,7 @@
                     v-else-if="entry.type === 'completion'"
                     :data-tl="entry.id"
                     class="saved-message from-agent final-response"
+                    v-live-entry="entry.id"
                     :class="{
                         failed: entry.failed,
                         'is-streaming': isStreamingCompletion(entry)
@@ -1313,9 +1311,9 @@
                 >
                     <div class="agent-msg-header">
                         <span class="agent-logo-pill">
-                            ⚡ Free API
+                            <span class="agent-mark" aria-hidden="true">⚡</span> Free API
                         </span>
-                        <time class="msg-clock">{{ formatClock(entry.timestamp) }}</time>
+                        <time v-if="!workerPosition || workerEnd" class="msg-clock">{{ formatClock(workerPosition && workerEnd || entry.timestamp) }}</time>
                         <div class="msg-header-actions">
                             <button
                                 v-if="isStreamingCompletion(entry)"
@@ -1368,6 +1366,9 @@
                     >
                         <RichContentRenderer :content="getCompletionDisplayText(entry)" :compact-html="true" :streaming="isStreamingCompletion(entry)" @open-preview="$emit('open-preview', $event)" />
                     </div>
+                    <AgentDeliveryFacts v-if="!workerPosition || entry.facts" :key="entry.id" :steps="entry.evidenceSteps"
+                        :facts="entry.failed ? undefined : entry.facts" :failed="entry.failed"
+                        @select-step="activatePreviewedStep" />
                     <div v-if="entry.artifacts && entry.artifacts.length" class="final-artifacts">
                         <ArtifactList
                             :artifacts="entry.artifacts"
@@ -1390,6 +1391,7 @@
                 <span class="completion-pending-text">正在验收，通过后展示最终答复…</span>
             </div>
 
+            <slot name="worker-output" />
             <!-- 人工干预/交互选择卡片 (单选/多选/确认/传文件/补充输入) -->
             <AgentHumanInterventionCard
                 v-if="isWaitingForHuman"
@@ -1424,7 +1426,7 @@ import { vDeferredHistory } from "../../directives/deferredHistory";
 import AttachmentCard from "./AttachmentCard.vue";
 import CollapsibleUserText from "./CollapsibleUserText.vue";
 import AttachmentPreviewModal from "./AttachmentPreviewModal.vue";
-import type { AgentHumanForm, AgentHumanIntervention, AgentStepItem, AgentToolStatus, AgentTeamState, AgentWorkerItem, ParsedAttachment, FileChangeChip, FileDiffPayload, StageFailureState, ReviewerVerdict, StageRunningPreview, StageActionCapsule, AgentRunState } from "./types";
+import type { AgentHumanForm, AgentHumanIntervention, AgentStepItem, AgentToolStatus, AgentTeamState, AgentWorkerItem, ParsedAttachment, FileChangeChip, FileDiffPayload, DeliveryFacts, ReviewerVerdict, StageRunningPreview, StageActionCapsule, AgentRunState } from "./types";
 import { diffPayloadFromChip, extractDiffFromStep, formatStepOperation, parseStepFileChanges, aggregateFileChips, formatStageTitle, formatStageDuration, formatTokenCount, getRunningStagePreview, extractStageChronologicalCapsules, extractActiveThoughtLineInfo } from "./diffUtils";
 import type { StepOperationDisplay } from "./diff/toolOperation";
 import type { AgentArtifactInput, ArtifactDescriptor } from "../../types/artifact";
@@ -1433,6 +1435,7 @@ import RichContentRenderer from "../charts/RichContentRenderer.vue";
 import AgentHumanInterventionCard from "./AgentHumanInterventionCard.vue";
 import AgentOutcomeNotice from "./AgentOutcomeNotice.vue";
 import { toolViewComponents } from "./views";
+import AgentDeliveryFacts from "./AgentDeliveryFacts.vue";
 import ArtifactList from "../artifacts/ArtifactList.vue";
 import FileIcon from "./FileIcon.vue";
 import { getStepJobIds, workerRowOwners } from "./workerAssociation";
@@ -1760,7 +1763,7 @@ async function openDocPreview(att: ParsedAttachment) {
 }
 
 type HistoryMessage = { id: string; role: string; content: string; created_at: string; timestamp: number };
-type HistoryTurn = { id: string; goal: string; status: string; steps: AgentStepItem[]; reviewers?: AgentWorkerItem[]; messages: HistoryMessage[]; summary: string; artifacts: AgentArtifactInput[]; startedAt: number; completedAt: number };
+type HistoryTurn = { deliveryFacts?: DeliveryFacts; id: string; goal: string; status: string; steps: AgentStepItem[]; reviewers?: AgentWorkerItem[]; messages: HistoryMessage[]; summary: string; artifacts: AgentArtifactInput[]; startedAt: number; completedAt: number };
 type PlanEntry = { id: string; type: "plan"; runId?: string; timestamp: number; title: string; status: AgentToolStatus; steps: AgentStepItem[]; isThinking: boolean; thinkingTimestamp?: number; interventions?: StepInterventionRow[] };
 type TimelineEntry =
     | PlanEntry
@@ -1768,12 +1771,15 @@ type TimelineEntry =
     | { id: string; type: "user"; timestamp: number; content: string }
     | { id: string; type: "message"; timestamp: number; role: string; content: string; isHuman: boolean; anchorId?: string; question?: string; stepId?: string }
     | { id: string; type: "artifacts"; timestamp: number; artifacts: AgentArtifactInput[] }
-    | { id: string; type: "completion"; timestamp: number; title: string; summary: string; artifacts: AgentArtifactInput[]; failed: boolean; outcome?: 'succeeded' | 'cancelled' | 'failed' }
+    | { id: string; type: "completion"; evidenceSteps: AgentStepItem[]; facts?: DeliveryFacts; timestamp: number; title: string; summary: string; artifacts: AgentArtifactInput[]; failed: boolean; outcome?: 'succeeded' | 'cancelled' | 'failed' }
     | { id: "active-thought"; type: "active-thought"; timestamp: number };
 
 const props = withDefaults(
     defineProps<{
         sessionId?: string;
+        workerStart?: number;
+        workerEnd?: number;
+        workerPosition?: { top?: number; plans: Record<string, boolean> };
         viewActive?: boolean;
         currentGoal: string;
         legacyMessages: { id: string; role: string; content: string; created_at: string }[];
@@ -1792,6 +1798,7 @@ const props = withDefaults(
         isRunning: boolean;
         completionMessage: string;
         completionPending?: boolean;
+        deliveryFacts?: DeliveryFacts;
         finalSummary: string;
         finalArtifacts: AgentArtifactInput[];
         hasError: boolean;
@@ -1826,6 +1833,7 @@ const emit = defineEmits<{
     "select-active-thought": [];
     "submit-human": [answer: string, waitKey?: string | null];
     "open-preview": [code: string];
+    "inspect-worker": [id: string, worker: AgentWorkerItem];
     "open-team-deck": [stepId?: string];
     "open-diff": [payload: FileDiffPayload];
     "fork": [payload: { messageId?: string; timestampMs?: number; upToMessageId?: string; upToTimestampMs?: number; promptSeed?: string }];
@@ -2044,7 +2052,7 @@ const activeThoughtStartedAt = ref<number | null>(null);
 const followLiveTail = ref(true);
 // Smooth navigation starts inside the bottom threshold; those scroll events must not reattach follow.
 let navigationLeavingBottom = false;
-const planExpandedState = reactive<Record<string, boolean>>({});
+const planExpandedState = props.workerPosition?.plans ?? reactive<Record<string, boolean>>({});
 const isLiveThoughtExpanded = ref(false);
 
 function toggleLiveThoughtExpanded() {
@@ -2210,6 +2218,7 @@ function updateSmoothStream(id: string, targetText: string) {
 
 function getCompletionDisplayText(entry: { id: string; summary?: string; title?: string; timestamp?: number }): string {
     const fullText = entry.summary || entry.title || '';
+    if (props.workerPosition) return fullText;
     if (!fullText) return '';
 
     // 历史非新鲜会话消息，瞬时渲染，不重复播放流式过渡
@@ -2228,7 +2237,7 @@ function getCompletionDisplayText(entry: { id: string; summary?: string; title?:
 }
 
 function isStreamingCompletion(entry: { id: string; summary?: string; title?: string; failed?: boolean }): boolean {
-    if (entry.failed) return false;
+    if (props.workerPosition || entry.failed) return false;
     if (typewriterDoneIds.has(entry.id) || typewriterSkippedIds.has(entry.id)) return false;
     const target = typewriterTargets.get(entry.id) || entry.summary || entry.title || '';
     const current = typewriterTexts[entry.id] || '';
@@ -3247,8 +3256,11 @@ function handleAmbientChipClick(step: AgentStepItem, action: AmbientActionDispla
         }
     }
     if (action.actionKind === 'subagent') {
-        emit('open-team-deck', step.id);
-        return;
+        const workers = getStepActiveWorkers(step);
+        if (workers.length === 1) {
+            emit('inspect-worker', workers[0].id, workers[0]);
+            return;
+        }
     }
     emit('select-step', step.id);
 }
@@ -3335,7 +3347,6 @@ interface PlanDigest {
     searchCount: number;
     editCount: number;
     failedCount: number;
-    failureState: StageFailureState;
     fileChips: FileChangeChip[];
     capsules: StageActionCapsule[];
     readFiles: string[];
@@ -3387,24 +3398,6 @@ function buildPlanDigest(steps: AgentStepItem[]): PlanDigest {
         if (s.durationMs) durationMs += s.durationMs;
     }
 
-    // 失败状态分级：失败后有成功步骤才算"已重试"；运行中未重试为 retrying；终态未恢复才告警
-    let failureState: StageFailureState = 'none';
-    if (failedCount > 0) {
-        let lastFailedIdx = -1;
-        let lastOkIdx = -1;
-        steps.forEach((s, i) => {
-            if (s.status === 'failed') lastFailedIdx = i;
-            if (s.status === 'succeeded') lastOkIdx = i;
-        });
-        if (lastOkIdx > lastFailedIdx) {
-            failureState = 'recovered';
-        } else if (!props.isRunning) {
-            failureState = 'unrecovered';
-        } else {
-            failureState = 'retrying';
-        }
-    }
-
     const aggregated = aggregateFileChips(rawChips);
     const hasMoreChipsCount = Math.max(0, aggregated.length - 4);
     const editCount = aggregated.length;
@@ -3423,7 +3416,6 @@ function buildPlanDigest(steps: AgentStepItem[]): PlanDigest {
         searchCount,
         editCount,
         failedCount,
-        failureState,
         fileChips: aggregated,
         capsules,
         readFiles,
@@ -3484,9 +3476,9 @@ function isPlanExpanded(plan: PlanEntry): boolean {
     if (planExpandedState[plan.id] !== undefined) {
         return planExpandedState[plan.id];
     }
-    // 1. 如果包含未恢复的失败，保持展开以便排查
-    const digest = getPlanDigest(plan.steps);
-    if (digest.failureState === 'unrecovered') {
+    if (props.workerPosition) return true;
+    // 最后一步失败时默认展开，保留手动选择。
+    if (plan.steps[plan.steps.length - 1]?.status === "failed") {
         return true;
     }
     // 2. 默认保持收拢态：
@@ -3566,8 +3558,21 @@ function onSelectionEscape(event: KeyboardEvent) {
         clearStreamSelection();
     }
 }
+// History can arrive after the initial compact task snapshot.
+watch(() => props.steps[0]?.id, id => {
+    const el = streamElement.value;
+    if (props.workerPosition?.top != null && el && id?.startsWith("history-")) {
+        el.scrollTop = props.workerPosition.top;
+        followLiveTail.value = isNearBottom(el);
+    }
+}, { flush: "post" });
 let unbindChatSelection: (() => void) | undefined;
 onMounted(() => {
+    if (props.workerPosition && streamElement.value) {
+        const el = streamElement.value;
+        el.scrollTop = props.workerPosition.top ?? (props.isRunning ? el.scrollHeight : 0);
+        followLiveTail.value = isNearBottom(el);
+    }
     if (streamShell.value) unbindChatSelection = bindChatSelection(streamShell.value);
     // The anchored tooltip can stop Escape before it reaches the document.
     window.addEventListener("keydown", onSelectionEscape, true);
@@ -3576,6 +3581,7 @@ onMounted(() => {
     streamElement.value?.addEventListener("scroll", onPaneScrollCapture, true);
 });
 onBeforeUnmount(() => {
+    if (props.workerPosition && streamElement.value) props.workerPosition.top = streamElement.value.scrollTop;
     unbindChatSelection?.();
     window.removeEventListener("keydown", onSelectionEscape, true);
     streamElement.value?.removeEventListener("wheel", onPaneWheelCapture, true);
@@ -3758,16 +3764,11 @@ function isPlanRunning(entry: PlanEntry): boolean {
     return true;
 }
 
-function planStatus(steps: AgentStepItem[], isLiveTaskActive = false): AgentToolStatus {
-    // 聚合每个逻辑 stepId 的最新尝试状态（若重试已成功，阶段整体应为成功）
-    const latestStatusByStep = new Map<number, AgentToolStatus>();
-    for (const step of steps) {
-        latestStatusByStep.set(step.stepId, step.status);
-    }
-    const statuses = Array.from(latestStatusByStep.values());
-    if (isLiveTaskActive && statuses.some((s) => s === "running" || s === "pending" || s === "challenged")) return "running";
-    if (statuses.some((s) => s === "failed")) return "failed";
-    return "succeeded";
+function planStatus(steps: AgentStepItem[]): AgentToolStatus {
+    // 同一编号可能包含多条回执，后续成功不能覆盖已记录的失败。
+    if (steps.some(s => s.status === "failed")) return "failed";
+    if (steps.some(s => s.status === "challenged")) return "challenged";
+    return steps.every(s => s.status === "succeeded") ? "succeeded" : "pending";
 }
 function planEntries(steps: AgentStepItem[], prefix: string, active = false, runId?: string): PlanEntry[] {
     const isLive = prefix === "live";
@@ -3808,23 +3809,8 @@ function planEntries(steps: AgentStepItem[], prefix: string, active = false, run
     }
     const plans = rawPlans.map((plan, idx) => {
         const isLatest = idx === rawPlans.length - 1;
-        const calculatedStatus = planStatus(plan.steps, isTaskActive);
-
-        let status: AgentToolStatus;
-        if (isTaskActive) {
-            if (isLatest) {
-                // 🌟 用户核心诉求：只要任务还在执行中，最新的大阶段就稳定保持为 running！
-                // 绝不因单个微步骤完成与下一步调度之间的间隙而反复在"运行中"与"缩略合并"之间横跳！
-                status = "running";
-            } else {
-                // 🌟 确定开启了下一大阶段（isLatest 为 false），前面的大阶段才确认完成并恢复缩略合并状态！
-                status = calculatedStatus === "running" ? "succeeded" : calculatedStatus;
-            }
-        } else {
-            // 任务整体已结束（产出最终回复或停止运行）：所有阶段稳定落定
-            status = calculatedStatus === "running" ? "succeeded" : calculatedStatus;
-        }
-
+        // 最新阶段在两次工具调用之间保持运行态，其余阶段只显示已记录的结果。
+        const status: AgentToolStatus = isTaskActive && isLatest ? "running" : planStatus(plan.steps);
         return {
             ...plan,
             status,
@@ -3923,6 +3909,8 @@ const historyTimelineEntries = computed<TimelineEntry[]>(() => {
             timeline.push({
                 id: `history-completion-${turn.id}`,
                 type: "completion",
+                evidenceSteps: turn.steps,
+                facts: turn.deliveryFacts,
                 timestamp: turn.completedAt || turn.startedAt,
                 title,
                 summary: turn.summary,
@@ -3969,7 +3957,7 @@ function currentTimeline(): TimelineEntry[] {
     }
     // 仅完成/失败通知可以发布终态正文。停止运行、流式草稿和产物存在均不代表交付。
     if (props.completionMessage) {
-        timeline.push({ id: "live-completion", type: "completion", timestamp: Date.now(), title: props.completionMessage, summary: props.finalSummary || props.completionMessage, artifacts: props.finalArtifacts, failed: props.hasError || props.runState === "failed" || props.runState === "cancelled", outcome: props.runState === 'cancelled' ? 'cancelled' : (props.hasError || props.runState === 'failed' ? 'failed' : 'succeeded') });
+        timeline.push({ id: "live-completion", type: "completion", evidenceSteps: props.steps, facts: props.deliveryFacts, timestamp: Date.now(), title: props.completionMessage, summary: props.finalSummary || props.completionMessage, artifacts: props.finalArtifacts, failed: props.hasError || props.runState === "failed" || props.runState === "cancelled", outcome: props.runState === 'cancelled' ? 'cancelled' : (props.hasError || props.runState === 'failed' ? 'failed' : 'succeeded') });
     }
     return timeline;
 }
@@ -4199,6 +4187,29 @@ watch(() => props.isRunning, (running, wasRunning) => {
     }
     if (!running && wasRunning) followLatest();
 });
+
+// 仅在新节点挂载时入场。跳过首次渲染、历史回放和连续到达的执行步骤。
+let streamReady = false;
+let lastStepEntrance = -Infinity;
+onMounted(() => { streamReady = true; });
+const vLiveEntry = {
+    mounted(el: HTMLElement, { value: id }: { value: string }) {
+        if (!streamReady || !props.viewActive || !id.startsWith("live-")) return;
+        const reply = id === "live-completion";
+        const step = id.startsWith("live-plan-");
+        if ((step && !props.isRunning) || document.documentElement.dataset.appearance !== "v3"
+            || !el.animate || window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+        if (step) {
+            const now = performance.now();
+            if (now - lastStepEntrance < 200) return;
+            lastStepEntrance = now;
+        }
+        el.animate([
+            { opacity: .3, transform: reply ? "translateY(6px)" : step ? "translateX(10px)" : "translateX(12px)" },
+            { opacity: 1, transform: "none" },
+        ], { duration: reply ? 220 : step ? 180 : 200, easing: "cubic-bezier(.2,.75,.25,1)" });
+    },
+};
 </script>
 <style scoped src="./agent-chat-stream.css"></style>
 

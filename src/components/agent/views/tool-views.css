@@ -152,7 +152,7 @@
     background: var(--theme-inset-bg, rgba(0, 0, 0, 0.22));
     color: var(--theme-status-info, #94a3b8);
     font-family: ui-monospace, monospace;
-    font-size: 10.5px;
+    font-size: var(--agent-code, 10.5px);
     line-height: 1.5;
     max-height: 180px;
     overflow: hidden;
@@ -254,7 +254,7 @@
 
 .diff-lines {
     font-family: ui-monospace, monospace;
-    font-size: 10.5px;
+    font-size: var(--agent-code, 10.5px);
     line-height: 1.55;
     max-height: 240px;
     overflow: hidden;
@@ -378,7 +378,7 @@
     margin: 0;
     color: var(--theme-text-primary, #c9d1d9);
     font-family: ui-monospace, monospace;
-    font-size: 10.5px;
+    font-size: var(--agent-code, 10.5px);
     line-height: 1.55;
     white-space: pre-wrap;
     word-break: break-all;
@@ -441,7 +441,7 @@
 .view-note {
     margin-top: 5px;
     color: var(--theme-status-info, #64748b);
-    font-size: 10.5px;
+    font-size: var(--agent-code, 10.5px);
     line-height: 1.5;
 }
 
@@ -495,7 +495,7 @@
     display: block;
     margin-top: 3px;
     color: var(--text-2, #a1a1aa);
-    font: 10.5px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font: var(--agent-code, 10.5px)/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
     overflow-wrap: anywhere;
 }
 
@@ -537,7 +537,7 @@
     border-radius: 0;
     background: transparent;
     color: var(--text-1, #e4e4e7);
-    font: 11px/1.65 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font: var(--agent-code, 11px)/1.65 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
     text-align: left;
     direction: ltr;
     tab-size: 4;
@@ -557,7 +557,7 @@
     max-height: 480px;
     overflow: auto;
     padding: 10px 0;
-    font: 11px/1.65 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font: var(--agent-code, 11px)/1.65 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
     direction: ltr;
     tab-size: 4;
     scrollbar-width: thin;

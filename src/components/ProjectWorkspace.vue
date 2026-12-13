@@ -1455,8 +1455,8 @@ defineExpose({
 }
 
 .model-chip.active {
-  background: rgba(99, 102, 241, 0.18) !important;
-  border-color: rgba(99, 102, 241, 0.4) !important;
+  background: rgba(var(--highlight-rgb, 99, 102, 241), 0.18) !important;
+  border-color: rgba(var(--highlight-rgb, 99, 102, 241), 0.4) !important;
   color: var(--theme-status-accent, #a5b4fc) !important;
 }
 
@@ -1543,8 +1543,8 @@ defineExpose({
   height: 24px !important;
   padding: 0 9px !important;
   border-radius: 5px !important;
-  background: rgba(99, 102, 241, 0.15) !important;
-  border: 1px solid rgba(99, 102, 241, 0.3) !important;
+  background: rgba(var(--highlight-rgb, 99, 102, 241), 0.15) !important;
+  border: 1px solid rgba(var(--highlight-rgb, 99, 102, 241), 0.3) !important;
   color: var(--theme-status-accent, #a5b4fc) !important;
   font-size: 11px !important;
   font-weight: 500 !important;
@@ -1553,8 +1553,8 @@ defineExpose({
 }
 
 .sync-all-btn:hover {
-  background: rgba(99, 102, 241, 0.25) !important;
-  border-color: rgba(99, 102, 241, 0.5) !important;
+  background: rgba(var(--highlight-rgb, 99, 102, 241), 0.25) !important;
+  border-color: rgba(var(--highlight-rgb, 99, 102, 241), 0.5) !important;
   color: var(--theme-text-primary, #ffffff) !important;
 }
 
@@ -1629,7 +1629,7 @@ defineExpose({
 
 .routing-tab-btn.active {
   background: var(--theme-bg-raised, #242436) !important;
-  border-color: rgba(99, 102, 241, 0.45) !important;
+  border-color: rgba(var(--highlight-rgb, 99, 102, 241), 0.45) !important;
   color: var(--theme-text-primary, #ffffff) !important;
   box-shadow: var(--theme-shadow, 0 1px 4px rgba(0, 0, 0, 0.4));
 }
@@ -1686,8 +1686,8 @@ defineExpose({
 }
 
 .mode-switch-btn.active {
-  background: rgba(99, 102, 241, 0.35) !important;
-  border: 1px solid rgba(99, 102, 241, 0.5) !important;
+  background: rgba(var(--highlight-rgb, 99, 102, 241), 0.35) !important;
+  border: 1px solid rgba(var(--highlight-rgb, 99, 102, 241), 0.5) !important;
   color: var(--theme-text-primary, #ffffff) !important;
   box-shadow: var(--theme-shadow, 0 1px 3px rgba(0, 0, 0, 0.35));
 }
@@ -1797,8 +1797,8 @@ defineExpose({
 }
 
 .effort-step-btn.active {
-  background: rgba(99, 102, 241, 0.35) !important;
-  border: 1px solid rgba(99, 102, 241, 0.5) !important;
+  background: rgba(var(--highlight-rgb, 99, 102, 241), 0.35) !important;
+  border: 1px solid rgba(var(--highlight-rgb, 99, 102, 241), 0.5) !important;
   color: var(--theme-text-primary, #ffffff) !important;
   box-shadow: var(--theme-shadow, 0 1px 3px rgba(0, 0, 0, 0.35));
 }
@@ -1877,9 +1877,9 @@ defineExpose({
   flex-shrink: 0;
 }
 .role-current-tag.pro {
-  background: rgba(99, 102, 241, 0.15);
+  background: rgba(var(--highlight-rgb, 99, 102, 241), 0.15);
   color: var(--theme-status-accent, #a5b4fc);
-  border-color: rgba(99, 102, 241, 0.3);
+  border-color: rgba(var(--highlight-rgb, 99, 102, 241), 0.3);
 }
 .role-current-tag.flash {
   background: rgba(245, 158, 11, 0.15);
@@ -1945,10 +1945,10 @@ defineExpose({
 
 /* Pro 强模型 */
 .role-pill-btn.tier-pro.active {
-  background: rgba(99, 102, 241, 0.28) !important;
-  border-color: rgba(99, 102, 241, 0.5) !important;
+  background: rgba(var(--highlight-rgb, 99, 102, 241), 0.28) !important;
+  border-color: rgba(var(--highlight-rgb, 99, 102, 241), 0.5) !important;
   color: var(--theme-status-accent, #c7d2fe) !important;
-  box-shadow: 0 1px 4px rgba(99, 102, 241, 0.25);
+  box-shadow: 0 1px 4px rgba(var(--highlight-rgb, 99, 102, 241), 0.25);
 }
 
 /* Flash 快模型 */

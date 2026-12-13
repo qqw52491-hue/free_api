@@ -437,15 +437,15 @@ onMounted(load);
 }
 
 .btn.primary {
-  background: linear-gradient(135deg, #2563eb, #38bdf8);
-  border-color: rgba(56, 189, 248, 0.4);
+  background: var(--primary-fill, linear-gradient(135deg, #2563eb, #38bdf8));
+  border-color: var(--primary-fill, rgba(56, 189, 248, 0.4));
   color: var(--on-accent);
-  box-shadow: 0 2px 10px rgba(37, 99, 235, 0.3);
+  box-shadow: var(--primary-shadow, 0 2px 10px rgba(37, 99, 235, 0.3));
 }
 
 .btn.primary:hover:not(:disabled) {
-  background: linear-gradient(135deg, #1d4ed8, #0ea5e9);
-  box-shadow: 0 4px 14px rgba(37, 99, 235, 0.45);
+  background: var(--primary-hover, linear-gradient(135deg, #1d4ed8, #0ea5e9));
+  box-shadow: var(--primary-shadow, 0 4px 14px rgba(37, 99, 235, 0.45));
 }
 
 .btn.danger {
