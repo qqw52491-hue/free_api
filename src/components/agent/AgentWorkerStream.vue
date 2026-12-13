@@ -37,6 +37,7 @@ import { formatFinding } from "./workerUtils";
 import type { AgentStepItem, AgentWorkerItem, WorkerTraceLoader, FileDiffPayload } from "./types";
 import type { ChildTaskSnapshot } from "./delegatedTaskState";
 
+type WorkerTraceSnapshot = Awaited<ReturnType<WorkerTraceLoader>>;
 const props = defineProps<{
     worker: AgentWorkerItem;
     children: AgentWorkerItem[];
@@ -44,7 +45,7 @@ const props = defineProps<{
     sessionId?: string;
     count: number;
     loadTrace?: WorkerTraceLoader;
-    position: { top?: number; plans: Record<string, boolean> };
+    position: { top?: number; plans: Record<string, boolean>; trace?: WorkerTraceSnapshot; traceSettled?: boolean };
 }>();
 const emit = defineEmits<{
     "inspect-step": [step: AgentStepItem, part: "tool" | "thought", worker: AgentWorkerItem, runId: string, steps: AgentStepItem[]];
@@ -53,21 +54,32 @@ const emit = defineEmits<{
     "inspect-worker": [id: string, worker: AgentWorkerItem];
 }>();
 const running = computed(() => props.worker.status === "running");
-const trace = shallowRef<Awaited<ReturnType<WorkerTraceLoader>>>();
+const trace = shallowRef<WorkerTraceSnapshot>(props.position.trace);
 const loadFailed = ref(false);
 watch([() => props.task?.child_run_id, running], async ([id], _, onCleanup) => {
     if (!id || !props.loadTrace) return;
+    if (!running.value && props.position.traceSettled && props.position.trace) {
+        trace.value = props.position.trace;
+        loadFailed.value = false;
+        return;
+    }
     let stale = false;
     onCleanup(() => { stale = true; });
     loadFailed.value = false;
     try {
         const data = await props.loadTrace(id);
         if (!stale) {
-            trace.value = data;
-            loadFailed.value = !data;
+            if (data) {
+                trace.value = data;
+                props.position.trace = data;
+                if (!running.value) props.position.traceSettled = true;
+                loadFailed.value = false;
+            } else {
+                loadFailed.value = !running.value;
+            }
         }
     } catch {
-        if (!stale) loadFailed.value = true;
+        if (!stale) loadFailed.value = !running.value;
     }
 }, { immediate: true });
 const answer = computed(() => {

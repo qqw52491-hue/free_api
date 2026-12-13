@@ -175,3 +175,210 @@ reducedMotion = false;
 
 assert.deepEqual(animations,[200,180,180,220]);
 console.log('PASS: live entrance timing, history, batching and reduced motion');
+
+// Shared inspector tabs: template wiring.
+const inspectorRaw = read('agent/AgentInspector.vue');
+const inspectorTpl = compiler.parse(inspectorRaw).descriptor.template.content;
+assert.match(inspectorTpl, /v-if="showMetrics && !currentTab" class="inspector-metrics"/);
+assert.match(inspectorTpl, /<FileDiffViewer[\s\S]*?:key="activeKey"/);
+assert.match(inspectorTpl, /:title="tab\.member \? '关闭标签，任务继续运行' : '关闭标签'"/);
+assert.match(inspectorTpl, /@auxclick\.middle\.prevent="closeTab\(tab\.key\)"/);
+assert.match(inspectorTpl, /@dblclick="pinTab\(tab\.key\)"/);
+assert.match(inspectorTpl, /closeOtherTabs\(\)/);
+assert.match(inspectorTpl, /toggle-maximize/);
+assert.match(inspectorTpl, /toggleNavMenu\('add'\)/);
+assert.match(inspectorTpl, /toggleNavMenu\('more'\)/);
+assert.match(inspectorTpl, /togglePinTab\(activeKey\)/);
+assert.ok((inspectorTpl.match(/v-if="!maximized"/g) || []).length >= 2, 'maximize/restore icon toggles in both tab bar and empty header');
+assert.match(read('agent/InspectorCanvasPreview.vue'), /v-else-if="hasPreviewContent"\s+:key="tabKey"/);
+const panelRaw = read('AgentPanel.vue');
+const panelTpl = compiler.parse(panelRaw).descriptor.template.content;
+assert.match(panelTpl, /is-maximized/);
+assert.match(panelTpl, /@toggle-maximize="inspectorMaximized = !inspectorMaximized"/);
+assert.match(panelRaw, /function onMaximizeEscape\(/);
+
+// Executable composable behaviour.
+const mod = { exports: {} };
+const requireMap = {
+    vue,
+    './delegatedTaskState': { historicalWorkerSnapshot: w => w },
+    './diffUtils': { formatStepOperation: step => ({ badgeLabel: step.tool }) },
+    './workerUtils': { formatWorkerName: n => n, workerStatusText: st => st },
+};
+new Function('module', 'exports', 'require', compile(read('agent/useInspectorTabs.ts')))(mod, mod.exports, n => requireMap[n]);
+const { useInspectorTabs, MAX_OPEN_TABS } = mod.exports;
+
+function makeTabs(overrides = {}) {
+    const props = vue.reactive({
+        sessionId: 'draft-1', mainRunId: 'run-1', collapsed: false,
+        steps: [{ id: 'step-1', stepId: 0, tool: 'shell', status: 'running', description: 'run test', timestamp: 1 }],
+        selectedStep: null, selectedSubpart: null, activePreviewContent: '# Preview', childTasks: [],
+        teamState: { workers: [{ id: 'w-1', name: 'worker-1', status: 'running',
+            steps: [{ stepNumber: 1, title: 'read', tool: 'read_file', status: 'running', description: 'reading' }] }] },
+        ...overrides,
+    });
+    const el = () => vue.shallowRef(undefined);
+    const panes = { stepPane: el(), previewPane: el(), teamPane: el(), contextPane: el(), resourcesPane: el(), diffPane: el(), tabStrip: el() };
+    const customDiffPayload = vue.ref(null);
+    const displayedWorkersList = vue.computed(() => props.teamState.workers);
+    const api = useInspectorTabs({
+        sessionId: () => props.sessionId, mainRunId: () => props.mainRunId, collapsed: () => props.collapsed,
+        steps: () => props.steps, selectedStepProp: () => props.selectedStep, selectedSubpartProp: () => props.selectedSubpart,
+        teamStep: () => null, childTasks: () => props.childTasks, activePreviewContent: () => props.activePreviewContent,
+        displayedWorkersList, effectiveDiffPayload: () => customDiffPayload.value, customDiffPayload,
+        allFilesFromSteps: vue.computed(() => []),
+        extractSubagents: (_s, _l, workers) => workers, emitSelectStep: () => {}, panes,
+    });
+    return { props, panes, customDiffPayload, ...api };
+}
+const mkStep = (n, extra = {}) => ({ id: 'step-' + n, stepId: n, tool: 'read', action: 'read', status: 'succeeded', description: 'd' + n, timestamp: n, ...extra });
+
+// Scroll persistence for non-step tabs, with hidden-container guard.
+{
+    const t = makeTabs();
+    const ctxEl = { scrollTop: 240, clientHeight: 300, clientWidth: 400 };
+    t.panes.contextPane.value = ctxEl;
+    t.switchTab('context');
+    t.recordActiveScroll({ target: ctxEl });
+    assert.equal(t.currentTab.value.top, 240);
+    ctxEl.clientHeight = 0; ctxEl.scrollTop = 0;
+    t.switchTab('team');
+    assert.equal(t.opened.value.find(x => x.key === 'context').top, 240, 'hidden container must not wipe scroll');
+    const diffEl = { scrollTop: 180, clientHeight: 400, clientWidth: 420, matches: () => true };
+    t.panes.diffPane.value = { querySelector: () => diffEl };
+    t.openDiff({ filePath: 'src/a.ts', fileName: 'a.ts', viewAll: true });
+    assert.equal(t.currentTab.value.label, '全部变更');
+    t.recordActiveScroll({ target: diffEl });
+    assert.equal(t.currentTab.value.top, 180);
+    t.handleDiffFileSelect({ filePath: 'src/b.ts', fileName: 'b.ts', stepId: 'step-2' });
+    assert.equal(t.currentTab.value.label, '变更 · b.ts');
+    assert.equal(t.currentTab.value.top, 0);
+    assert.equal(diffEl.scrollTop, 0);
+}
+
+// Preview slot, pinning, reorder and bulk close.
+{
+    const t = makeTabs();
+    const open = (n, options) => t.openStep(mkStep(n), 'tool', undefined, 'run-1', [], options);
+    open(1, { preview: true });
+    open(2, { preview: true });
+    assert.equal(t.opened.value.length, 1, 'single click reuses the preview slot');
+    assert.equal(t.opened.value[0].step.id, 'step-2');
+    t.pinTab(t.opened.value[0].key);
+    open(3, { preview: true });
+    assert.equal(t.opened.value.length, 2, 'pinned tab survives the next preview');
+    open(3, { preview: true });
+    assert.equal(t.opened.value.length, 2, 'repeat preview open does not duplicate');
+    assert.equal(t.tabs.value[1].preview, true);
+    t.togglePinTab(t.tabs.value[1].key);
+    assert.equal(t.tabs.value[1].preview, false, 'togglePinTab pins preview tab');
+    t.togglePinTab(t.tabs.value[1].key);
+    assert.equal(t.tabs.value[1].preview, true, 'togglePinTab converts pinned tab back to preview');
+    open(3);
+    assert.equal(t.tabs.value[1].preview, false, 'explicit open pins');
+    t.switchTab('context');
+    const [a, b, c] = t.opened.value.map(x => x.key);
+    t.reorderTab(c, a);
+    assert.deepEqual(t.opened.value.map(x => x.key), [c, a, b]);
+    t.closeOtherTabs(a);
+    assert.deepEqual(t.opened.value.map(x => x.key), [a]);
+    assert.equal(t.activeKey.value, a);
+    t.closeAllTabs();
+    assert.equal(t.opened.value.length, 0);
+    assert.equal(t.activeTab.value, 'detail');
+}
+
+// Tab count and cached traces are bounded; the active tab is never evicted.
+{
+    const t = makeTabs();
+    for (let n = 0; n < MAX_OPEN_TABS + 6; n++) t.openStep(mkStep(n), 'tool', undefined, 'run-1', []);
+    assert.equal(t.opened.value.length, MAX_OPEN_TABS);
+    assert(t.opened.value.some(x => x.key === t.activeKey.value));
+    const w = makeTabs();
+    for (let n = 0; n < 9; n++) {
+        w.selectWorker('w' + n, { id: 'w' + n, name: 'w' + n, status: 'succeeded' });
+        w.opened.value.at(-1).view.trace = { steps: [], summary: '', goal: '' };
+    }
+    w.switchTab('team');
+    assert(w.opened.value.filter(x => x.kind === 'worker' && x.view.trace).length <= 6);
+}
+
+// Draft promotion keeps tabs; switching to another real session clears them.
+(async () => {
+    const t = makeTabs();
+    t.switchTab('context');
+    t.props.sessionId = 'real-1';
+    await vue.nextTick();
+    assert.equal(t.opened.value.length, 1, 'draft promotion keeps tabs');
+    t.props.sessionId = 'real-2';
+    await vue.nextTick();
+    assert.equal(t.opened.value.length, 0, 'different session clears tabs');
+})().catch(err => { console.error(err); process.exit(1); });
+
+// Child-worker step tabs follow live updates.
+{
+    const t = makeTabs();
+    const owner = t.props.teamState.workers[0];
+    t.openStep({ id: 'w-1/1', stepId: 0, tool: 'read_file', action: 'read_file', status: 'running', description: 'reading', timestamp: 1 }, 'tool', owner, 'w-1', []);
+    assert.equal(t.selectedStep.value.status, 'running');
+    t.props.teamState.workers[0].steps[0] = { stepNumber: 1, title: 'read', tool: 'read_file', status: 'succeeded', description: 'done', result: 'ok', durationMs: 42, timestamp: 2 };
+    assert.equal(t.selectedStep.value.status, 'succeeded');
+    assert.equal(t.selectedStep.value.result, 'ok');
+}
+
+// Hidden stream container must not clobber workerPosition.top.
+const onStreamScrollCode = streamSource.slice(streamSource.indexOf('function onStreamScroll(event: Event)'), streamSource.indexOf('function resumeLiveFollow()'));
+const workerPos = { top: 315, plans: {} };
+const scrollFn = new Function('props', 'isNearBottom', 'navigationLeavingBottom', 'followLiveTail', 'scheduleQuestionPosition',
+    compile(onStreamScrollCode) + ';return onStreamScroll')({ workerPosition: workerPos }, () => false, false, vue.ref(false), () => {});
+scrollFn({ currentTarget: { scrollTop: 0, clientHeight: 0, clientWidth: 0 } });
+assert.equal(workerPos.top, 315);
+scrollFn({ currentTarget: { scrollTop: 420, clientHeight: 500, clientWidth: 400 } });
+assert.equal(workerPos.top, 420);
+assert.match(streamSource, /onBeforeUnmount\(\(\) => \{\s*const el = streamElement\.value;\s*if \(props\.workerPosition && el && el\.clientHeight > 0 && el\.clientWidth > 0\)/);
+
+// Settled worker traces are cached across remounts and never flash a failure while running.
+const workerStreamScript = compiler.parse(read('agent/AgentWorkerStream.vue')).descriptor.scriptSetup.content;
+const traceWatchCode = workerStreamScript.slice(workerStreamScript.indexOf('const running ='), workerStreamScript.indexOf('const answer ='));
+(async () => {
+    let calls = 0;
+    const pos = { plans: {} };
+    const wProps = vue.reactive({ worker: { status: 'running' }, task: { child_run_id: 'child-1' }, position: pos,
+        loadTrace: async () => { calls++; return calls === 1 ? undefined : { steps: [{ id: 'history-1', stepId: 0 }], summary: 'done', goal: 'g' }; } });
+    const mountWorker = () => new Function('env', `const {computed,ref,shallowRef,watch,props}=env;${compile(traceWatchCode)};return {running,trace,loadFailed};`)({ ...vue, props: wProps });
+    const first = mountWorker();
+    await new Promise(r => setTimeout(r, 0));
+    assert.equal(calls, 1);
+    assert.equal(first.loadFailed.value, false);
+    wProps.worker.status = 'succeeded';
+    await vue.nextTick();
+    await new Promise(r => setTimeout(r, 0));
+    assert.equal(calls, 2);
+    assert.equal(pos.traceSettled, true);
+    const second = mountWorker();
+    await new Promise(r => setTimeout(r, 0));
+    assert.equal(calls, 2);
+    assert.equal(second.trace.value.summary, 'done');
+    console.log('PASS: single-layer tabs, preview/pin/reorder/bulk close, bounds, draft promotion, live sync, scroll guards, trace cache');
+})().catch(err => { console.error(err); process.exit(1); });
+
+// Maximize and temporary widening in the real panel handlers.
+{
+    const code = panel.slice(panel.indexOf('const readingMode ='), panel.indexOf('function openPromptContextInspector'));
+    const win = new EventTarget();
+    const s = new Function('env', 'const {useStorage,useElementSize,ref,computed,inspectorLayout,onBeforeUnmount,window,document}=env;' +
+        compile(code) + ';return {layout,inspectorMaximized,autoWide,wide,toggleInspectorWide,resetWidth}')({
+        ...vue, window: win, document: { body: { style: {} } }, inspectorLayout, onBeforeUnmount: () => {},
+        useStorage: (_, init) => vue.ref(init), useElementSize: () => ({ width: vue.ref(1212) }) });
+    assert.equal(s.inspectorMaximized.value, false);
+    s.autoWide.value = true;
+    assert.equal(s.layout.value.width, 580, 'temporary widening applies');
+    s.autoWide.value = false;
+    assert.equal(s.layout.value.width, 446, 'temporary widening can be released without touching the saved width');
+    s.autoWide.value = true;
+    s.toggleInspectorWide();
+    assert.equal(s.wide.value, false, 'double click narrows an auto-widened panel');
+    assert.equal(s.autoWide.value, false);
+    assert.equal(s.layout.value.width, 446);
+    console.log('PASS: maximize state and temporary widening');
+}

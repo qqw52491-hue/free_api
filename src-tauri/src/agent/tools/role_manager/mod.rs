@@ -704,9 +704,17 @@ pub fn build_role_cards_menu_filtered(db: &DbState, disabled_names: &[String]) -
                     profile, defaults["execution"]["workflow"]["plan_mode"].as_str().unwrap_or("auto"), completion, card.name)
             }).unwrap_or_else(|| "；执行配置损坏，请先修订".into())
         };
+        let label = card.label.trim();
+        let summary: String = card.persona_prompt.trim().chars().take(80).collect();
+        let headline = match (label.is_empty(), summary.is_empty()) {
+            (false, false) => format!(" {}：{}", label, summary),
+            (false, true) => format!(" {}", label),
+            (true, false) => format!(" {}", summary),
+            (true, true) => String::new(),
+        };
         out.push_str(&format!(
-            "- [{}] {}：{}（{}{}{}{}{}{}；可挂载: {}）\n",
-            card.name, card.label, card.persona_prompt.chars().take(80).collect::<String>(), model_note, scope_note, schema_note, focus_note, input_note, execution_note, card.allowed_kinds
+            "- [{}]{}（{}{}{}{}{}{}；可挂载: {}）\n",
+            card.name, headline, model_note, scope_note, schema_note, focus_note, input_note, execution_note, card.allowed_kinds
         ));
     }
     out.push_str("\n> 💡 **【派发纪律】** 派发给子 Agent 的 task 必须自包含：\n");

@@ -590,3 +590,20 @@ fn disabled_custom_menu_still_keeps_system_basics() {
     for name in [SYSTEM_WORKER,SYSTEM_WRITER,SYSTEM_REVIEWER] { assert!(menu.contains(&format!("[{name}]"))); }
     assert!(!menu.contains("[specialist]"));
 }
+
+#[test]
+fn role_menu_omits_orphan_colon_when_label_or_persona_is_empty() {
+    let db = setup_db();
+    upsert_card(&db, &json!({"name": "empty_both", "label": "", "persona_prompt": "", "allowed_kinds": "reviewer"})).unwrap();
+    upsert_card(&db, &json!({"name": "label_only", "label": "技术主管", "persona_prompt": "  ", "allowed_kinds": "reviewer"})).unwrap();
+    upsert_card(&db, &json!({"name": "persona_only", "label": " ", "persona_prompt": "只审安全", "allowed_kinds": "reviewer"})).unwrap();
+    upsert_card(&db, &json!({"name": "both_set", "label": "架构师", "persona_prompt": "关注扩展性", "allowed_kinds": "reviewer"})).unwrap();
+
+    let menu = build_role_cards_menu(&db).unwrap();
+    assert!(menu.contains("- [empty_both]（"), "{menu}");
+    assert!(menu.contains("- [label_only] 技术主管（"), "{menu}");
+    assert!(menu.contains("- [persona_only] 只审安全（"), "{menu}");
+    assert!(menu.contains("- [both_set] 架构师：关注扩展性（"), "{menu}");
+    assert!(!menu.contains(" ："), "{menu}");
+    assert!(!menu.contains("：（"), "{menu}");
+}

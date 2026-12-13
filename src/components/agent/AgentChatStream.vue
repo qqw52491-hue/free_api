@@ -3513,7 +3513,11 @@ function followLatest() {
     }
 }
 function onStreamScroll(event: Event) {
-    const nearBottom = isNearBottom(event.currentTarget as HTMLElement);
+    const el = event.currentTarget as HTMLElement;
+    if (props.workerPosition && el.clientHeight > 0 && el.clientWidth > 0) {
+        props.workerPosition.top = el.scrollTop;
+    }
+    const nearBottom = isNearBottom(el);
     if (navigationLeavingBottom) {
         followLiveTail.value = false;
         // Once away from the bottom, a later return can use the normal resume behavior.
@@ -3581,7 +3585,10 @@ onMounted(() => {
     streamElement.value?.addEventListener("scroll", onPaneScrollCapture, true);
 });
 onBeforeUnmount(() => {
-    if (props.workerPosition && streamElement.value) props.workerPosition.top = streamElement.value.scrollTop;
+    const el = streamElement.value;
+    if (props.workerPosition && el && el.clientHeight > 0 && el.clientWidth > 0) {
+        props.workerPosition.top = el.scrollTop;
+    }
     unbindChatSelection?.();
     window.removeEventListener("keydown", onSelectionEscape, true);
     streamElement.value?.removeEventListener("wheel", onPaneWheelCapture, true);

@@ -304,8 +304,8 @@ const BUILTIN_TOOL_SPECS: &[BuiltinToolSpec] = &[
         summary: "本地文件读写与精准局部替换（受双白名单保护与SHA256乐观并发锁防覆盖保护）：修改已有文件优先使用 edit 局部替换。注：tmp/ 相对路径自动路由到会话专属临时草稿目录",
         actions: &[
             "read(path: string, start_line?: number, end_line?: number) — 读取文件并建立并发哈希基线。≤300 行可整读；大文件先 search 定位一次，再按 file:line 锚点 ±15 行读取完整目标区块。成功读取会重置该文件的检索建议计数；省略 action 默认 read",
-            "write(path: string, content: string, force?: boolean) — 全量写入文件。⚠️【前置门禁】调用前必须已完成 child_reviewer 审查且获取 ReviewScorecard，否则系统底层无条件拦截丢弃！",
-            "edit(path: string, target_content: string, replacement_content: string, force?: boolean) — 精准局部替换。⚠️【前置门禁】调用前必须已完成 child_reviewer 审查且获取 ReviewScorecard，否则系统底层无条件拦截丢弃！",
+            "write(path: string, content: string, force?: boolean) — 全量写入文件。受当前执行模式、路径白名单与写入门禁约束（详见执行模式契约与当前开关），需要前置审查或人工审批时由宿主门禁判定",
+            "edit(path: string, target_content: string, replacement_content: string, force?: boolean) — 精准局部替换。受当前执行模式、并发基线、路径白名单与写入门禁约束（详见执行模式契约与当前开关），需要前置审查或人工审批时由宿主门禁判定",
             "list(path?: string, depth?: number)",
         ],
     },
@@ -494,5 +494,13 @@ mod shell_params_prompt_tests {
         assert!(menu.contains("构建与重启建议拆成独立调用"));
         let core=include_str!("../../prompts/core_logic.md");
         assert!(core.contains(r#"{"tool":"local_shell","params":{"command":"cargo check","cwd":"."}}"#));
+    }
+
+    #[test]
+    fn local_file_menu_defers_write_gate_to_execution_mode_contract() {
+        let menu = super::build_local_tools_menu();
+        assert!(menu.contains("详见执行模式契约与当前开关"));
+        assert!(!menu.contains("无条件拦截丢弃"));
+        assert!(!menu.contains("必须已完成 child_reviewer"));
     }
 }

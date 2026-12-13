@@ -1,12 +1,18 @@
 <template>
     <aside class="manus-inspector" :class="{ 'pure-preview-mode': activeTab === 'preview' }" aria-label="执行详情与成果画布">
-        <div v-if="opened.length" class="inspector-global-agent-nav">
+        <div v-if="opened.length" ref="navBarRef" class="inspector-global-agent-nav" @keydown.esc="navMenu = null">
             <button type="button" class="agent-nav-pill" :class="{ active: !currentTab }"
                 @click="switchTab('detail')">主调度</button>
             <nav ref="tabStrip" class="agent-nav-scroll-list" aria-label="执行详情标签">
-                <div v-for="tab in tabs" :key="tab.key" class="worker-tab" :class="{ active: activeKey === tab.key }">
+                <div v-for="tab in tabs" :key="tab.key" class="worker-tab"
+                    :class="{ active: activeKey === tab.key, 'is-preview': tab.preview, 'is-dragging': dragKey === tab.key, 'drop-target': dropKey === tab.key && dragKey !== tab.key }"
+                    draggable="true"
+                    @dragstart="onTabDragStart(tab.key, $event)" @dragover.prevent="dropKey = tab.key"
+                    @dragleave="dropKey === tab.key && (dropKey = '')" @drop.prevent="onTabDrop(tab.key)" @dragend="onTabDragEnd"
+                    @auxclick.middle.prevent="closeTab(tab.key)" @dblclick="pinTab(tab.key)">
                     <button type="button" class="agent-nav-pill" :aria-pressed="activeKey === tab.key"
-                        :title="tab.title" @click="activate(tab.key)" @keydown.delete="closeTab(tab.key)">
+                        :title="tab.title + (tab.preview ? '（预览标签，双击固定；中键关闭）' : '（中键关闭，可拖动排序）')"
+                        @click="activate(tab.key)" @keydown.delete="closeTab(tab.key)">
                         <span class="pill-label">{{ tab.label }}</span>
                         <template v-if="tab.member">
                             <span class="pill-status-badge" :class="`status-${tab.member.worker.status}`">{{ tab.member.status }}</span>
@@ -14,10 +20,56 @@
                         </template>
                     </button>
                     <button class="worker-tab-close" type="button" :aria-label="'关闭标签 ' + tab.label"
-                        title="关闭标签，任务继续运行" @click="closeTab(tab.key)">×</button>
+                        :title="tab.member ? '关闭标签，任务继续运行' : '关闭标签'" @click="closeTab(tab.key)">×</button>
                 </div>
             </nav>
             <div class="agent-nav-actions">
+                <div class="nav-menu-anchor">
+                    <button type="button" class="btn-close-topbar" aria-label="打开视图" title="打开视图（团队 / 上下文 / 资源 / 变更）"
+                        :aria-expanded="navMenu === 'add'" @click.stop="toggleNavMenu('add')">
+                        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+                    </button>
+                    <div v-if="navMenu === 'add'" class="nav-popover" role="menu" @click="navMenu = null">
+                        <button type="button" class="nav-menu-item" role="menuitem" @click="switchTab('team')">
+                            <span>协作总览</span>
+                            <small v-if="teamState?.workers?.length">{{ teamState.workers.length }}</small>
+                        </button>
+                        <button type="button" class="nav-menu-item" role="menuitem" @click="switchTab('context')">
+                            <span>上下文</span>
+                            <small v-if="contextTurnsCount">{{ contextTurnsCount }}</small>
+                        </button>
+                        <button type="button" class="nav-menu-item" role="menuitem" @click="switchTab('resources')">
+                            <span>资源</span>
+                            <small>{{ resources.length }}</small>
+                        </button>
+                        <button v-if="effectiveDiffPayload" type="button" class="nav-menu-item" role="menuitem"
+                            @click="effectiveDiffPayload && openDiff(effectiveDiffPayload, activeStep?.owner?.id, activeStep?.run)">
+                            <span>代码变更</span>
+                            <small v-if="diffStatsBadge">+{{ diffStatsBadge.additions }} −{{ diffStatsBadge.deletions }}</small>
+                        </button>
+                    </div>
+                </div>
+                <div class="nav-menu-anchor">
+                    <button type="button" class="btn-close-topbar" aria-label="标签操作" title="标签操作（固定 / 批量关闭）"
+                        :aria-expanded="navMenu === 'more'" @click.stop="toggleNavMenu('more')">
+                        <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="19" cy="12" r="2"/></svg>
+                    </button>
+                    <div v-if="navMenu === 'more'" class="nav-popover" role="menu" @click="navMenu = null">
+                        <button v-if="currentTab" type="button" class="nav-menu-item" role="menuitem" @click="togglePinTab(activeKey)">
+                            <span>{{ activeTabIsPreview ? '固定当前标签' : '转为预览标签' }}</span>
+                        </button>
+                        <button v-if="opened.length > 1" type="button" class="nav-menu-item" role="menuitem" @click="closeOtherTabs()">
+                            <span>关闭其他标签</span>
+                        </button>
+                        <button type="button" class="nav-menu-item danger" role="menuitem" @click="closeAllTabs()">
+                            <span>关闭全部标签</span>
+                        </button>
+                    </div>
+                </div>
+                <button type="button" class="btn-close-topbar" :title="maximized ? '还原 (Esc)' : '最大化右侧面板'" @click="$emit('toggle-maximize')">
+                    <svg v-if="!maximized" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3"/></svg>
+                    <svg v-else width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M8 3v3a2 2 0 0 1-2 2H3m18 0h-3a2 2 0 0 1-2-2V3m0 18v-3a2 2 0 0 1 2-2h3M3 16h3a2 2 0 0 1 2 2v3"/></svg>
+                </button>
                 <button type="button" class="btn-close-topbar" title="收起面板" @click="$emit('close')">
                     <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
                 </button>
@@ -25,87 +77,11 @@
         </div>
 
         <!-- 模式 A：纯净成果画布模式 (仅在用户显式点击“展开预览”时进入) -->
-        <template v-if="activeTab === 'preview'">
-            <header class="canvas-top-bar">
-                <div class="canvas-title">
-                    <span class="pulse-dot">●</span>
-                    <span>成果画布 · 预览</span>
-                </div>
-                <div class="canvas-actions">
-                    <!-- 独立窗口 / 浏览器打开 (HTML专属) -->
-                    <button
-                        v-if="pureHtmlCode"
-                        type="button"
-                        class="btn-canvas-action"
-                        title="在独立窗口中打开运行此网页"
-                        @click="handleOpenCanvasStandalone"
-                    >
-                        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><path d="M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20"/><path d="M2 12h20"/></svg>
-                        <span>单独页面打开</span>
-                    </button>
-
-                    <!-- Markdown 专属：导出为 Word (.doc) -->
-                    <button
-                        v-if="isMarkdownPreview"
-                        type="button"
-                        class="btn-canvas-action"
-                        :title="canvasWordExported ? '已成功导出 Word' : '将当前 Markdown 文档导出为 Word (.doc)'"
-                        @click="exportCanvasToWord"
-                    >
-                        <svg v-if="!canvasWordExported" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/><polyline points="10 9 9 9 8 9"/></svg>
-                        <svg v-else width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="#22c55e" stroke-width="2.5"><polyline points="20 6 9 17 4 12"/></svg>
-                        <span>{{ canvasWordExported ? "已导出Word" : "导出Word" }}</span>
-                    </button>
-
-                    <!-- Markdown 专属：导出为 PDF / 打印 -->
-                    <button
-                        v-if="isMarkdownPreview"
-                        type="button"
-                        class="btn-canvas-action"
-                        title="将当前文档打印或另存为 PDF"
-                        @click="exportCanvasToPdf"
-                    >
-                        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="6 9 6 2 18 2 18 9"/><path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2"/><rect width="12" height="8" x="6" y="14"/></svg>
-                        <span>导出PDF</span>
-                    </button>
-
-                    <!-- 另存为 -->
-                    <button
-                        type="button"
-                        class="btn-canvas-action"
-                        title="另存为本地文件"
-                        @click="handleSaveCanvas"
-                    >
-                        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V4M7 10l5 5 5-5M12 15V3"/></svg>
-                        <span>{{ canvasSaved ? '已保存' : '另存为' }}</span>
-                    </button>
-
-                    <!-- 返回详情 -->
-                    <button type="button" class="btn-exit-canvas" @click="switchTab('detail')" title="退出画布并返回调用详情">
-                        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
-                        <span>返回详情</span>
-                    </button>
-                </div>
-            </header>
-
-            <div class="canvas-viewport">
-                <HtmlPreviewBlock
-                    v-if="pureHtmlCode"
-                    :code="pureHtmlCode"
-                    class="full-height-preview"
-                    @agent-submit="$emit('agent-submit', $event)"
-                    @agent-cancel="$emit('agent-cancel', $event)"
-                />
-                <div v-else-if="hasPreviewContent" class="canvas-scroll-content">
-                    <RichContentRenderer :content="combinedPreviewContent" />
-                </div>
-                <div v-else class="detail-placeholder">
-                    <div class="placeholder-glyph">🌐</div>
-                    <h3>暂无生成成果</h3>
-                    <p>任务生成的 HTML 单页应用或数据看板会直接在此全屏渲染。</p>
-                </div>
-            </div>
-        </template>
+        <InspectorCanvasPreview
+            v-if="activeTab === 'preview'" ref="canvasRef" :tab-key="activeKey" :content="previewContent"
+            :final-summary="finalSummary" :final-artifacts="finalArtifacts" :current-goal="currentGoal"
+            @exit="switchTab('detail')" @scroll="recordActiveScroll"
+            @agent-submit="$emit('agent-submit', $event)" @agent-cancel="$emit('agent-cancel', $event)" />
 
         <!-- 模式 B：标准调用详情与执行状态模式 (专注思维链、参数、报错与上下文) -->
         <template v-else>
@@ -114,8 +90,8 @@
                 :key="activeWorkerTab.id" :worker="focusedWorker" :task="activeWorkerTab.task"
                 :load-trace="loadWorkerTrace" :position="activeWorkerTab.view" :session-id="sessionId" :count="activeWorkerTab.count"
                 @open-preview="$emit('open-preview', $event)" @open-diff="openWorkerDiff"
-                :children="childWorkers" @inspect-step="openStep" @inspect-worker="selectWorker" />
-            <section v-else-if="activeTab === 'team' && !collapsed" class="inspector-scroll team-pane">
+                :children="childWorkers" @inspect-step="openStepPreview" @inspect-worker="selectWorker" />
+            <section v-else-if="activeTab === 'team' && !collapsed" ref="teamPane" class="inspector-scroll team-pane" @scroll.passive="recordActiveScroll">
                 <div class="team-toolbar">
                     <button type="button" @click="switchTab('detail')">返回执行详情</button>
                     <button v-if="!opened.length" type="button" @click="$emit('close')">收起面板</button>
@@ -143,6 +119,10 @@
                             <span class="elapsed">{{ elapsedLabel }}</span>
                             <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" aria-hidden="true"><path d="m4 6 4 4 4-4"/></svg>
                         </button>
+                        <button v-if="!opened.length" type="button" class="btn-close-inspector" :title="maximized ? '还原 (Esc)' : '最大化右侧面板'" @click="$emit('toggle-maximize')">
+                            <svg v-if="!maximized" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3"/></svg>
+                            <svg v-else width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M8 3v3a2 2 0 0 1-2 2H3m18 0h-3a2 2 0 0 1-2-2V3m0 18v-3a2 2 0 0 1 2-2h3M3 16h3a2 2 0 0 1 2 2v3"/></svg>
+                        </button>
                         <button
                             v-if="!opened.length"
                             type="button"
@@ -155,7 +135,7 @@
                     </div>
                 </header>
 
-            <div v-if="showMetrics" class="inspector-metrics">
+            <div v-if="showMetrics && !currentTab" class="inspector-metrics">
                 <p>{{ stateMeta.category }} · {{ statusDescription }}</p>
                 <div><span>完成</span><strong>{{ completedToolCount }}</strong></div>
                 <div v-if="tokenUsage && tokenUsage.tokens_per_second !== undefined && tokenUsage.tokens_per_second > 0" :title="`吐字速率: ${tokenUsage.tokens_per_second.toFixed(1)} tok/s, 首字: ${tokenUsage.ttft_ms ?? 0}ms`">
@@ -196,7 +176,7 @@
             </nav>
 
             <!-- 1. 调用详情 Tab (默认) -->
-            <section v-if="activeTab === 'detail'" :key="activeKey" class="inspector-scroll" ref="stepPane">
+            <section v-if="activeTab === 'detail'" :key="activeKey" class="inspector-scroll" ref="stepPane" @scroll.passive="recordActiveScroll">
                 <div v-if="!activeStep && selectedHuman" class="narrative-detail">
                     <div class="selected-step-heading">
                         <span>人工交互</span>
@@ -270,7 +250,7 @@
                         </div>
 
                         <!-- 代码改动快速横幅（点击直达代码 Diff 视口） -->
-                        <div v-if="stepDiffPayload" class="step-diff-banner" @click="effectiveDiffPayload && openDiff(effectiveDiffPayload, activeStep?.owner?.id, activeStep?.run)">
+                        <div v-if="stepDiffPayload" class="step-diff-banner" @click="openDiff(stepDiffPayload, activeStep?.owner?.id, activeStep?.run)">
                             <div class="banner-left">
                                 <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" aria-hidden="true"><path d="M2 11 11 2l3 3-9 9H2zM9 4l3 3"/></svg>
                                 <span class="banner-file">{{ stepDiffPayload.fileName }}</span>
@@ -364,215 +344,22 @@
             </section>
 
             <!-- 2. 上下文调试 Tab -->
-            <section v-else-if="activeTab === 'context'" class="inspector-scroll context-pane">
-                <div class="context-heading">
-                    <div>
-                        <h3>运行时上下文</h3>
-                        <p>大模型在每一轮规划时接收的完整上下文与三明治状态卡。</p>
-                    </div>
-                    <span v-if="logContext" class="log-disk-badge" title="调试模式开启时，日志将自动同步写入本地 agent_logs/ 目录">📁 已同步落盘</span>
-                </div>
-
-                <!-- 大模型格式异常与原始返回记录 (LLM Parse Errors & Raw Outputs) -->
-                <div v-if="llmParseErrors && llmParseErrors.length" class="context-card parse-error-card">
-                    <div class="card-header">
-                        <span class="tag-badge danger">💥 模型输出格式异常与原始返回 ({{ llmParseErrors.length }})</span>
-                    </div>
-                    <div class="parse-error-list">
-                        <div v-for="(err, idx) in llmParseErrors" :key="idx" class="parse-error-item">
-                            <div class="parse-error-meta">
-                                <strong>步骤 #{{ err.stepId + 1 }} · 尝试第 {{ err.tryIndex }} 次</strong>
-                                <button type="button" class="btn-copy small" @click="copyText(err.rawResponse, `原始返回#${idx + 1}`)">
-                                    {{ copiedKey === `原始返回#${idx + 1}` ? '已复制 ✓' : '复制原始返回' }}
-                                </button>
-                            </div>
-                            <div class="parse-error-reason">
-                                <b>❌ 解析报错:</b> <span>{{ err.error }}</span>
-                            </div>
-                            <div v-if="err.thinkingText" class="parse-error-thinking">
-                                <b>🧠 当时思考:</b>
-                                <pre class="pre-block">{{ err.thinkingText }}</pre>
-                            </div>
-                            <div class="parse-error-raw">
-                                <b>📄 模型原始输出 (Raw Output):</b>
-                                <pre class="pre-block">{{ err.rawResponse }}</pre>
-                            </div>
-                        </div>
-                    </div>
-                </div>
-
-                <!-- Token 容量与自适应压缩监控卡片 -->
-                <div class="context-card budget-status-card">
-                    <div class="budget-header">
-                        <div class="budget-title">
-                            <span class="budget-icon">📊</span>
-                            <strong>Token 预算与归档监控</strong>
-                        </div>
-                        <span class="budget-tag" :class="compactionCardsCount > 0 ? 'compacted' : 'safe'">
-                            {{ compactionCardsCount > 0 ? `📦 已归档 (${compactionCardsCount} 张归档卡)` : `🟢 容量健康 (${tokenUsagePercent}%)` }}
-                        </span>
-                    </div>
-                    <div class="budget-progress-bar">
-                        <div
-                            class="progress-fill"
-                            :style="{ width: `${tokenUsagePercent}%` }"
-                            :class="{ 'near-limit': tokenUsagePercent > 75, compacted: compactionCardsCount > 0 }"
-                        ></div>
-                    </div>
-                    <div class="budget-meta-row">
-                        <span>当前历史: <b>~{{ estimatedHistoryTokens.toLocaleString() }}</b> Tokens</span>
-                        <span>80% 触发线: <b>{{ highWatermarkTokens.toLocaleString() }}</b> Tokens</span>
-                        <span>窗口总量: <b>{{ Math.round(contextWindowTokens / 1000) }}k</b></span>
-                    </div>
-                    <div v-if="compactionCardsCount > 0" class="compaction-notice">
-                        ℹ️ 当前会话已触发自适应归档压缩，早期历史已提炼为归档摘要卡，释放了大量上下文空间。
-                    </div>
-                </div>
-
-                <!-- 任务主目标 -->
-                <div class="context-card goal-card">
-                    <div class="card-header">
-                        <span class="tag-badge">🎯 当前目标</span>
-                        <button v-if="effectiveGoal" type="button" class="btn-copy" @click="copyText(effectiveGoal, '目标')">
-                            {{ copiedKey === '目标' ? '已复制 ✓' : '复制' }}
-                        </button>
-                    </div>
-                    <p class="card-text">{{ effectiveGoal || '暂无任务目标' }}</p>
-                </div>
-
-                <!-- 避坑指南 (如果存在失败教训) -->
-                <div v-if="failedAttempts.length" class="context-card failure-card">
-                    <div class="card-header">
-                        <span class="tag-badge danger">⚠️ 避坑教训库 ({{ failedAttempts.length }})</span>
-                    </div>
-                    <div class="failure-list">
-                        <div v-for="(attempt, idx) in failedAttempts" :key="idx" class="failure-item">
-                            <strong>步骤 #{{ attempt.step_id }}: {{ attempt.tool }}/{{ attempt.action }}</strong>
-                            <p>{{ attempt.error_summary }}</p>
-                        </div>
-                    </div>
-                </div>
-
-                <!-- 事实便签 (Memories) -->
-                <div v-if="memoriesList.length" class="context-card memory-card">
-                    <div class="card-header">
-                        <span class="tag-badge memory">📌 核心事实便签 ({{ memoriesList.length }})</span>
-                    </div>
-                    <div class="memory-grid">
-                        <div v-for="item in memoriesList" :key="item.key" class="memory-item">
-                            <span class="mem-key">{{ item.key }}</span>
-                            <p class="mem-val">{{ item.value }}</p>
-                        </div>
-                    </div>
-                </div>
-
-                <!-- 完整对话消息流 (Turns History) -->
-                <div class="context-turns-section">
-                    <div class="section-title-row">
-                        <h4>提示词消息流水 ({{ contextTurnsList.length }} 条)</h4>
-                        <button v-if="contextTurnsList.length" type="button" class="btn-copy" @click="copyAllMessages">
-                            {{ copiedKey === '全部消息' ? '已复制 ✓' : '复制全部上下文' }}
-                        </button>
-                    </div>
-
-                    <!-- 消息分类筛选胶囊 -->
-                    <div v-if="contextTurnsList.length" class="context-filter-pills">
-                        <button
-                            type="button"
-                            class="filter-pill"
-                            :class="{ active: messageFilter === 'dialog' }"
-                            @click="messageFilter = 'dialog'"
-                        >
-                            💬 对话与执行观测 ({{ dialogTurnsCount }})
-                        </button>
-                        <button
-                            type="button"
-                            class="filter-pill"
-                            :class="{ active: messageFilter === 'all' }"
-                            @click="messageFilter = 'all'"
-                        >
-                            全部流水 ({{ contextTurnsList.length }})
-                        </button>
-                        <button
-                            v-if="systemTurnsCount"
-                            type="button"
-                            class="filter-pill"
-                            :class="{ active: messageFilter === 'system' }"
-                            @click="messageFilter = 'system'"
-                        >
-                            ⚙️ 系统提示词 ({{ systemTurnsCount }})
-                        </button>
-                    </div>
-
-                    <div v-if="!filteredTurnsList.length" class="empty-context-tip">
-                        当前筛选下无消息内容。
-                    </div>
-
-                    <article
-                        v-for="msg in filteredTurnsList"
-                        :key="msg.originalIndex"
-                        class="turn-message-card"
-                        :class="[isArchiveMessage(msg.content) ? 'role-archive' : `role-${msg.role}`, { collapsed: collapsedMessages[`msg-${msg.originalIndex}`] }]"
-                    >
-                        <header
-                            class="turn-header"
-                            @click="toggleMessageCollapse(`msg-${msg.originalIndex}`)"
-                        >
-                            <div class="role-badge" :class="isArchiveMessage(msg.content) ? 'badge-archive' : `badge-${msg.role}`">
-                                <span class="collapse-arrow">{{ collapsedMessages[`msg-${msg.originalIndex}`] ? '▶' : '▼' }}</span>
-                                <span v-if="isArchiveMessage(msg.content)">📦 历史归档卡片</span>
-                                <span v-else>{{ msg.role.toUpperCase() }}</span>
-                                <small>#{{ msg.originalIndex + 1 }} · {{ messageCharCount(msg.content) }} 字</small>
-                            </div>
-                            <div class="turn-header-actions" @click.stop>
-                                <button
-                                    type="button"
-                                    class="btn-copy small"
-                                    @click="copyText(formatMessageContent(msg.content), `消息#${msg.originalIndex + 1}`)"
-                                >
-                                    {{ copiedKey === `消息#${msg.originalIndex + 1}` ? '已复制 ✓' : '复制' }}
-                                </button>
-                            </div>
-                        </header>
-
-                        <!-- 折叠时显示的简要单行预览 -->
-                        <div
-                            v-if="collapsedMessages[`msg-${msg.originalIndex}`]"
-                            class="turn-body-snippet"
-                            @click="toggleMessageCollapse(`msg-${msg.originalIndex}`)"
-                        >
-                            {{ formatMessageContent(msg.content).slice(0, 140) }}… <span class="snippet-expand">（点击展开）</span>
-                        </div>
-
-                        <!-- 展开时的完整正文 -->
-                        <pre
-                            v-else
-                            class="turn-body"
-                        >{{ formatMessageContent(msg.content) }}</pre>
-                    </article>
-                </div>
+            <section v-else-if="activeTab === 'context'" ref="contextPane" class="inspector-scroll context-pane" @scroll.passive="recordActiveScroll">
+                <InspectorContextPane :latest-context="latestContext" :current-goal="currentGoal" :log-context="logContext"
+                    :llm-parse-errors="llmParseErrors" :copied-key="copiedKey" @copy="copyText" />
             </section>
 
             <!-- 4. 资源 Tab -->
-            <section v-else-if="activeTab === 'resources'" class="inspector-scroll resources-pane">
-                <div class="resources-heading">
-                    <div><h3>任务资源</h3><p>当前会话的持久化数据。</p></div>
-                    <button type="button" :disabled="isResourcesLoading" @click="$emit('refresh-resources')">{{ isResourcesLoading ? '刷新中' : '刷新' }}</button>
-                </div>
-                <p v-if="resourceLoadError" class="resource-error">{{ resourceLoadError }}</p>
-                <p v-else-if="!resources.length && !isResourcesLoading" class="resource-placeholder">任务产生的文件、表格和中间数据会显示在这里。</p>
-                <article v-for="resource in resources" :key="resource.resourceId" class="resource-row">
-                    <span>{{ resource.kind }}</span>
-                    <h4>{{ resource.label }}</h4>
-                    <p>{{ resource.summary || '暂无摘要。' }}</p>
-                    <footer><small v-if="resource.rowCount !== undefined">{{ formatNumber(Number(resource.rowCount)) }} 条记录</small><button type="button" @click="$emit('preview-resource', resource)">查看记录</button></footer>
-                </article>
+            <section v-else-if="activeTab === 'resources'" ref="resourcesPane" class="inspector-scroll resources-pane" @scroll.passive="recordActiveScroll">
+                <InspectorResourcesPane :resources="resources" :is-resources-loading="isResourcesLoading" :resource-load-error="resourceLoadError"
+                    @refresh-resources="$emit('refresh-resources')" @preview-resource="$emit('preview-resource', $event)" />
             </section>
 
             <!-- 5. 代码 Diff Tab -->
-            <section v-else-if="activeTab === 'diff'" class="diff-tab-pane">
+            <section v-else-if="activeTab === 'diff'" ref="diffPane" class="diff-tab-pane" @scroll.capture.passive="recordActiveScroll">
                 <FileDiffViewer
                     v-if="effectiveDiffPayload"
+                    :key="activeKey"
                     :file-path="effectiveDiffPayload.filePath"
                     :file-name="effectiveDiffPayload.fileName"
                     :old-content="effectiveDiffPayload.oldContent"
@@ -600,20 +387,22 @@
 </template>
 
 <script setup lang="ts">
-import { computed, ref, watch } from "vue";
+import { computed, onBeforeUnmount, ref, watch } from "vue";
 import AgentWorkerStream from "./AgentWorkerStream.vue";
+import InspectorCanvasPreview from "./InspectorCanvasPreview.vue";
+import InspectorContextPane from "./InspectorContextPane.vue";
+import InspectorResourcesPane from "./InspectorResourcesPane.vue";
+import { useInspectorTabs } from "./useInspectorTabs";
 import type { AgentWorkerItem, WorkerTraceLoader } from "./types";
-import { historicalWorkerSnapshot, type ChildTaskSnapshot } from "./delegatedTaskState";
+import type { ChildTaskSnapshot } from "./delegatedTaskState";
 import type { AgentHumanIntervention, AgentRunState, AgentRunStateMeta, AgentStepItem, AgentTaskResource, AgentTeamState, AgentTokenUsage, AgentToolStatus, FileDiffPayload, FileChangeChip, LlmParseErrorItem } from "./types";
 import type { AgentArtifactInput } from "../../types/artifact";
-import { formatClock, formatMilliseconds, formatNumber, formatPayload, renderMarkdown } from "./format";
-import RichContentRenderer from "../charts/RichContentRenderer.vue";
-import HtmlPreviewBlock from "../charts/HtmlPreviewBlock.vue";
+import { formatClock, formatMilliseconds, formatPayload, renderMarkdown } from "./format";
 import AgentTeamDeck from "./AgentTeamDeck.vue";
 import FileDiffViewer from "./FileDiffViewer.vue";
 import { toolViewComponents } from "./views";
-import { formatStepOperation, extractDiffFromStep, parseStepFileChanges, aggregateFileChips, diffPayloadFromChip } from "./diffUtils";
-import { extractSubagentsFromStep, formatFinding, formatWorkerName, workerStatusText } from "./workerUtils";
+import { extractDiffFromStep, parseStepFileChanges, aggregateFileChips, diffPayloadFromChip } from "./diffUtils";
+import { extractSubagentsFromStep, formatFinding } from "./workerUtils";
 
 const props = withDefaults(
     defineProps<{
@@ -622,6 +411,7 @@ const props = withDefaults(
         childTasks?: ChildTaskSnapshot[];
         loadWorkerTrace?: WorkerTraceLoader;
         collapsed?: boolean;
+        maximized?: boolean;
         runState: AgentRunState;
         stateMeta: AgentRunStateMeta;
         statusDescription: string;
@@ -670,26 +460,13 @@ const emit = defineEmits<{
     "open-diff": [diffPayload: any];
     "open-preview": [code: string];
     "close": [];
+    "toggle-maximize": [];
 }>();
 
-const selectedAgentId = ref("master");
 const showMetrics = ref(false);
-const activeTab = ref<"preview" | "detail" | "diff" | "team" | "context" | "resources">("detail");
 const renderedActiveThought = computed(() => renderMarkdown(props.activeThoughtText, { cache: false }));
 const displayedWorkersList = computed(() => props.teamState?.workers || []);
-const currentStepSubagents = computed(() => activeStep.value?.members
-    ?? extractSubagentsFromStep(selectedStep.value, props.steps, displayedWorkersList.value));
-
-function clearTeamStep() {
-    selectedAgentId.value = "master";
-    emit("clear-team-step");
-}
-
 const customDiffPayload = ref<FileDiffPayload | null>(null);
-
-const stepDiffPayload = computed<FileDiffPayload | null>(() => {
-    return extractDiffFromStep(selectedStep.value);
-});
 
 const allFilesFromSteps = computed<FileDiffPayload[]>(() => {
     const rawChips: FileChangeChip[] = [];
@@ -698,7 +475,6 @@ const allFilesFromSteps = computed<FileDiffPayload[]>(() => {
         const candidateChips = (changes.chips && changes.chips.length > 0)
             ? changes.chips
             : (changes.chip ? [changes.chip] : []);
-
         for (const c of candidateChips) {
             if (!c.isIntercepted && ((c.additions || 0) > 0 || (c.deletions || 0) > 0 || c.actionKind === 'modify' || c.actionKind === 'create' || c.actionKind === 'delete')) {
                 rawChips.push(c);
@@ -708,9 +484,42 @@ const allFilesFromSteps = computed<FileDiffPayload[]>(() => {
     return aggregateFileChips(rawChips).map(diffPayloadFromChip);
 });
 
-const effectiveDiffPayload = computed<FileDiffPayload | null>(() => {
-    return customDiffPayload.value || stepDiffPayload.value;
+const stepPane = ref<HTMLElement>();
+const teamPane = ref<HTMLElement>();
+const contextPane = ref<HTMLElement>();
+const resourcesPane = ref<HTMLElement>();
+const diffPane = ref<HTMLElement>();
+const tabStrip = ref<HTMLElement>();
+const canvasRef = ref<InstanceType<typeof InspectorCanvasPreview> | null>(null);
+const previewPane = computed(() => canvasRef.value?.scrollEl);
+
+const {
+    selectedAgentId, activeTab, opened, activeKey, currentTab, activeStep, selectedStep, selectedSubpart,
+    currentStepSubagents, workerTabs, activeWorkerTab, childWorkers, tabs, focusedWorker,
+    recordActiveScroll, activate, pinTab, togglePinTab, reorderTab, switchTab, openStep, openDiff, openWorkerDiff,
+    handleDiffFileSelect, handleCloseDiff, selectWorker, closeTab, closeOtherTabs, closeAllTabs,
+} = useInspectorTabs({
+    sessionId: () => props.sessionId,
+    mainRunId: () => props.mainRunId,
+    collapsed: () => props.collapsed,
+    steps: () => props.steps,
+    selectedStepProp: () => props.selectedStep,
+    selectedSubpartProp: () => props.selectedSubpart,
+    teamStep: () => props.teamStep,
+    childTasks: () => props.childTasks,
+    activePreviewContent: () => props.activePreviewContent,
+    displayedWorkersList,
+    effectiveDiffPayload: () => effectiveDiffPayload.value,
+    customDiffPayload,
+    allFilesFromSteps,
+    extractSubagents: (step, steps, workers) => extractSubagentsFromStep(step, steps, workers),
+    emitSelectStep: id => emit("select-step", id),
+    panes: { stepPane, previewPane, teamPane, contextPane, resourcesPane, diffPane, tabStrip },
 });
+
+const stepDiffPayload = computed<FileDiffPayload | null>(() => extractDiffFromStep(selectedStep.value));
+const effectiveDiffPayload = computed<FileDiffPayload | null>(() => customDiffPayload.value || stepDiffPayload.value);
+const previewContent = computed(() => currentTab.value?.kind === "preview" ? currentTab.value.preview ?? "" : props.activePreviewContent);
 
 const diffStatsBadge = computed(() => {
     const diff = effectiveDiffPayload.value;
@@ -721,170 +530,51 @@ const diffStatsBadge = computed(() => {
         const dels = files.reduce((acc, f) => acc + (f.deletions || 0), 0);
         return { additions: adds, deletions: dels };
     }
-    return {
-        additions: diff.additions || 0,
-        deletions: diff.deletions || 0,
-    };
+    return { additions: diff.additions || 0, deletions: diff.deletions || 0 };
 });
 
-function handleDiffFileSelect(file: FileDiffPayload) {
-    customDiffPayload.value = {
-        ...file,
-        allFiles: customDiffPayload.value?.allFiles || allFilesFromSteps.value,
-        viewAll: false,
-    };
-    if (currentTab.value?.kind === "diff") currentTab.value.diff = customDiffPayload.value;
-    if (file.stepId && !(currentTab.value?.kind === "diff" && currentTab.value.owner)) {
-        props.selectedStep?.id !== file.stepId && emit("select-step", file.stepId);
-    }
+function clearTeamStep() {
+    selectedAgentId.value = "master";
+    emit("clear-team-step");
+}
+function openStepPreview(step: AgentStepItem, part: "thought" | "tool", owner?: AgentWorkerItem, run?: string | null, steps: AgentStepItem[] = []) {
+    openStep(step, part, owner, run, steps, { preview: true });
 }
 
-type WorkerView = { top?: number; plans: Record<string, boolean> };
-type WorkerTab = { kind: "worker"; key: string; id: string; source?: AgentWorkerItem; view: WorkerView };
-type StepTab = {
-    kind: "step"; key: string; step: AgentStepItem; part: "thought" | "tool";
-    owner?: AgentWorkerItem; run?: string | null; members: AgentWorkerItem[]; top: number;
-};
-type PanelTab = { kind: "context" | "resources" | "team" | "preview" | "diff"; key: string;
-    label: string; diff?: FileDiffPayload; owner?: string; preview?: string };
-type InspectorTab = WorkerTab | StepTab | PanelTab;
-const opened = ref<InspectorTab[]>([]);
-const activeKey = ref("");
-const currentTab = computed(() => opened.value.find(t => t.key === activeKey.value));
-const activeStep = computed(() => currentTab.value?.kind === "step" ? currentTab.value : undefined);
-const selectedStep = computed(() => {
-    const tab = activeStep.value;
-    if (!tab) return props.selectedStep;
-    if (!tab.owner && tab.run && tab.run === props.mainRunId)
-        return props.steps.find(step => step.id === tab.step.id) ?? tab.step;
-    return tab.step;
+const navBarRef = ref<HTMLElement>();
+const navMenu = ref<"add" | "more" | null>(null);
+const activeTabIsPreview = computed(() => Boolean(tabs.value.find(t => t.key === activeKey.value)?.preview));
+function toggleNavMenu(menu: "add" | "more") {
+    navMenu.value = navMenu.value === menu ? null : menu;
+}
+function onOutsideNavPointerDown(event: PointerEvent) {
+    if (!navBarRef.value?.contains(event.target as Node | null)) navMenu.value = null;
+}
+watch(navMenu, open => {
+    if (typeof window === "undefined") return;
+    if (open) window.addEventListener("pointerdown", onOutsideNavPointerDown, true);
+    else window.removeEventListener("pointerdown", onOutsideNavPointerDown, true);
 });
-const selectedSubpart = computed(() => activeStep.value?.part ?? props.selectedSubpart);
-const stepPane = ref<HTMLElement>();
-const tabStrip = ref<HTMLElement>();
-let previewSerial = 0;
-const tabNames = { context: "上下文", resources: "资源", team: "协作总览", preview: "成果预览", diff: "代码变更" };
-function activate(key: string) {
-    const next = opened.value.find(tab => tab.key === key);
-    if (activeStep.value && stepPane.value) activeStep.value.top = stepPane.value.scrollTop;
-    activeKey.value = next?.key ?? "";
-    selectedAgentId.value = next?.kind === "worker" ? next.id : "master";
-    activeTab.value = !next || next.kind === "step" ? "detail" : next.kind === "worker" ? "team" : next.kind;
-    customDiffPayload.value = next?.kind === "diff" ? next.diff ?? null : null;
-}
-function showTab(tab: InspectorTab) {
-    const existing = opened.value.find(t => t.key === tab.key);
-    if (!existing) opened.value.push(tab);
-    else if (existing.kind === "step" && tab.kind === "step") {
-        existing.step = tab.step;
-        existing.members = tab.members;
-    } else if (existing.kind === "worker" && tab.kind === "worker") {
-        if (tab.source) existing.source = tab.source;
-    } else Object.assign(existing, tab);
-    activate(tab.key);
-}
-function switchTab(tab: "detail" | PanelTab["kind"]) {
-    if (tab === "detail") return activate("");
-    if (tab === "diff" && effectiveDiffPayload.value) return openDiff(effectiveDiffPayload.value);
-    if (tab === "preview") {
-        const preview = props.activePreviewContent;
-        const existing = opened.value.find(t => t.kind === "preview" && t.preview === preview);
-        if (existing) return activate(existing.key);
-        const serial = ++previewSerial;
-        return showTab({ kind: tab, key: "preview-" + serial, label: tabNames.preview + " " + serial, preview });
+onBeforeUnmount(() => {
+    if (typeof window !== "undefined") window.removeEventListener("pointerdown", onOutsideNavPointerDown, true);
+});
+
+const dragKey = ref("");
+const dropKey = ref("");
+function onTabDragStart(key: string, event: DragEvent) {
+    dragKey.value = key;
+    if (event.dataTransfer) {
+        event.dataTransfer.effectAllowed = "move";
+        event.dataTransfer.setData("text/plain", key);
     }
-    showTab({ kind: tab, key: tab, label: tabNames[tab] });
 }
-function openStep(step: AgentStepItem, part: StepTab["part"], owner?: AgentWorkerItem, run?: string | null, steps: AgentStepItem[] = []) {
-    const key = JSON.stringify(["step", owner?.id, run, step.id, part]);
-    const members = extractSubagentsFromStep(step, steps, displayedWorkersList.value);
-    showTab({ kind: "step", step, part, owner, run, key, members, top: 0 });
+function onTabDrop(key: string) {
+    reorderTab(dragKey.value, key);
+    onTabDragEnd();
 }
-function openWorkerDiff(payload: FileDiffPayload) {
-    openDiff(payload, activeWorkerTab.value?.id);
-}
-function openDiff(payload: FileDiffPayload, owner?: string, run?: string | null) {
-    const key = JSON.stringify(["diff", owner, run ?? owner ?? props.mainRunId, payload.stepId, payload.filePath, payload.viewAll]);
-    const label = payload.viewAll ? "全部变更" : "变更 · " + (payload.fileName || payload.filePath?.split("/").pop() || "代码");
-    const diff = owner && !payload.allFiles ? { ...payload, allFiles: [payload] } : payload;
-    showTab({ kind: "diff", key, label, diff, owner });
-}
-function handleCloseDiff() {
-    closeTab(activeKey.value);
-}
-const workerTabs = computed(() => {
-    if (!opened.value.length) return [];
-    const live = new Map(displayedWorkersList.value.map(w => [w.id, w]));
-    const tasks = new Map(props.childTasks?.map(t => [t.child_run_id, t]));
-    return opened.value.filter((tab): tab is WorkerTab => tab.kind === "worker").map(tab => {
-        const task = tasks.get(tab.id);
-        const source: AgentWorkerItem = live.get(tab.id) ?? tab.source ?? {
-            id: tab.id, name: task?.task || task?.role_label || "子任务", role: "worker",
-            roleLabel: task?.role_label || "子任务", status: "pending", progress: 0, startedAt: 0,
-        };
-        const worker = task && !live.has(tab.id) ? historicalWorkerSnapshot(source, task) : source;
-        const count = Math.max(task?.total_steps ?? 0, worker.steps?.length ?? 0, task?.recent_steps?.length ?? 0);
-        const status = task?.execution_status === "cancelled" ? "已停止"
-            : worker.waitingForHuman || task?.human_request ? "等待回答"
-            : worker.externalWaitReason ? "等待中" : worker.extra?.hostTaskState || workerStatusText(worker.status);
-        return { ...tab, worker, task, count, status };
-    });
-});
-const activeWorkerTab = computed(() => workerTabs.value.find(t => t.key === activeKey.value));
-const childWorkers = computed(() => {
-    const id = activeWorkerTab.value?.id;
-    return id ? displayedWorkersList.value.filter(w => w.parentWorkerId === id && w.id !== id) : [];
-});
-const tabs = computed(() => {
-    const members = new Map(workerTabs.value.map(t => [t.key, t]));
-    return opened.value.map(t => {
-        const member = members.get(t.key);
-        if (member) return { key: t.key, label: formatWorkerName(member.worker.name), title: member.worker.name, member };
-        if (t.kind === "step") {
-            const name = t.owner ? formatWorkerName(t.owner.name) : "主";
-            const action = t.part === "thought" ? "思考" : formatStepOperation(t.step).badgeLabel || t.step.tool;
-            const label = name + " · " + (t.step.stepId + 1) + " " + action;
-            return { key: t.key, label, title: label + " · " + t.step.description, member };
-        }
-        const label = t.kind === "worker" ? t.id : t.label;
-        return { key: t.key, label, title: label, member };
-    });
-});
-const focusedWorker = computed(() => {
-    const tab = activeWorkerTab.value;
-    if (!tab) return;
-    const { worker, task } = tab;
-    const recorded = worker.steps ?? [];
-    const last = recorded[recorded.length - 1]?.stepNumber ?? 0;
-    const recent = task?.recent_steps?.filter(st => st.seq > last);
-    if (!recent?.length) return worker;
-    return { ...worker, steps: [...recorded, ...recent.map(st => ({
-        stepNumber: st.seq, title: st.description || st.tool, tool: st.tool,
-        description: st.target || undefined,
-        status: (["succeeded","running","failed","challenged"].includes(st.status || "") ? st.status : "pending") as AgentToolStatus,
-    }))] };
-});
-watch([activeKey, () => props.collapsed], () => {
-    if (props.collapsed) return;
-    if (activeStep.value && stepPane.value) stepPane.value.scrollTop = activeStep.value.top;
-    tabStrip.value?.querySelector(".worker-tab.active")?.scrollIntoView({ block: "nearest", inline: "nearest" });
-}, { flush: "post" });
-watch(() => props.sessionId, () => {
-    opened.value = [];
-    previewSerial = 0;
-    activate("");
-});
-function selectWorker(workerId: string, source?: AgentWorkerItem) {
-    if (!workerId || workerId === "master") return switchTab("team");
-    const worker = source ?? displayedWorkersList.value.find(w => w.id === workerId)
-        ?? (props.teamStep ? extractSubagentsFromStep(props.teamStep, props.steps, displayedWorkersList.value).find(w => w.id === workerId) : undefined);
-    showTab({ kind: "worker", key: JSON.stringify(["worker", workerId]), id: workerId, source: worker, view: { plans: {} } });
-}
-function closeTab(key: string) {
-    const index = opened.value.findIndex(t => t.key === key);
-    if (index < 0) return;
-    opened.value.splice(index, 1);
-    if (activeKey.value === key) activate((opened.value[index] ?? opened.value[index - 1])?.key ?? "");
+function onTabDragEnd() {
+    dragKey.value = "";
+    dropKey.value = "";
 }
 
 defineExpose({
@@ -894,6 +584,7 @@ defineExpose({
     openStep,
     openDiff,
     activeTab,
+    workerTabs,
 });
 const copiedKey = ref<string | null>(null);
 let copyTimer: ReturnType<typeof setTimeout> | null = null;
@@ -940,364 +631,14 @@ const stepErrorText = computed(() => {
     return "";
 });
 
-// 上下文数据解析
-const effectiveGoal = computed(() => {
-    if (props.currentGoal) return props.currentGoal;
-    if (props.latestContext) {
-        const ctx = props.latestContext;
-        return String(ctx.user_goal || (ctx.context as Record<string, unknown>)?.user_goal || "");
-    }
-    return "";
-});
-
-const failedAttempts = computed(() => {
-    if (!props.latestContext) return [];
+const contextTurnsCount = computed(() => {
     const ctx = props.latestContext;
-    const list = ctx.failed_attempts || (ctx.context as Record<string, unknown>)?.failed_attempts;
-    return Array.isArray(list) ? list : [];
+    if (!ctx) return 0;
+    const inner = ctx.context as Record<string, unknown> | undefined;
+    const list = ctx.turns_history || inner?.turns_history;
+    const sys = ctx.system_prompt || inner?.system_prompt;
+    return (Array.isArray(list) ? list.length : 0) + (typeof sys === "string" && sys.trim() ? 1 : 0);
 });
-
-const memoriesList = computed(() => {
-    if (!props.latestContext) return [];
-    const ctx = props.latestContext;
-    const mems = ctx.memories || (ctx.context as Record<string, unknown>)?.memories;
-    if (mems && typeof mems === "object" && !Array.isArray(mems)) {
-        return Object.entries(mems).map(([key, value]) => ({ key, value: String(value) }));
-    }
-    return [];
-});
-
-interface TurnMessage {
-    role: string;
-    content: unknown;
-}
-
-const contextTurnsList = computed<TurnMessage[]>(() => {
-    if (!props.latestContext) return [];
-    const ctx = props.latestContext;
-    const list = ctx.turns_history || (ctx.context as Record<string, unknown>)?.turns_history;
-    const res: TurnMessage[] = [];
-    
-    // 如果存在系统提示词，先加入第一项
-    const systemPrompt = ctx.system_prompt || (ctx.context as Record<string, unknown>)?.system_prompt;
-    if (systemPrompt && typeof systemPrompt === "string" && systemPrompt.trim()) {
-        res.push({
-            role: "system",
-            content: systemPrompt.trim(),
-        });
-    }
-
-    if (Array.isArray(list)) {
-        for (const item of list) {
-            if (item && typeof item === "object") {
-                const role = String((item as Record<string, unknown>).role || "user");
-                const content = (item as Record<string, unknown>).content;
-                res.push({ role, content });
-            }
-        }
-    }
-    return res;
-});
-
-const contextTurnsCount = computed(() => contextTurnsList.value.length);
-
-function formatMessageContent(content: unknown): string {
-    if (typeof content === "string") return content;
-    try {
-        return JSON.stringify(content, null, 2);
-    } catch {
-        return String(content);
-    }
-}
-
-function messageCharCount(content: unknown): number {
-    if (typeof content === "string") return content.length;
-    return JSON.stringify(content).length;
-}
-
-const contextWindowTokens = computed(() => {
-    const ctx = props.latestContext;
-    if (!ctx) return 128000;
-    const rawVal = ctx.context_window_tokens || (ctx.context as Record<string, unknown>)?.context_window_tokens;
-    const num = Number(rawVal);
-    return num > 0 ? num : 128000;
-});
-
-const estimatedHistoryTokens = computed(() => {
-    let total = 0;
-    for (const msg of contextTurnsList.value) {
-        const text = formatMessageContent(msg.content);
-        total += Math.ceil(text.length * 0.65);
-    }
-    return total;
-});
-
-const highWatermarkTokens = computed(() => {
-    const w = contextWindowTokens.value;
-    const reserved = 4096 + 3000 + 1000 + Math.ceil(w * 0.15);
-    const maxAllowed = Math.max(2048, w - reserved);
-    return Math.floor(maxAllowed * 0.80);
-});
-
-const tokenUsagePercent = computed(() => {
-    if (!highWatermarkTokens.value) return 0;
-    return Math.min(100, Math.round((estimatedHistoryTokens.value / highWatermarkTokens.value) * 100));
-});
-
-function isArchiveMessage(content: unknown): boolean {
-    const text = typeof content === "string" ? content : JSON.stringify(content);
-    return text.includes("【历史早期执行归档卡片");
-}
-
-const compactionCardsCount = computed(() => {
-    return contextTurnsList.value.filter(m => isArchiveMessage(m.content)).length;
-});
-
-const messageFilter = ref<"all" | "dialog" | "system">("dialog");
-const collapsedMessages = ref<Record<string, boolean>>({ "msg-0": true });
-
-function toggleMessageCollapse(key: string) {
-    collapsedMessages.value[key] = !collapsedMessages.value[key];
-}
-
-const filteredTurnsList = computed(() => {
-    const list = contextTurnsList.value.map((msg, idx) => ({ ...msg, originalIndex: idx }));
-    if (messageFilter.value === "dialog") {
-        return list.filter(m => m.role !== "system");
-    }
-    if (messageFilter.value === "system") {
-        return list.filter(m => m.role === "system");
-    }
-    return list;
-});
-
-const dialogTurnsCount = computed(() => contextTurnsList.value.filter(m => m.role !== "system").length);
-const systemTurnsCount = computed(() => contextTurnsList.value.filter(m => m.role === "system").length);
-
-function copyAllMessages() {
-    const full = contextTurnsList.value.map(m => `=== [${m.role.toUpperCase()}] ===\n${formatMessageContent(m.content)}`).join("\n\n");
-    copyText(full, "全部消息");
-}
-
-const combinedPreviewContent = computed(() => {
-    const content = currentTab.value?.kind === "preview" ? currentTab.value.preview : props.activePreviewContent;
-    if (content?.trim()) return content;
-    const parts: string[] = [];
-    if (props.finalSummary) parts.push(props.finalSummary);
-    if (props.finalArtifacts && props.finalArtifacts.length) {
-        for (const art of props.finalArtifacts) {
-            const str = typeof art === "string" ? art : (art.content || art.localPath || art.name || "");
-            if (str && !parts.includes(str)) parts.push(str);
-        }
-    }
-    return parts.join("\n\n");
-});
-
-const pureHtmlCode = computed(() => {
-    const text = combinedPreviewContent.value;
-    const match = text.match(/```html[\s\r\n]+([\s\S]*?)```/i);
-    if (match) return match[1].trim();
-    if (/<(?:!doctype|html|body|div|button|canvas|svg|form)/i.test(text)) {
-        return text.trim();
-    }
-    return "";
-});
-
-const hasPreviewContent = computed(() => {
-    const text = combinedPreviewContent.value;
-    return Boolean(text && text.trim().length > 0);
-});
-
-const isMarkdownPreview = computed(() => {
-    return !pureHtmlCode.value && Boolean(hasPreviewContent.value);
-});
-
-const canvasSaved = ref(false);
-const canvasWordExported = ref(false);
-
-async function handleOpenCanvasStandalone() {
-    if (pureHtmlCode.value) {
-        const { openWebviewWindow } = await import("../../composables/useBrowserPreview");
-        const blob = new Blob([pureHtmlCode.value], { type: "text/html" });
-        const url = URL.createObjectURL(blob);
-        await openWebviewWindow(url, "成果画布 · 独立窗口");
-    }
-}
-
-async function exportCanvasToWord() {
-    const rawContent = combinedPreviewContent.value;
-    if (!rawContent) return;
-
-    let contentHtml = rawContent;
-    try {
-        const { marked } = await import("marked");
-        const DOMPurify = (await import("dompurify")).default;
-        contentHtml = DOMPurify.sanitize(marked.parse(rawContent) as string);
-    } catch {
-        contentHtml = `<pre>${rawContent}</pre>`;
-    }
-
-    const title = props.currentGoal || "文档成果导出";
-
-    const wordDocContent = `<!DOCTYPE html>
-<html xmlns:o='urn:schemas-microsoft-com:office:office' xmlns:w='urn:schemas-microsoft-com:office:word' xmlns='http://www.w3.org/TR/REC-html40'>
-<head>
-<meta charset='utf-8'>
-<title>${title}</title>
-<!--[if gte mso 9]>
-<xml>
-<w:WordDocument>
-<w:View>Print</w:View>
-<w:Zoom>100</w:Zoom>
-<w:DoNotOptimizeForBrowser/>
-</w:WordDocument>
-</xml>
-<![endif]-->
-<style>
-  body {
-    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
-    font-size: 11pt;
-    line-height: 1.6;
-    color: #1e293b;
-    padding: 20px;
-  }
-  h1 { font-size: 20pt; font-weight: bold; color: #0f172a; border-bottom: 2px solid #6366f1; padding-bottom: 6px; margin-bottom: 16px; }
-  h2 { font-size: 15pt; font-weight: bold; color: #1e293b; margin-top: 20px; margin-bottom: 10px; border-bottom: 1px solid #e2e8f0; padding-bottom: 4px; }
-  h3 { font-size: 13pt; font-weight: 600; color: #334155; margin-top: 14px; margin-bottom: 8px; }
-  p { margin: 8px 0; }
-  ul, ol { padding-left: 24px; margin: 8px 0; }
-  li { margin: 4px 0; }
-  code { font-family: Consolas, Monaco, "Courier New", monospace; font-size: 10pt; background: #f1f5f9; padding: 2px 5px; border-radius: 4px; color: #475569; }
-  pre { background: #0f172a; color: #f8fafc; padding: 14px; border-radius: 6px; font-family: Consolas, monospace; font-size: 9.5pt; line-height: 1.4; overflow-x: auto; }
-  pre code { background: transparent; color: inherit; padding: 0; }
-  table { border-collapse: collapse; width: 100%; margin: 16px 0; font-size: 10pt; }
-  th, td { border: 1px solid #cbd5e1; padding: 8px 12px; text-align: left; }
-  th { background-color: #f8fafc; font-weight: 600; color: #334155; }
-  tr:nth-child(even) { background-color: #f8fafc; }
-  blockquote { border-left: 4px solid #6366f1; margin: 12px 0; padding: 8px 16px; background: #f8fafc; color: #64748b; }
-  hr { border: none; border-top: 1px solid #e2e8f0; margin: 20px 0; }
-</style>
-</head>
-<body>
-  <h1>${title}</h1>
-  ${contentHtml}
-</body>
-</html>`;
-
-    try {
-        const { save } = await import("@tauri-apps/plugin-dialog");
-        const targetPath = await save({
-            defaultPath: `${title}.doc`,
-            filters: [{ name: "Word Document (*.doc)", extensions: ["doc"] }],
-        });
-        if (!targetPath) return;
-
-        const { invoke } = await import("@tauri-apps/api/core");
-        await invoke("export_artifact_to_file", {
-            artifactId: null,
-            sourcePath: null,
-            content: wordDocContent,
-            targetPath,
-        });
-
-        canvasWordExported.value = true;
-        setTimeout(() => {
-            canvasWordExported.value = false;
-        }, 2500);
-    } catch (err) {
-        console.warn("导出 Word 失败:", err);
-    }
-}
-
-async function exportCanvasToPdf() {
-    const rawContent = combinedPreviewContent.value;
-    if (!rawContent) return;
-
-    let contentHtml = rawContent;
-    try {
-        const { marked } = await import("marked");
-        const DOMPurify = (await import("dompurify")).default;
-        contentHtml = DOMPurify.sanitize(marked.parse(rawContent) as string);
-    } catch {
-        contentHtml = `<pre>${rawContent}</pre>`;
-    }
-
-    const title = props.currentGoal || "文档成果导出";
-
-    const printWindow = window.open("", "_blank");
-    if (!printWindow) {
-        window.print();
-        return;
-    }
-
-    printWindow.document.write(`<!DOCTYPE html>
-<html>
-<head>
-<meta charset="utf-8">
-<title>${title}</title>
-<style>
-  @page { margin: 20mm 15mm; size: A4; }
-  body {
-    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
-    font-size: 11pt;
-    line-height: 1.6;
-    color: #111827;
-    margin: 0;
-    padding: 0;
-  }
-  h1 { font-size: 22pt; font-weight: bold; color: #111827; border-bottom: 2px solid #4f46e5; padding-bottom: 8px; margin-bottom: 20px; }
-  h2 { font-size: 16pt; font-weight: bold; color: #1f2937; margin-top: 24px; margin-bottom: 12px; border-bottom: 1px solid #e5e7eb; padding-bottom: 4px; }
-  h3 { font-size: 13pt; font-weight: 600; color: #374151; margin-top: 16px; margin-bottom: 8px; }
-  p { margin: 8px 0; }
-  ul, ol { padding-left: 24px; margin: 8px 0; }
-  code { font-family: Consolas, monospace; font-size: 9.5pt; background: #f3f4f6; padding: 2px 5px; border-radius: 4px; }
-  pre { background: #f8fafc; border: 1px solid #e2e8f0; color: #0f172a; padding: 12px; border-radius: 6px; font-family: Consolas, monospace; font-size: 9pt; page-break-inside: avoid; }
-  pre code { background: transparent; padding: 0; }
-  table { border-collapse: collapse; width: 100%; margin: 16px 0; font-size: 9.5pt; page-break-inside: avoid; }
-  th, td { border: 1px solid #d1d5db; padding: 8px 12px; text-align: left; }
-  th { background-color: #f9fafb; font-weight: 600; }
-  blockquote { border-left: 4px solid #4f46e5; margin: 12px 0; padding: 6px 14px; background: #f9fafb; color: #4b5563; }
-</style>
-</head>
-<body>
-  <h1>${title}</h1>
-  ${contentHtml}
-</body>
-</html>`);
-    printWindow.document.close();
-    printWindow.focus();
-    setTimeout(() => {
-        printWindow.print();
-        printWindow.close();
-    }, 250);
-}
-
-async function handleSaveCanvas() {
-    try {
-        const { save } = await import("@tauri-apps/plugin-dialog");
-        const isHtml = Boolean(pureHtmlCode.value);
-        const targetPath = await save({
-            defaultPath: isHtml ? "dashboard.html" : "document.md",
-            filters: isHtml
-                ? [{ name: "HTML Document (*.html)", extensions: ["html", "htm"] }]
-                : [{ name: "Markdown Document (*.md)", extensions: ["md", "txt"] }],
-        });
-        if (!targetPath) return;
-
-        const { invoke } = await import("@tauri-apps/api/core");
-        await invoke("export_artifact_to_file", {
-            artifactId: null,
-            sourcePath: null,
-            content: pureHtmlCode.value || combinedPreviewContent.value,
-            targetPath,
-        });
-
-        canvasSaved.value = true;
-        setTimeout(() => { canvasSaved.value = false; }, 2000);
-    } catch (err) {
-        console.warn("另存为失败:", err);
-    }
-}
 
 function statusLabel(status: AgentToolStatus) { return { pending: "等待", running: "执行中", succeeded: "完成", failed: "失败", challenged: "验证未闭合" }[status] || "未知"; }
 </script>
@@ -2417,4 +1758,44 @@ function statusLabel(status: AgentToolStatus) { return { pending: "等待", runn
     .inspector-global-agent-nav { padding-top: 15px; }
     .inspector-scroll { padding: 14px; }
 }
+
+.worker-tab.is-preview .pill-label { font-style: italic; }
+.worker-tab.is-dragging { opacity: .45; }
+.worker-tab.drop-target { box-shadow: inset 2px 0 var(--theme-status-info, #38bdf8); }
+.agent-nav-actions { display: flex; align-items: center; gap: 3px; flex: none; }
+.nav-menu-anchor { position: relative; display: flex; }
+.nav-popover {
+    position: absolute;
+    top: calc(100% + 4px);
+    right: 0;
+    z-index: 40;
+    min-width: 156px;
+    padding: 5px;
+    display: grid;
+    gap: 2px;
+    border-radius: 9px;
+    border: 1px solid var(--theme-border, rgba(var(--theme-foreground-rgb), 0.14));
+    background: var(--theme-bg-panel, #1b1b20);
+    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.3);
+}
+.nav-menu-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    width: 100%;
+    padding: 7px 9px;
+    border: 0;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--theme-text-primary, #e4e4e7);
+    font: inherit;
+    font-size: var(--agent-secondary, 13px);
+    text-align: left;
+    white-space: nowrap;
+    cursor: pointer;
+}
+.nav-menu-item:hover { background: rgba(var(--theme-foreground-rgb), 0.08); }
+.nav-menu-item small { color: var(--theme-text-secondary, #a1a1aa); font-size: var(--agent-caption, 12px); font-variant-numeric: tabular-nums; }
+.nav-menu-item.danger { color: var(--theme-status-danger, #f87171); }
 </style>

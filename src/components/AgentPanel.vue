@@ -162,8 +162,8 @@
         <div
             ref="gridElement"
             class="manus-agent-grid"
-            :class="{ 'is-resizing': isResizing, 'is-collapsed': inspectorCollapsed, 'is-overlay': layout.overlay }"
-            :style="{ gridTemplateColumns: inspectorCollapsed || layout.overlay ? 'minmax(0, 1fr) 0px 0px' : `minmax(0, 1fr) 6px ${layout.width}px` }"
+            :class="{ 'is-resizing': isResizing, 'is-collapsed': inspectorCollapsed, 'is-overlay': layout.overlay, 'is-maximized': inspectorMaximized && !inspectorCollapsed }"
+            :style="{ gridTemplateColumns: inspectorCollapsed || layout.overlay ? 'minmax(0, 1fr) 0px 0px' : inspectorMaximized ? '0px 0px minmax(0, 1fr)' : `minmax(0, 1fr) 6px ${layout.width}px` }"
         >
             <main class="chat-column">
                 <!-- 💬 全宽主对话流 (无左侧狭窄侧栏挤压) -->
@@ -294,6 +294,8 @@
                     :child-tasks="session.childTaskSnapshots.value"
                     :main-run-id="session.liveStepsRunId.value || session.activeRunId.value"
                     :collapsed="inspectorCollapsed || !viewActive"
+                    :maximized="inspectorMaximized"
+                    @toggle-maximize="inspectorMaximized = !inspectorMaximized"
                     :load-worker-trace="session.loadWorkerTrace"
                     @open-preview="handleOpenPreview"
                     :run-state="session.runState.value"
@@ -683,7 +685,7 @@ function handleStepSelect(id: string, part: "tool" | "thought" = "tool") {
     if (!step) return inspectorRef.value?.switchTab("detail");
     const turn = id.startsWith("history-") ? session.historyTurns.value.find(t => t.steps.includes(step)) : undefined;
     const run = turn?.id || session.liveStepsRunId.value || session.activeRunId.value;
-    inspectorRef.value?.openStep(step, part, undefined, run, turn?.steps || session.steps.value);
+    inspectorRef.value?.openStep(step, part, undefined, run, turn?.steps || session.steps.value, { preview: true });
 }
 function handleStepThought(id: string) {
     handleStepSelect(id, "thought");
@@ -758,8 +760,9 @@ const preferredWidth = useStorage("agent.inspector-width", 0);
 const gridElement = ref<HTMLElement | null>(null);
 const { width: availableWidth } = useElementSize(gridElement);
 const wide = ref(false);
+const autoWide = ref(false);
 const dragWidth = ref<number | null>(null);
-const layout = computed(() => inspectorLayout(availableWidth.value, dragWidth.value ?? preferredWidth.value, wide.value));
+const layout = computed(() => inspectorLayout(availableWidth.value, dragWidth.value ?? preferredWidth.value, wide.value || autoWide.value));
 const inspectorCollapsed = ref(true);
 const isResizing = ref(false);
 const activePreviewContent = ref("");
@@ -814,12 +817,15 @@ function toggleInspectorCollapse() {
 }
 
 function toggleInspectorWide() {
-    wide.value = !wide.value;
+    const next = !(wide.value || autoWide.value);
+    wide.value = next;
+    autoWide.value = false;
 }
 
+const inspectorMaximized = ref(false);
 function openPromptContextInspector() {
     inspectorCollapsed.value = false;
-    wide.value = true;
+    autoWide.value = true;
     nextTick(() => {
         inspectorRef.value?.switchTab("context");
     });
@@ -832,11 +838,29 @@ function handleOpenPreview(code?: string) {
     if (inspectorCollapsed.value) {
         inspectorCollapsed.value = false;
     }
-    wide.value = true;
+    autoWide.value = true;
     nextTick(() => {
         inspectorRef.value?.switchTab("preview");
     });
 }
+
+// Temporary widening for preview/context ends once the user moves to another view.
+watch(() => inspectorRef.value?.activeTab, tab => {
+    if (tab !== "preview" && tab !== "context") autoWide.value = false;
+});
+watch(inspectorCollapsed, collapsed => { if (collapsed) inspectorMaximized.value = false; });
+function onMaximizeEscape(event: KeyboardEvent) {
+    if (event.key !== "Escape" || event.defaultPrevented || !props.viewActive || headerMenu.value || settingsOpen.value) return;
+    inspectorMaximized.value = false;
+}
+watch(inspectorMaximized, active => {
+    if (typeof window === "undefined") return;
+    if (active) window.addEventListener("keydown", onMaximizeEscape);
+    else window.removeEventListener("keydown", onMaximizeEscape);
+});
+onBeforeUnmount(() => {
+    if (typeof window !== "undefined") window.removeEventListener("keydown", onMaximizeEscape);
+});
 
 async function handleInspectorAgentSubmit(data: any) {
     let text = "";
@@ -1242,6 +1266,9 @@ defineExpose({
     box-shadow: -10px 0 32px rgba(0,0,0,.18);
 }
 .inspector-wrapper.is-hidden { visibility: hidden; }
+.manus-agent-grid.is-maximized .chat-column { visibility: hidden; overflow: hidden; }
+.manus-agent-grid.is-maximized .grid-resizer { display: none; }
+.manus-agent-grid.is-maximized.is-overlay .inspector-wrapper { width: 100%; }
 .grid-resizer:focus-visible { outline: 2px solid var(--theme-status-info, #38bdf8); outline-offset: -2px; }
 
 

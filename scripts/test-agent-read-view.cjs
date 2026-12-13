@@ -53,13 +53,18 @@ assert(highlightReadText('<button class="run">运行</button>', 'canvas.vue').in
 
 // Execute the real compiled setup: an immediate watcher used to read activeTab before initialization.
 const descriptor = parse(fs.readFileSync('src/components/agent/AgentInspector.vue', 'utf8')).descriptor;
-const component = evaluate(compileScript(descriptor, { id: 'read-inspector-regression' }).content, name => {
+const stubs = {
+    './workerUtils': { extractSubagentsFromStep: () => [], workerStatusText: s => s, formatWorkerName: s => s },
+    './diffUtils': { formatStepOperation: s => ({badgeLabel:s.tool}) },
+};
+const resolveModule = name => {
     if (name === 'vue') return vue;
-    if (name === './workerUtils') return { extractSubagentsFromStep: () => [], workerStatusText: s => s, formatWorkerName: s => s };
-    if (name === './diffUtils') return { formatStepOperation: s => ({badgeLabel:s.tool}) };
+    if (stubs[name]) return stubs[name];
     if (name === './delegatedTaskState') return evaluate(fs.readFileSync('src/components/agent/delegatedTaskState.ts', 'utf8'), require);
+    if (name === './useInspectorTabs') return evaluate(fs.readFileSync('src/components/agent/useInspectorTabs.ts', 'utf8'), resolveModule);
     return {}; // Child rendering and backend calls are outside this setup regression.
-}).default;
+};
+const component = evaluate(compileScript(descriptor, { id: 'read-inspector-regression' }).content, resolveModule).default;
 
 async function main() {
     const props = vue.reactive({ selectedStep: { id: 'read-first', stepId: 0, tool: 'local_file' }, steps: [], resources: [], llmParseErrors: [] });
