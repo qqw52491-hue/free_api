@@ -144,10 +144,15 @@ for (const mode of ['dark','light']) {
     const resolve = name => tokens[name].replace(/var\((--[\w-]+)\)/g, (_,key) => resolve(key));
     for (const [fg,bg] of [['--on-accent','--primary-fill'],['--on-accent','--primary-hover'],
         ['--theme-text-primary','--theme-bg-base'],['--theme-text-secondary','--theme-bg-raised'],
-        ['--theme-text-muted','--theme-bg-panel']]) {
+        ['--theme-text-muted','--theme-bg-panel'],
+        ['--theme-md-body','--theme-bg-base'],['--theme-md-code-fg','--theme-bg-base']]) {
         const [lo,hi] = [fg,bg].map(key => luminance(resolve(key))).sort((a,b) => a-b);
         assert.ok((hi+.05)/(lo+.05) >= 4.5, mode+' '+fg+' / '+bg);
     }
+    assert.notEqual(resolve('--theme-md-body'), resolve('--theme-text-primary'), mode+' md-body vs text-primary');
+    assert.notEqual(resolve('--theme-md-code-fg'), resolve('--theme-md-body'), mode+' md-code-fg vs md-body');
+    assert.notEqual(resolve('--theme-md-code-fg'), resolve('--theme-text-primary'), mode+' md-code-fg vs text-primary');
+    assert.notEqual(resolve('--theme-md-code-border'), 'transparent', mode+' md-code-border');
 }
 console.log('PASS: global appearance and light/dark text contrast');
 

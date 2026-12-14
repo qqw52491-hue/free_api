@@ -192,10 +192,6 @@
     --glass-bg-base: rgba(var(--theme-rgb-panel), .94);
     --glass-bg-elevated: rgba(var(--theme-rgb-raised), .96);
     --glass-border-glow: var(--border-3);
-    --theme-md-body: var(--theme-text-primary);
-    --theme-md-code-fg: var(--theme-text-primary);
-    --theme-md-code-bg: var(--v3-control);
-    --theme-md-code-border: transparent;
 }
 
 :root[data-theme="dark"][data-appearance="v3"] {
