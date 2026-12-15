@@ -1,16 +1,14 @@
 <template>
     <div
         class="session-tab-bar"
+        :data-pane="pane"
         :class="{
             'is-split': isSplit,
             'is-focused': isSplit && focused,
-            'is-drop-tail': dragOverEnd,
+            'is-drop-tail': isDropTail,
         }"
         @mousedown="emit('focus-pane')"
         @selectstart.prevent
-        @dragover.prevent="onBarDragOver"
-        @dragleave="onBarDragLeave"
-        @drop.prevent="onBarDrop"
     >
         <div
             ref="stripRef"
@@ -24,24 +22,23 @@
                 :key="tab.id"
                 role="tab"
                 tabindex="0"
+                :data-pane="pane"
+                :data-tab-index="idx"
                 :aria-selected="tab.id === activeId"
                 class="session-tab-item"
                 :class="{
                     active: tab.id === activeId,
                     'is-draft': tab.isDraft,
                     'has-project': Boolean(tab.projectName),
-                    'is-drop-target': dragOverIdx === idx,
+                    'is-drop-target': isDropTarget(idx),
+                    'is-dragging': isDraggingTab(idx),
                 }"
                 :title="tab.projectName ? `[${tab.projectName}] ${tab.label || '新对话'}` : (tab.label || '新对话')"
-                draggable="true"
+                @pointerdown="onTabPointerDown($event, tab.id, idx)"
                 @click="onTabClick(tab.id)"
                 @keydown.enter.self.prevent="emit('select', tab.id)"
                 @keydown.space.self.prevent="emit('select', tab.id)"
                 @auxclick.middle.prevent="emit('close', tab.id)"
-                @dragstart="onTabDragStart($event, tab.id, idx)"
-                @dragend="clearDragState"
-                @dragover.prevent.stop="onTabDragOver(idx)"
-                @drop.prevent.stop="onTabDrop($event, idx)"
             >
                 <span class="tab-dot" :class="{ running: tab.running }"></span>
                 <span v-if="tab.projectName" class="tab-project-badge">{{ tab.projectName }}</span>
@@ -137,10 +134,26 @@
     </div>
 </template>
 
-<script setup lang="ts">
-import { ref } from "vue";
+<script lang="ts">
+import { reactive } from "vue";
 
-const DATA_MIME = "application/x-freeapi-session-tab";
+const DRAG_THRESHOLD_PX = 10;
+
+interface ActiveTabDrag {
+    sessionId: string;
+    fromPane: "left" | "right";
+    fromIndex: number;
+    targetPane: "left" | "right" | null;
+    targetIndex: number | null;
+    targetTail: boolean;
+}
+
+const sharedTabDrag = reactive<{ active: ActiveTabDrag | null }>({ active: null });
+const paneDropHandlers = new Map<"left" | "right", (sessionId: string, toIndex: number) => void>();
+</script>
+
+<script setup lang="ts">
+import { computed, onBeforeUnmount, ref, watch } from "vue";
 
 export interface SessionTabBarItem {
     id: string;
@@ -174,10 +187,68 @@ const emit = defineEmits<{
 }>();
 
 const stripRef = ref<HTMLElement | null>(null);
-const dragOverIdx = ref<number | null>(null);
-const dragOverEnd = ref(false);
+let suppressNextClick = false;
+let suppressResetTimer: number | null = null;
+let activePointerCleanup: (() => void) | null = null;
+
+function handleIncomingDrop(sessionId: string, toIndex: number) {
+    const clampedIndex = Math.max(0, Math.min(toIndex, props.tabs.length));
+    emit("drop-from-other", sessionId, clampedIndex);
+}
+
+watch(
+    () => props.pane,
+    (nextPane, prevPane) => {
+        if (prevPane && paneDropHandlers.get(prevPane) === handleIncomingDrop) {
+            paneDropHandlers.delete(prevPane);
+        }
+        paneDropHandlers.set(nextPane, handleIncomingDrop);
+    },
+    { immediate: true },
+);
+
+const isDropTail = computed(() =>
+    Boolean(
+        sharedTabDrag.active &&
+            sharedTabDrag.active.targetTail &&
+            sharedTabDrag.active.targetPane === props.pane,
+    ),
+);
+
+function isDropTarget(idx: number) {
+    const active = sharedTabDrag.active;
+    if (!active || active.targetPane !== props.pane || active.targetIndex !== idx) {
+        return false;
+    }
+    return !(active.fromPane === props.pane && active.fromIndex === idx);
+}
+
+function isDraggingTab(idx: number) {
+    const active = sharedTabDrag.active;
+    return Boolean(active && active.fromPane === props.pane && active.fromIndex === idx);
+}
+
+function clearSuppressClickTimer() {
+    if (suppressResetTimer !== null) {
+        window.clearTimeout(suppressResetTimer);
+        suppressResetTimer = null;
+    }
+}
+
+function scheduleSuppressClickReset() {
+    clearSuppressClickTimer();
+    suppressResetTimer = window.setTimeout(() => {
+        suppressNextClick = false;
+        suppressResetTimer = null;
+    }, 0);
+}
 
 function onTabClick(id: string) {
+    if (suppressNextClick) {
+        suppressNextClick = false;
+        clearSuppressClickTimer();
+        return;
+    }
     const sel = typeof window !== "undefined" ? window.getSelection() : null;
     if (sel && !sel.isCollapsed && stripRef.value) {
         const anchorInTab = sel.anchorNode && stripRef.value.contains(sel.anchorNode);
@@ -196,73 +267,122 @@ function onStripWheel(event: WheelEvent) {
     }
 }
 
-function parsePayload(event: DragEvent): { sessionId: string; fromPane: "left" | "right"; index?: number } | null {
-    const raw = event.dataTransfer?.getData(DATA_MIME);
-    if (!raw) return null;
-    try {
-        const parsed = JSON.parse(raw);
-        if (parsed && typeof parsed.sessionId === "string" && (parsed.fromPane === "left" || parsed.fromPane === "right")) {
-            return parsed;
+function updateHitTarget(clientX: number, clientY: number) {
+    const drag = sharedTabDrag.active;
+    if (!drag || typeof document === "undefined") return;
+    const hit = document.elementFromPoint(clientX, clientY) as HTMLElement | null;
+    const tabEl = hit?.closest(".session-tab-item[data-pane][data-tab-index]") as HTMLElement | null;
+    if (tabEl) {
+        const targetPane = tabEl.dataset.pane;
+        const rawIndex = Number(tabEl.dataset.tabIndex);
+        if ((targetPane === "left" || targetPane === "right") && Number.isInteger(rawIndex)) {
+            drag.targetPane = targetPane;
+            drag.targetIndex = rawIndex;
+            drag.targetTail = false;
+            return;
         }
-    } catch {}
-    return null;
-}
-
-function clearDragState() {
-    dragOverIdx.value = null;
-    dragOverEnd.value = false;
-}
-
-function onTabDragStart(event: DragEvent, sessionId: string, index: number) {
-    if (!event.dataTransfer) return;
-    event.dataTransfer.effectAllowed = "move";
-    event.dataTransfer.setData(DATA_MIME, JSON.stringify({ sessionId, fromPane: props.pane, index }));
-}
-
-function onTabDragOver(idx: number) {
-    dragOverIdx.value = idx;
-    dragOverEnd.value = false;
-}
-
-function onTabDrop(event: DragEvent, targetIdx: number) {
-    const payload = parsePayload(event);
-    clearDragState();
-    if (!payload) return;
-    if (payload.fromPane === props.pane) {
-        const fromIndex = typeof payload.index === "number" ? payload.index : props.tabs.findIndex((t) => t.id === payload.sessionId);
-        if (fromIndex >= 0 && fromIndex !== targetIdx) {
-            emit("reorder", fromIndex, targetIdx);
-        }
-    } else {
-        emit("drop-from-other", payload.sessionId, targetIdx);
     }
-}
-
-function onBarDragOver(event: DragEvent) {
-    if (!event.dataTransfer?.types.includes(DATA_MIME)) return;
-    dragOverEnd.value = true;
-}
-
-function onBarDragLeave(event: DragEvent) {
-    const related = event.relatedTarget as Node | null;
-    if (related && (event.currentTarget as HTMLElement).contains(related)) return;
-    clearDragState();
-}
-
-function onBarDrop(event: DragEvent) {
-    const payload = parsePayload(event);
-    clearDragState();
-    if (!payload) return;
-    if (payload.fromPane === props.pane) {
-        const fromIndex = typeof payload.index === "number" ? payload.index : props.tabs.findIndex((t) => t.id === payload.sessionId);
-        const toIndex = Math.max(0, props.tabs.length - 1);
-        if (fromIndex >= 0 && fromIndex !== toIndex) {
-            emit("reorder", fromIndex, toIndex);
+    const barEl = hit?.closest(".session-tab-bar[data-pane]") as HTMLElement | null;
+    if (barEl) {
+        const targetPane = barEl.dataset.pane;
+        if (targetPane === "left" || targetPane === "right") {
+            drag.targetPane = targetPane;
+            drag.targetIndex = null;
+            drag.targetTail = true;
+            return;
         }
-    } else {
-        emit("drop-from-other", payload.sessionId, props.tabs.length);
     }
+    drag.targetPane = null;
+    drag.targetIndex = null;
+    drag.targetTail = false;
 }
+
+function onTabPointerDown(event: PointerEvent, sessionId: string, index: number) {
+    if (event.button !== 0) return;
+    if ((event.target as HTMLElement | null)?.closest(".session-tab-close")) return;
+
+    activePointerCleanup?.();
+    const startX = event.clientX;
+    const startY = event.clientY;
+    const pointerId = event.pointerId;
+
+    const cleanup = () => {
+        window.removeEventListener("pointermove", handlePointerMove);
+        window.removeEventListener("pointerup", handlePointerUp);
+        window.removeEventListener("pointercancel", handlePointerCancel);
+        window.removeEventListener("blur", handlePointerCancel);
+        if (activePointerCleanup === cleanup) {
+            activePointerCleanup = null;
+        }
+    };
+
+    const handlePointerMove = (moveEvent: PointerEvent) => {
+        if (moveEvent.pointerId !== pointerId) return;
+        if (!sharedTabDrag.active) {
+            if (Math.hypot(moveEvent.clientX - startX, moveEvent.clientY - startY) < DRAG_THRESHOLD_PX) {
+                return;
+            }
+            sharedTabDrag.active = {
+                sessionId,
+                fromPane: props.pane,
+                fromIndex: index,
+                targetPane: null,
+                targetIndex: null,
+                targetTail: false,
+            };
+        }
+        updateHitTarget(moveEvent.clientX, moveEvent.clientY);
+    };
+
+    const handlePointerUp = (upEvent: PointerEvent) => {
+        if (upEvent.pointerId !== pointerId) return;
+        const active = sharedTabDrag.active;
+        if (active && active.fromPane === props.pane && active.fromIndex === index) {
+            updateHitTarget(upEvent.clientX, upEvent.clientY);
+            suppressNextClick = true;
+            scheduleSuppressClickReset();
+            const targetPane = active.targetPane;
+            const targetIndex = active.targetIndex;
+            if (targetPane === props.pane) {
+                const toIndex = targetIndex !== null ? targetIndex : Math.max(0, props.tabs.length - 1);
+                if (index !== toIndex) {
+                    emit("reorder", index, toIndex);
+                }
+            } else if (targetPane && targetPane !== props.pane) {
+                paneDropHandlers.get(targetPane)?.(
+                    sessionId,
+                    targetIndex !== null ? targetIndex : Number.MAX_SAFE_INTEGER,
+                );
+            }
+            sharedTabDrag.active = null;
+        }
+        cleanup();
+    };
+
+    const handlePointerCancel = () => {
+        if (sharedTabDrag.active?.fromPane === props.pane && sharedTabDrag.active?.fromIndex === index) {
+            sharedTabDrag.active = null;
+        }
+        cleanup();
+    };
+
+    activePointerCleanup = cleanup;
+    window.addEventListener("pointermove", handlePointerMove);
+    window.addEventListener("pointerup", handlePointerUp);
+    window.addEventListener("pointercancel", handlePointerCancel);
+    window.addEventListener("blur", handlePointerCancel);
+}
+
+onBeforeUnmount(() => {
+    activePointerCleanup?.();
+    clearSuppressClickTimer();
+    if (paneDropHandlers.get(props.pane) === handleIncomingDrop) {
+        paneDropHandlers.delete(props.pane);
+    }
+    if (sharedTabDrag.active?.fromPane === props.pane) {
+        sharedTabDrag.active = null;
+    }
+});
 </script>
 
 <style scoped>
@@ -278,6 +398,7 @@ function onBarDrop(event: DragEvent) {
     border-bottom: 1px solid var(--theme-border, rgba(255, 255, 255, 0.08));
     -webkit-user-select: none;
     user-select: none;
+    -webkit-user-drag: none;
     transition: box-shadow 0.15s ease, background-color 0.15s ease;
 }
 .session-tab-bar.is-focused {
@@ -323,6 +444,7 @@ function onBarDrop(event: DragEvent) {
     cursor: pointer;
     -webkit-user-select: none;
     user-select: none;
+    -webkit-user-drag: none;
     transition: background-color 0.12s ease, color 0.12s ease, border-color 0.12s ease;
 }
 .session-tab-item.has-project {
@@ -345,6 +467,10 @@ function onBarDrop(event: DragEvent) {
 }
 .session-tab-item.is-drop-target {
     box-shadow: inset 2px 0 0 var(--v3-accent, #80d5bf);
+}
+.session-tab-item.is-dragging {
+    opacity: 0.55;
+    cursor: grabbing;
 }
 .session-tab-item:focus {
     outline: none;

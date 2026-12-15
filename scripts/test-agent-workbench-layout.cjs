@@ -503,8 +503,14 @@ const traceWatchCode = workerStreamScript.slice(workerStreamScript.indexOf('cons
     assert.match(tabBarRaw, /tab-project-badge/);
     assert.match(tabBarRaw, /tab\.projectName/);
     assert.match(tabBarRaw, /-webkit-user-select:\s*none/);
+    assert.match(tabBarRaw, /-webkit-user-drag:\s*none/);
+    assert.doesNotMatch(tabBarRaw, /draggable="true"/);
+    assert.match(tabBarRaw, /DRAG_THRESHOLD_PX/);
     assert.match(tabBarRaw, /@selectstart\.prevent/);
     assert.match(tabBarRaw, /<span>分屏<\/span>/);
+    const pluginViewRaw = read('../views/PluginView.vue');
+    assert.match(pluginViewRaw, /\.plugin-card\s*\{[\s\S]*?min-width:\s*0/);
+    assert.match(pluginViewRaw, /\.card-desc\s*\{[\s\S]*?overflow-wrap:\s*anywhere/);
     assert.match(streamSource, /watch\(\(\)\s*=>\s*props\.viewActive,[\s\S]*?flush:\s*"sync"/);
     assert.match(streamSource, /function recordVisibleStreamScroll\(/);
     assert.match(streamSource, /function applySavedStreamScroll\(/);
