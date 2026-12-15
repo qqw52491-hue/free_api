@@ -212,6 +212,22 @@ pub async fn add_model(
 
 /// 更新模型参数（输出/窗口与 provider capability profile）。
 #[tauri::command]
+pub async fn preview_model_request(
+    state: State<'_, DbState>,
+    id: String,
+    provider_capabilities: String,
+    max_tokens: i64,
+    context_window: i64,
+) -> Result<Value, String> {
+    let conn = state.reader()?;
+    let mut config = crate::llm::ModelConfig::from_conn_readonly(&conn, &id)?;
+    config.provider_capabilities = normalize_provider_capabilities(provider_capabilities)?;
+    config.max_tokens = model_limit_or_default(max_tokens, DEFAULT_MODEL_MAX_TOKENS);
+    config.context_window = model_limit_or_default(context_window, DEFAULT_MODEL_CONTEXT_WINDOW);
+    Ok(config.preview_requests(None))
+}
+
+#[tauri::command]
 pub async fn update_model(
     state: State<'_, DbState>,
     id: String,

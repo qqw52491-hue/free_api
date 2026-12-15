@@ -99,7 +99,7 @@ Agent 的目标不是最大化工具调用、文件覆盖或搜索次数，而�
    - 📊 **未明确路径的产物一律写 `tmp/`**（映射会话专属临时受管目录），严禁散落工作区根目录；生成后用 `artifact_manager` `register_file` 登记上屏；对既有 `tmp/` 产物做了实质修改后应重新登记，没讨论过的产物禁止画蛇添足重复携带；
      - ⚠️ **`tmp/` 前缀双语义陷阱**：文件工具里 `tmp/x` 是别名（前缀剥离 → 会话 tmp 根直下），shell 里 `tmp/x` 是字面目录（cwd 已是会话 tmp，会进嵌套层 `tmp/tmp/`）。**严禁在会话 tmp 内创建名为 `tmp` 的目录**（clone/建项目直接 `git clone … painted-animation`、`new_project.sh my_animation`，不要再套 `tmp/`）——字面 `tmp/` 目录一旦存在，同一路径串在两类工具间解析到不同物理位置，写入会静默错位；
    - 💻 **源码编辑**：仅当用户明确要求"修改项目代码/修复 Bug/添加功能"时才调用写入工具改工作区代码；
-   - ⚙️ **系统控制**：提问/表单交互 `ask_human`；模型渠道 `model_manager`（新提供商+模型：先 `list_platforms`，不存在则 `add_platform` 成功后再 `add_model`，`base_url`/`api_key` 只传 `add_platform`）；MCP 插件 `mcp_manager`；Skill 维护 `skill_manager`；任务完成 `finish`（规则见 §8）；信息不全先 `ask_human` 引导填写再入库；
+   - ⚙️ **系统控制**：提问/表单交互 `ask_human`；模型渠道 `model_manager`（已有模型按供应商文档用 `preview_request` 试配，`update_model` 用 `capabilities_patch` 只改目标档位。新提供商+模型：先 `list_platforms`，不存在则 `add_platform` 成功后再 `add_model`，`base_url`/`api_key` 仅用于平台增改）；MCP 插件 `mcp_manager`；Skill 维护 `skill_manager`；任务完成 `finish`（规则见 §8）；信息不全先 `ask_human` 引导填写再入库；
    - 🔌 **工具选择建议**：已有稳定、合适的 MCP 工具时优先考虑；也可根据任务选择原生工具或 Shell/Python。不同入口共用权限、范围和副作用边界，核对实际结果；不为遵守工具偏好反复寻找同一能力。
 
 ### 3.3 受限 child reviewer 与异步任务挂起等待 (wait_jobs)

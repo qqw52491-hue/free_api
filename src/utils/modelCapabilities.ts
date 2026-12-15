@@ -46,6 +46,25 @@ export const THINKING_PROTOCOL_OPTIONS: ThinkingProtocolOption[] = [
   },
 ];
 
+export const PREVIEW_EFFORT_TIERS = ['auto', 'off', 'low', 'medium', 'high'] as const;
+export type PreviewEffortTier = (typeof PREVIEW_EFFORT_TIERS)[number];
+
+export const PURE_JSON_TIERS_TEMPLATE = JSON.stringify(
+  {
+    base: {},
+    tiers: {
+      auto: {},
+      off: {},
+      low: {},
+      medium: {},
+      high: {},
+    },
+    remove_fields: [],
+  },
+  null,
+  2,
+);
+
 export type EffortTierKey = 'auto' | 'off' | 'low' | 'medium' | 'high' | 'default';
 
 export const EFFORT_TIER_FIELDS: Array<{
@@ -268,14 +287,21 @@ export function parseCapabilityForm(rawJson: string): CapabilityFormState {
     parsed.response_format !== undefined && !forceJsonOutput;
   const hasExtraFields = hasUnknownTopKeys || hasNonStandardResponseFormat;
 
+  const hasPureJsonPatchKeys =
+    parsed.tiers !== undefined ||
+    parsed.tier_options !== undefined ||
+    parsed.base !== undefined ||
+    parsed.remove_fields !== undefined ||
+    parsed.max_tokens_field !== undefined;
+
   if (parsed.thinking === undefined) {
     return {
       valid: true,
-      thinkingMode: 'standard',
+      thinkingMode: hasPureJsonPatchKeys ? 'custom' : 'standard',
       removeSampling: false,
       forceEnabled: false,
       forceJsonOutput,
-      hasExtraFields,
+      hasExtraFields: hasExtraFields || hasPureJsonPatchKeys,
       switchField: '',
       enabledValue: '',
       disabledValue: '',
@@ -440,7 +466,14 @@ export function applyThinkingPreset(
   if (mode === 'standard') {
     delete next.thinking;
   } else if (mode === 'custom') {
-    if (!isPlainObject(next.thinking)) {
+    const hasCustomShape =
+      isPlainObject(next.thinking) ||
+      isPlainObject(next.tiers) ||
+      isPlainObject(next.tier_options) ||
+      isPlainObject(next.base) ||
+      Array.isArray(next.remove_fields) ||
+      typeof next.max_tokens_field === 'string';
+    if (!hasCustomShape) {
       next.thinking = {
         effort: {
           field: 'reasoning_effort',
@@ -552,7 +585,11 @@ export function serializeCapabilityForm(
       };
     }
 
-    next.thinking = nextThinking;
+    if (Object.keys(nextThinking).length > 0 || isPlainObject(next.thinking)) {
+      next.thinking = nextThinking;
+    } else {
+      delete next.thinking;
+    }
   } else if (form.thinkingMode === 'custom') {
     if (isPlainObject(next.thinking)) {
       const updatedThinking: Record<string, unknown> = { ...next.thinking };
@@ -608,7 +645,7 @@ export function summarizeCapabilityForm(form: CapabilityFormState): string {
       tags.push('声明推理');
       break;
     case 'custom':
-      tags.push('自定义配置');
+      tags.push(form.hasExtraFields ? '纯 JSON 自定义' : '自定义配置');
       break;
   }
   if (form.thinkingMode !== 'standard' && form.removeSampling) {
@@ -620,8 +657,31 @@ export function summarizeCapabilityForm(form: CapabilityFormState): string {
   if (form.forceJsonOutput) {
     tags.push('JSON 输出');
   }
-  if (form.hasExtraFields) {
+  if (form.hasExtraFields && form.thinkingMode !== 'custom') {
     tags.push('含扩展字段');
   }
   return tags.join(' · ');
+}
+
+// Preserve existing controls and avoid shadowing a default tier with empty overrides.
+export function addTierTemplate(raw: string): string {
+  const current = JSON.parse(raw.trim() || '{}')
+  if (!isPlainObject(current)) throw new Error('能力配置必须为 JSON 对象')
+  const template = JSON.parse(PURE_JSON_TIERS_TEMPLATE)
+  if (isPlainObject(current.tiers) && !('default' in current.tiers)) {
+    current.tiers = { ...template.tiers, ...current.tiers }
+  }
+  return JSON.stringify({ ...template, ...current }, null, 2)
+}
+
+export interface ModelPreview {
+  tiers: string[]
+  warnings: string[]
+  requests: Record<string, Record<string, unknown>>
+  diagnostics: Record<string, {
+    matched_tier: string | null
+    matched_options: string | null
+    normalization_applied: boolean
+    token_fields: Record<string, unknown>
+  }>
 }

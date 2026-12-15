@@ -364,6 +364,14 @@ struct SessionRow {
 
 // Read only. Opening the panel must not allocate a pool or advance its cursor.
 pub(crate) fn usage(conn: &rusqlite::Connection, platform: &str) -> rusqlite::Result<Usage> {
+    snapshot(conn, platform, true)
+}
+
+pub(crate) fn platform_totals(conn: &rusqlite::Connection, platform: &str) -> rusqlite::Result<Usage> {
+    snapshot(conn, platform, false)
+}
+
+fn snapshot(conn: &rusqlite::Connection, platform: &str, include_sessions: bool) -> rusqlite::Result<Usage> {
     let (url, raw, round_robin) = conn.query_row(
         "SELECT base_url, api_key, key_round_robin FROM platforms WHERE id=?1",
         [platform],
@@ -423,6 +431,7 @@ pub(crate) fn usage(conn: &rusqlite::Connection, platform: &str) -> rusqlite::Re
             row.active = pool.active.get(&id).copied().unwrap_or(0);
             row.seconds = seconds(Some(id));
         }
+        if !include_sessions { return Ok(result); }
         pool.recent
             .iter()
             .map(|(session, &(last, time))| {

@@ -337,6 +337,7 @@ mod exact_attempt_tests {
     struct MockEndpoint {
         config: ModelConfig,
         requests: Arc<AtomicUsize>,
+        bodies: Arc<std::sync::Mutex<Vec<Value>>>,
         auth: Arc<std::sync::Mutex<Vec<String>>>,
         server: tokio::task::JoinHandle<()>,
     }
@@ -353,6 +354,8 @@ mod exact_attempt_tests {
             let address = listener.local_addr().unwrap();
             let requests = Arc::new(AtomicUsize::new(0));
             let auth = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let bodies = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let sent = bodies.clone();
             let seen = auth.clone();
             let request_counter = requests.clone();
             let server = tokio::spawn(async move {
@@ -375,6 +378,11 @@ mod exact_attempt_tests {
                             if request.len() >= header_end + 4 + content_length { break; }
                         }
                         assert!(request.len() < 131_072, "unexpected mock request size");
+                    }
+                    if let Some(start) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                        if let Ok(body) = serde_json::from_slice::<Value>(&request[start+4..]) {
+                            sent.lock().unwrap().push(body);
+                        }
                     }
                     let header = String::from_utf8_lossy(&request).lines().find_map(|line| {
                         let (k,v) = line.split_once(':')?;
@@ -422,6 +430,7 @@ mod exact_attempt_tests {
                 },
                 requests,
                 auth,
+                bodies,
                 server,
             }
         }
@@ -441,6 +450,29 @@ mod exact_attempt_tests {
                 }
             }).await.expect("mock did not receive a request");
         }
+    }
+
+    #[tokio::test]
+    async fn tier_preview_matches_actual_first_http_bodies() {
+        let mut endpoint = MockEndpoint::start(vec![1, 2, 3], 400).await;
+        endpoint.config.model_name = "gpt-5".into();
+        endpoint.config.max_tokens = 4096;
+        endpoint.config.provider_capabilities = json!({
+            "tiers":{"high":{"thinking":{"level":3}}, "extended":{"flags":["a","b"]}},
+            "tier_options":{"high":{"max_tokens_field":"limit","remove_fields":["temperature","top_p"]}},
+            "cache":{"block_size":64}
+        }).to_string();
+        let preview = endpoint.config.preview_requests(None);
+        let (_sender,mut rx) = watch::channel(0u64);
+        let messages = [json!({"role":"user","content":"<preview>"})];
+        for (index, effort) in ["off","high","extended"].into_iter().enumerate() {
+            stream_with_attempt_limit(&endpoint.config, &messages,effort,&mut rx,1,&mut |_|true).await.unwrap();
+            let bodies=endpoint.bodies.lock().unwrap();
+            assert_eq!(bodies[index],preview["requests"][effort]);
+            assert!(bodies[index].get("cache").is_none());
+        }
+        assert_eq!(preview["requests"]["high"]["limit"],4096);
+        assert_eq!(preview["requests"]["off"]["max_completion_tokens"],4096);
     }
 
     #[tokio::test]

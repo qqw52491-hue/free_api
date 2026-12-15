@@ -547,6 +547,16 @@
                 </div>
 
                 <div v-if="showRawCapabilitiesJson || !capForm.valid" class="capability-json-wrap">
+                  <div class="capability-json-toolbar">
+                    <span class="capability-hint">上游字段写入 <code>base</code> 或 <code>tiers</code>，分档控制项写入 <code>tier_options</code></span>
+                    <button
+                      type="button"
+                      class="btn-text-action"
+                      @click="applyPureJsonTiersTemplate"
+                    >
+                      插入纯 JSON 档位模板
+                    </button>
+                  </div>
                   <textarea
                     class="form-input capability-json-input"
                     v-model="mForm.provider_capabilities"
@@ -556,8 +566,47 @@
                     placeholder="{}"
                   ></textarea>
                   <div class="form-tip">
-                    空对象 <code>{}</code> 为标准兼容请求；上方选项与此处 JSON 实时同步，未知自定义字段会自动保留。
+                    空对象 <code>{}</code> 为标准兼容请求；<code>base</code> 为通用字段，<code>tiers</code> 按档位深度合并，<code>tier_options.high</code> 等可单独指定 <code>max_tokens_field</code> 与 <code>remove_fields</code>，<code>remove_fields</code> 指定需移除字段（自动保护 <code>model</code>/<code>messages</code>/<code>stream</code>）。
                   </div>
+                </div>
+
+                <div class="request-preview-box">
+                  <div class="request-preview-header">
+                    <div class="capability-title-group">
+                      <span class="form-label" style="margin:0">首次请求体预览</span>
+                      <div class="preview-effort-pills">
+                        <button
+                          v-for="eff in previewData?.tiers ?? PREVIEW_EFFORT_TIERS"
+                          :key="eff"
+                          type="button"
+                          class="preview-effort-pill"
+                          :class="{ active: previewEffort === eff }"
+                          @click="previewEffort = eff"
+                        >
+                          {{ eff }}
+                        </button>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      class="btn-text-action"
+                      @click="showRequestPreview = !showRequestPreview"
+                    >
+                      {{ showRequestPreview ? '收起' : '展开' }}
+                    </button>
+                  </div>
+                  <template v-if="showRequestPreview">
+                    <div v-if="previewError" class="form-error">{{ previewError }}</div>
+                    <template v-else-if="previewData && previewInfo">
+                      <div class="form-tip">
+                        命中档位 {{ previewInfo.matched_tier ?? '无' }} · 档位规则 {{ previewInfo.matched_options ?? '无' }} ·
+                        自动规范化 {{ previewInfo.normalization_applied ? '已执行' : '未执行' }}
+                      </div>
+                      <div v-for="warning in previewData.warnings" :key="warning" class="form-tip">⚠ {{ warning }}</div>
+                      <pre class="request-preview-pre"><code>{{ JSON.stringify(previewData.requests[previewEffort], null, 2) }}</code></pre>
+                    </template>
+                    <div v-else class="form-tip">正在构造请求体…</div>
+                  </template>
                 </div>
               </div>
 
@@ -805,16 +854,19 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, onMounted } from 'vue'
+import { ref, computed, onMounted, watch } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
 import PlatformKeyUsage from '../components/PlatformKeyUsage.vue'
 import ModelConfigTransfer from '../components/ModelConfigTransfer.vue'
 import { DEFAULT_MODEL_CONTEXT_WINDOW, DEFAULT_MODEL_MAX_TOKENS } from '../utils/modelConfigTransfer'
 import {
   EFFORT_TIER_FIELDS,
+  PREVIEW_EFFORT_TIERS,
+  addTierTemplate,
   THINKING_PROTOCOL_OPTIONS,
   applyThinkingPreset,
   parseCapabilityForm,
+  type ModelPreview,
   serializeCapabilityForm,
   summarizeCapabilityForm,
   type CapabilityFormState,
@@ -921,6 +973,8 @@ const modelConfigError = ref('')
 const configRefreshError = ref('')
 const showRawCapabilitiesJson = ref(false)
 const showSwitchFields = ref(false)
+const showRequestPreview = ref(true)
+const previewEffort = ref<string>('high')
 const capForm = ref<CapabilityFormState>(parseCapabilityForm('{}'))
 
 // 表单对象
@@ -938,7 +992,33 @@ const capabilitySummary = computed(() => summarizeCapabilityForm(capForm.value))
 const activeThinkingOptionHint = computed(() => {
   const matched = THINKING_PROTOCOL_OPTIONS.find(opt => opt.value === capForm.value.thinkingMode)
   if (matched) return matched.hint
-  return '检测到自定义 JSON 结构，上方常见选项仍可调整，原有未知字段会保留。'
+  return '检测到自定义 JSON 结构，可直接展开编辑纯 JSON 或通过上方档位辅助调整。'
+})
+const previewData = ref<ModelPreview>()
+const previewError = ref('')
+const previewInfo = computed(() => previewData.value?.diagnostics[previewEffort.value])
+watch(() => ({
+  id: editingModel.value?.id,
+  providerCapabilities: mForm.value.provider_capabilities,
+  maxTokens: mForm.value.max_tokens || DEFAULT_MODEL_MAX_TOKENS,
+  contextWindow: mForm.value.context_window || DEFAULT_MODEL_CONTEXT_WINDOW,
+  visible: showRequestPreview.value,
+}), ({ visible, ...draft }, _, onCleanup) => {
+  previewData.value = undefined
+  previewError.value = ''
+  if (!visible || !draft.id) return
+  let current = true
+  const timer = window.setTimeout(async () => {
+    try {
+      const result = await invoke<ModelPreview>('preview_model_request', draft)
+      if (!current) return
+      if (!result.tiers.includes(previewEffort.value)) previewEffort.value = 'high'
+      previewData.value = result
+    } catch (error) {
+      if (current) previewError.value = String(error)
+    }
+  }, 180)
+  onCleanup(() => { current = false; window.clearTimeout(timer) })
 })
 
 interface ApiKeyItem {
@@ -1246,6 +1326,19 @@ function onRawCapabilitiesInput() {
   if (capForm.value.switchField.trim()) {
     showSwitchFields.value = true
   }
+}
+
+function applyPureJsonTiersTemplate() {
+  try {
+    mForm.value.provider_capabilities = addTierTemplate(mForm.value.provider_capabilities)
+    modelConfigError.value = ''
+  } catch (error) {
+    modelConfigError.value = String(error)
+    return
+  }
+  capForm.value = parseCapabilityForm(mForm.value.provider_capabilities)
+  showSwitchFields.value = false
+  showRawCapabilitiesJson.value = true
 }
 
 async function saveModelConfig() {

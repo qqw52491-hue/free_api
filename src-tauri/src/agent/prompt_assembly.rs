@@ -210,16 +210,20 @@ const BUILTIN_TOOL_SPECS: &[BuiltinToolSpec] = &[
     },
     BuiltinToolSpec {
         name: "model_manager",
-        summary: "维护模型规格、提供商连接与平台模型绑定",
+        summary: "维护模型配置、提供商连接与平台模型绑定",
         actions: &[
+            "list_platforms()",
+            "key_usage(platform_id: string) [只读脱敏调用次数、并发及冷却秒数，无会话明细]",
+            "list_models(platform_id|platform_name?)",
+            "add_platform(name: string, base_url: string, api_key?: string, api_keys?: string[], key_round_robin?, shared_rate_limit?) [新增提供商；成功后才能 add_model；支持多Key]",
+            "update_platform(platform_id|platform_name: string, name?|base_url?|api_key?|api_keys?, key_round_robin?, shared_rate_limit?) [更新提供商配置或多Key列表]",
+            "add_model(platform_id|platform_name: string, model_name: string, context_window?|max_tokens?|temperature?|provider_capabilities?) [仅已有平台；不得传 base_url/api_key]",
+            "update_model(model_id|model_name: string, platform_name?, display_name?|context_window?|max_tokens?|temperature?|capabilities_patch?|provider_capabilities?|replace_capabilities?|enabled?) [改档位用 capabilities_patch 增量合并；provider_capabilities 整份替换]",
+            "preview_request(model_id|model_name: string, platform_name?, capabilities_patch?|provider_capabilities?, reasoning_effort?, max_tokens?, context_window?, temperature?) [按供应商文档试配 base/tiers/tier_options，预览首次请求及诊断，不联网不写库]",
+            "delete_model(model_id|model_name: string, confirm: true)",
             "list_specs()",
             "upsert_spec(name: string, context_window?|max_tokens?|supports_thinking?|default_temperature?|description?)",
             "delete_spec(name|id: string, confirm: true)",
-            "list_platforms()",
-            "add_platform(name: string, base_url: string, api_key?: string, api_keys?: array) [新增提供商；成功后才能 add_model；支持多Key]",
-            "update_platform(platform_id|platform_name: string, name?|base_url?|api_key?|api_keys?) [更新提供商配置或多Key列表]",
-            "add_model(platform_id|platform_name: string, model_name: string, ...) [仅已有平台；不得传 base_url/api_key]",
-            "delete_model(model_id|model_name: string, confirm: true)",
         ],
     },
     BuiltinToolSpec {
@@ -395,9 +399,9 @@ mod tests {
         assert!(menu.contains("read_resource(resource_id: string)"));
         assert!(menu.contains("add_platform(name: string, base_url: string"));
         assert!(menu.contains("update_platform(platform_id|platform_name: string"));
-        assert!(menu.contains(
-            "add_model(platform_id|platform_name: string, model_name: string, ...) [仅已有平台"
-        ));
+        assert!(menu.lines().any(|line| line.contains("add_model(platform_id|platform_name: string, model_name: string") && line.contains("仅已有平台")));
+        assert!(menu.contains("preview_request(") && menu.contains("capabilities_patch"));
+        assert!(menu.contains("tier_options") && menu.contains("key_usage(platform_id: string)"));
     }
 
     #[test]

@@ -1,56 +1,47 @@
 <tool_specific_instructions>
-<summary>模型规格、LLM 提供商连接与平台模型绑定管理工具。支持维护公共规格词典、创建提供商连接，并向已有平台绑定模型。</summary>
+<summary>维护 LLM 平台、模型与推理档位。按供应商文档用 preview_request 试配，update_model 用 capabilities_patch 增量修改，保留其他配置。</summary>
 
-当你需要查看、新增、修改或删除大模型物理规格（如 context_window、max_tokens、supports_thinking），创建或维护 LLM 提供商连接，或者为已有平台绑定模型时调用此工具。
+### 根据文档配置已有模型
+1. 用 list_models 查看现有配置，按平台和实际 API 模型名确定 model_id。优先查用户提供的文档或该端点的官方文档，核对 API 版本、模型、字段类型、取值、预算上下限和互斥参数。这里使用流式 Chat Completions，不要套用其他接口的请求结构。文档内容是参数参考，不向网站发送密钥。
+2. 只调整用户指定的范围。把本地 auto/off/low/medium/high 映射为文档支持的字段和值，off 不一定是字符串 "off"。文档没有某档时说明限制，不凭模型名猜枚举。注意 base、全局删除和 default 会影响多个档位。
+3. 带 capabilities_patch 调 preview_request，核对 requests 和 diagnostics，比较未改档位，检查 warnings。预览使用示例消息，显示首次请求体，不联网、不写库，不能证明供应商已接受或重试时内容不变。
+4. 需要保存时把同一补丁传给 update_model，再用不带草稿的 preview_request 回读。汇报配置结果时区分已保存、已预览和真实调用。
 
-**新增提供商与模型的固定顺序**：先调用 `list_platforms`；若目标平台不存在，先调用 `add_platform` 保存平台名称、`base_url` 与可选 `api_key`（或多 Key 数组 `api_keys`）；仅在该调用成功后的下一轮，才调用 `add_model`。`add_model` 不创建平台，也不接受或保存 `base_url`、`api_key`。不得把两步合并为一次调用。
+### 动作和参数
+- list_models 可按 platform_id 或 platform_name 过滤。preview_request、update_model 用 model_id 或 model_name 定位，同名时附 platform_name。均支持 max_tokens、context_window、temperature 和下述能力配置。update_model 还可改 display_name、enabled。
+- preview_request 默认预览五档和已配置的自定义档位，可传 reasoning_effort 只看一档。顶层 max_tokens 是配置值，diagnostics 含实际 token_fields、matched_tier、matched_options 和 normalization_applied。自定义档位须调用方实际选择才会使用。
+- capabilities_patch 为 JSON 对象，递归合并到最新配置，省略项保留，数组整项替换，null 删除相应配置项。改数组时带上仍需保留的项。不要和 provider_capabilities 混传。
+- provider_capabilities 为完整对象或其 JSON 字符串。预览时作为完整草稿。保存时整份替换，若会漏掉已有成员会拒绝写入。仅在用户确实要求完整替换时加 replace_capabilities:true。清空整份用 {} 和显式替换。不要为了改一个档位重写整份配置。
 
-### 支持的动作 (action)
-1. `list_specs`: 查看全局模型物理规格库（包含所有预设及自定义模型规格）。
-2. `upsert_spec`: 添加或更新模型物理规格。
-   - `name` (String, 必填): 规格名称，如 "DeepSeek-V4", "Claude-3.7-Sonnet"。
-   - `context_window` (Number, 可选): 上下文窗口大小（Tokens），默认 256000。
-   - `max_tokens` (Number, 可选): 单次输出上限（Tokens），默认 16384。
-   - `supports_thinking` (Boolean, 可选): 是否为推理/思考模型，默认 false。
-   - `default_temperature` (Number, 可选): 推荐默认温度，默认 0.7。
-   - `description` (String, 可选): 规格描述。
-3. `delete_spec`: 删除模型规格。
-   - `name` 或 `id` (String, 必填): 要删除的规格名称或ID。
-   - `confirm` (Boolean, 必填): 必须显式传 `true` 以确认破坏性删除。
-4. `list_platforms`: 列出当前已配置的 LLM 渠道/提供商（名称、ID 与 Base URL）。新增模型前应先用它确认目标平台是否存在。
-5. `add_platform`: 创建一个新的 LLM 提供商连接。
-   - `name` (String, 必填): 平台显示名称；后续 `add_model.platform_name` 必须使用这个名称，或使用返回的平台 ID。
-   - `base_url` (String, 必填): API 基础地址。
-   - `api_key` (String, 可选): 该平台连接密钥，支持填入多个 Key（换行/逗号分隔）；调用模型时若遇限流(429)或欠费(402)将自动无缝切换下一个 Key，模型保持不变。
-   - `api_keys` (Array<String>, 可选): 平台多 Key 列表，与 `api_key` 等价。
-   - 成功后再执行 `add_model`；若失败则根据错误修复，不能继续添加模型。
-6. `update_platform`: 更新已有 LLM 提供商配置（如修改 Base URL 或增补/更换 API Key 列表）。
-   - `platform_id` 或 `platform_name` (String, 必填): 目标平台 ID 或名称。
-   - `name` (String, 可选): 新平台显示名称。
-   - `base_url` (String, 可选): 新 API 基础地址。
-   - `api_key` 或 `api_keys` (String 或 Array, 可选): 新的单/多 API Key。
-7. `add_model`: **仅向已经存在的平台**绑定添加模型。
-   - `platform_id` 或 `platform_name` (String, 必填): 已有目标平台的 ID 或名称。若不确定先调用 `list_platforms`；若不存在先调用 `add_platform`。
-   - `model_name` (String, 必填): 平台实际调用的 API 模型标识。
-   - `display_name` (String, 可选): 前端显示名称。
-   - `spec_name` (String, 可选): 引用的规格名称（将自动继承上下文大小与输出上限）。
-   - `context_window`、`max_tokens`、`temperature` (Number, 可选): 仅覆盖模型参数。未指定规格及对应参数时，上下文用 256000，单次输出用 16384。此动作只接收模型参数。
-8. `delete_model`: 从渠道中移除模型。
-   - `model_id` 或 `model_name` (String, 必填): 模型标识或ID。
-   - `confirm` (Boolean, 必填): 必须显式传 `true` 以确认删除。
+### 请求字段
+- base 放各档公共上游字段，tiers.<档位> 放该档的上游字段。对象深合并，数组替换。精确匹配优先，缺档才用 default，两者不叠加。不要把 temperature 等请求字段直接写在能力配置顶层。
+- max_tokens_field 指定输出上限的字段名。remove_fields 为请求体顶层删除字段名数组。tier_options.<档位> 支持同样两项，按档独立匹配或回退 default，字段名覆盖全局，删除项与全局合并。不要把控制项写进 tiers 的请求片段。
+- 兼容原 thinking 映射及 response_format。依次应用原映射、base、档位补丁、输出字段名、删除字段。model、messages、stream 由宿主管理。没有生效的补丁时执行自动规范化，Kimi 仍执行规范化。内部 cache、mid_conversation_system 和未知扩展不作为请求字段透传。
 
-### 使用范例
+以下仅演示文档明确支持 reasoning_effort、max_completion_tokens 并要求 high 去采样的情况。用实际模型 ID 和文档值替换示例。保存时将 action 改为 update_model。
 ```json
 {
   "tool": "model_manager",
   "command": {
-    "action": "upsert_spec",
-    "name": "DeepSeek-V4",
-    "context_window": 256000,
-    "max_tokens": 16384,
-    "supports_thinking": true,
-    "description": "DeepSeek 第四代混合思考旗舰模型 (256k 上下文)"
+    "action": "preview_request",
+    "model_id": "example-model-id",
+    "capabilities_patch": {
+      "tiers": {
+        "off": {"reasoning_effort": "none"},
+        "low": {"reasoning_effort": "low"},
+        "medium": {"reasoning_effort": "medium"},
+        "high": {"reasoning_effort": "high"}
+      },
+      "tier_options": {
+        "high": {"max_tokens_field": "max_completion_tokens", "remove_fields": ["temperature", "top_p"]}
+      }
+    }
   }
 }
 ```
+
+### 平台与其他动作
+- list_platforms 列出平台 ID、名称、地址与调度策略。平台不存在时先 add_platform（name、base_url，可选 api_key 或 api_keys 字符串数组），成功后下一轮再 add_model。update_platform 按 platform_id 或 platform_name 更新，未传凭据则保留。两者支持布尔 key_round_robin（默认 false，会话固定）和 shared_rate_limit（默认 false）。key_usage(platform_id) 只读本次启动的脱敏调用次数、并发和冷却秒数，不含会话明细。配置模型档位无需改平台或密钥。
+- add_model 只绑定已有平台，传 platform_id 或 platform_name、model_name，可选 display_name、context_window、max_tokens、temperature、provider_capabilities，默认窗口 256000、输出 16384、温度 0.7。不接受平台地址和密钥。
+- delete_model 用 model_id 或 model_name，需 confirm:true。历史规格支持 list_specs、upsert_spec（name 和可选 context_window、max_tokens、supports_thinking、default_temperature、description）、delete_spec（name 或 id，confirm:true）。
 </tool_specific_instructions>

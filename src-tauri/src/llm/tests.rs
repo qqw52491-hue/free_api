@@ -156,10 +156,129 @@
     }
 
     #[test]
+    fn pure_json_tiers_base_and_remove_fields_merge_nested_and_protect_core_keys() {
+        let profile = r#"{
+            "max_tokens_field": "max_completion_tokens",
+            "base": {
+                "model": "hijacked-model",
+                "parallel_tool_calls": true,
+                "thinking": { "type": "enabled" }
+            },
+            "tiers": {
+                "off": {
+                    "thinking": { "type": "disabled" }
+                },
+                "high": {
+                    "stream": false,
+                    "thinking": { "budget_tokens": 16384 }
+                },
+                "default": {
+                    "thinking": { "budget_tokens": 4096 }
+                }
+            },
+            "remove_fields": ["temperature", "top_p", "stream", "messages"]
+        }"#;
+
+        let high = with_capabilities(profile).build_body(&[], "high");
+        assert_eq!(high["model"], "configured-model");
+        assert_eq!(high["stream"], true);
+        assert!(high.get("messages").is_some());
+        assert_eq!(high["max_completion_tokens"], 512);
+        assert!(high.get("max_tokens").is_none());
+        assert_eq!(high["parallel_tool_calls"], true);
+        assert_eq!(high["thinking"]["type"], "enabled");
+        assert_eq!(high["thinking"]["budget_tokens"], 16384);
+        assert!(high.get("temperature").is_none());
+        assert!(high.get("top_p").is_none());
+
+        let off = with_capabilities(profile).build_body(&[], "off");
+        assert_eq!(off["thinking"]["type"], "disabled");
+        assert!(off["thinking"].get("budget_tokens").is_none());
+
+        let auto = with_capabilities(profile).build_body(&[], "auto");
+        assert_eq!(auto["thinking"]["type"], "enabled");
+        assert_eq!(auto["thinking"]["budget_tokens"], 4096);
+    }
+
+    #[test]
+    fn legacy_thinking_supports_dot_path_nested_effort_field() {
+        let profile = r#"{
+            "thinking": {
+                "field": "thinking",
+                "enabled_value": { "type": "enabled" },
+                "disabled_value": { "type": "disabled" },
+                "effort": {
+                    "field": "thinking.budget_tokens",
+                    "map": { "low": 2048, "medium": 8192, "high": 32768 }
+                }
+            }
+        }"#;
+        let medium = with_capabilities(profile).build_body(&[], "medium");
+        assert_eq!(medium["thinking"]["type"], "enabled");
+        assert_eq!(medium["thinking"]["budget_tokens"], 8192);
+    }
+
+    #[test]
     fn transient_retry_backoff_is_exponential_but_bounded() {
         use super::transient_retry_backoff_ms;
         assert_eq!(transient_retry_backoff_ms(0), 1_000);
         assert_eq!(transient_retry_backoff_ms(3), 8_000);
         assert_eq!(transient_retry_backoff_ms(4), 15_000);
         assert_eq!(transient_retry_backoff_ms(19), 15_000);
+    }
+
+    #[test]
+    fn unrelated_profiles_do_not_disable_family_defaults() {
+        let mut cfg = config("gpt-5", "https://example.test/v1");
+        cfg.max_tokens = 4096;
+        let original = cfg.build_body(&[], "off");
+        assert_eq!(original["max_completion_tokens"],4096);
+        assert!(original.get("temperature").is_none());
+        for raw in [
+            r#"{"temperature":0.2,"max_tokens":1234}"#,
+            r#"{"cache":{"block_size":64},"mid_conversation_system":true}"#,
+            r#"{"tiers":{"high":{"temperature":0.2}},"tier_options":{"high":{"remove_fields":["top_p"]}}}"#,
+            r#"{"base":{"stream":false},"remove_fields":["messages"],"thinking":{"field":"model","disabled_value":"x"}}"#,
+            r#"{"tiers":{"off":[]},"base":{},"remove_fields":["nonexistent"]}"#,
+        ] {
+            cfg.provider_capabilities = raw.into();
+            assert_eq!(cfg.build_body(&[],"off"),original,"{raw}");
+            assert_eq!(cfg.preview_requests(Some("off"))["diagnostics"]["off"]["normalization_applied"],true);
+        }
+        cfg.provider_capabilities = r#"{"foo":"ignored","base":{"stream":false}}"#.into();
+        assert_eq!(cfg.preview_requests(None)["warnings"].as_array().unwrap().len(),2);
+    }
+
+    #[test]
+    fn options_are_per_tier_and_custom_tiers_are_previewed() {
+        let cfg=with_capabilities(r#"{
+            "base":{"stop":["before"],"extra":{"keep":1}},
+            "max_tokens_field":"max_completion_tokens","remove_fields":["top_p"],
+            "tiers":{"extreme":{"max_tokens":333,"extra":{"level":3},"stop":["after"]}},
+            "tier_options":{"extreme":{"max_tokens_field":"output_limit","remove_fields":["temperature","stream"]},"off":{"max_tokens_field":"max_tokens"}}
+        }"#);
+        let result=cfg.preview_requests(None);
+        let extra=&result["requests"]["extreme"];
+        assert_eq!(extra["output_limit"],333);
+        assert_eq!(extra["extra"]["keep"],1);
+        assert_eq!(extra["stream"],true);
+        assert_eq!(extra["stop"],serde_json::json!(["after"]));
+        for k in ["top_p","temperature","max_tokens","max_completion_tokens","tier_options","remove_fields"] {
+            assert!(extra.get(k).is_none(),"{k}");
+        }
+        assert_eq!(result["requests"]["off"]["max_tokens"],512);
+        assert_eq!(result["requests"]["auto"]["max_completion_tokens"],512);
+        assert!(result["requests"]["auto"].get("temperature").is_some());
+        assert_eq!(result["diagnostics"]["extreme"]["token_fields"]["output_limit"],333);
+    }
+
+    #[test]
+    fn tier_limit_wins_over_base_provider_field() {
+        let cfg = with_capabilities(r#"{
+            "max_tokens_field":"max_completion_tokens",
+            "base":{"max_completion_tokens":5000},
+            "tiers":{"low":{"max_tokens":1024}}
+        }"#);
+        assert_eq!(cfg.build_body(&[], "low")["max_completion_tokens"], 1024);
+        assert_eq!(cfg.build_body(&[], "high")["max_completion_tokens"], 5000);
     }

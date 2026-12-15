@@ -26,6 +26,8 @@ pub(crate) fn model_limit_or_default(value: i64, default: i64) -> i64 {
 }
 
 pub(crate) mod key_pool;
+mod capabilities;
+pub(crate) use capabilities::profile_warnings;
 
 // ========================================================================
 // ModelConfig — 从数据库解析的模型配置，含平台适配参数
@@ -76,7 +78,7 @@ impl ModelConfig {
         // 自愈：滚动迁移可能在旧库或并发启动时尚未补齐。每种缺列只尝试一次，
         // 并保留原始查询错误，避免把数据库故障静默吞掉。
         for _ in 0..=4 {
-            match Self::query_model_row(conn, model_id) {
+            match Self::from_conn_readonly(conn, model_id) {
                 Ok(result) => return Ok(result),
                 Err(error) if error.contains("no such column: m.provider_capabilities") => {
                     let _ = conn.execute(
@@ -98,10 +100,10 @@ impl ModelConfig {
                 Err(error) => return Err(error),
             }
         }
-        Self::query_model_row(conn, model_id)
+        Self::from_conn_readonly(conn, model_id)
     }
 
-    fn query_model_row(conn: &rusqlite::Connection, model_id: &str) -> Result<Self, String> {
+    pub(crate) fn from_conn_readonly(conn: &rusqlite::Connection, model_id: &str) -> Result<Self, String> {
         let (
             model_id,
             platform_name,
@@ -200,6 +202,10 @@ impl ModelConfig {
         messages: &[serde_json::Value],
         reasoning_effort: &str,
     ) -> serde_json::Value {
+        self.construct_request(messages, reasoning_effort).0
+    }
+
+    fn construct_request(&self, messages: &[Value], reasoning_effort: &str) -> (Value, bool) {
         let local_temp = if self.temperature == 0.0 {
             0.6
         } else {
@@ -213,8 +219,7 @@ impl ModelConfig {
             (self.temperature, 1.0)
         };
 
-        let effective_max_tokens = model_limit_or_default(self.max_tokens, DEFAULT_MODEL_MAX_TOKENS)
-            .max(8_192);
+        let effective_max_tokens = model_limit_or_default(self.max_tokens, DEFAULT_MODEL_MAX_TOKENS);
 
         let mut body = json!({
             "model": self.model_name,
@@ -245,7 +250,8 @@ impl ModelConfig {
         // 基于家族指纹识别（Kimi、OpenAI o系列、DeepSeek R1、Claude等）对请求体执行参数白名单清洗。
         // 若未配自定义画像，或属于严格敏感采样模型（如 Kimi-K3），确保敏感采样参数被剥离，防止 400 Bad Request
         let family = crate::agent::model_filter::detect_model_family(&self.model_name, &self.base_url);
-        if !has_custom_profile || family == crate::agent::model_filter::ModelFamily::KimiReasoning {
+        let normalized = !has_custom_profile || family == crate::agent::model_filter::ModelFamily::KimiReasoning;
+        if normalized {
             crate::agent::model_filter::sanitize_and_normalize_body(
                 &mut body,
                 family,
@@ -264,10 +270,11 @@ impl ModelConfig {
             });
         }
 
-        body
+        (body, normalized)
     }
 
     /// 将模型级 capability profile 映射到 OpenAI 兼容请求字段。
+    /// 支持传统结构化字段与纯 JSON 补丁 (`base` / `tiers` / `remove_fields` / `max_tokens_field`)。
     /// profile 缺失、不是对象或字段无效时安全降级为通用请求，返回 false；成功应用返回 true。
     pub fn apply_provider_capabilities(&self, body: &mut Value, preference: &str) -> bool {
         let profile: Value = match serde_json::from_str::<Value>(&self.provider_capabilities) {
@@ -278,69 +285,100 @@ impl ModelConfig {
         if profile.as_object().map(|o| o.is_empty()).unwrap_or(true) {
             return false;
         }
-        // 平台级 API 格式：如火山方舟需要 response_format: json_object 强制 JSON 输出模式。
+        let mut applied = false;
+        // 平台级 API 格式：如需要 response_format: json_object 强制 JSON 输出模式。
         if let Some(response_format) = profile.get("response_format") {
             if let Some(object) = body.as_object_mut() {
                 object.insert("response_format".to_string(), response_format.clone());
+                applied = true;
             }
         }
 
-        let Some(thinking) = profile.get("thinking").and_then(Value::as_object) else {
-            return true;
-        };
-        let field = thinking
-            .get("field")
-            .and_then(Value::as_str)
-            .filter(|name| !name.trim().is_empty())
-            .unwrap_or("thinking");
-        let force_enabled = thinking
-            .get("force_enabled")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let enabled = force_enabled || preference != "off";
-        let value_key = if enabled {
-            "enabled_value"
-        } else {
-            "disabled_value"
-        };
-        if let Some(value) = thinking.get(value_key) {
-            if let Some(object) = body.as_object_mut() {
-                object.insert(field.to_string(), value.clone());
+        if let Some(thinking) = profile.get("thinking").and_then(Value::as_object) {
+            let field = thinking
+                .get("field")
+                .and_then(Value::as_str)
+                .filter(|name| !name.trim().is_empty())
+                .unwrap_or("thinking");
+            let force_enabled = thinking
+                .get("force_enabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let enabled = force_enabled || preference != "off";
+            let value_key = if enabled {
+                "enabled_value"
+            } else {
+                "disabled_value"
+            };
+            if let Some(value) = thinking.get(value_key) {
+                applied |= set_json_path(body, field, value.clone());
+            }
+            if enabled {
+                if thinking
+                    .get("remove_sampling_when_enabled")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                {
+                    if let Some(object) = body.as_object_mut() {
+                        applied |= object.remove("temperature").is_some();
+                        applied |= object.remove("top_p").is_some();
+                    }
+                }
+                if let Some(effort) = thinking.get("effort").and_then(Value::as_object) {
+                    let effort_field = effort
+                        .get("field")
+                        .and_then(Value::as_str)
+                        .filter(|name| !name.trim().is_empty())
+                        .unwrap_or("reasoning_effort");
+                    let mapped = effort
+                        .get("map")
+                        .and_then(Value::as_object)
+                        .and_then(|mapping| mapping.get(preference).or_else(|| mapping.get("default")))
+                        .cloned()
+                        .or_else(|| effort.get("default").cloned());
+                    if let Some(value) = mapped {
+                        applied |= set_json_path(body, effort_field, value);
+                    }
+                }
             }
         }
-        if !enabled {
-            return true;
+
+        let options = capabilities::tier(&profile["tier_options"], preference);
+        let target = capabilities::token_field(&profile, preference);
+        let selected = capabilities::tier(&profile["tiers"], preference);
+        if let Some(patch) = profile.get("base") {
+            applied |= deep_merge_request_body(body, patch, true);
         }
-        if thinking
-            .get("remove_sampling_when_enabled")
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
-        {
-            if let Some(object) = body.as_object_mut() {
-                object.remove("temperature");
-                object.remove("top_p");
+        if let Some(patch) = selected {
+            applied |= deep_merge_request_body(body, patch, true);
+        }
+        if let Some(object) = body.as_object_mut() {
+            if let Some(field) = target {
+                // Tier limits override base limits even when they use different spellings.
+                let explicit = |patch: &Value| patch.get(field)
+                    .or_else(|| patch.get("max_tokens")).cloned();
+                let limit = selected.and_then(explicit)
+                    .or_else(|| explicit(&profile["base"]))
+                    .or_else(|| object.get("max_tokens").cloned())
+                    .or_else(|| object.get("max_completion_tokens").cloned());
+                if let Some(limit) = limit {
+                    object.remove("max_tokens");
+                    object.remove("max_completion_tokens");
+                    object.insert(field.to_owned(), limit);
+                    applied = true;
+                }
+            }
+            for source in std::iter::once(&profile).chain(options) {
+                if let Some(fields) = source["remove_fields"].as_array() {
+                    for key in fields.iter().filter_map(Value::as_str).map(str::trim) {
+                        if !key.is_empty() && !is_protected_body_key(key) {
+                            applied |= object.remove(key).is_some();
+                        }
+                    }
+                }
             }
         }
-        let Some(effort) = thinking.get("effort").and_then(Value::as_object) else {
-            return true;
-        };
-        let effort_field = effort
-            .get("field")
-            .and_then(Value::as_str)
-            .filter(|name| !name.trim().is_empty())
-            .unwrap_or("reasoning_effort");
-        let mapped = effort
-            .get("map")
-            .and_then(Value::as_object)
-            .and_then(|mapping| mapping.get(preference).or_else(|| mapping.get("default")))
-            .cloned()
-            .or_else(|| effort.get("default").cloned());
-        if let Some(value) = mapped {
-            if let Some(object) = body.as_object_mut() {
-                object.insert(effort_field.to_string(), value);
-            }
-        }
-        true
+        applied
     }
 
     /// 火山方舟 OpenAI 兼容 Chat 端点。
@@ -415,6 +453,72 @@ impl ModelConfig {
             );
         }
     }
+}
+
+fn is_protected_body_key(key: &str) -> bool {
+    matches!(key, "model" | "messages" | "stream")
+}
+
+fn deep_merge_request_body(target: &mut Value, patch: &Value, is_root: bool) -> bool {
+    let (Some(target_obj), Some(patch_obj)) = (target.as_object_mut(), patch.as_object()) else {
+        return false;
+    };
+    let mut applied = false;
+    for (k, v) in patch_obj {
+        if is_root && is_protected_body_key(k) {
+            continue;
+        }
+        if let Some(existing) = target_obj.get_mut(k) {
+            if existing.is_object() && v.is_object() {
+                applied |= deep_merge_request_body(existing, v, false);
+                continue;
+            }
+        }
+        target_obj.insert(k.clone(), v.clone());
+        applied = true;
+    }
+    applied
+}
+
+fn set_json_path(target: &mut Value, path: &str, value: Value) -> bool {
+    let segments: Vec<&str> = path
+        .split('.')
+        .map(str::trim)
+        .filter(|segment| !segment.is_empty())
+        .collect();
+    let Some(first) = segments.first() else {
+        return false;
+    };
+    if is_protected_body_key(first) {
+        return false;
+    }
+
+    if !target.is_object() {
+        *target = Value::Object(serde_json::Map::new());
+    }
+    let mut current = target;
+    for segment in &segments[..segments.len() - 1] {
+        let obj = match current.as_object_mut() {
+            Some(o) => o,
+            None => return false,
+        };
+        if !obj.get(*segment).map(|v| v.is_object()).unwrap_or(false) {
+            obj.insert((*segment).to_string(), Value::Object(serde_json::Map::new()));
+        }
+        current = obj.get_mut(*segment).expect("object segment inserted");
+    }
+
+    let leaf = segments[segments.len() - 1];
+    if let Some(obj) = current.as_object_mut() {
+        if let Some(existing) = obj.get_mut(leaf) {
+            if existing.is_object() && value.is_object() {
+                return deep_merge_request_body(existing, &value, false);
+            }
+        }
+        obj.insert(leaf.to_string(), value);
+        return true;
+    }
+    false
 }
 
 /// 解析文本中的所有 API Key 项（支持对象数组结构 [{"key": "...", "enabled": true}]）
