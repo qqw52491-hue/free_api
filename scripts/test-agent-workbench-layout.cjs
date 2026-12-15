@@ -334,8 +334,8 @@ const mkStep = (n, extra = {}) => ({ id: 'step-' + n, stepId: n, tool: 'read', a
 // Hidden stream container must not clobber workerPosition.top.
 const onStreamScrollCode = streamSource.slice(streamSource.indexOf('function onStreamScroll(event: Event)'), streamSource.indexOf('function resumeLiveFollow()'));
 const workerPos = { top: 315, plans: {} };
-const scrollFn = new Function('props', 'isNearBottom', 'navigationLeavingBottom', 'followLiveTail', 'scheduleQuestionPosition',
-    compile(onStreamScrollCode) + ';return onStreamScroll')({ workerPosition: workerPos }, () => false, false, vue.ref(false), () => {});
+const scrollFn = new Function('props', 'isNearBottom', 'navigationLeavingBottom', 'followLiveTail', 'programmaticScrollTop', 'followLatest', 'scheduleQuestionPosition',
+    compile(onStreamScrollCode) + ';return onStreamScroll')({ workerPosition: workerPos }, () => false, false, vue.ref(false), null, () => {}, () => {});
 scrollFn({ currentTarget: { scrollTop: 0, clientHeight: 0, clientWidth: 0 } });
 assert.equal(workerPos.top, 315);
 scrollFn({ currentTarget: { scrollTop: 420, clientHeight: 500, clientWidth: 400 } });

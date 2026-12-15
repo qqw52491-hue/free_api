@@ -63,10 +63,6 @@
 
 /* 浮动跟随最新 */
 .follow-latest {
-    position: sticky;
-    z-index: 4;
-    top: 8px;
-    align-self: flex-end;
     border: 1px solid rgba(var(--theme-foreground-rgb), 0.15);
     border-radius: 999px;
     padding: 4px 10px;
@@ -1207,15 +1203,16 @@
 }
 
 .stream-sticky-actions {
-    position: sticky;
-    top: 8px;
+    position: absolute;
+    top: 12px;
+    left: var(--agent-gutter, 24px);
     z-index: 20;
-    align-self: flex-start;
     display: flex;
     align-items: center;
     gap: 8px;
-    margin-bottom: -32px;
     pointer-events: none;
+    -webkit-user-select: none;
+    user-select: none;
 }
 
 .stream-sticky-actions > * {
@@ -1224,8 +1221,7 @@
 
 .stream-view-toggle.floating-view-toggle {
     margin-right: 0;
-    backdrop-filter: blur(12px);
-    background: rgba(var(--theme-rgb-base, 18, 18, 22), 0.85);
+    background: rgba(var(--theme-rgb-base, 18, 18, 22), 0.94);
     border: 1px solid rgba(var(--theme-foreground-rgb), 0.14);
     box-shadow: var(--theme-shadow, 0 4px 16px rgba(0, 0, 0, 0.4));
 }
@@ -3132,8 +3128,10 @@ button.root-row {
         width: 100% !important;
         margin: 6px 0 !important;
     }
+    .stream-sticky-actions {
+        top: 8px;
+    }
     .follow-latest {
-        top: 4px !important;
         font-size: 10px !important;
         padding: 3px 8px !important;
     }

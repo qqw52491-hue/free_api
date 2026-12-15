@@ -153,7 +153,7 @@ const navigation = vm.runInNewContext(compiled(navigationSource), {
         return !id.includes('missing');
     } } },
     nextTick: vue.nextTick,
-    CSS: { escape: id => id }, followLiveTail, activeQuestionId, scrollRafId: 42, navigationLeavingBottom: false,
+    CSS: { escape: id => id }, followLiveTail, activeQuestionId, scrollRafId: 42, programmaticScrollTop: null, navigationLeavingBottom: false,
     requestAnimationFrame: callback => { queuedFollow = callback; return 43; },
     cancelAnimationFrame: id => { calls.push(['cancel', id]); queuedFollow = null; },
     getSelectionIn,
@@ -237,6 +237,46 @@ async function verifyNavigation() {
     assert.equal(selection.isCollapsed, false);
     navigation.onSelectionEscape({ key: 'Escape' });
     assert.equal(selection.isCollapsed, true);
+
+    // Programmatic tail scroll must not flip followLiveTail off when new content grows scrollHeight > BOTTOM_THRESHOLD_PX before scroll fires.
+    scroller.scrollHeight = 2000;
+    scroller.scrollTop = 1200;
+    navigation.resumeLiveFollow();
+    assert.equal(followLiveTail.value, true);
+    assert.equal(typeof queuedFollow, 'function');
+    queuedFollow(); queuedFollow = null;
+    assert.equal(scroller.scrollTop, 2000);
+    scroller.scrollHeight = 2720;
+    navigation.onStreamScroll({ currentTarget: scroller });
+    assert.equal(followLiveTail.value, true, 'programmatic scroll race with growing scrollHeight keeps followLiveTail true');
+    assert.equal(typeof queuedFollow, 'function', 'lagging behind after programmatic scroll re-queues followLatest');
+    queuedFollow(); queuedFollow = null;
+    assert.equal(scroller.scrollTop, 2720);
+
+    // Real user upward scroll away from programmaticScrollTop still detaches immediately.
+    scroller.scrollHeight = 3500;
+    queuedFollow = null;
+    navigation.followLatest();
+    assert.equal(typeof queuedFollow, 'function');
+    queuedFollow(); queuedFollow = null;
+    assert.equal(scroller.scrollTop, 3500);
+    scroller.scrollTop = 2500;
+    navigation.onStreamScroll({ currentTarget: scroller });
+    assert.equal(followLiveTail.value, false, 'user scrolling upward detaches followLiveTail immediately');
+
+    // Structural checks: floating view toggle stays outside scrolling .process-tree and without backdrop-filter.
+    const streamCss = fs.readFileSync(path.join(root, 'agent-chat-stream.css'), 'utf8');
+    const stickyIdx = component.indexOf('class="stream-sticky-actions"');
+    const processTreeIdx = component.indexOf('class="process-tree"');
+    const toggleIdx = component.indexOf('floating-view-toggle');
+    const followBtnIdx = component.indexOf('class="follow-latest"');
+    assert(stickyIdx > 0 && processTreeIdx > stickyIdx, 'stream-sticky-actions must sit outside .process-tree');
+    assert(toggleIdx > stickyIdx && followBtnIdx > toggleIdx, 'floating-view-toggle must precede follow-latest inside stream-sticky-actions');
+    const stickyBlock = streamCss.match(/\.stream-sticky-actions\s*\{[^}]*\}/)?.[0] || '';
+    assert.match(stickyBlock, /position:\s*absolute/);
+    const floatingToggleBlock = streamCss.match(/\.stream-view-toggle\.floating-view-toggle\s*\{[^}]*\}/)?.[0] || '';
+    assert(!floatingToggleBlock.includes('backdrop-filter'), 'floating-view-toggle must not use backdrop-filter over scrolling stream');
+
     console.log('PASS question navigation: answer presence, stable history/live projection, virtual reveal, active jump ownership and live-follow isolation');
 }
 verifyNavigation().catch(error => { console.error(error); process.exitCode = 1; });

@@ -1,9 +1,6 @@
 <template>
     <div ref="streamShell" class="agent-stream-shell" @click.capture="stopSelectionClick">
-        <AgentQuestionNav v-if="!workerPosition" :marks="questionMarks" :active-id="activeQuestionId" @select="jumpToQuestion" />
-    <div ref="streamElement" class="process-tree" data-preview-viewport :class="{ 'is-running': isRunning }" aria-label="Agent 分层执行过程" @scroll.passive="onStreamScroll">
-        <div class="stream-sticky-actions">
-            <button v-if="isRunning && !followLiveTail" type="button" class="follow-latest" @click="resumeLiveFollow">跟随最新输出</button>
+        <div v-if="!workerPosition || (isRunning && !followLiveTail)" class="stream-sticky-actions">
             <div v-if="!workerPosition" class="stream-view-toggle floating-view-toggle" @click.stop>
                 <button
                     type="button"
@@ -24,7 +21,10 @@
                     <span class="toggle-text">⚡ 全量</span>
                 </button>
             </div>
+            <button v-if="isRunning && !followLiveTail" type="button" class="follow-latest" @click="resumeLiveFollow">跟随最新输出</button>
         </div>
+        <AgentQuestionNav v-if="!workerPosition" :marks="questionMarks" :active-id="activeQuestionId" @select="jumpToQuestion" />
+    <div ref="streamElement" class="process-tree" data-preview-viewport :class="{ 'is-running': isRunning }" aria-label="Agent 分层执行过程" @scroll.passive="onStreamScroll">
 
         <div class="stream-centered-content" data-selection-gutter :class="{ 'is-ambient': streamViewMode === 'ambient' }">
             <section v-if="!currentGoal && !timelineEntries.length && !visibleLegacyMessages.length" class="empty-conversation">
@@ -1657,6 +1657,7 @@ const stepInterventions = computed<Map<AgentStepItem, StepInterventionRow[]>>(()
 function pauseLiveFollow() {
     navigationLeavingBottom = true;
     followLiveTail.value = false;
+    programmaticScrollTop = null;
     if (scrollRafId !== null) { cancelAnimationFrame(scrollRafId); scrollRafId = null; }
 }
 
@@ -3501,14 +3502,17 @@ function togglePlan(plan: PlanEntry) {
 const BOTTOM_THRESHOLD_PX = 56;
 function isNearBottom(element: HTMLElement) { return element.scrollHeight - element.scrollTop - element.clientHeight <= BOTTOM_THRESHOLD_PX; }
 let scrollRafId: number | null = null;
+let programmaticScrollTop: number | null = null;
 function followLatest() {
     if (props.viewActive && followLiveTail.value && props.isRunning && streamElement.value) {
         if (scrollRafId !== null) cancelAnimationFrame(scrollRafId);
         scrollRafId = requestAnimationFrame(() => {
-            if (props.viewActive && streamElement.value) {
-                streamElement.value.scrollTop = streamElement.value.scrollHeight;
-            }
             scrollRafId = null;
+            const el = streamElement.value;
+            if (!props.viewActive || !followLiveTail.value || !props.isRunning || !el) return;
+            const before = el.scrollTop;
+            el.scrollTop = el.scrollHeight;
+            if (el.scrollTop !== before) programmaticScrollTop = el.scrollTop;
         });
     }
 }
@@ -3519,10 +3523,15 @@ function onStreamScroll(event: Event) {
     }
     const nearBottom = isNearBottom(el);
     if (navigationLeavingBottom) {
+        programmaticScrollTop = null;
         followLiveTail.value = false;
         // Once away from the bottom, a later return can use the normal resume behavior.
         if (!nearBottom) navigationLeavingBottom = false;
+    } else if (programmaticScrollTop !== null && Math.abs(el.scrollTop - programmaticScrollTop) <= 1) {
+        programmaticScrollTop = null;
+        if (!nearBottom && followLiveTail.value && props.isRunning) followLatest();
     } else {
+        programmaticScrollTop = null;
         followLiveTail.value = nearBottom;
     }
     scheduleQuestionPosition();
@@ -3549,8 +3558,11 @@ function cancelPendingScrollRestore() {
 function applySavedStreamScroll(): boolean {
     const el = streamElement.value;
     if (!props.viewActive || !el || el.clientHeight <= 0 || el.clientWidth <= 0) return false;
+    programmaticScrollTop = null;
     if (savedAtBottom) {
+        const before = el.scrollTop;
         el.scrollTop = el.scrollHeight;
+        if (el.scrollTop !== before) programmaticScrollTop = el.scrollTop;
     } else if (savedScrollTop !== null) {
         el.scrollTop = savedScrollTop;
     } else {
@@ -3644,7 +3656,8 @@ onBeforeUnmount(() => {
     streamElement.value?.removeEventListener("touchmove", onPaneTouchCapture, true);
     streamElement.value?.removeEventListener("scroll", onPaneScrollCapture, true);
     if (thoughtScrollRaf !== null) { cancelAnimationFrame(thoughtScrollRaf); thoughtScrollRaf = null; }
-    if (scrollRafId !== null) cancelAnimationFrame(scrollRafId);
+    if (scrollRafId !== null) { cancelAnimationFrame(scrollRafId); scrollRafId = null; }
+    programmaticScrollTop = null;
     for (const frame of typewriterAnimFrames.values()) cancelAnimationFrame(frame);
     typewriterAnimFrames.clear();
     typewriterTargets.clear();
