@@ -79,7 +79,12 @@
             v-for="session in projectSessionList(project.id)"
             :key="session.id"
             class="child-leaf-row session-leaf"
-            :class="{ active: activeSessionId === session.id, 'is-draft': session.isDraft, 'is-running': isSessionRunning(session.id) }"
+            :class="{
+              active: activeSessionId === session.id,
+              'split-visible': Boolean(visibleSessionIds?.includes(session.id) && activeSessionId !== session.id),
+              'is-draft': session.isDraft,
+              'is-running': isSessionRunning(session.id),
+            }"
             @click="emit('open-session', session)"
             @dblclick="startRename(session)"
           >
@@ -99,6 +104,18 @@
               @click.stop
             />
             <span v-else class="leaf-label" :title="session.title">{{ session.title || "新对话" }}</span>
+            <button
+              type="button"
+              class="leaf-action-btn split-btn"
+              title="在右侧分屏打开"
+              aria-label="在右侧分屏打开"
+              @click.stop="emit('open-session-split', session)"
+            >
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="3" y="4" width="18" height="16" rx="2" />
+                <path d="M12 4v16" />
+              </svg>
+            </button>
             <button
               v-if="!session.isDraft"
               type="button"
@@ -339,11 +356,13 @@ const props = defineProps<{
   allModels: ModelOption[];
   activeSessionId?: string;
   activeProjectId?: string;
+  visibleSessionIds?: string[];
   drafts?: Array<{ id: string; label: string; projectId?: string; isDraft?: boolean; running?: boolean }>;
 }>();
 
 const emit = defineEmits<{
   (event: "open-session", session: TreeSessionItem): void;
+  (event: "open-session-split", session: TreeSessionItem): void;
   (event: "select-project", project: AgentProject): void;
   (event: "new-project-session", project: AgentProject): void;
   (event: "close-session", sessionId: string): void;
@@ -856,6 +875,12 @@ onMounted(() => {
   color: var(--theme-text-primary, #ffffff);
   background: var(--theme-bg-raised, #27272a);
   font-weight: 550;
+}
+
+.child-leaf-row.split-visible {
+  color: var(--theme-text-primary, #e4e4e7);
+  background: color-mix(in srgb, var(--v3-accent, #80d5bf) 10%, transparent);
+  box-shadow: inset 2px 0 0 var(--v3-accent, #80d5bf);
 }
 
 .child-leaf-row.is-draft {

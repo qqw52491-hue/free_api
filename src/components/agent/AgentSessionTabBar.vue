@@ -1,0 +1,488 @@
+<template>
+    <div
+        class="session-tab-bar"
+        :class="{
+            'is-split': isSplit,
+            'is-focused': isSplit && focused,
+            'is-drop-tail': dragOverEnd,
+        }"
+        @mousedown="emit('focus-pane')"
+        @selectstart.prevent
+        @dragover.prevent="onBarDragOver"
+        @dragleave="onBarDragLeave"
+        @drop.prevent="onBarDrop"
+    >
+        <div
+            ref="stripRef"
+            class="session-tab-strip"
+            role="tablist"
+            :aria-label="pane === 'left' ? '左侧会话标签页' : '右侧会话标签页'"
+            @wheel="onStripWheel"
+        >
+            <div
+                v-for="(tab, idx) in tabs"
+                :key="tab.id"
+                role="tab"
+                tabindex="0"
+                :aria-selected="tab.id === activeId"
+                class="session-tab-item"
+                :class="{
+                    active: tab.id === activeId,
+                    'is-draft': tab.isDraft,
+                    'has-project': Boolean(tab.projectName),
+                    'is-drop-target': dragOverIdx === idx,
+                }"
+                :title="tab.projectName ? `[${tab.projectName}] ${tab.label || '新对话'}` : (tab.label || '新对话')"
+                draggable="true"
+                @click="onTabClick(tab.id)"
+                @keydown.enter.self.prevent="emit('select', tab.id)"
+                @keydown.space.self.prevent="emit('select', tab.id)"
+                @auxclick.middle.prevent="emit('close', tab.id)"
+                @dragstart="onTabDragStart($event, tab.id, idx)"
+                @dragend="clearDragState"
+                @dragover.prevent.stop="onTabDragOver(idx)"
+                @drop.prevent.stop="onTabDrop($event, idx)"
+            >
+                <span class="tab-dot" :class="{ running: tab.running }"></span>
+                <span v-if="tab.projectName" class="tab-project-badge">{{ tab.projectName }}</span>
+                <span class="tab-title">{{ tab.label || "新对话" }}</span>
+                <button
+                    type="button"
+                    class="session-tab-close"
+                    title="关闭标签页"
+                    aria-label="关闭标签页"
+                    @click.stop="emit('close', tab.id)"
+                >
+                    <svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
+                        <path d="M4 4l8 8M12 4l-8 8" />
+                    </svg>
+                </button>
+            </div>
+        </div>
+
+        <div class="session-tab-actions">
+            <button
+                type="button"
+                class="tab-bar-btn"
+                title="新建对话"
+                aria-label="新建对话"
+                @click.stop="emit('new-tab')"
+            >
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+                    <path d="M12 5v14M5 12h14" />
+                </svg>
+            </button>
+
+            <button
+                v-if="!isSplit"
+                type="button"
+                class="tab-bar-pill-btn split-toggle-btn"
+                :class="{ 'is-narrow': !canSplit }"
+                :aria-disabled="!canSplit"
+                :title="canSplit ? '左右分屏显示两个对话' : '当前窗口偏窄（需 ≥820px），可拉宽窗口或收起左侧栏后分屏'"
+                aria-label="左右分屏显示两个对话"
+                @click.stop="emit('split-right')"
+            >
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                    <rect x="3" y="4" width="18" height="16" rx="2" />
+                    <path d="M12 4v16" />
+                </svg>
+                <span>分屏</span>
+            </button>
+
+            <template v-else>
+                <button
+                    v-if="activeId && (pane === 'right' || tabs.length > 1)"
+                    type="button"
+                    class="tab-bar-btn"
+                    :title="pane === 'left' ? '将当前标签移至右侧' : '将当前标签移至左侧'"
+                    :aria-label="pane === 'left' ? '将当前标签移至右侧' : '将当前标签移至左侧'"
+                    @click.stop="emit('move-to-other', activeId)"
+                >
+                    <svg v-if="pane === 'left'" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                        <path d="M5 12h14M13 6l6 6-6 6" />
+                    </svg>
+                    <svg v-else width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                        <path d="M19 12H5M11 6l-6 6 6 6" />
+                    </svg>
+                </button>
+
+                <template v-if="pane === 'right'">
+                    <button
+                        type="button"
+                        class="tab-bar-btn"
+                        title="交换左右分栏"
+                        aria-label="交换左右分栏"
+                        @click.stop="emit('swap-panes')"
+                    >
+                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                            <path d="M7 16l-4-4 4-4M3 12h18M17 8l4 4-4 4" />
+                        </svg>
+                    </button>
+                    <button
+                        type="button"
+                        class="tab-bar-pill-btn"
+                        title="关闭右侧分栏，将标签页合回左侧"
+                        aria-label="关闭右侧分栏"
+                        @click.stop="emit('close-split')"
+                    >
+                        <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
+                            <path d="M4 4l8 8M12 4l-8 8" />
+                        </svg>
+                        <span>合回</span>
+                    </button>
+                </template>
+            </template>
+        </div>
+    </div>
+</template>
+
+<script setup lang="ts">
+import { ref } from "vue";
+
+const DATA_MIME = "application/x-freeapi-session-tab";
+
+export interface SessionTabBarItem {
+    id: string;
+    label: string;
+    running: boolean;
+    isDraft?: boolean;
+    projectId?: string;
+    projectName?: string;
+}
+
+const props = defineProps<{
+    pane: "left" | "right";
+    tabs: SessionTabBarItem[];
+    activeId: string;
+    isSplit: boolean;
+    focused: boolean;
+    canSplit: boolean;
+}>();
+
+const emit = defineEmits<{
+    "select": [id: string];
+    "close": [id: string];
+    "new-tab": [];
+    "split-right": [];
+    "close-split": [];
+    "swap-panes": [];
+    "move-to-other": [id: string];
+    "reorder": [fromIndex: number, toIndex: number];
+    "drop-from-other": [sessionId: string, toIndex: number];
+    "focus-pane": [];
+}>();
+
+const stripRef = ref<HTMLElement | null>(null);
+const dragOverIdx = ref<number | null>(null);
+const dragOverEnd = ref(false);
+
+function onTabClick(id: string) {
+    const sel = typeof window !== "undefined" ? window.getSelection() : null;
+    if (sel && !sel.isCollapsed && stripRef.value) {
+        const anchorInTab = sel.anchorNode && stripRef.value.contains(sel.anchorNode);
+        const focusInTab = sel.focusNode && stripRef.value.contains(sel.focusNode);
+        if (anchorInTab || focusInTab) sel.removeAllRanges();
+    }
+    emit("select", id);
+}
+
+function onStripWheel(event: WheelEvent) {
+    const el = stripRef.value;
+    if (!el || el.scrollWidth <= el.clientWidth) return;
+    if (Math.abs(event.deltaY) > Math.abs(event.deltaX)) {
+        el.scrollLeft += event.deltaY;
+        event.preventDefault();
+    }
+}
+
+function parsePayload(event: DragEvent): { sessionId: string; fromPane: "left" | "right"; index?: number } | null {
+    const raw = event.dataTransfer?.getData(DATA_MIME);
+    if (!raw) return null;
+    try {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed.sessionId === "string" && (parsed.fromPane === "left" || parsed.fromPane === "right")) {
+            return parsed;
+        }
+    } catch {}
+    return null;
+}
+
+function clearDragState() {
+    dragOverIdx.value = null;
+    dragOverEnd.value = false;
+}
+
+function onTabDragStart(event: DragEvent, sessionId: string, index: number) {
+    if (!event.dataTransfer) return;
+    event.dataTransfer.effectAllowed = "move";
+    event.dataTransfer.setData(DATA_MIME, JSON.stringify({ sessionId, fromPane: props.pane, index }));
+}
+
+function onTabDragOver(idx: number) {
+    dragOverIdx.value = idx;
+    dragOverEnd.value = false;
+}
+
+function onTabDrop(event: DragEvent, targetIdx: number) {
+    const payload = parsePayload(event);
+    clearDragState();
+    if (!payload) return;
+    if (payload.fromPane === props.pane) {
+        const fromIndex = typeof payload.index === "number" ? payload.index : props.tabs.findIndex((t) => t.id === payload.sessionId);
+        if (fromIndex >= 0 && fromIndex !== targetIdx) {
+            emit("reorder", fromIndex, targetIdx);
+        }
+    } else {
+        emit("drop-from-other", payload.sessionId, targetIdx);
+    }
+}
+
+function onBarDragOver(event: DragEvent) {
+    if (!event.dataTransfer?.types.includes(DATA_MIME)) return;
+    dragOverEnd.value = true;
+}
+
+function onBarDragLeave(event: DragEvent) {
+    const related = event.relatedTarget as Node | null;
+    if (related && (event.currentTarget as HTMLElement).contains(related)) return;
+    clearDragState();
+}
+
+function onBarDrop(event: DragEvent) {
+    const payload = parsePayload(event);
+    clearDragState();
+    if (!payload) return;
+    if (payload.fromPane === props.pane) {
+        const fromIndex = typeof payload.index === "number" ? payload.index : props.tabs.findIndex((t) => t.id === payload.sessionId);
+        const toIndex = Math.max(0, props.tabs.length - 1);
+        if (fromIndex >= 0 && fromIndex !== toIndex) {
+            emit("reorder", fromIndex, toIndex);
+        }
+    } else {
+        emit("drop-from-other", payload.sessionId, props.tabs.length);
+    }
+}
+</script>
+
+<style scoped>
+.session-tab-bar {
+    height: 36px;
+    min-width: 0;
+    display: flex;
+    align-items: stretch;
+    justify-content: space-between;
+    gap: 6px;
+    padding: 0 8px 0 6px;
+    background: var(--theme-bg-panel, #191919);
+    border-bottom: 1px solid var(--theme-border, rgba(255, 255, 255, 0.08));
+    -webkit-user-select: none;
+    user-select: none;
+    transition: box-shadow 0.15s ease, background-color 0.15s ease;
+}
+.session-tab-bar.is-focused {
+    box-shadow: inset 0 2px 0 var(--v3-accent, #80d5bf);
+}
+.session-tab-bar.is-drop-tail {
+    background: color-mix(in srgb, var(--v3-accent, #80d5bf) 10%, var(--theme-bg-panel, #191919));
+}
+
+.session-tab-strip {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    align-items: flex-end;
+    gap: 3px;
+    padding-top: 4px;
+    overflow-x: auto;
+    overflow-y: hidden;
+    -webkit-user-select: none;
+    user-select: none;
+    scrollbar-width: none;
+}
+.session-tab-strip::-webkit-scrollbar {
+    display: none;
+}
+
+.session-tab-item {
+    position: relative;
+    flex: 0 1 auto;
+    min-width: 84px;
+    max-width: 176px;
+    height: 30px;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 0 7px 0 10px;
+    border-radius: 7px 7px 0 0;
+    border: 1px solid transparent;
+    border-bottom: 0;
+    color: var(--theme-text-secondary, #a1a1aa);
+    font-size: 12.5px;
+    font-weight: 500;
+    cursor: pointer;
+    -webkit-user-select: none;
+    user-select: none;
+    transition: background-color 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+}
+.session-tab-item.has-project {
+    max-width: 244px;
+}
+.session-tab-item:hover {
+    background: var(--v3-control, rgba(255, 255, 255, 0.06));
+    color: var(--theme-text-primary, #ededed);
+}
+.session-tab-item.active {
+    background: var(--theme-bg-base, #202020);
+    color: var(--theme-text-primary, #ededed);
+    border-color: var(--theme-border, rgba(255, 255, 255, 0.08));
+    font-weight: 600;
+    margin-bottom: -1px;
+    padding-bottom: 1px;
+}
+.session-tab-item.is-draft:not(.active) .tab-title {
+    font-style: italic;
+}
+.session-tab-item.is-drop-target {
+    box-shadow: inset 2px 0 0 var(--v3-accent, #80d5bf);
+}
+.session-tab-item:focus {
+    outline: none;
+}
+.session-tab-item:focus-visible {
+    outline: 1.5px solid color-mix(in srgb, var(--v3-accent, #80d5bf) 65%, transparent);
+    outline-offset: -2px;
+}
+
+.tab-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    flex-shrink: 0;
+    background: var(--theme-text-dim, #71717a);
+    opacity: 0.45;
+}
+.tab-dot.running {
+    opacity: 1;
+    background: var(--v3-accent, #80d5bf);
+    box-shadow: 0 0 6px color-mix(in srgb, var(--v3-accent, #80d5bf) 65%, transparent);
+}
+.session-tab-item.active .tab-dot:not(.running) {
+    opacity: 0.7;
+}
+
+.tab-title {
+    min-width: 0;
+    flex: 1;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    -webkit-user-select: none;
+    user-select: none;
+}
+
+.tab-project-badge {
+    flex-shrink: 0;
+    max-width: 78px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    padding: 1px 5px;
+    border-radius: 4px;
+    font-size: 11px;
+    font-weight: 550;
+    line-height: 1.35;
+    -webkit-user-select: none;
+    user-select: none;
+    color: var(--v3-accent, #80d5bf);
+    background: var(--v3-tint, rgba(89, 198, 172, 0.13));
+}
+
+.session-tab-close {
+    flex-shrink: 0;
+    width: 18px;
+    height: 18px;
+    padding: 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border: 0;
+    border-radius: 4px;
+    background: transparent;
+    color: var(--theme-text-muted, #888);
+    cursor: pointer;
+    opacity: 0;
+    transition: opacity 0.12s ease, background-color 0.12s ease, color 0.12s ease;
+}
+.session-tab-item:hover .session-tab-close,
+.session-tab-item.active .session-tab-close,
+.session-tab-close:focus-visible {
+    opacity: 0.85;
+}
+.session-tab-close:hover {
+    opacity: 1;
+    background: var(--v3-control, rgba(255, 255, 255, 0.1));
+    color: var(--theme-text-primary, #ffffff);
+}
+
+.session-tab-actions {
+    flex-shrink: 0;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+}
+
+.tab-bar-pill-btn {
+    height: 24px;
+    padding: 0 8px;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    border: 1px solid var(--theme-border, rgba(255, 255, 255, 0.1));
+    border-radius: 6px;
+    background: var(--v3-control, rgba(255, 255, 255, 0.04));
+    color: var(--theme-text-secondary, #a1a1aa);
+    font-size: 11.5px;
+    font-weight: 550;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: background-color 0.12s ease, color 0.12s ease, border-color 0.12s ease, opacity 0.12s ease;
+}
+.tab-bar-pill-btn:hover {
+    background: var(--v3-control, rgba(255, 255, 255, 0.09));
+    color: var(--theme-text-primary, #ededed);
+    border-color: var(--theme-border-strong, rgba(255, 255, 255, 0.2));
+}
+.tab-bar-pill-btn.is-narrow {
+    opacity: 0.55;
+}
+
+.tab-bar-btn {
+    width: 26px;
+    height: 26px;
+    padding: 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border: 0;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--theme-text-secondary, #a1a1aa);
+    cursor: pointer;
+    transition: background-color 0.12s ease, color 0.12s ease, opacity 0.12s ease;
+}
+.tab-bar-btn:hover:not(:disabled) {
+    background: var(--v3-control, rgba(255, 255, 255, 0.08));
+    color: var(--theme-text-primary, #ededed);
+}
+.tab-bar-btn:disabled {
+    opacity: 0.35;
+    cursor: not-allowed;
+}
+
+@media (max-width: 768px) {
+    .split-toggle-btn {
+        display: none;
+    }
+}
+</style>

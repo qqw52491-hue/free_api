@@ -385,7 +385,9 @@ const props = withDefaults(defineProps<{
     projectId?: string;
     initialDraft?: string;
     viewActive?: boolean;
-}>(), { viewActive: true });
+    paneFocused?: boolean;
+    splitActive?: boolean;
+}>(), { viewActive: true, paneFocused: true, splitActive: false });
 const emit = defineEmits<{
     "new-session": [];
     "open-plugins": [];
@@ -849,8 +851,9 @@ watch(() => inspectorRef.value?.activeTab, tab => {
     if (tab !== "preview" && tab !== "context") autoWide.value = false;
 });
 watch(inspectorCollapsed, collapsed => { if (collapsed) inspectorMaximized.value = false; });
+watch(() => props.splitActive, (split, prev) => { if (split && !prev) inspectorCollapsed.value = true; });
 function onMaximizeEscape(event: KeyboardEvent) {
-    if (event.key !== "Escape" || event.defaultPrevented || !props.viewActive || headerMenu.value || settingsOpen.value) return;
+    if (event.key !== "Escape" || event.defaultPrevented || !props.viewActive || !props.paneFocused || headerMenu.value || settingsOpen.value) return;
     inspectorMaximized.value = false;
 }
 watch(inspectorMaximized, active => {

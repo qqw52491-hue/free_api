@@ -26,3 +26,19 @@ export function navigationLayout(viewport: number, preferred: number) {
     const width = Number.isFinite(preferred) ? Math.round(preferred) : navigationDefault;
     return { width: Math.min(max, Math.max(navigationMin, width)), max };
 }
+
+export const splitMinWorkspaceWidth = 820;
+export const splitPaneMinWidth = 360;
+export const splitDividerWidth = 6;
+export function splitPaneLayout(available: number, preferredRatio: number) {
+    const safeAvailable = Number.isFinite(available) ? Math.max(0, Math.floor(available)) : 0;
+    const canSplit = safeAvailable >= splitMinWorkspaceWidth;
+    const usable = Math.max(0, safeAvailable - splitDividerWidth);
+    const minLeft = Math.min(splitPaneMinWidth, Math.floor(usable / 2));
+    const maxLeft = Math.max(minLeft, usable - splitPaneMinWidth);
+    const clampedRatio = Number.isFinite(preferredRatio) ? Math.min(0.75, Math.max(0.25, preferredRatio)) : 0.5;
+    const leftWidth = usable > 0 ? Math.min(maxLeft, Math.max(minLeft, Math.round(usable * clampedRatio))) : 0;
+    const rightWidth = Math.max(0, usable - leftWidth);
+    const ratio = usable > 0 ? leftWidth / usable : 0.5;
+    return { canSplit, leftWidth, rightWidth, minLeft, maxLeft, ratio };
+}

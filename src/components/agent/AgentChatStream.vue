@@ -3528,6 +3528,48 @@ function onStreamScroll(event: Event) {
     scheduleQuestionPosition();
 }
 function resumeLiveFollow() { navigationLeavingBottom = false; followLiveTail.value = true; followLatest(); }
+let savedScrollTop: number | null = null;
+let savedAtBottom = false;
+let restoringScroll = false;
+let restoreScrollRaf: number | null = null;
+function recordVisibleStreamScroll() {
+    if (restoringScroll || !props.viewActive) return;
+    const el = streamElement.value;
+    if (!el || el.clientHeight <= 0 || el.clientWidth <= 0) return;
+    savedScrollTop = el.scrollTop;
+    savedAtBottom = isNearBottom(el);
+}
+function cancelPendingScrollRestore() {
+    if (restoreScrollRaf !== null) {
+        cancelAnimationFrame(restoreScrollRaf);
+        restoreScrollRaf = null;
+    }
+    restoringScroll = false;
+}
+function applySavedStreamScroll(): boolean {
+    const el = streamElement.value;
+    if (!props.viewActive || !el || el.clientHeight <= 0 || el.clientWidth <= 0) return false;
+    if (savedAtBottom) {
+        el.scrollTop = el.scrollHeight;
+    } else if (savedScrollTop !== null) {
+        el.scrollTop = savedScrollTop;
+    } else {
+        return false;
+    }
+    followLiveTail.value = isNearBottom(el);
+    scheduleQuestionPosition();
+    return true;
+}
+watch(() => props.viewActive, (active, prev) => {
+    if (!active && prev) {
+        const el = streamElement.value;
+        if (el && el.clientHeight > 0 && el.clientWidth > 0) {
+            savedScrollTop = el.scrollTop;
+            savedAtBottom = isNearBottom(el);
+        }
+        restoringScroll = true;
+    }
+}, { flush: "sync" });
 let thoughtScrollRaf: number | null = null;
 let thoughtScrollRetries = 0;
 // 用户手动上翻过的思考面板：脱离自动追尾，滚回底部附近时恢复
@@ -3580,6 +3622,9 @@ onMounted(() => {
     if (streamShell.value) unbindChatSelection = bindChatSelection(streamShell.value);
     // The anchored tooltip can stop Escape before it reaches the document.
     window.addEventListener("keydown", onSelectionEscape, true);
+    streamElement.value?.addEventListener("scroll", recordVisibleStreamScroll, { passive: true });
+    streamElement.value?.addEventListener("wheel", cancelPendingScrollRestore, { capture: true, passive: true });
+    streamElement.value?.addEventListener("touchmove", cancelPendingScrollRestore, { capture: true, passive: true });
     streamElement.value?.addEventListener("wheel", onPaneWheelCapture, { capture: true, passive: true });
     streamElement.value?.addEventListener("touchmove", onPaneTouchCapture, { capture: true, passive: true });
     streamElement.value?.addEventListener("scroll", onPaneScrollCapture, true);
@@ -3589,8 +3634,12 @@ onBeforeUnmount(() => {
     if (props.workerPosition && el && el.clientHeight > 0 && el.clientWidth > 0) {
         props.workerPosition.top = el.scrollTop;
     }
+    cancelPendingScrollRestore();
     unbindChatSelection?.();
     window.removeEventListener("keydown", onSelectionEscape, true);
+    streamElement.value?.removeEventListener("scroll", recordVisibleStreamScroll);
+    streamElement.value?.removeEventListener("wheel", cancelPendingScrollRestore, true);
+    streamElement.value?.removeEventListener("touchmove", cancelPendingScrollRestore, true);
     streamElement.value?.removeEventListener("wheel", onPaneWheelCapture, true);
     streamElement.value?.removeEventListener("touchmove", onPaneTouchCapture, true);
     streamElement.value?.removeEventListener("scroll", onPaneScrollCapture, true);
@@ -3692,6 +3741,11 @@ watch(
 );
 watch(() => props.viewActive, async (active) => {
     if (!active) {
+        if (restoreScrollRaf !== null) {
+            cancelAnimationFrame(restoreScrollRaf);
+            restoreScrollRaf = null;
+        }
+        restoringScroll = true;
         if (questionNavRaf !== null) cancelAnimationFrame(questionNavRaf);
         questionNavRaf = null;
         if (scrollRafId !== null) cancelAnimationFrame(scrollRafId);
@@ -3704,6 +3758,13 @@ watch(() => props.viewActive, async (active) => {
     }
     await nextTick();
     if (!props.viewActive) return;
+    applySavedStreamScroll();
+    if (restoreScrollRaf !== null) cancelAnimationFrame(restoreScrollRaf);
+    restoreScrollRaf = requestAnimationFrame(() => {
+        restoreScrollRaf = null;
+        applySavedStreamScroll();
+        restoringScroll = false;
+    });
     scheduleQuestionPosition();
     if (props.isRunning) {
         followLatest();

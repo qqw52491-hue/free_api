@@ -59,7 +59,7 @@
                     class="nav-row new-task"
                     :class="{ 'icon-only': sidebarCollapsed }"
                     title="新建独立对话 (输入指令后自动持久化)"
-                    @click="createNewTask"
+                    @click="createNewTask()"
                 >
                     <svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>
                     <span v-if="!sidebarCollapsed">新建对话</span>
@@ -153,9 +153,11 @@
                         :all-models="allModels"
                         :active-session-id="activeTabId"
                         :active-project-id="currentNavView === 'project' ? selectedProjectId : undefined"
+                        :visible-session-ids="effectiveSplit ? workbench.visibleSessionIds.value : [activeTabId]"
                         :drafts="tabs"
                         @select-project="handleSelectProject"
                         @open-session="openTreeSession"
+                        @open-session-split="openTreeSessionSplit"
                         @new-project-session="handleNewProjectSession"
                         @close-session="closeTab"
                         @delete-session="requestDeleteSession"
@@ -179,7 +181,11 @@
                             v-for="tab in independentTabs"
                             :key="tab.id"
                             class="task-row"
-                            :class="{ active: currentNavView === 'agent' && activeTabId === tab.id, 'is-draft': tab.isDraft }"
+                            :class="{
+                                active: currentNavView === 'agent' && activeTabId === tab.id,
+                                'split-visible': currentNavView === 'agent' && effectiveSplit && isTabDisplayed(tab.id) && activeTabId !== tab.id,
+                                'is-draft': tab.isDraft,
+                            }"
                             tabindex="0"
                             @click="selectTask(tab.id)"
                             @keydown.enter.self.prevent="selectTask(tab.id)"
@@ -195,6 +201,18 @@
                                 @click.stop
                             />
                             <span v-else class="task-label" :title="tab.label">{{ tab.label }}</span>
+                            <button
+                                type="button"
+                                class="task-action-btn split-btn"
+                                title="在右侧分屏打开"
+                                aria-label="在右侧分屏打开"
+                                @click.stop="openSessionInRightSplit(tab.id)"
+                            >
+                                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                                    <rect x="3" y="4" width="18" height="16" rx="2" />
+                                    <path d="M12 4v16" />
+                                </svg>
+                            </button>
                             <button
                                 v-if="!tab.isDraft"
                                 type="button"
@@ -239,23 +257,96 @@
                     <span class="brand-dot">⚡</span>
                     <strong>free api</strong>
                 </div>
-                <button type="button" class="mobile-new-chat-btn" @click="createNewTask" title="新建对话">
+                <button type="button" class="mobile-new-chat-btn" @click="createNewTask()" title="新建对话">
                     <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                         <path d="M12 5v14M5 12h14" />
                     </svg>
                 </button>
             </header>
-            <!-- 1. 🤖 Agent 对话主面板 -->
-            <div v-show="currentNavView === 'agent'" class="full-view-panel">
+            <!-- 1. 🤖 Agent 对话主面板（顶部会话 Tab + 可选左右双屏） -->
+            <div
+                v-show="currentNavView === 'agent'"
+                ref="agentWorkspaceEl"
+                class="full-view-panel agent-workbench-root"
+                :class="{ 'is-split': effectiveSplit, 'is-split-dragging': Boolean(splitDrag) }"
+                :style="workbenchGridStyle"
+            >
+                <AgentSessionTabBar
+                    class="workbench-tabbar-left"
+                    pane="left"
+                    :tabs="effectiveSplit ? leftPaneTabs : singleBarTabs"
+                    :active-id="effectiveSplit ? workbench.leftActiveId.value : activeTabId"
+                    :is-split="effectiveSplit"
+                    :focused="workbench.focusedPane.value === 'left'"
+                    :can-split="splitLayout.canSplit"
+                    @select="effectiveSplit ? workbench.openSession($event, 'left') : workbench.openSession($event)"
+                    @close="handleCloseOpenTab"
+                    @new-tab="createNewTask(effectiveSplit ? 'left' : undefined)"
+                    @split-right="handleSplitRight"
+                    @move-to-other="workbench.moveTabToPane($event, 'right')"
+                    @reorder="(from, to) => workbench.reorderTab('left', from, to)"
+                    @drop-from-other="(sid, to) => workbench.moveTabToPane(sid, 'left', to)"
+                    @focus-pane="workbench.focusPane('left')"
+                />
+
+                <div
+                    v-if="effectiveSplit"
+                    class="workbench-split-divider"
+                    role="separator"
+                    aria-orientation="vertical"
+                    tabindex="0"
+                    aria-label="调整左右分栏宽度"
+                    title="拖动调整分栏宽度，双击重置为均分"
+                    @pointerdown="startSplitDrag"
+                    @pointermove="moveSplitDrag"
+                    @pointerup="endSplitDrag"
+                    @pointercancel="endSplitDrag"
+                    @dblclick="splitRatio = 0.5"
+                    @keydown.left.prevent="nudgeSplitRatio(-0.04)"
+                    @keydown.right.prevent="nudgeSplitRatio(0.04)"
+                ></div>
+
+                <AgentSessionTabBar
+                    v-if="effectiveSplit"
+                    class="workbench-tabbar-right"
+                    pane="right"
+                    :tabs="rightPaneTabs"
+                    :active-id="workbench.rightActiveId.value"
+                    :is-split="true"
+                    :focused="workbench.focusedPane.value === 'right'"
+                    :can-split="true"
+                    @select="workbench.openSession($event, 'right')"
+                    @close="handleCloseOpenTab"
+                    @new-tab="createNewTask('right')"
+                    @close-split="workbench.closeSplit(workbench.focusedPane.value)"
+                    @swap-panes="workbench.swapPanes()"
+                    @move-to-other="workbench.moveTabToPane($event, 'left')"
+                    @reorder="(from, to) => workbench.reorderTab('right', from, to)"
+                    @drop-from-other="(sid, to) => workbench.moveTabToPane(sid, 'right', to)"
+                    @focus-pane="workbench.focusPane('right')"
+                />
+
                 <template v-for="tab in tabs" :key="tab.uid">
-                    <div v-if="activatedPanelIds.has(tab.id)" v-show="activeTabId === tab.id" class="agent-panel-frame">
+                    <div
+                        v-if="activatedPanelIds.has(tab.id)"
+                        v-show="isTabDisplayed(tab.id)"
+                        class="agent-panel-frame"
+                        :class="{
+                            'is-right-pane': effectiveSplit && paneSlotFor(tab.id) === 'right',
+                            'is-pane-focused': effectiveSplit && paneSlotFor(tab.id) === workbench.focusedPane.value,
+                        }"
+                        :style="panelGridStyle(tab.id)"
+                        @mousedown.capture="handlePanePointerFocus(tab.id)"
+                    >
                         <AgentPanel
-                            :view-active="currentNavView === 'agent' && activeTabId === tab.id"
+                            :view-active="currentNavView === 'agent' && isTabDisplayed(tab.id)"
+                            :pane-focused="!effectiveSplit || paneSlotFor(tab.id) === workbench.focusedPane.value"
+                            :split-active="effectiveSplit"
                             :ref="(el) => { if (el) panelRefs[tab.id] = el }"
                             :panel-id="tab.id"
                             :project-id="tab.projectId"
                             :all-models="allModels"
-                            @new-session="createNewTask"
+                            @new-session="createNewTask(paneSlotFor(tab.id))"
                             @open-plugins="currentNavView = 'plugins'"
                             @open-roles="currentNavView = 'roles'"
                             @refresh-models="loadAllModels"
@@ -363,8 +454,10 @@
 </template>
 
 <script setup lang="ts">
-import { useStorage, useWindowSize } from "@vueuse/core";
-import { navigationDefault, navigationLayout, navigationMin } from "../components/agent/workbenchLayout";
+import { useElementSize, useStorage, useWindowSize } from "@vueuse/core";
+import { navigationDefault, navigationLayout, navigationMin, splitDividerWidth, splitPaneLayout } from "../components/agent/workbenchLayout";
+import { useSessionWorkbench, type WorkbenchPane } from "../components/agent/useSessionWorkbench";
+import AgentSessionTabBar, { type SessionTabBarItem } from "../components/agent/AgentSessionTabBar.vue";
 import { computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, reactive, ref, watch } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
@@ -418,18 +511,159 @@ function endSidebarDrag(event: PointerEvent) {
 }
 
 const mobileSidebarOpen = ref(false);
+const projectNamesById = ref<Record<string, string>>({});
+function syncProjectNames(list?: AgentProject[]) {
+    if (!Array.isArray(list)) return;
+    const next: Record<string, string> = {};
+    for (const project of list) {
+        if (project?.id && project?.name) next[project.id] = project.name;
+    }
+    projectNamesById.value = next;
+}
+async function loadProjectNames() {
+    try {
+        const list = await invoke<AgentProject[]>("list_agent_projects");
+        syncProjectNames(list);
+    } catch {
+        // Ignore project listing failures when running outside Tauri.
+    }
+}
 const renamingId = ref<string | null>(null);
 const renameText = ref("");
 const tabs = ref<TabInfo[]>([]);
-const activeTabId = ref("");
+const workbench = useSessionWorkbench();
+const activeTabId = computed({
+    get: () => workbench.activeSessionId.value,
+    set: (id: string) => {
+        if (id) workbench.openSession(id);
+    },
+});
 const taskSearchQuery = ref("");
 const panelRefs = reactive<Record<string, any>>({});
 // AgentPanel 懒挂载：只有被激活过的 tab 才渲染面板。每个 panel 挂载即拉取历史消息、
-// 注册事件监听——全量挂载数百条会话会拖垮启动。watch activeTabId 覆盖所有激活路径。
+// 注册事件监听——全量挂载数百条会话会拖垮启动。watch visibleSessionIds 覆盖单栏及双屏激活路径。
 const activatedPanelIds = reactive(new Set<string>());
-watch(activeTabId, (id) => { if (id) activatedPanelIds.add(id); }, { immediate: true });
+watch(
+    () => workbench.visibleSessionIds.value,
+    (ids) => {
+        for (const id of ids) {
+            if (id) activatedPanelIds.add(id);
+        }
+    },
+    { immediate: true },
+);
+
+const agentWorkspaceEl = ref<HTMLElement | null>(null);
+const { width: agentWorkspaceWidth } = useElementSize(agentWorkspaceEl);
+const effectiveWorkspaceWidth = computed(() => {
+    if (agentWorkspaceWidth.value > 0) return agentWorkspaceWidth.value;
+    const navW = sidebarCollapsed.value ? 60 : navigation.value.width;
+    return Math.max(0, viewportWidth.value - navW);
+});
+const splitRatio = useStorage("agent.split-ratio", 0.5);
+const splitDrag = ref<{ pointer: number; startX: number; startLeft: number; ratio: number } | null>(null);
+const splitLayout = computed(() =>
+    splitPaneLayout(effectiveWorkspaceWidth.value, splitDrag.value?.ratio ?? splitRatio.value),
+);
+const effectiveSplit = computed(() => workbench.isSplit.value && splitLayout.value.canSplit);
+
+const workbenchGridStyle = computed(() => {
+    if (!effectiveSplit.value) {
+        return {
+            gridTemplateColumns: "minmax(0, 1fr)",
+            gridTemplateRows: "auto minmax(0, 1fr)",
+        };
+    }
+    return {
+        gridTemplateColumns: `${splitLayout.value.leftWidth}px ${splitDividerWidth}px minmax(0, 1fr)`,
+        gridTemplateRows: "auto minmax(0, 1fr)",
+    };
+});
+
+function toBarItems(ids: string[]): SessionTabBarItem[] {
+    const map = new Map(tabs.value.map((t) => [t.id, t]));
+    const items: SessionTabBarItem[] = [];
+    for (const id of ids) {
+        const tab = map.get(id);
+        if (!tab) continue;
+        items.push({
+            id: tab.id,
+            label: tab.label,
+            running: tab.running,
+            isDraft: tab.isDraft,
+            projectId: tab.projectId,
+            projectName: tab.projectId ? projectNamesById.value[tab.projectId] : undefined,
+        });
+    }
+    return items;
+}
+
+const leftPaneTabs = computed(() => toBarItems(workbench.leftTabIds.value));
+const rightPaneTabs = computed(() => toBarItems(workbench.rightTabIds.value));
+const singleBarTabs = computed(() => toBarItems(workbench.allOpenTabIds.value));
+
+function isTabDisplayed(id: string): boolean {
+    if (!id) return false;
+    if (!effectiveSplit.value) {
+        return id === activeTabId.value;
+    }
+    return id === workbench.leftActiveId.value || id === workbench.rightActiveId.value;
+}
+
+function paneSlotFor(id: string): WorkbenchPane {
+    if (effectiveSplit.value && workbench.paneOf(id) === "right") {
+        return "right";
+    }
+    return "left";
+}
+
+function panelGridStyle(id: string) {
+    if (!effectiveSplit.value) {
+        return { gridColumn: "1", gridRow: "2" };
+    }
+    return {
+        gridColumn: paneSlotFor(id) === "right" ? "3" : "1",
+        gridRow: "2",
+    };
+}
+
+function handlePanePointerFocus(id: string) {
+    if (!effectiveSplit.value) return;
+    workbench.focusPane(paneSlotFor(id));
+}
+
+function startSplitDrag(event: PointerEvent) {
+    if (!event.isPrimary || event.button !== 0 || !effectiveSplit.value || splitDrag.value) return;
+    (event.currentTarget as HTMLElement).setPointerCapture(event.pointerId);
+    splitDrag.value = {
+        pointer: event.pointerId,
+        startX: event.clientX,
+        startLeft: splitLayout.value.leftWidth,
+        ratio: splitLayout.value.ratio,
+    };
+}
+
+function moveSplitDrag(event: PointerEvent) {
+    const drag = splitDrag.value;
+    if (!drag || drag.pointer !== event.pointerId) return;
+    const usable = Math.max(1, effectiveWorkspaceWidth.value - splitDividerWidth);
+    const nextLeft = drag.startLeft + (event.clientX - drag.startX);
+    drag.ratio = nextLeft / usable;
+}
+
+function endSplitDrag(event: PointerEvent) {
+    if (splitDrag.value?.pointer !== event.pointerId) return;
+    splitRatio.value = splitLayout.value.ratio;
+    splitDrag.value = null;
+}
+
+function nudgeSplitRatio(delta: number) {
+    if (!effectiveSplit.value) return;
+    splitRatio.value = Math.min(0.75, Math.max(0.25, splitLayout.value.ratio + delta));
+}
 const projectTreeRef = ref<InstanceType<typeof ProjectSidebarTree> | null>(null);
 const projectWorkspaceRef = ref<InstanceType<typeof ProjectWorkspace> | null>(null);
+watch(() => projectTreeRef.value?.projects, (list) => syncProjectNames(list), { immediate: true, deep: true });
 
 const floatingToast = ref<FloatingToast | null>(null);
 let toastTimer: ReturnType<typeof setTimeout> | null = null;
@@ -546,6 +780,7 @@ function handleProjectDeleted(deletedProjectId: string) {
         currentNavView.value = "agent";
     }
     projectTreeRef.value?.refreshProjects();
+    void loadProjectNames();
 }
 
 // 在 Project 工作区直接发起任务
@@ -577,15 +812,29 @@ async function handleStartProjectTask(projectId: string, goal: string) {
     }
 }
 
+let draftSeq = 0;
+function nextDraftId() {
+    let id = `draft-${Date.now()}`;
+    if (tabs.value.some((t) => t.id === id)) {
+        id = `${id}-${++draftSeq}`;
+    }
+    return id;
+}
+
 // 新建独立对话：未发消息前仅在前端保留草稿，不写数据库
-function createNewTask() {
+function createNewTask(targetPane?: WorkbenchPane) {
     currentNavView.value = "agent";
-    const existingDraft = tabs.value.find((t) => !t.projectId && t.isDraft && !t.running);
+    const target = targetPane ?? (effectiveSplit.value ? workbench.focusedPane.value : "left");
+    const existingDraft = tabs.value.find((t) => {
+        if (t.projectId || !t.isDraft || t.running) return false;
+        const pane = workbench.paneOf(t.id);
+        return pane === null || pane === target;
+    });
     if (existingDraft) {
-        activeTabId.value = existingDraft.id;
+        workbench.openSession(existingDraft.id, target);
         return;
     }
-    const draftId = `draft-${Date.now()}`;
+    const draftId = nextDraftId();
     tabs.value.unshift({
         uid: `tab-${draftId}`,
         id: draftId,
@@ -593,7 +842,56 @@ function createNewTask() {
         running: false,
         isDraft: true,
     });
-    activeTabId.value = draftId;
+    workbench.openSession(draftId, target);
+}
+
+function handleSplitRight() {
+    if (!splitLayout.value.canSplit) {
+        showToast("当前窗口较窄，拉宽窗口或收起左侧栏后可开启左右分屏", "info");
+        return;
+    }
+    const leftSet = new Set(workbench.leftTabIds.value);
+    const fallback = tabs.value.find((t) => !leftSet.has(t.id) && !t.isDraft)
+        ?? tabs.value.find((t) => !leftSet.has(t.id));
+    const res = workbench.splitRight(fallback?.id);
+    if (res.status === "needs_new_draft") {
+        createNewTask("right");
+    }
+}
+
+function openSessionInRightSplit(sessionId: string) {
+    currentNavView.value = "agent";
+    if (!splitLayout.value.canSplit) {
+        showToast("当前窗口较窄，拉宽窗口或收起左侧栏后可开启左右分屏", "info");
+        workbench.openSession(sessionId, "left");
+        return;
+    }
+    const res = workbench.openSession(sessionId, "right");
+    if (res.status === "already_sole_left") {
+        showToast("该会话已在左侧显示，请选择另一个会话在右侧分屏打开", "info");
+    }
+}
+
+function openTreeSessionSplit(session: TreeSessionItem) {
+    const existing = tabs.value.find((tab) => tab.id === session.id);
+    if (!existing) {
+        tabs.value.unshift({
+            uid: `tab-${session.id}`,
+            id: session.id,
+            label: session.title || "未命名对话",
+            running: false,
+            isDraft: session.isDraft,
+            projectId: session.projectId,
+        });
+    } else {
+        if (session.projectId && !existing.projectId) {
+            existing.projectId = session.projectId;
+        }
+        if (session.title && (existing.label === "未命名对话" || !existing.label)) {
+            existing.label = session.title;
+        }
+    }
+    openSessionInRightSplit(session.id);
 }
 
 // 在项目下新建对话：未发消息前仅在前端保留草稿，绑定该项目
@@ -701,9 +999,7 @@ function handleSessionPromoted(oldId: string, newId: string, title: string, proj
         activatedPanelIds.delete(oldId);
         activatedPanelIds.add(newId);
     }
-    if (activeTabId.value === oldId) {
-        activeTabId.value = newId;
-    }
+    workbench.promoteSession(oldId, newId);
     if (panelRefs[oldId]) {
         panelRefs[newId] = panelRefs[oldId];
         delete panelRefs[oldId];
@@ -721,8 +1017,12 @@ function handleSessionDeleted(sessionId: string) {
         activatedPanelIds.delete(sessionId);
         delete panelRefs[sessionId];
         delete forkDrafts.value[sessionId];
-        if (activeTabId.value === sessionId) {
-            activeTabId.value = tabs.value[0]?.id || "";
+    }
+    const stillHasOpen = workbench.pruneDeleted(sessionId);
+    if (!stillHasOpen) {
+        const fallback = tabs.value.find((t) => !t.isDraft) ?? tabs.value[0];
+        if (fallback) {
+            workbench.openSession(fallback.id, "left");
         }
     }
 }
@@ -830,22 +1130,38 @@ async function loadSessions() {
             createNewTask();
             return;
         }
-        if (!activeTabId.value || !tabs.value.some((tab) => tab.id === activeTabId.value)) {
-            activeTabId.value = tabs.value[0].id;
-        }
+        workbench.syncAvailable(new Set(tabs.value.map((t) => t.id)), tabs.value[0]?.id);
         void backfillSessionTitles(sessions);
     } catch {}
 }
 
-function closeTab(id: string) {
-    const tab = tabs.value.find(item => item.id === id);
-    if (!tab) return;
-    const wasActive = activeTabId.value === id;
-    if (tab.isDraft) {
-        if (tab.running) return;
-        handleSessionDeleted(id);
+function handleCloseOpenTab(id: string) {
+    const tab = tabs.value.find((item) => item.id === id);
+    if (!tab) {
+        workbench.closeOpenTab(id);
+        return;
     }
-    if (wasActive || !tabs.value.length) createNewTask();
+    if (tab.isDraft && tab.running) return;
+    const stillHasOpen = workbench.closeOpenTab(id);
+    if (tab.isDraft) {
+        const idx = tabs.value.findIndex((t) => t.id === id);
+        if (idx >= 0) tabs.value.splice(idx, 1);
+        activatedPanelIds.delete(id);
+        delete panelRefs[id];
+        delete forkDrafts.value[id];
+    }
+    if (!stillHasOpen) {
+        const fallback = tabs.value.find((t) => t.id !== id);
+        if (fallback) {
+            workbench.openSession(fallback.id, "left");
+        } else {
+            createNewTask("left");
+        }
+    }
+}
+
+function closeTab(id: string) {
+    handleCloseOpenTab(id);
 }
 
 const pendingSessionDeletes = new Set<string>();
@@ -929,6 +1245,7 @@ const refreshSidebar = createSerialRefresher(async () => {
         if (tab && channelRuns.has(id)) tab.running = true;
     }
     await Promise.all([
+        loadProjectNames(),
         projectTreeRef.value?.refreshProjects(false),
         projectTreeRef.value?.refreshProjectSessions(projectIds),
     ]);
@@ -983,7 +1300,7 @@ onMounted(async () => {
         unlistenSessionChanged?.();
         return;
     }
-    await Promise.all([loadAllModels(), refreshSidebar.request()]);
+    await Promise.all([loadAllModels(), loadProjectNames(), refreshSidebar.request()]);
     if (!mounted) return;
     window.addEventListener("focus", refreshSidebarOnFocus);
     sidebarPollTimer = window.setInterval(refreshSidebarOnFocus, 15000);
@@ -1372,6 +1689,12 @@ onUnmounted(() => {
     font-weight: 500;
 }
 
+.task-row.split-visible {
+    color: var(--theme-text-primary, #e4e4e7);
+    background: color-mix(in srgb, var(--v3-accent, #80d5bf) 10%, transparent);
+    box-shadow: inset 2px 0 0 var(--v3-accent, #80d5bf);
+}
+
 .task-row.is-draft {
     color: var(--theme-text-secondary, #a1a1aa);
     font-style: italic;
@@ -1479,10 +1802,61 @@ onUnmounted(() => {
     animation: panel-enter 0.24s cubic-bezier(0.16, 1, 0.3, 1);
 }
 
+.agent-workbench-root {
+    display: grid;
+    min-width: 0;
+    min-height: 0;
+}
+
+.workbench-tabbar-left {
+    grid-column: 1;
+    grid-row: 1;
+}
+
+.workbench-tabbar-right {
+    grid-column: 3;
+    grid-row: 1;
+}
+
+.workbench-split-divider {
+    grid-column: 2;
+    grid-row: 1 / -1;
+    width: 6px;
+    cursor: col-resize;
+    position: relative;
+    background: var(--theme-border, rgba(255, 255, 255, 0.08));
+    transition: background-color 0.15s ease;
+    touch-action: none;
+}
+
+.workbench-split-divider::after {
+    content: "";
+    position: absolute;
+    inset: 0 -3px;
+}
+
+.workbench-split-divider:hover,
+.agent-workbench-root.is-split-dragging .workbench-split-divider,
+.workbench-split-divider:focus-visible {
+    background: var(--v3-accent, #80d5bf);
+    outline: none;
+}
+
+.agent-workbench-root.is-split-dragging {
+    user-select: none;
+}
+
 .agent-panel-frame {
     width: 100%;
     height: 100%;
+    min-width: 0;
+    min-height: 0;
+    overflow: hidden;
     animation: panel-enter 0.24s cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.agent-panel-frame.is-right-pane {
+    animation: none;
 }
 
 @keyframes panel-enter {

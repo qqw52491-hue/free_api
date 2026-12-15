@@ -387,3 +387,128 @@ const traceWatchCode = workerStreamScript.slice(workerStreamScript.indexOf('cons
     assert.equal(s.layout.value.width, 446);
     console.log('PASS: maximize state and temporary widening');
 }
+
+// Split-pane layout bounds and ratio clamping.
+{
+    const { splitPaneLayout, splitMinWorkspaceWidth, splitPaneMinWidth, splitDividerWidth } = api;
+    assert.equal(splitMinWorkspaceWidth, 820);
+    assert.equal(splitPaneMinWidth, 360);
+    assert.equal(splitPaneLayout(splitMinWorkspaceWidth - 1, 0.5).canSplit, false);
+    assert.equal(splitPaneLayout(splitMinWorkspaceWidth, 0.5).canSplit, true);
+    assert.equal(splitPaneLayout(NaN, NaN).canSplit, false);
+    assert.equal(splitPaneLayout(NaN, NaN).leftWidth, 0);
+    const half = splitPaneLayout(1206, 0.5);
+    assert.equal(half.leftWidth, 600);
+    assert.equal(half.rightWidth, 600);
+    assert.equal(half.leftWidth + half.rightWidth + splitDividerWidth, 1206);
+    const minClamped = splitPaneLayout(1206, 0.05);
+    assert.equal(minClamped.leftWidth, splitPaneMinWidth);
+    assert.equal(minClamped.rightWidth, 1206 - splitDividerWidth - splitPaneMinWidth);
+    const maxClamped = splitPaneLayout(1206, 0.99);
+    assert.equal(maxClamped.rightWidth, splitPaneMinWidth);
+    assert.equal(maxClamped.leftWidth, 1206 - splitDividerWidth - splitPaneMinWidth);
+    console.log('PASS: splitPaneLayout bounds, thresholds and ratio clamping');
+}
+
+// Multi-tab + split-pane session workbench state machine.
+{
+    const wbMod = { exports: {} };
+    new Function('module', 'exports', 'require', compile(read('agent/useSessionWorkbench.ts')))(
+        wbMod,
+        wbMod.exports,
+        name => (name === 'vue' ? vue : undefined),
+    );
+    const { useSessionWorkbench } = wbMod.exports;
+    const wb = useSessionWorkbench();
+
+    assert.equal(wb.openSession('s1').status, 'opened');
+    assert.equal(wb.activeSessionId.value, 's1');
+    assert.equal(wb.isSplit.value, false);
+    assert.equal(wb.splitRight().status, 'needs_new_draft');
+    assert.equal(wb.openSession('s1', 'right').status, 'already_sole_left');
+
+    assert.equal(wb.openSession('s2').status, 'opened');
+    assert.deepEqual(wb.leftTabIds.value, ['s1', 's2']);
+    assert.equal(wb.activeSessionId.value, 's2');
+
+    // Split right picks neighbor s1 and focuses right pane.
+    const splitRes = wb.splitRight();
+    assert.equal(splitRes.status, 'split');
+    assert.equal(splitRes.sessionId, 's1');
+    assert.equal(wb.isSplit.value, true);
+    assert.deepEqual(wb.leftTabIds.value, ['s2']);
+    assert.deepEqual(wb.rightTabIds.value, ['s1']);
+    assert.equal(wb.focusedPane.value, 'right');
+    assert.equal(wb.activeSessionId.value, 's1');
+    assert.deepEqual(wb.visibleSessionIds.value, ['s2', 's1']);
+
+    // Opening an already-open session in the other pane focuses it without duplicating.
+    assert.equal(wb.openSession('s2').status, 'activated');
+    assert.equal(wb.focusedPane.value, 'left');
+    assert.equal(wb.activeSessionId.value, 's2');
+
+    // Open s3 in focused (left) pane, reorder left tabs, then move s3 to right.
+    assert.equal(wb.openSession('s3').status, 'opened');
+    assert.deepEqual(wb.leftTabIds.value, ['s2', 's3']);
+    assert.equal(wb.reorderTab('left', 1, 0), true);
+    assert.deepEqual(wb.leftTabIds.value, ['s3', 's2']);
+    assert.equal(wb.moveTabToPane('s3', 'right', 0), true);
+    assert.deepEqual(wb.leftTabIds.value, ['s2']);
+    assert.deepEqual(wb.rightTabIds.value, ['s3', 's1']);
+    assert.equal(wb.rightActiveId.value, 's3');
+
+    // Swap panes flips lists, active tabs, and focus.
+    wb.swapPanes();
+    assert.deepEqual(wb.leftTabIds.value, ['s3', 's1']);
+    assert.deepEqual(wb.rightTabIds.value, ['s2']);
+    assert.equal(wb.leftActiveId.value, 's3');
+    assert.equal(wb.rightActiveId.value, 's2');
+    assert.equal(wb.focusedPane.value, 'left');
+
+    // Draft promotion updates open tab IDs cleanly without breaking split.
+    assert.equal(wb.openSession('draft-9', 'right').status, 'opened');
+    wb.promoteSession('draft-9', 'real-9');
+    assert.deepEqual(wb.rightTabIds.value, ['s2', 'real-9']);
+    assert.equal(wb.rightActiveId.value, 'real-9');
+
+    // Closing split merges tabs back to left while preserving focused active tab.
+    wb.closeSplit('right');
+    assert.equal(wb.isSplit.value, false);
+    assert.deepEqual(wb.leftTabIds.value, ['s3', 's1', 's2', 'real-9']);
+    assert.equal(wb.leftActiveId.value, 'real-9');
+
+    // Prune deleted & syncAvailable fallback.
+    wb.pruneDeleted('real-9');
+    assert.equal(wb.leftActiveId.value, 's2');
+    wb.syncAvailable(new Set(['s1', 's9']), 's9');
+    assert.deepEqual(wb.leftTabIds.value, ['s1']);
+    wb.syncAvailable(new Set(['s9']), 's9');
+    assert.deepEqual(wb.leftTabIds.value, ['s9']);
+    assert.equal(wb.leftActiveId.value, 's9');
+    console.log('PASS: useSessionWorkbench multi-tab & split-pane state machine');
+}
+
+// Template wiring for multi-tab bar and split-view panes.
+{
+    const agentViewRaw = read('../views/AgentView.vue');
+    assert.match(agentViewRaw, /<AgentSessionTabBar/);
+    assert.match(agentViewRaw, /workbench-split-divider/);
+    assert.match(agentViewRaw, /:split-active="effectiveSplit"/);
+    assert.match(agentViewRaw, /:pane-focused="/);
+    assert.match(panelRaw, /props\.splitActive/);
+    assert.match(panelRaw, /props\.paneFocused/);
+    assert.match(agentViewRaw, /projectNamesById/);
+    assert.match(agentViewRaw, /projectName:\s*tab\.projectId\s*\?\s*projectNamesById\.value\[tab\.projectId\]\s*:\s*undefined/);
+    const tabBarRaw = read('agent/AgentSessionTabBar.vue');
+    assert.match(tabBarRaw, /tab-project-badge/);
+    assert.match(tabBarRaw, /tab\.projectName/);
+    assert.match(tabBarRaw, /-webkit-user-select:\s*none/);
+    assert.match(tabBarRaw, /@selectstart\.prevent/);
+    assert.match(tabBarRaw, /<span>分屏<\/span>/);
+    assert.match(streamSource, /watch\(\(\)\s*=>\s*props\.viewActive,[\s\S]*?flush:\s*"sync"/);
+    assert.match(streamSource, /function recordVisibleStreamScroll\(/);
+    assert.match(streamSource, /function applySavedStreamScroll\(/);
+    assert.match(streamSource, /savedAtBottom/);
+    assert.match(streamSource, /restoringScroll/);
+    console.log('PASS: AgentView and AgentPanel split-pane wiring, scroll preservation, and project tab badges');
+}
