@@ -25,9 +25,7 @@ pub(crate) fn model_limit_or_default(value: i64, default: i64) -> i64 {
     if value > 0 { value } else { default }
 }
 
-/// 全局多 Key 负载均衡轮询计数器（每次新请求顺序轮换起始 Key，把高并发打散到各个 Key，避免单一 Key 触发 RPM/并发限流）
-static GLOBAL_KEY_REQUEST_ROTATOR: AtomicUsize = AtomicUsize::new(0);
-
+pub(crate) mod key_pool;
 
 // ========================================================================
 // ModelConfig — 从数据库解析的模型配置，含平台适配参数
@@ -41,6 +39,8 @@ pub struct ModelConfig {
     pub platform_name: String,
     pub base_url: String,
     pub api_key: String,
+    #[serde(skip)]
+    pub(crate) routing: key_pool::Routing,
     pub model_name: String,
     pub max_tokens: i64,
     pub temperature: f64,
@@ -75,7 +75,7 @@ impl ModelConfig {
     pub fn from_conn(conn: &rusqlite::Connection, model_id: &str) -> Result<Self, String> {
         // 自愈：滚动迁移可能在旧库或并发启动时尚未补齐。每种缺列只尝试一次，
         // 并保留原始查询错误，避免把数据库故障静默吞掉。
-        for _ in 0..=2 {
+        for _ in 0..=4 {
             match Self::query_model_row(conn, model_id) {
                 Ok(result) => return Ok(result),
                 Err(error) if error.contains("no such column: m.provider_capabilities") => {
@@ -89,6 +89,11 @@ impl ModelConfig {
                         "ALTER TABLE platforms ADD COLUMN requires_alternating_roles INTEGER NOT NULL DEFAULT -1;",
                         [],
                     );
+                }
+                Err(error) if error.contains("no such column: p.key_round_robin") || error.contains("no such column: p.shared_rate_limit") => {
+                    for column in ["key_round_robin", "shared_rate_limit"] {
+                        let _ = conn.execute(&format!("ALTER TABLE platforms ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0"), []);
+                    }
                 }
                 Err(error) => return Err(error),
             }
@@ -108,10 +113,11 @@ impl ModelConfig {
             context_window_db,
             provider_capabilities_db,
             requires_alternating_roles_db,
+            routing,
         ) = {
             let mut stmt = conn
                 .prepare(
-                    "SELECT m.id, p.name, p.base_url, p.api_key, m.name, m.max_tokens, m.temperature, m.context_window, m.provider_capabilities, p.requires_alternating_roles
+                    "SELECT m.id, p.name, p.base_url, p.api_key, m.name, m.max_tokens, m.temperature, m.context_window, m.provider_capabilities, p.requires_alternating_roles, p.id, p.key_round_robin, p.shared_rate_limit
                      FROM models m JOIN platforms p ON p.id = m.platform_id
                      WHERE m.id = ?1",
                 )
@@ -128,6 +134,12 @@ impl ModelConfig {
                     row.get::<_, i64>(7)?,
                     row.get::<_, String>(8)?,
                     row.get::<_, i64>(9)?,
+                    key_pool::Routing {
+                        platform: row.get(10)?,
+                        round_robin: row.get(11)?,
+                        shared_limit: row.get(12)?,
+                        ..Default::default()
+                    },
                 ))
             })
             .map_err(|e| format!("模型不存在: {}", e))?
@@ -156,6 +168,7 @@ impl ModelConfig {
             context_window,
             provider_capabilities: provider_capabilities_db,
             timeout_secs,
+            routing,
             requires_alternating_roles: requires_alternating_roles_db,
         })
     }
@@ -357,12 +370,6 @@ impl ModelConfig {
         parse_api_keys(&self.api_key)
     }
 
-    /// 构建认证 HeaderMap（使用首个可用 Key）
-    pub fn auth_headers(&self) -> reqwest::header::HeaderMap {
-        let first_key = self.api_keys().into_iter().next().unwrap_or_else(|| self.api_key.clone());
-        self.auth_headers_for_key(&first_key)
-    }
-
     /// 为指定的 API Key 构建认证 HeaderMap
     pub fn auth_headers_for_key(&self, key: &str) -> reqwest::header::HeaderMap {
         let mut headers = reqwest::header::HeaderMap::new();
@@ -390,7 +397,7 @@ impl ModelConfig {
         let keys = self.api_keys();
         if keys.len() > 1 {
             println!(
-                "🔑 平台 [{}] 配置了 {} 个 API Key (已启用故障转移/自动轮换机制)",
+                "🔑 平台 [{}] 配置了 {} 个 API Key (已启用故障转移)",
                 self.platform_name,
                 keys.len()
             );

@@ -457,6 +457,7 @@ async fn real_worker_loop_receives_peer_data_and_sends_a_structured_reply() {
         context_window: 32768,
         provider_capabilities: "{}".into(),
         timeout_secs: 5,
+        routing: Default::default(),
         requires_alternating_roles: 0,
     };
     let (_tx, rx) = tokio::sync::watch::channel(0);

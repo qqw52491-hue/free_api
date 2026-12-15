@@ -17,7 +17,7 @@ use tokio::sync::watch;
 
 use super::*;
 
-static GLOBAL_KEY_REQUEST_ROTATOR: AtomicUsize = AtomicUsize::new(0);
+use super::key_pool::{Keys, cooling_message};
 
 
 /// 单次暂态请求重试的最大等待时间。上限允许长流程在 429/网络波动时持续恢复，
@@ -46,15 +46,9 @@ pub(crate) fn transient_retry_backoff_ms(attempt_index: u32) -> u64 {
     (1_000u64 * (1u64 << exponent)).min(MAX_TRANSIENT_RETRY_BACKOFF_MS)
 }
 
-/// 限流类失败（429/rpm/quota）的专用退避：配额窗口按分钟计，快速重试只会
-/// 连续撞墙并把重试预算烧光（实测教训：deepseek 实弹 429 后 1-16s 退避连续
-/// 重试 20 次全部 429，240s 预算耗尽整个评测被带崩）。固定退避 60s 让重试
-/// 落在下一个配额窗口。
-const RATE_LIMIT_RETRY_BACKOFF_MS: u64 = 60_000;
-
 fn is_rate_limit_error(err: &str) -> bool {
     let lower = err.to_lowercase();
-    lower.contains("429") || lower.contains("too many requests") || lower.contains("rpm exhausted") || lower.contains("quota")
+    lower.contains("api 错误 429") || lower.contains("429 too many") || lower.contains("too many requests") || lower.contains("rpm exhausted") || lower.contains("quota")
 }
 
 /// 带自动重试与多 Key 故障转移的流式请求。
@@ -114,8 +108,11 @@ async fn stream_with_attempt_budget<F: FnMut(StreamEvent) -> bool>(
     attempt_budget: AttemptBudget,
     on_event: &mut F,
 ) -> Result<StreamResult, String> {
+    if config.api_key.trim().is_empty() {
+        return Err(format!("平台 [{}] 当前没有可用或处于启用状态的 API Key", config.platform_name));
+    }
+    let keys = Keys::new(config)?;
     let slot = crate::llm_breaker::slot_key(&config.platform_name, &config.model_id);
-    crate::llm_breaker::gate(&slot)?;
 
     let budget_ms = llm_call_total_budget_ms();
     let started = std::time::Instant::now();
@@ -126,52 +123,48 @@ async fn stream_with_attempt_budget<F: FnMut(StreamEvent) -> bool>(
         )
     };
 
-    let mut available_keys = config.api_keys();
-    if available_keys.is_empty() {
-        let raw = config.api_key.trim();
-        if !raw.is_empty() && !raw.starts_with('[') {
-            available_keys.push(raw.to_string());
-        }
-    }
-    if available_keys.is_empty() {
-        return Err(format!(
-            "平台 [{}] 当前没有可用或处于启用状态的 API Key（所有 Key 均被临时禁用，请在【LLM 管理】中开启至少一个 Key）",
-            config.platform_name
-        ));
-    }
-    let total_keys = available_keys.len();
-
+    let total_keys = keys.len();
+    let mut attempts_made = 0usize;
     let outcome: Result<StreamResult, String> = async {
         let mut last_error = String::new();
-        let start_key_idx = if total_keys > 1 {
-            GLOBAL_KEY_REQUEST_ROTATOR.fetch_add(1, Ordering::Relaxed) % total_keys
-        } else {
-            0
-        };
-        let mut current_key_idx = start_key_idx;
-        let mut key_switch_count = 0usize;
-
+        let mut tried = Vec::new();
+        let mut preferred = None;
         // 普通调用保留既有 Key 最小机会；终审精确预算则是硬上限。
         let total_attempts_allowed = attempt_budget.attempts(total_keys);
-        let mut attempts_made = 0usize;
 
         for attempt_i in 0..total_attempts_allowed {
+            let lease = loop {
+                match keys.acquire(&tried, preferred) {
+                    Ok(lease) => break lease,
+                    Err(delay) => {
+                        if delay.as_millis() + started.elapsed().as_millis() >= budget_ms as u128 {
+                            return Err(format!("{}（实际尝试 {} 次） {}", cooling_message(delay), attempts_made, last_error));
+                        }
+                        tokio::select! {
+                            _ = tokio::time::sleep(delay) => tried.clear(),
+                            _ = interrupt_rx.changed() => return Err(STREAM_INTERRUPTED_ERROR.to_string()),
+                        }
+                    }
+                }
+            };
             let remaining_ms =
                 budget_ms.saturating_sub(started.elapsed().as_millis() as u64);
             if remaining_ms == 0 {
                 break;
             }
 
-            let current_key = &available_keys[current_key_idx];
+            if attempts_made == 0 { crate::llm_breaker::gate(&slot)?; }
+            let mut failure = None;
             attempts_made += 1;
             let attempt = tokio::time::timeout(
                 tokio::time::Duration::from_millis(remaining_ms),
-                stream_once_with_key(config, current_key, messages, reasoning_effort, interrupt_rx, on_event),
+                stream_once_with_key(config, &lease, &mut failure, messages, reasoning_effort, interrupt_rx, on_event),
             )
             .await;
 
             match attempt {
                 Ok(Ok(mut result)) => {
+                    lease.success();
                     result.attempt_count = (attempt_i + 1) as u32;
                     return Ok(result);
                 }
@@ -182,80 +175,41 @@ async fn stream_with_attempt_budget<F: FnMut(StreamEvent) -> bool>(
 
                     last_error = e.clone();
 
-                    // 🛑 快速失败: 400 Bad Request 明确属于客户端参数/格式硬错误，自愈重试未解决说明无法恢复，终止盲目重试
-                    if e.contains("API 错误 400") || e.contains("400 Bad Request") {
-                        eprintln!(
-                            "🛑 [客户端请求错误] API 拒绝了请求格式 (400 Bad Request)，停止无效重试: {}",
-                            e
-                        );
+                    let status = failure.map(|f| f.0);
+                    if status == Some(400) || e.contains("API 错误 400") || e.contains("400 Bad Request") {
                         return Err(e);
                     }
-
-                    // 检查是否为限流/欠费/鉴权失效等可换 Key 错误
-                    let rotatable = is_key_rotatable_error(None, &e);
-
-                    if rotatable
-                        && total_keys > 1
-                        && key_switch_count < total_keys - 1
-                        && attempt_i + 1 < total_attempts_allowed
-                    {
-                        let failed_key = current_key.clone();
-                        current_key_idx = (current_key_idx + 1) % total_keys;
-                        key_switch_count += 1;
-                        println!(
-                            "🔄 [多Key切换] 平台 [{}] 的 API Key [{}] 返回错误 ({})，自动切换至第 {}/{} 个备用 Key [{}] 重试模型 [{}]...",
-                            config.platform_name,
-                            mask_api_key(&failed_key),
-                            e,
-                            current_key_idx + 1,
-                            total_keys,
-                            mask_api_key(&available_keys[current_key_idx]),
-                            config.model_name
-                        );
-                        // 如果是 503 等服务端高并发超载错误，切换 Key 时短暂缓冲 600ms，避免毫秒级瞬发连击被 Google 机房全数拒绝
-                        if e.contains("503")
-                            || e.contains("high demand")
-                            || e.contains("spikes in demand")
-                            || e.contains("UNAVAILABLE")
-                            || e.contains("Service Unavailable")
-                        {
-                            tokio::time::sleep(tokio::time::Duration::from_millis(600)).await;
-                        }
-                        continue;
+                    let rate_limited = status == Some(429) || (status.is_none() && is_rate_limit_error(&e));
+                    let shared = if let Some((code, delay)) = failure {
+                        lease.failure(code, delay)
+                    } else if rate_limited {
+                        lease.failure(429, None)
+                    } else { false };
+                    let rotate = rate_limited || is_key_rotatable_error(status, &e);
+                    let index = lease.index;
+                    drop(lease);
+                    if attempt_i + 1 >= total_attempts_allowed { break; }
+                    preferred = (!rotate).then_some(index);
+                    if rotate && !tried.contains(&index) { tried.push(index); }
+                    let exhausted = !keys.has_untried(&tried);
+                    if exhausted || shared { tried.clear(); }
+                    // Cooldowns are shared by concurrent requests and rechecked on
+                    // acquisition. Never sleep while holding an in-flight slot.
+                    let backoff_ms = if rate_limited || matches!(status, Some(401 | 402)) || shared {
+                        0
+                    } else if rotate && !exhausted {
+                        if matches!(status, Some(500..=599)) || e.contains("high demand") { 600 } else { 0 }
+                    } else {
+                        transient_retry_backoff_ms(attempt_i as u32)
+                    };
+                    if started.elapsed().as_millis() + backoff_ms as u128 >= budget_ms as u128 {
+                        last_error = budget_exhausted();
+                        break;
                     }
-
-                    println!(
-                        "⚠️ LLM 请求失败 (第 {} 次 / 共 {} 次, 当前Key: {}): {}",
-                        attempt_i + 1,
-                        total_attempts_allowed,
-                        mask_api_key(current_key),
-                        last_error
-                    );
-
-                    if attempt_i < total_attempts_allowed - 1 {
-                        let backoff_ms = if is_rate_limit_error(&last_error) {
-                            RATE_LIMIT_RETRY_BACKOFF_MS
-                        } else {
-                            transient_retry_backoff_ms(attempt_i as u32)
-                        };
-                        if started.elapsed().as_millis() as u64 + backoff_ms >= budget_ms {
-                            last_error = budget_exhausted();
-                            break;
-                        }
+                    if backoff_ms > 0 {
                         tokio::select! {
-                            _ = tokio::time::sleep(tokio::time::Duration::from_millis(backoff_ms)) => {
-                                // 退避休眠结束后，如果所有 Key 都尝试过一轮了，
-                                // 重置切换计数，让下一轮重试可以继续轮询所有备用 Key
-                                if key_switch_count >= total_keys.saturating_sub(1) {
-                                    key_switch_count = 0;
-                                    current_key_idx = (current_key_idx + 1) % total_keys;
-                                }
-                            },
-                            _changed = interrupt_rx.changed() => {
-                                // sender 已销毁＝再无人能中断：pending() 会把重试
-                                // 退避永久挂死（实弹已见会话僵尸化），按中断返回。
-                                return Err(STREAM_INTERRUPTED_ERROR.to_string());
-                            }
+                            _ = tokio::time::sleep(tokio::time::Duration::from_millis(backoff_ms)) => (),
+                            _ = interrupt_rx.changed() => return Err(STREAM_INTERRUPTED_ERROR.to_string()),
                         }
                     }
                 }
@@ -283,7 +237,7 @@ async fn stream_with_attempt_budget<F: FnMut(StreamEvent) -> bool>(
 
     match &outcome {
         Ok(_) => crate::llm_breaker::record(&slot, true),
-        Err(e) if e != STREAM_INTERRUPTED_ERROR => crate::llm_breaker::record(&slot, false),
+        Err(e) if attempts_made > 0 && e != STREAM_INTERRUPTED_ERROR => crate::llm_breaker::record(&slot, false),
         _ => {}
     }
     outcome
@@ -383,6 +337,7 @@ mod exact_attempt_tests {
     struct MockEndpoint {
         config: ModelConfig,
         requests: Arc<AtomicUsize>,
+        auth: Arc<std::sync::Mutex<Vec<String>>>,
         server: tokio::task::JoinHandle<()>,
     }
 
@@ -397,6 +352,8 @@ mod exact_attempt_tests {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = listener.local_addr().unwrap();
             let requests = Arc::new(AtomicUsize::new(0));
+            let auth = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let seen = auth.clone();
             let request_counter = requests.clone();
             let server = tokio::spawn(async move {
                 loop {
@@ -419,6 +376,11 @@ mod exact_attempt_tests {
                         }
                         assert!(request.len() < 131_072, "unexpected mock request size");
                     }
+                    let header = String::from_utf8_lossy(&request).lines().find_map(|line| {
+                        let (k,v) = line.split_once(':')?;
+                        k.eq_ignore_ascii_case("authorization").then(||v.trim().to_owned())
+                    }).unwrap_or_default();
+                    seen.lock().unwrap().push(header);
                     let index = request_counter.fetch_add(1, Ordering::SeqCst) + 1;
                     let (status, content_type, body) = if success_requests.contains(&index) {
                         let chunk = json!({"choices": [{"delta": {"content": "{\"verdict\":\"approve\"}"}}]});
@@ -431,8 +393,9 @@ mod exact_attempt_tests {
                         }}}).to_string();
                         (format!("{} {}", failure_status, if failure_status == 403 { "Forbidden" } else { "Bad Request" }), "application/json", body)
                     };
+                    let retry = if failure_status == 429 && !success_requests.contains(&index) { "Retry-After: 3600\r\n" } else { "" };
                     let response = format!(
-                        "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        "HTTP/1.1 {}\r\n{retry}Content-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                         status, content_type, body.len(), body,
                     );
                     // Cancellation can legitimately close a connection before the reply.
@@ -454,9 +417,11 @@ mod exact_attempt_tests {
                     context_window: 128_000,
                     provider_capabilities: "{}".into(),
                     timeout_secs: 10,
+                    routing: Default::default(),
                     requires_alternating_roles: 0,
                 },
                 requests,
+                auth,
                 server,
             }
         }
@@ -476,6 +441,98 @@ mod exact_attempt_tests {
                 }
             }).await.expect("mock did not receive a request");
         }
+    }
+
+    #[tokio::test]
+    async fn sticky_sessions_balance_and_switch_on_429_across_models_and_reordering() {
+        let mut e = MockEndpoint::start(vec![1,2,3,5,6,7],429).await;
+        let (_sender, mut rx) = watch::channel(0u64);
+        e.config.api_key = "a,b,c".into();
+        for session in ["one","one","two","one"] {
+            e.config.routing.session = session.into();
+            e.call(&mut rx,3).await.unwrap();
+        }
+        e.config.model_id.push_str("-other");
+        e.config.api_key = "c,b,a".into();
+        e.call(&mut rx,1).await.unwrap();
+        e.config.routing.session = "new".into();
+        e.call(&mut rx,1).await.unwrap();
+        let auth = e.auth.lock().unwrap();
+        let order = ["Bearer a", "Bearer b", "Bearer c"];
+        let start = order.iter().position(|&key| key == auth[0]).unwrap();
+        let [a, b, c] = [0, 1, 2].map(|i| order[(start + i) % 3]);
+        assert_eq!(auth[..6], [a, a, b, a, c, c]);
+        // After reversing the list, skip the cooling key at the next cursor.
+        let next = (2 - start) % 3;
+        assert_eq!(auth[6], if next == start { c } else { order[next] });
+    }
+
+    #[tokio::test]
+    async fn shared_retry_after_blocks_other_sessions_and_nonstreaming_requests() {
+        let mut e = MockEndpoint::start(vec![],429).await;
+        e.config.api_key = "a,b".into();
+        e.config.routing.shared_limit = true;
+        let (_sender, mut rx) = watch::channel(0u64);
+        let err = e.call(&mut rx,4).await.err().unwrap();
+        assert!(err.contains("冷却") && err.contains("429"),"{err}");
+        e.config.routing.session = "another".into();
+        assert!(e.config.post_json(&json!({})).await.unwrap_err().contains("冷却"));
+        assert_eq!(e.requests.load(Ordering::SeqCst),1);
+    }
+
+    #[tokio::test]
+    async fn invalid_key_cools_and_successful_backup_remains_bound() {
+        let mut e = MockEndpoint::start(vec![2,3,4],401).await;
+        let (_sender, mut rx) = watch::channel(0u64);
+        e.config.api_key = "a,b,c".into();
+        e.config.routing.session = "one".into();
+        e.call(&mut rx,3).await.unwrap();
+        e.call(&mut rx,1).await.unwrap();
+        e.config.routing.round_robin = true;
+        e.call(&mut rx,1).await.unwrap();
+        let auth = e.auth.lock().unwrap();
+        let order = ["Bearer a", "Bearer b", "Bearer c"];
+        let start = order.iter().position(|&key| key == auth[0]).unwrap();
+        let [a, b, c] = [0, 1, 2].map(|i| order[(start + i) % 3]);
+        assert_eq!(*auth, [a, b, b, c]);
+    }
+
+    #[tokio::test]
+    async fn usage_tracks_actual_sends_bindings_and_cooldowns_without_exposing_keys() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE platforms(id TEXT,base_url TEXT,api_key TEXT,key_round_robin INTEGER);
+            CREATE TABLE chat_sessions(id TEXT,title TEXT);
+            INSERT INTO chat_sessions VALUES ('one','测试会话')").unwrap();
+        let mut e = MockEndpoint::start(vec![2,3],429).await;
+        let raw = json!(["secret-token-1111","secret-token-2222",{"key":"secret-token-3333","enabled":false}]).to_string();
+        db.execute("INSERT INTO platforms VALUES ('usage',?1,?2,0)",rusqlite::params![e.config.base_url,raw]).unwrap();
+        e.config.api_key = raw;
+        e.config.routing.platform = "usage".into();
+        e.config.routing.session = "one".into();
+        let snapshot = || serde_json::to_value(key_pool::usage(&db,"usage").unwrap()).unwrap();
+        assert!(snapshot()["sessions"].as_array().unwrap().is_empty());
+        let (_sender,mut rx) = watch::channel(0u64);
+        e.call(&mut rx,2).await.unwrap();
+        let data = snapshot();
+        assert!(!data.to_string().contains("secret-token"));
+        let rows = data["keys"].as_array().unwrap();
+        let cold = rows.iter().find(|k| k["seconds"].as_u64().unwrap()>0).unwrap();
+        let good = rows.iter().find(|k| k["enabled"]==true && k["seconds"]==0).unwrap();
+        assert_eq!(cold["calls"],1);
+        assert_eq!(good["calls"],1);
+        assert_eq!(rows[2]["calls"],0);
+        assert_eq!(data["sessions"][0]["title"],"测试会话");
+        assert_eq!(data["sessions"][0]["bound"],good["number"]);
+        assert_eq!(data["sessions"][0]["last"],good["number"]);
+        db.execute("UPDATE platforms SET key_round_robin=1",[]).unwrap();
+        e.config.routing.round_robin=true;
+        e.config.routing.session="task-child".into();
+        e.call(&mut rx,1).await.unwrap();
+        let next=snapshot();
+        assert_eq!(next["sessions"][0]["id"],"task-child");
+        assert!(next["sessions"][0]["bound"].is_null());
+        assert_eq!(next["sessions"][0]["last"],good["number"]);
+        assert_eq!(next["keys"].as_array().unwrap().iter().map(|k|k["calls"].as_u64().unwrap()).sum::<u64>(),3);
     }
 
     #[test]

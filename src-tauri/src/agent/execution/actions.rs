@@ -281,7 +281,7 @@ async fn turn(mut s: Session, started: Instant) -> ControlFlow<Session, Session>
         return s.end("failed", Some(error));
     }
     s.output.steps_used += 1;
-    let mut config = s.model.clone();
+    let mut config = s.model.clone().for_session(&format!("task-{}", s.child_run));
     config.max_tokens = if config.max_tokens <= 0 {
         s.profile.output_tokens
     } else {

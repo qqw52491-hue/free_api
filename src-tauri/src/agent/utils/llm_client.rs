@@ -412,7 +412,7 @@ pub(crate) async fn call_llm(
     interrupt_rx: &mut watch::Receiver<u64>,
 ) -> Result<(AgentInstruction, TokenUsage, String, Option<usize>, InstructionRequest), StepExecutionError> {
     // 1. 从数据库解析模型配置
-    let config = ModelConfig::from_db(state, &model_id)?;
+    let config = ModelConfig::from_db(state, &model_id)?.for_session(session_id);
     config.log_platform_info();
 
     // 2. 组装消息（保持原始序列）+ provider 能力归一化。
@@ -1179,6 +1179,7 @@ mod provider_normalization_tests {
             context_window: 200_000,
             provider_capabilities: "{}".to_string(),
             timeout_secs: 60,
+            routing: Default::default(),
             requires_alternating_roles: -1,
         }
     }

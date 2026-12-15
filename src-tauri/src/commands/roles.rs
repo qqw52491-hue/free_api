@@ -248,9 +248,6 @@ pub async fn chat_iterate_role_card_ai(
     }
 
     let model_cfg = resolve_model_config(&state, model_id)?;
-    let client = model_cfg.build_client()?;
-    let url = model_cfg.endpoint_url();
-    let headers = model_cfg.auth_headers();
 
     let kind_hint_str = role_kind_hint
         .filter(|s| !s.trim().is_empty())
@@ -343,7 +340,7 @@ pub async fn chat_iterate_role_card_ai(
 
     let resp = tokio::time::timeout(
         std::time::Duration::from_secs(90),
-        client.post(&url).headers(headers).json(&body).send(),
+        model_cfg.post_json(&body),
     )
     .await
     .map_err(|_| "LLM 生成角色配置超时 (90s)".to_string())?
@@ -399,9 +396,6 @@ pub async fn polish_persona_prompt_ai(
     }
 
     let model_cfg = resolve_model_config(&state, model_id)?;
-    let client = model_cfg.build_client()?;
-    let url = model_cfg.endpoint_url();
-    let headers = model_cfg.auth_headers();
 
     let sys_prompt = r#"你是一位顶级 AI Agent 提示词工程专家。
 请对用户提供的【专家角色人设提示词 (Persona Prompt)】进行深度专业润色与增强。
@@ -442,7 +436,7 @@ pub async fn polish_persona_prompt_ai(
 
     let resp = tokio::time::timeout(
         std::time::Duration::from_secs(90),
-        client.post(&url).headers(headers).json(&body).send(),
+        model_cfg.post_json(&body),
     )
     .await
     .map_err(|_| "LLM 润色提示词超时 (90s)".to_string())?

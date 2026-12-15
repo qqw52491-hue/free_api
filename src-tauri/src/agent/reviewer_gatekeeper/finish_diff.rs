@@ -1121,7 +1121,7 @@ async fn evaluate_finish_diff_once<R: tauri::Runtime>(
         progress.request(llm_call_index, tool_steps_used, forensic_budget);
         let mut observe_stream = |event: llm::StreamEvent<'_>| progress.observe(event);
         let stream_result = progress.wait(crate::agent::review_stream::stream_review(
-            &model_config, &messages, "auto", interrupt_rx,
+            &model_config.clone().for_session(session_id), &messages, "auto", interrupt_rx,
             Some(request_attempt_limit), cur_timeout_secs, &mut observe_stream,
         )).await;
         let output = match stream_result {

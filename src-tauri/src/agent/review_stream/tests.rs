@@ -212,6 +212,7 @@ async fn real_stream_outlives_old_http_timeout_and_user_stop_still_interrupts_it
         context_window: 32_768,
         provider_capabilities: "{}".into(),
         timeout_secs: 1,
+        routing: Default::default(),
         requires_alternating_roles: 0,
     };
     let messages = vec![json!({"role":"user","content":"核验报告"})];

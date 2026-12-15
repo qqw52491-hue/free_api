@@ -19,9 +19,12 @@
         // 老代码在这里会报 no such column；自愈后应成功且取默认值 -1
         let cfg = ModelConfig::from_conn(&conn, "m1").expect("缺列时应自愈补列并成功");
         assert_eq!(cfg.requires_alternating_roles, -1);
+        assert!(!cfg.routing.round_robin && !cfg.routing.shared_limit);
+        conn.execute("UPDATE platforms SET key_round_robin=1, shared_rate_limit=1", []).unwrap();
 
         // 列已真实补上：再次查询稳定成功
         let cfg2 = ModelConfig::from_conn(&conn, "m1").unwrap();
+        assert!(cfg2.routing.round_robin && cfg2.routing.shared_limit);
         assert_eq!(cfg2.model_name, "deepseek-v4-pro");
     }
 
@@ -74,6 +77,7 @@
             context_window: 128_000,
             provider_capabilities: "{}".to_string(),
             timeout_secs: 120,
+            routing: Default::default(),
             requires_alternating_roles: -1,
         }
     }

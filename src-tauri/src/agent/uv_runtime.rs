@@ -48,6 +48,10 @@ fn is_executable_file(p: &Path) -> bool {
     }
 }
 
+pub fn app_uv_root(app: Option<&AppHandle>) -> Option<PathBuf> {
+    app_uv_dir(app)
+}
+
 fn app_uv_dir(app: Option<&AppHandle>) -> Option<PathBuf> {
     if let Some(app) = app {
         app.path().app_data_dir().ok().map(|d| d.join("tools").join("uv"))
@@ -167,6 +171,25 @@ pub async fn ensure_uv(app: &AppHandle) -> Result<PathBuf, String> {
         .path()
         .app_data_dir()
         .map_err(|e| format!("无法定位 app_data 目录: {e}"))?;
+    let path = tokio::task::spawn_blocking(move || download_and_install(&app_data))
+        .await
+        .map_err(|e| format!("uv 下载任务异常: {e}"))??;
+    let _ = RESOLVED_UV.set(Some(path.clone()));
+    Ok(path)
+}
+
+/// 可选 AppHandle 版本的 `ensure_uv`：供同时支持 UI 与无 AppHandle 核心/测试调用。
+pub async fn ensure_uv_optional(app: Option<&AppHandle>) -> Result<PathBuf, String> {
+    if let Some(app) = app {
+        return ensure_uv(app).await;
+    }
+    if let Some(p) = resolve_uv(None) {
+        return Ok(p);
+    }
+    let app_data = dirs_next::data_dir()
+        .or_else(dirs_next::data_local_dir)
+        .map(|d| d.join("com.free-api-chat.dev"))
+        .ok_or_else(|| "无法定位 app_data 目录".to_string())?;
     let path = tokio::task::spawn_blocking(move || download_and_install(&app_data))
         .await
         .map_err(|e| format!("uv 下载任务异常: {e}"))??;

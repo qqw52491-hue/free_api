@@ -153,9 +153,6 @@ pub async fn generate_llm_skill_summary(
     content: &str,
     config: &ModelConfig,
 ) -> Result<String, String> {
-    let client = config.build_client()?;
-    let url = config.endpoint_url();
-    let headers = config.auth_headers();
 
     let capped: String = content.chars().take(4000).collect();
     let prompt = format!(
@@ -189,7 +186,7 @@ pub async fn generate_llm_skill_summary(
 
     let resp = tokio::time::timeout(
         std::time::Duration::from_secs(120),
-        client.post(&url).headers(headers).json(&body).send(),
+        config.post_json(&body),
     )
     .await
     .map_err(|_| "LLM 生成 Skill 卡片超时 (120s)".to_string())?

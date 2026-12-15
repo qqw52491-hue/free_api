@@ -3,6 +3,7 @@ use crate::db::{
     ModelSpec, Platform,
 };
 use crate::llm::{model_limit_or_default, DEFAULT_MODEL_CONTEXT_WINDOW, DEFAULT_MODEL_MAX_TOKENS};
+use crate::llm::key_pool::{Keys, Routing, cooling_message, retry_after};
 use chrono::Utc;
 use rusqlite::params;
 use serde_json::{json, Value};
@@ -12,10 +13,19 @@ use uuid::Uuid;
 // ==================== PLATFORM COMMANDS ====================
 
 #[tauri::command]
+pub async fn get_platform_key_usage(
+    state: State<'_, DbState>,
+    platform_id: String,
+) -> Result<crate::llm::key_pool::Usage, String> {
+    let conn = state.reader()?;
+    crate::llm::key_pool::usage(&conn, &platform_id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 pub async fn get_platforms(state: State<'_, DbState>) -> Result<Vec<Platform>, String> {
     let conn = state.reader()?;
     let mut stmt = conn.prepare(
-        "SELECT id, name, base_url, api_key, created_at FROM platforms ORDER BY created_at DESC"
+        "SELECT id, name, base_url, api_key, created_at, key_round_robin, shared_rate_limit FROM platforms ORDER BY created_at DESC"
     ).map_err(|e| e.to_string())?;
     let list = stmt
         .query_map([], |row| {
@@ -25,6 +35,8 @@ pub async fn get_platforms(state: State<'_, DbState>) -> Result<Vec<Platform>, S
                 base_url: row.get(2)?,
                 api_key: row.get(3)?,
                 created_at: row.get(4)?,
+                key_round_robin: row.get(5)?,
+                shared_rate_limit: row.get(6)?,
             })
         })
         .map_err(|e| e.to_string())?
@@ -39,19 +51,23 @@ pub async fn add_platform(
     name: String,
     base_url: String,
     api_key: String,
+    key_round_robin: Option<bool>,
+    shared_rate_limit: Option<bool>,
 ) -> Result<Platform, String> {
     let conn = state.0.lock().map_err(|e| e.to_string())?;
     let id = Uuid::new_v4().to_string();
     let now = Utc::now().to_rfc3339();
     conn.execute(
-        "INSERT INTO platforms (id, name, base_url, api_key, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
-        params![id, name, base_url, api_key, now],
+        "INSERT INTO platforms (id, name, base_url, api_key, created_at, key_round_robin, shared_rate_limit) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![id, name, base_url, api_key, now, key_round_robin.unwrap_or_default(), shared_rate_limit.unwrap_or_default()],
     ).map_err(|e| e.to_string())?;
     Ok(Platform {
         id,
         name,
         base_url,
         api_key,
+        key_round_robin: key_round_robin.unwrap_or_default(),
+        shared_rate_limit: shared_rate_limit.unwrap_or_default(),
         created_at: now,
     })
 }
@@ -63,11 +79,13 @@ pub async fn update_platform(
     name: String,
     base_url: String,
     api_key: String,
+    key_round_robin: Option<bool>,
+    shared_rate_limit: Option<bool>,
 ) -> Result<(), String> {
     let conn = state.0.lock().map_err(|e| e.to_string())?;
     conn.execute(
-        "UPDATE platforms SET name=?1, base_url=?2, api_key=?3 WHERE id=?4",
-        params![name, base_url, api_key, id],
+        "UPDATE platforms SET name=?1, base_url=?2, api_key=?3, key_round_robin=COALESCE(?5,key_round_robin), shared_rate_limit=COALESCE(?6,shared_rate_limit) WHERE id=?4",
+        params![name, base_url, api_key, id, key_round_robin, shared_rate_limit],
     )
     .map_err(|e| e.to_string())?;
     Ok(())
@@ -328,28 +346,10 @@ pub async fn test_model(
     state: State<'_, DbState>,
     model_id: String,
 ) -> Result<serde_json::Value, String> {
-    let (platform, model_name) = {
-        let conn = state.0.lock().map_err(|e| e.to_string())?;
-        let mut stmt = conn.prepare(
-            "SELECT p.base_url, p.api_key, m.name FROM models m JOIN platforms p ON p.id = m.platform_id WHERE m.id = ?1"
-        ).map_err(|e| e.to_string())?;
-        stmt.query_row(params![model_id], |row| {
-            Ok((
-                (row.get::<_, String>(0)?, row.get::<_, String>(1)?),
-                row.get::<_, String>(2)?,
-            ))
-        })
-        .map_err(|e| e.to_string())?
-    };
-
-    let clean_base = platform.0.trim().trim_end_matches('/');
-    let keys = crate::llm::parse_api_keys(&platform.1);
-    let available_keys = if keys.is_empty() {
-        vec![platform.1.trim().to_string()]
-    } else {
-        keys
-    };
-
+    let config = crate::llm::ModelConfig::from_db(&state, &model_id)?;
+    let model_name = &config.model_name;
+    let clean_base = config.base_url.trim().trim_end_matches('/');
+    let keys = Keys::new(&config)?;
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(15))
         .connect_timeout(std::time::Duration::from_secs(10))
@@ -370,10 +370,18 @@ pub async fn test_model(
     let mut resp_body = String::new();
     let mut raw_err: Option<String> = None;
     let mut latency: i64 = 0;
-    let mut active_key_used = available_keys[0].clone();
+    let mut active_key_used = String::new();
+    let mut tried = Vec::new();
 
-    for (k_idx, key) in available_keys.iter().enumerate() {
-        active_key_used = key.clone();
+    for k_idx in 0..keys.len() {
+        let lease = match keys.acquire(&tried, None) {
+            Ok(lease) if !tried.contains(&lease.index) => lease,
+            Err(wait) if tried.is_empty() => return Err(cooling_message(wait)),
+            _ => break,
+        };
+        tried.push(lease.index);
+        let key = lease.key();
+        active_key_used = key.to_owned();
         let clean_key = key.trim();
         let auth_header = if clean_key.is_empty() {
             "".to_string()
@@ -394,6 +402,7 @@ pub async fn test_model(
             req = req.header("Authorization", &auth_header);
         }
 
+        lease.record_request();
         let resp = req.send().await;
         latency = start.elapsed().as_millis() as i64;
 
@@ -405,8 +414,8 @@ pub async fn test_model(
                 resp_body = b;
                 raw_err = None;
                 status = "online";
-                if available_keys.len() > 1 && k_idx > 0 {
-                    msg = format!("连接正常 (已自动故障转移至第 {} 个 Key: {})", k_idx + 1, crate::llm::mask_api_key(key));
+                if keys.len() > 1 && k_idx > 0 {
+                    msg = format!("连接正常 (已自动故障转移至第 {} 个 Key: {})", lease.index + 1, crate::llm::mask_api_key(key));
                 } else {
                     msg = "连接正常".to_string();
                 }
@@ -414,6 +423,7 @@ pub async fn test_model(
             }
             Ok(r) => {
                 let s = r.status().as_u16();
+                let shared = lease.failure(s, retry_after(&r));
                 let b = r.text().await.unwrap_or_default();
                 http_code = Some(s);
                 resp_body = b.clone();
@@ -422,7 +432,8 @@ pub async fn test_model(
                 msg = format!("HTTP {} - {}", s, b);
 
                 let is_rotatable = crate::llm::is_key_rotatable_error(Some(s), &b);
-                if is_rotatable && k_idx + 1 < available_keys.len() {
+                if shared || !is_rotatable { break; }
+                if k_idx + 1 < keys.len() {
                     println!(
                         "🔄 [检测故障转移] 模型 [{}] 的 API Key [{}] 失败 ({}), 尝试下一个 Key...",
                         model_name,
@@ -440,7 +451,7 @@ pub async fn test_model(
                 status = "offline";
                 msg = err_str.clone();
 
-                if k_idx + 1 < available_keys.len() {
+                if k_idx + 1 < keys.len() {
                     continue;
                 }
             }
@@ -468,7 +479,7 @@ pub async fn test_model(
         "response_body": resp_body,
         "raw_error": raw_err,
         "latency_ms": latency,
-        "total_keys_configured": available_keys.len(),
+        "total_keys_configured": keys.len(),
     });
 
     // 更新数据库
@@ -532,126 +543,133 @@ pub struct ImportRemoteModelsResult {
     pub total_processed: usize,
 }
 
-fn extract_model_ids_from_json(val: &Value) -> Vec<String> {
-    let mut ids = Vec::new();
+#[derive(Debug, PartialEq, Eq)]
+struct ParsedRemoteModel {
+    id: String,
+    context_window: Option<i64>,
+    max_tokens: Option<i64>,
+}
+
+fn extract_positive_i64(val: Option<&Value>) -> Option<i64> {
+    let v = val?;
+    if let Some(n) = v
+        .as_i64()
+        .or_else(|| v.as_u64().and_then(|u| i64::try_from(u).ok()))
+    {
+        return (n > 0).then_some(n);
+    }
+    v.as_str()
+        .and_then(|s| s.trim().parse::<i64>().ok())
+        .filter(|&n| n > 0)
+}
+
+fn extract_remote_limits(item: &Value) -> (Option<i64>, Option<i64>) {
+    let top = item.get("top_provider");
+    let context_window = [
+        item.get("context_length"),
+        item.get("context_window"),
+        item.get("max_context_length"),
+        item.get("input_token_limit"),
+        top.and_then(|tp| tp.get("context_length")),
+    ]
+    .into_iter()
+    .find_map(extract_positive_i64);
+
+    let max_tokens = [
+        item.get("max_completion_tokens"),
+        item.get("max_output_tokens"),
+        item.get("max_tokens"),
+        item.get("output_token_limit"),
+        top.and_then(|tp| tp.get("max_completion_tokens")),
+        top.and_then(|tp| tp.get("max_output_tokens")),
+    ]
+    .into_iter()
+    .find_map(extract_positive_i64);
+
+    (context_window, max_tokens)
+}
+
+fn extract_remote_models_from_json(val: &Value) -> Vec<ParsedRemoteModel> {
+    let mut raw_items: Vec<ParsedRemoteModel> = Vec::new();
 
     if let Some(arr) = val.get("data").and_then(|d| d.as_array()) {
         for item in arr {
             if let Some(s) = item.as_str() {
-                ids.push(s.trim().to_string());
-            } else if let Some(id) = item.get("id").and_then(|v| v.as_str()) {
-                ids.push(id.trim().to_string());
-            } else if let Some(name) = item.get("name").and_then(|v| v.as_str()) {
-                ids.push(name.trim().to_string());
-            } else if let Some(model) = item.get("model").and_then(|v| v.as_str()) {
-                ids.push(model.trim().to_string());
+                raw_items.push(ParsedRemoteModel {
+                    id: s.trim().to_string(),
+                    context_window: None,
+                    max_tokens: None,
+                });
+            } else if let Some(id) = item
+                .get("id")
+                .or_else(|| item.get("name"))
+                .or_else(|| item.get("model"))
+                .and_then(|v| v.as_str())
+            {
+                let (context_window, max_tokens) = extract_remote_limits(item);
+                raw_items.push(ParsedRemoteModel {
+                    id: id.trim().to_string(),
+                    context_window,
+                    max_tokens,
+                });
             }
         }
     } else if let Some(arr) = val.get("models").and_then(|d| d.as_array()) {
         for item in arr {
             if let Some(s) = item.as_str() {
-                ids.push(s.trim().to_string());
-            } else if let Some(name) = item.get("name").and_then(|v| v.as_str()) {
-                ids.push(name.trim().to_string());
-            } else if let Some(model) = item.get("model").and_then(|v| v.as_str()) {
-                ids.push(model.trim().to_string());
-            } else if let Some(id) = item.get("id").and_then(|v| v.as_str()) {
-                ids.push(id.trim().to_string());
+                raw_items.push(ParsedRemoteModel {
+                    id: s.trim().to_string(),
+                    context_window: None,
+                    max_tokens: None,
+                });
+            } else if let Some(id) = item
+                .get("name")
+                .or_else(|| item.get("model"))
+                .or_else(|| item.get("id"))
+                .and_then(|v| v.as_str())
+            {
+                let (context_window, max_tokens) = extract_remote_limits(item);
+                raw_items.push(ParsedRemoteModel {
+                    id: id.trim().to_string(),
+                    context_window,
+                    max_tokens,
+                });
             }
         }
     } else if let Some(arr) = val.as_array() {
         for item in arr {
             if let Some(s) = item.as_str() {
-                ids.push(s.trim().to_string());
-            } else if let Some(id) = item.get("id").and_then(|v| v.as_str()) {
-                ids.push(id.trim().to_string());
-            } else if let Some(name) = item.get("name").and_then(|v| v.as_str()) {
-                ids.push(name.trim().to_string());
+                raw_items.push(ParsedRemoteModel {
+                    id: s.trim().to_string(),
+                    context_window: None,
+                    max_tokens: None,
+                });
+            } else if let Some(id) = item
+                .get("id")
+                .or_else(|| item.get("name"))
+                .and_then(|v| v.as_str())
+            {
+                let (context_window, max_tokens) = extract_remote_limits(item);
+                raw_items.push(ParsedRemoteModel {
+                    id: id.trim().to_string(),
+                    context_window,
+                    max_tokens,
+                });
             }
         }
     }
 
     let mut seen = std::collections::HashSet::new();
     let mut result = Vec::new();
-    for id in ids {
-        if !id.is_empty() && seen.insert(id.clone()) {
-            result.push(id);
+    for item in raw_items {
+        if !item.id.is_empty() && seen.insert(item.id.clone()) {
+            result.push(item);
         }
     }
     result
 }
 
-fn find_best_spec_match<'a>(model_id: &str, specs: &'a [ModelSpec]) -> Option<&'a ModelSpec> {
-    let lower_id = model_id.to_lowercase();
-    let normalized = lower_id
-        .replace('_', "-")
-        .replace('.', "-")
-        .replace(':', "-");
-
-    // 1. 优先根据模型特征匹配标准容量档位
-    if normalized.contains("gemini-1-5-pro")
-        || normalized.contains("gemini-1.5-pro")
-        || normalized.contains("gemini-pro")
-        || normalized.contains("2m")
-    {
-        if let Some(s) = specs.iter().find(|s| s.name.contains("2M")) {
-            return Some(s);
-        }
-    }
-
-    if normalized.contains("gemini") || normalized.contains("1m") || normalized.contains("minimax")
-    {
-        if let Some(s) = specs.iter().find(|s| s.name.contains("1M")) {
-            return Some(s);
-        }
-    }
-
-    if normalized.contains("claude")
-        || normalized.contains("kimi")
-        || normalized.contains("moonshot")
-        || normalized.contains("200k")
-    {
-        if let Some(s) = specs.iter().find(|s| s.name.contains("200k")) {
-            return Some(s);
-        }
-    }
-
-    if normalized.contains("r1")
-        || normalized.contains("reasoner")
-        || normalized.contains("o1")
-        || normalized.contains("o3")
-        || normalized.contains("thinking")
-    {
-        if let Some(s) = specs.iter().find(|s| {
-            s.name.contains("深度思考") || (s.supports_thinking && s.context_window >= 128000)
-        }) {
-            return Some(s);
-        }
-    }
-
-    if normalized.contains("7b")
-        || normalized.contains("8b")
-        || normalized.contains("32k")
-        || normalized.contains("ollama")
-        || normalized.contains("small")
-    {
-        if let Some(s) = specs.iter().find(|s| s.name.contains("32k")) {
-            return Some(s);
-        }
-    }
-
-    // 2. 兜底匹配最常见的主流 128k 标配档
-    if let Some(s) = specs
-        .iter()
-        .find(|s| s.name.contains("128k") && !s.supports_thinking)
-    {
-        return Some(s);
-    }
-
-    specs.first()
-}
-
-/// 从远程 OpenAI 兼容接口拉取模型列表，并自动对照规格词典进行参数解析与匹配
+/// 从远程 OpenAI 兼容接口拉取模型列表，优先使用上游返回的上下文/输出上限，缺省统一为 256k / 16k
 #[tauri::command]
 pub async fn fetch_remote_models(
     state: State<'_, DbState>,
@@ -659,21 +677,23 @@ pub async fn fetch_remote_models(
     base_url: Option<String>,
     api_key: Option<String>,
 ) -> Result<FetchRemoteModelsResult, String> {
-    let (eff_base_url, eff_api_key, existing_models, specs) = {
+    let (eff_base_url, eff_api_key, routing, existing_models) = {
         let conn = state.0.lock().map_err(|e| e.to_string())?;
 
-        let (b_url, a_key) = if let Some(ref pid) = platform_id {
+        let (b_url, a_key, routing) = if let Some(ref pid) = platform_id {
             let mut stmt = conn
-                .prepare("SELECT base_url, api_key FROM platforms WHERE id = ?1")
+                .prepare("SELECT base_url, api_key, key_round_robin, shared_rate_limit FROM platforms WHERE id = ?1")
                 .map_err(|e| e.to_string())?;
             stmt.query_row(params![pid], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, Routing {
+                    platform: pid.clone(), round_robin: row.get(2)?, shared_limit: row.get(3)?, ..Default::default()
+                }))
             })
             .map_err(|e| format!("未找到指定平台: {}", e))?
         } else {
             let b = base_url.ok_or_else(|| "缺少 base_url".to_string())?;
             let k = api_key.unwrap_or_default();
-            (b, k)
+            (b, k, Routing::default())
         };
 
         let mut existing = std::collections::HashMap::new();
@@ -691,18 +711,11 @@ pub async fn fetch_remote_models(
             }
         }
 
-        let specs = get_all_model_specs(&conn).unwrap_or_default();
-        (b_url, a_key, existing, specs)
+        (b_url, a_key, routing, existing)
     };
 
     let clean_base = eff_base_url.trim().trim_end_matches('/');
-    let keys = crate::llm::parse_api_keys(&eff_api_key);
-    let available_keys = if keys.is_empty() {
-        vec![eff_api_key.trim().to_string()]
-    } else {
-        keys
-    };
-
+    let keys = Keys::from_platform(&routing, &eff_base_url, &eff_api_key, clean_base)?;
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(15))
         .connect_timeout(std::time::Duration::from_secs(8))
@@ -723,7 +736,15 @@ pub async fn fetch_remote_models(
     let mut last_fetch_err = String::new();
     let mut json_val: Option<Value> = None;
 
-    for key in &available_keys {
+    let mut tried = Vec::new();
+    for _ in 0..keys.len() {
+        let lease = match keys.acquire(&tried, None) {
+            Ok(lease) if !tried.contains(&lease.index) => lease,
+            Err(wait) if tried.is_empty() => return Err(cooling_message(wait)),
+            _ => break,
+        };
+        tried.push(lease.index);
+        let key = lease.key();
         let clean_key = key.trim();
         let auth_header = if clean_key.is_empty() {
             "".to_string()
@@ -741,6 +762,7 @@ pub async fn fetch_remote_models(
             req = req.header("Authorization", &auth_header);
         }
 
+        lease.record_request();
         match req.send().await {
             Ok(resp) if resp.status().is_success() => {
                 match resp.json::<Value>().await {
@@ -755,6 +777,7 @@ pub async fn fetch_remote_models(
             }
             Ok(resp) => {
                 let status = resp.status();
+                let shared = lease.failure(status.as_u16(),retry_after(&resp));
                 let err_text = resp.text().await.unwrap_or_default();
                 last_fetch_err = format!(
                     "无法从接口拉取模型列表。端点: {}，HTTP {} 错误: {}",
@@ -762,7 +785,7 @@ pub async fn fetch_remote_models(
                     status.as_u16(),
                     err_text
                 );
-                if !crate::llm::is_key_rotatable_error(Some(status.as_u16()), &err_text) {
+                if shared || !crate::llm::is_key_rotatable_error(Some(status.as_u16()), &err_text) {
                     break;
                 }
             }
@@ -779,8 +802,8 @@ pub async fn fetch_remote_models(
 
     let used_url = target_url;
 
-    let model_ids = extract_model_ids_from_json(&json_val);
-    if model_ids.is_empty() {
+    let remote_models = extract_remote_models_from_json(&json_val);
+    if remote_models.is_empty() {
         return Err(format!(
             "从接口 {} 成功获取响应，但未能解析到任何有效模型标识。",
             used_url
@@ -790,61 +813,33 @@ pub async fn fetch_remote_models(
     let mut items = Vec::new();
     let mut new_count = 0;
 
-    for id in model_ids {
+    for parsed in remote_models {
+        let id = parsed.id;
         let exists = existing_models.contains_key(&id);
         let existing_id = existing_models.get(&id).cloned();
         if !exists {
             new_count += 1;
         }
 
-        let matched_spec = find_best_spec_match(&id, &specs);
-        let (spec_id, spec_name, ctx, max_tok, temp, thinking, desc) = if let Some(s) = matched_spec
-        {
-            (
-                Some(s.id.clone()),
-                Some(s.name.clone()),
-                model_limit_or_default(s.context_window, DEFAULT_MODEL_CONTEXT_WINDOW),
-                model_limit_or_default(s.max_tokens, DEFAULT_MODEL_MAX_TOKENS),
-                s.default_temperature,
-                s.supports_thinking,
-                Some(s.description.clone()),
-            )
-        } else {
-            let lower = id.to_lowercase();
-            let (temp, thinking) = if lower.contains("deepseek-r1")
-                || lower.contains("reasoner")
-                || lower.contains("thinking")
-                || lower.contains("r1")
-            {
-                (0.6, true)
-            } else if lower.contains("claude-3-7") || lower.contains("claude-3.7") {
-                (0.7, true)
-            } else if lower.contains("claude-3-5") || lower.contains("claude-3.5") {
-                (0.5, false)
-            } else if (lower.contains("gpt-4o") && !lower.contains("gpt-4o-mini"))
-                || lower.contains("o1") || lower.contains("o3") {
-                (0.7, true)
-            } else {
-                (0.7, false)
-            };
-            (None, None, DEFAULT_MODEL_CONTEXT_WINDOW, DEFAULT_MODEL_MAX_TOKENS, temp, thinking, None)
-        };
-
+        let ctx = parsed
+            .context_window
+            .unwrap_or(DEFAULT_MODEL_CONTEXT_WINDOW);
+        let max_tok = parsed.max_tokens.unwrap_or(DEFAULT_MODEL_MAX_TOKENS);
         let disp_name = id.clone();
 
         items.push(RemoteModelItem {
             id: id.clone(),
-            name: id.clone(),
+            name: id,
             display_name: disp_name,
             exists,
             existing_id,
-            matched_spec_id: spec_id,
-            matched_spec_name: spec_name,
+            matched_spec_id: None,
+            matched_spec_name: None,
             context_window: ctx,
             max_tokens: max_tok,
-            temperature: temp,
-            supports_thinking: thinking,
-            description: desc,
+            temperature: 0.7,
+            supports_thinking: false,
+            description: None,
         });
     }
 
@@ -936,4 +931,88 @@ pub async fn import_remote_models(
         updated_count,
         total_processed: added_count + updated_count,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_remote_models_reads_upstream_limits_and_deduplicates() {
+        let payload = json!({
+            "data": [
+                {
+                    "id": "model-direct",
+                    "context_length": 131072,
+                    "max_completion_tokens": 32768
+                },
+                {
+                    "id": "model-top-provider",
+                    "top_provider": {
+                        "context_length": "1048576",
+                        "max_output_tokens": 65536
+                    }
+                },
+                {
+                    "id": "model-invalid-limits",
+                    "context_window": 0,
+                    "max_tokens": -100
+                },
+                {
+                    "id": " model-direct ",
+                    "context_length": 999
+                }
+            ]
+        });
+
+        let parsed = extract_remote_models_from_json(&payload);
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(
+            parsed[0],
+            ParsedRemoteModel {
+                id: "model-direct".to_string(),
+                context_window: Some(131072),
+                max_tokens: Some(32768),
+            }
+        );
+        assert_eq!(
+            parsed[1],
+            ParsedRemoteModel {
+                id: "model-top-provider".to_string(),
+                context_window: Some(1048576),
+                max_tokens: Some(65536),
+            }
+        );
+        assert_eq!(
+            parsed[2],
+            ParsedRemoteModel {
+                id: "model-invalid-limits".to_string(),
+                context_window: None,
+                max_tokens: None,
+            }
+        );
+    }
+
+    #[test]
+    fn extract_remote_models_leaves_missing_limits_none_for_256k_16k_default() {
+        let payload = json!({
+            "data": [
+                { "id": "custom-model-a" },
+                "custom-model-b"
+            ]
+        });
+
+        let parsed = extract_remote_models_from_json(&payload);
+        assert_eq!(parsed.len(), 2);
+        for item in parsed {
+            assert_eq!(
+                item.context_window.unwrap_or(DEFAULT_MODEL_CONTEXT_WINDOW),
+                256_000
+            );
+            assert_eq!(
+                item.max_tokens.unwrap_or(DEFAULT_MODEL_MAX_TOKENS),
+                16_384
+            );
+        }
+    }
 }

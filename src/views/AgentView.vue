@@ -106,7 +106,7 @@
                     type="button"
                     class="nav-row"
                     :class="{ active: currentNavView === 'plugins', 'icon-only': sidebarCollapsed }"
-                    title="能力与 MCP 插件"
+                    title="能力、技能库与 MCP 插件"
                     @click="currentNavView = 'plugins'"
                 >
                     <svg viewBox="0 0 24 24"><path d="M9 2v4M15 2v4M9 18v4M15 18v4"/><rect x="5" y="6" width="14" height="12" rx="3"/></svg>
@@ -121,16 +121,6 @@
                 >
                     <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>
                     <span v-if="!sidebarCollapsed">Scheduled</span>
-                </button>
-                <button
-                    type="button"
-                    class="nav-row"
-                    :class="{ active: currentNavView === 'library', 'icon-only': sidebarCollapsed }"
-                    title="提示词与技能库"
-                    @click="currentNavView = 'library'"
-                >
-                    <svg viewBox="0 0 24 24"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>
-                    <span v-if="!sidebarCollapsed">Library</span>
                 </button>
                 <button
                     type="button"
@@ -398,8 +388,8 @@
                 <ExternalAgentsView :can-return-to-project="externalAgentsOpenedFromProject" @return-to-project="currentNavView = 'project'" />
             </div>
 
-            <!-- 5. 🔌 插件 / 提示词与 Skill 库 -->
-            <div v-if="currentNavView === 'plugins' || currentNavView === 'library'" class="full-view-panel">
+            <!-- 5. 🔌 插件与技能库 -->
+            <div v-if="currentNavView === 'plugins'" class="full-view-panel">
                 <PluginView @back="currentNavView = 'agent'" />
             </div>
 
@@ -484,7 +474,7 @@ interface ChatSessionRow { id: string; title: string; model_id: string; created_
 interface TabInfo { uid: string; id: string; label: string; running: boolean; projectId?: string; isDraft?: boolean; }
 interface FloatingToast { id: number; text: string; type: "success" | "info" | "warning"; }
 
-const currentNavView = ref<"agent" | "project" | "llm" | "roles" | "child-workflow" | "external-agents" | "plugins" | "scheduled" | "library" | "wechat">("agent");
+const currentNavView = ref<"agent" | "project" | "llm" | "roles" | "child-workflow" | "external-agents" | "plugins" | "scheduled" | "wechat">("agent");
 const selectedProjectId = ref<string>("");
 const externalAgentsOpenedFromProject = ref(false);
 const allModels = ref<ModelOption[]>([]);
@@ -1493,7 +1483,7 @@ onUnmounted(() => {
 
 .nav-row {
     display: flex;
-    height: 31px; /* 优雅舒适高度，再也不局促拥挤 */
+    height: 33px; /* 优雅舒适高度，再也不局促拥挤 */
     align-items: center;
     gap: 10px;
     padding: 0 11px;
@@ -1502,7 +1492,7 @@ onUnmounted(() => {
     color: var(--theme-text-secondary, #a1a1aa);
     cursor: pointer;
     background: transparent;
-    font-size: 13px;
+    font-size: 13.5px;
     font-weight: 500;
     text-align: left;
     transition: all 0.12s;
@@ -1599,8 +1589,8 @@ onUnmounted(() => {
     align-items: center;
     justify-content: space-between;
     padding: 0 8px 6px;
-    color: var(--theme-text-muted, #71717a);
-    font-size: 11px;
+    color: var(--theme-text-secondary, #a1a1aa);
+    font-size: 12px;
     font-weight: 700;
     text-transform: uppercase;
     letter-spacing: 0.05em;
@@ -1668,12 +1658,12 @@ onUnmounted(() => {
 
 .task-row {
     display: flex;
-    height: 32px;
+    height: 34px;
     align-items: center;
     gap: 8px;
     padding: 0 10px;
     border-radius: 7px;
-    color: var(--theme-text-secondary, #a1a1aa);
+    color: var(--theme-text-primary, #d4d4d8);
     cursor: pointer;
     transition: all 0.12s;
 }
@@ -1726,7 +1716,7 @@ onUnmounted(() => {
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
-    font-size: 13px;
+    font-size: 13.5px;
 }
 
 .task-close,

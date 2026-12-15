@@ -247,7 +247,7 @@ pub(crate) async fn run_resumed_review(
             true
         };
         let response = crate::agent::review_stream::stream_review(
-            &config,
+            &config.clone().for_session(&format!("task-{child_id}")),
             &messages,
             &effort,
             &mut interrupt_rx,

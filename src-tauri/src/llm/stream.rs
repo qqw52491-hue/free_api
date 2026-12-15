@@ -30,7 +30,8 @@ pub const STREAM_INTERRUPTED_ERROR: &str = "agent_stream_interrupted";
 /// 调用方可以借此实现实时 UI 推送。
 pub async fn stream_once_with_key<F: FnMut(StreamEvent) -> bool>(
     config: &ModelConfig,
-    key: &str,
+    lease: &key_pool::Lease<'_>,
+    failure: &mut Option<(u16, Option<std::time::Duration>)>,
     messages: &[serde_json::Value],
     reasoning_effort: &str,
     interrupt_rx: &mut watch::Receiver<u64>,
@@ -42,11 +43,12 @@ pub async fn stream_once_with_key<F: FnMut(StreamEvent) -> bool>(
     }
     let mut body = config.build_body(messages, reasoning_effort);
     let url = config.endpoint_url();
-    let headers = config.auth_headers_for_key(key);
+    let headers = config.auth_headers_for_key(lease.key());
 
     let start_instant = std::time::Instant::now();
     let mut first_token_instant: Option<std::time::Instant> = None;
 
+    lease.record_request();
     let request = client
         .post(&url)
         .headers(headers.clone())
@@ -70,6 +72,7 @@ pub async fn stream_once_with_key<F: FnMut(StreamEvent) -> bool>(
 
     if !resp.status().is_success() {
         let status = resp.status();
+        *failure = Some((status.as_u16(), key_pool::retry_after(&resp)));
         let err_body = resp.text().await.unwrap_or_default();
 
         // 🩹 自愈检测：若为 400 Bad Request 且检测到敏感参数被拒，就地修正 payload 重发 1 次
@@ -80,6 +83,8 @@ pub async fn stream_once_with_key<F: FnMut(StreamEvent) -> bool>(
                 "🔄 [参数自愈重试] 已自动剔除/修正非法字段，正在向 [{}] 原地重试...",
                 config.model_name
             );
+            *failure = None;
+            lease.record_request();
             let retry_req = client
                 .post(&url)
                 .headers(headers)
@@ -105,6 +110,7 @@ pub async fn stream_once_with_key<F: FnMut(StreamEvent) -> bool>(
                 resp = retry_resp;
             } else {
                 let s2 = retry_resp.status();
+                *failure = Some((s2.as_u16(), key_pool::retry_after(&retry_resp)));
                 let b2 = retry_resp.text().await.unwrap_or_default();
                 return Err(format!("API 错误 {}: {}", s2, b2));
             }
@@ -221,16 +227,4 @@ pub async fn stream_once_with_key<F: FnMut(StreamEvent) -> bool>(
         tokens_per_second,
         attempt_count: 1,
     })
-}
-
-/// 发送一次流式请求（使用首个可用 Key）
-pub async fn stream_once<F: FnMut(StreamEvent) -> bool>(
-    config: &ModelConfig,
-    messages: &[serde_json::Value],
-    reasoning_effort: &str,
-    interrupt_rx: &mut watch::Receiver<u64>,
-    on_event: &mut F,
-) -> Result<StreamResult, String> {
-    let first_key = config.api_keys().into_iter().next().unwrap_or_else(|| config.api_key.clone());
-    stream_once_with_key(config, &first_key, messages, reasoning_effort, interrupt_rx, on_event).await
 }

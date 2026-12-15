@@ -11,37 +11,22 @@
           <span>返回对话</span>
         </button>
         <div class="nav-tabs">
-          <button
-            class="nav-tab-btn"
-            :class="{ active: activeTab === 'platforms' }"
-            @click="activeTab = 'platforms'"
-          >
+          <div class="nav-tab-btn active">
             <span>🌐 渠道与模型管理</span>
             <span class="tab-badge">{{ platforms.length }} 平台</span>
-          </button>
-          <button
-            class="nav-tab-btn"
-            :class="{ active: activeTab === 'specs' }"
-            @click="activeTab = 'specs'"
-          >
-            <span>📚 模型物理规格词典</span>
-            <span class="tab-badge">{{ modelSpecs.length }} 预设</span>
-          </button>
+          </div>
         </div>
       </div>
-      <div class="nav-right-group" v-if="activeTab === 'platforms'">
+      <div class="nav-right-group">
         <ModelConfigTransfer @imported="onConfigImported" />
-      </div>
-      <div class="nav-right-tip" v-else>
-        <span>⚡ 物理规格全局统一维护，修改后所有引用该规格的配置均可继承</span>
       </div>
     </header>
 
     <!-- 主体内容区 -->
     <main class="main-content-body">
       <p v-if="configRefreshError" class="form-error" role="alert">{{ configRefreshError }}</p>
-      <!-- ==================== 视图 1：渠道与模型管理 ==================== -->
-      <div v-if="activeTab === 'platforms'" class="tab-content-wrap platforms-view">
+      <!-- ==================== 渠道与模型管理 ==================== -->
+      <div class="tab-content-wrap platforms-view">
         <!-- 左侧: 平台列表 -->
         <aside class="platform-panel">
           <div class="panel-header">
@@ -108,9 +93,10 @@
             <div class="panel-header">
               <div>
                 <h3 class="panel-title">{{ currentPlatform.name }} — 模型管理</h3>
-                <p class="panel-subtitle">Key 和请求地址自动继承平台配置，参数可直接套用规格词典</p>
+                <p class="panel-subtitle">Key 和请求地址自动继承平台配置，可在模型配置中调整上下文窗口与协议能力</p>
               </div>
-              <div class="model-header-actions">
+              <div class="model-header-actions" style="flex-wrap: wrap; justify-content: flex-end">
+                <PlatformKeyUsage :key="currentPlatform.id" :platform-id="currentPlatform.id" :name="currentPlatform.name" />
                 <button class="btn btn-accent btn-sm btn-fetch-models" type="button" :disabled="isFetchingRemoteModels" @click="openFetchRemoteModelsModal(selectedPlatformId)" title="通过 GET /v1/models 自动拉取平台所有可用模型">
                   <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" :class="{ spinning: isFetchingRemoteModels }">
                     <path d="M21.5 2v6h-6M2.5 22v-6h6M2 11.5a10 10 0 0 1 18.8-4.3M22 12.5a10 10 0 0 1-18.8 4.2"/>
@@ -124,25 +110,16 @@
               </div>
             </div>
 
-            <!-- 快速添加模型栏 (含规格库快速代入) -->
+            <!-- 快速添加模型栏 -->
             <div class="add-model-container">
               <div class="add-model-bar">
-                <div class="spec-picker-wrap">
-                  <SpecSelectDropdown
-                    v-model="quickSelectedSpecId"
-                    :specs="modelSpecs"
-                    placeholder="从规格词典自动代入参数"
-                    size="md"
-                  />
-                </div>
-
                 <div class="add-model-input-wrap">
                   <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 5v14M5 12h14"/></svg>
                   <input
                     class="add-model-input"
                     v-model="newModelName"
                     ref="newModelInput"
-                    placeholder="输入平台调用的 API 模型标识，如 deepseek-chat 或 deepseek-ai/DeepSeek-V3"
+                    placeholder="输入平台调用的 API 模型标识（Model ID）"
                     @keydown.enter="addModel"
                   />
                 </div>
@@ -150,16 +127,6 @@
                 <button class="btn btn-primary" @click="addModel" :disabled="!newModelName.trim()">
                   添加模型
                 </button>
-              </div>
-
-              <!-- 选定规格后的快速属性提示卡 -->
-              <div v-if="activeQuickSpec" class="selected-spec-pill-bar">
-                <span class="spec-pill-label">已套用规格: <strong>{{ activeQuickSpec.name }}</strong></span>
-                <span class="spec-tag">窗口: {{ formatTok(activeQuickSpec.context_window) }}</span>
-                <span class="spec-tag">输出: {{ formatTok(activeQuickSpec.max_tokens) }}</span>
-                <span v-if="activeQuickSpec.supports_thinking" class="spec-tag thinking">🧠 深度思考</span>
-                <span class="spec-tag">推荐温度: {{ activeQuickSpec.default_temperature }}</span>
-                <button class="btn-clear-spec" @click="clearQuickSpec" title="清除规格套用">✕</button>
               </div>
             </div>
 
@@ -224,88 +191,9 @@
               <span style="font-size:48px">⚡</span>
             </div>
             <h3>选择一个平台开始管理模型</h3>
-            <p>在左侧添加或选择一个 AI 平台（如 OpenRouter、DeepSeek、硅基流动），<br/>然后在右侧快速录入该平台支持的模型与上下文参数</p>
+            <p>在左侧添加或选择一个兼容接口平台，<br/>然后在右侧快速录入该平台支持的模型与上下文参数</p>
           </div>
         </section>
-      </div>
-
-      <!-- ==================== 视图 2：模型物理规格词典 ==================== -->
-      <div v-else class="tab-content-wrap specs-view">
-        <div class="specs-container">
-          <div class="specs-header">
-            <div>
-              <h2 class="specs-main-title">📚 模型物理规格词典 (Model Specs)</h2>
-              <p class="specs-main-desc">
-                集中维护常见大模型的物理上下文容量、最大输出限制与思考特性。与 API 渠道完全解耦，配置一次，处处复用。
-              </p>
-            </div>
-            <div class="specs-header-actions">
-              <div class="spec-search-wrap">
-                <input
-                  v-model="specSearchQuery"
-                  class="spec-search-input"
-                  placeholder="🔍 搜索模型规格..."
-                />
-              </div>
-              <button class="btn btn-primary" @click="openAddSpecModal">
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M12 5v14M5 12h14"/></svg>
-                + 添加新规格
-              </button>
-            </div>
-          </div>
-
-          <!-- 规格卡片网格 -->
-          <div class="specs-grid">
-            <div
-              v-for="spec in filteredModelSpecs"
-              :key="spec.id"
-              class="spec-card"
-            >
-              <div class="spec-card-top">
-                <div class="spec-title-row">
-                  <span class="spec-name">{{ spec.name }}</span>
-                  <span v-if="spec.supports_thinking" class="badge-thinking">🧠 深度思考</span>
-                  <span v-else class="badge-standard">⚡ 标准通用</span>
-                </div>
-                <p class="spec-desc">{{ spec.description || '暂无描述' }}</p>
-              </div>
-
-              <div class="spec-props-grid">
-                <div class="spec-prop-item">
-                  <span class="prop-label">上下文窗口 (Context)</span>
-                  <span class="prop-val highlight">{{ formatTok(spec.context_window) }}</span>
-                </div>
-                <div class="spec-prop-item">
-                  <span class="prop-label">最大单次输出 (Max)</span>
-                  <span class="prop-val">{{ formatTok(spec.max_tokens) }}</span>
-                </div>
-                <div class="spec-prop-item">
-                  <span class="prop-label">推荐默认温度</span>
-                  <span class="prop-val">{{ spec.default_temperature }}</span>
-                </div>
-              </div>
-
-              <div class="spec-card-footer">
-                <div class="spec-card-btns">
-                  <button class="btn btn-ghost btn-sm" @click="editSpec(spec)">
-                    编辑规格
-                  </button>
-                  <button class="btn btn-danger btn-sm" @click="confirmDeleteSpec(spec)">
-                    删除
-                  </button>
-                </div>
-                <button
-                  v-if="selectedPlatformId && currentPlatform"
-                  class="btn btn-primary btn-sm btn-quick-apply"
-                  @click="quickApplySpecToPlatform(spec)"
-                  title="套用参数后填写模型标识，再确认添加"
-                >
-                  使用此规格
-                </button>
-              </div>
-            </div>
-          </div>
-        </div>
       </div>
     </main>
 
@@ -324,18 +212,30 @@
             <div class="modal-body">
               <div class="form-group">
                 <label class="form-label">平台名称 *</label>
-                <input class="form-input" v-model="pForm.name" placeholder="例如：OpenRouter、DeepSeek、硅基流动" />
+                <input class="form-input" v-model="pForm.name" placeholder="例如：默认接口、代理网关、本地推理服务" />
               </div>
               <div class="form-group">
                 <label class="form-label">API 地址 (Base URL) *</label>
-                <input class="form-input" v-model="pForm.base_url" placeholder="https://openrouter.ai/api/v1" />
+                <input class="form-input" v-model="pForm.base_url" placeholder="https://api.example.com/v1" />
+              </div>
+              <div class="form-group">
+                <label class="form-label" for="key-policy">Key 分配方式</label>
+                <select id="key-policy" class="form-input" v-model="pForm.key_round_robin">
+                  <option :value="false">会话固定（默认）</option>
+                  <option :value="true">每次请求轮询</option>
+                </select>
+                <div class="form-tip">{{ pForm.key_round_robin ? '按平台顺序轮换，跳过冷却中的 Key。' : '新会话优先分配给并发较少的 Key，同负载时轮询。原 Key 不可用时切换，成功后沿用新 Key。重启应用后重新分配。' }}</div>
+                <label class="form-label" style="margin-top: 10px">
+                  <input type="checkbox" v-model="pForm.shared_rate_limit" /> 所有 Key 共享限额
+                </label>
+                <div class="form-tip">同一项目共用额度时建议勾选。遇到 429 时整个平台一起冷却，否则只冷却当前 Key。优先遵守 Retry-After，缺省 60 秒。</div>
               </div>
               <div class="form-group">
                 <div class="key-header-row">
                   <label class="form-label" style="margin-bottom:0">API Key 管理 *</label>
                   <div class="key-header-actions">
                     <span v-if="currentKeyItems.length > 0" class="key-count-badge" :class="{ 'has-disabled': disabledKeyCount > 0 }">
-                      ⚡ {{ enabledKeyCount }}/{{ currentKeyItems.length }} 启用 {{ disabledKeyCount > 0 ? `(${disabledKeyCount} 个已禁用/跳过)` : '(自动轮换)' }}
+                      ⚡ {{ enabledKeyCount }}/{{ currentKeyItems.length }} 启用 {{ disabledKeyCount > 0 ? `(${disabledKeyCount} 个已禁用/跳过)` : '(全部启用)' }}
                     </span>
                     <button
                       type="button"
@@ -365,7 +265,7 @@
                       </div>
                       <div class="key-item-right">
                         <span class="key-state-tag" :class="{ active: item.enabled }">
-                          {{ item.enabled ? '🟢 轮询中' : '⚪ 已跳过' }}
+                          {{ item.enabled ? '🟢 已启用' : '⚪ 已跳过' }}
                         </span>
                         <button
                           type="button"
@@ -393,7 +293,7 @@
                     <input
                       v-model="newKeyInput"
                       class="form-input form-input-sm"
-                      placeholder="输入新的 API Key (如 sk-... 或 AIzaSy...)"
+                      placeholder="输入新的 API Key"
                       @keydown.enter.prevent="addSingleKey"
                     />
                     <button
@@ -441,7 +341,7 @@
       <!-- 编辑模型配置弹窗 -->
       <Transition name="fade">
         <div class="modal-overlay" v-if="editingModel" @click.self="editingModel = null">
-          <div class="modal" style="max-width:480px">
+          <div class="modal model-config-modal">
             <div class="modal-header">
               <span class="modal-title">配置模型 — {{ editingModel.name }}</span>
               <button class="btn-icon" @click="editingModel = null">
@@ -449,69 +349,218 @@
               </button>
             </div>
             <div class="modal-body">
-              <!-- 从规格模板套用 -->
-              <div class="form-group" style="background:rgba(var(--theme-foreground-rgb), 0.02);padding:10px 12px;border-radius:8px;border:1px solid rgba(var(--theme-foreground-rgb), 0.08)">
-                <label class="form-label" style="margin-bottom:8px;font-size:12px;color:var(--text-2)">⚡ 从规格词典一键套用:</label>
-                <SpecSelectDropdown
-                  :specs="modelSpecs"
-                  placeholder="-- 选择预设规格以覆盖参数 --"
-                  @change="onApplySpecToEditModel"
-                  style="width: 100%"
-                />
-              </div>
-
               <div class="form-group">
                 <label class="form-label">显示名称</label>
                 <input class="form-input" v-model="mForm.display_name" placeholder="前端界面显示的别名" />
               </div>
 
-              <div class="form-group">
-                <label class="form-label">上下文窗口 (context_window) <span style="color:var(--accent)">*</span></label>
-                <input class="form-input" type="number" v-model.number="mForm.context_window"
-                  placeholder="如 128000（GPT-4o）、65536（DeepSeek-V3）" min="0" step="1024" />
-                <div class="quick-pills">
-                  <span class="quick-pill" @click="mForm.context_window = 32768">32k</span>
-                  <span class="quick-pill" @click="mForm.context_window = 65536">64k</span>
-                  <span class="quick-pill" @click="mForm.context_window = 128000">128k</span>
-                  <span class="quick-pill" @click="mForm.context_window = 200000">200k</span>
-                  <span class="quick-pill" @click="mForm.context_window = DEFAULT_MODEL_CONTEXT_WINDOW">256k</span>
-                  <span class="quick-pill" @click="mForm.context_window = 1048576">1M</span>
+              <div class="model-limits-grid">
+                <div class="form-group">
+                  <label class="form-label">上下文窗口 (context_window) <span style="color:var(--accent)">*</span></label>
+                  <input
+                    class="form-input"
+                    type="number"
+                    v-model.number="mForm.context_window"
+                    placeholder="如 128000、256000"
+                    min="0"
+                    step="1024"
+                  />
+                  <div class="quick-pills">
+                    <button type="button" class="quick-pill" :class="{ active: mForm.context_window === 32768 }" @click="mForm.context_window = 32768">32k</button>
+                    <button type="button" class="quick-pill" :class="{ active: mForm.context_window === 65536 }" @click="mForm.context_window = 65536">64k</button>
+                    <button type="button" class="quick-pill" :class="{ active: mForm.context_window === 128000 }" @click="mForm.context_window = 128000">128k</button>
+                    <button type="button" class="quick-pill" :class="{ active: mForm.context_window === 200000 }" @click="mForm.context_window = 200000">200k</button>
+                    <button type="button" class="quick-pill" :class="{ active: mForm.context_window === DEFAULT_MODEL_CONTEXT_WINDOW }" @click="mForm.context_window = DEFAULT_MODEL_CONTEXT_WINDOW">256k</button>
+                    <button type="button" class="quick-pill" :class="{ active: mForm.context_window === 1048576 }" @click="mForm.context_window = 1048576">1M</button>
+                  </div>
+                  <div class="form-tip">Agent 压缩历史时以模型上下文窗口为基准。</div>
                 </div>
-                <div style="font-size:11px;color:var(--text-4);margin-top:4px">
-                  模型能接受的最大输入+输出 Token 总量。Agent 压缩历史时以此为基准。
-                </div>
-              </div>
-              <div class="form-group">
-                <label class="form-label">单次最大输出 (max_tokens)</label>
-                <input class="form-input" type="number" v-model.number="mForm.max_tokens"
-                  placeholder="默认 16384" min="256" step="256" />
-                <div class="quick-pills">
-                  <span class="quick-pill" @click="mForm.max_tokens = 4096">4k</span>
-                  <span class="quick-pill" @click="mForm.max_tokens = 8192">8k</span>
-                  <span class="quick-pill" @click="mForm.max_tokens = DEFAULT_MODEL_MAX_TOKENS">16k</span>
-                </div>
-              </div>
-              <div class="form-group">
-                <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
-                  <label class="form-label" style="margin:0">Provider 能力配置（JSON）</label>
-                  <span style="font-size:11px;color:var(--text-3)">标准协议流派模板：</span>
-                </div>
-                <div class="quick-pills" style="margin-bottom:8px">
-                  <span class="quick-pill" @click="applyStandardCapability('kimi_k3')" title="Kimi / 商汤托管推理协议：支持 low/medium/high/max 多档深度调节，自动剔除冲突采样参数">🌙 Kimi / Moonshot 协议</span>
-                  <span class="quick-pill" @click="applyStandardCapability('reasoning_effort')" title="OpenAI GPT-5 / o系列新推理协议：支持 reasoning_effort 深度调节，自动映射 max_completion_tokens">🏛️ OpenAI / GPT-5 协议</span>
-                  <span class="quick-pill" @click="applyStandardCapability('deepseek_r1')" title="DeepSeek (R系列) / QwQ 开源推理协议：原生 reasoning_content 思考流，纯净免采样">🚀 DeepSeek / 开源推理协议</span>
-                  <span class="quick-pill" @click="applyStandardCapability('budget_tokens')" title="Anthropic Claude (4 / 5 系列) Extended Thinking：支持动态 Token 预算控制与消息严格交替">🎭 Anthropic 思考预算协议</span>
-                  <span class="quick-pill" @click="applyStandardCapability('google_gemini')" title="Google Gemini (3.x 系列) 协议：高度标准化的通用规约与结构化输出">✨ Google Gemini 协议</span>
-                  <span class="quick-pill" @click="applyStandardCapability('json_mode')" title="火山方舟 / 字节协议：强制 JSON 结构化输出规范">📦 字节/火山方舟协议</span>
-                  <span class="quick-pill" @click="applyStandardCapability('thinking_bool')" title="支持 thinking: true/false 简单开关协议">🔘 思考布尔开关</span>
-                  <span class="quick-pill" @click="applyStandardCapability('standard')" title="无额外字段，最纯粹的通用兼容模式">⚡ 经典标准兼容 ({})</span>
-                </div>
-                <textarea class="form-input" v-model="mForm.provider_capabilities" rows="10" spellcheck="false"
-                  placeholder='{}'></textarea>
-                <div style="font-size:11px;color:var(--text-4);margin-top:4px;line-height:1.5">
-                  空对象 <code>{}</code> 为纯净标准请求；点击上方标准模板可一键载入参数规约（如思考档位映射、Token 预算控制、自动清除冲突参数等）。
+
+                <div class="form-group">
+                  <label class="form-label">单次最大输出 (max_tokens)</label>
+                  <input
+                    class="form-input"
+                    type="number"
+                    v-model.number="mForm.max_tokens"
+                    placeholder="默认 16384"
+                    min="256"
+                    step="256"
+                  />
+                  <div class="quick-pills">
+                    <button type="button" class="quick-pill" :class="{ active: mForm.max_tokens === 4096 }" @click="mForm.max_tokens = 4096">4k</button>
+                    <button type="button" class="quick-pill" :class="{ active: mForm.max_tokens === 8192 }" @click="mForm.max_tokens = 8192">8k</button>
+                    <button type="button" class="quick-pill" :class="{ active: mForm.max_tokens === DEFAULT_MODEL_MAX_TOKENS }" @click="mForm.max_tokens = DEFAULT_MODEL_MAX_TOKENS">16k</button>
+                    <button type="button" class="quick-pill" :class="{ active: mForm.max_tokens === 32768 }" @click="mForm.max_tokens = 32768">32k</button>
+                    <button type="button" class="quick-pill" :class="{ active: mForm.max_tokens === 65536 }" @click="mForm.max_tokens = 65536">64k</button>
+                  </div>
                 </div>
               </div>
+
+              <div class="capability-panel">
+                <div class="capability-panel-header">
+                  <div class="capability-title-group">
+                    <label class="form-label" style="margin:0">请求协议能力</label>
+                    <span class="capability-badge" :class="{ invalid: !capForm.valid }">{{ capabilitySummary }}</span>
+                  </div>
+                  <button
+                    type="button"
+                    class="btn-text-action"
+                    @click="showRawCapabilitiesJson = !showRawCapabilitiesJson"
+                  >
+                    {{ showRawCapabilitiesJson ? '收起原始 JSON' : '编辑原始 JSON' }}
+                  </button>
+                </div>
+
+                <div class="form-group">
+                  <label class="form-label" for="thinking-protocol-mode">思考 / 推理参数格式</label>
+                  <select
+                    id="thinking-protocol-mode"
+                    class="form-select"
+                    :value="capForm.thinkingMode"
+                    @change="onThinkingModeChange"
+                  >
+                    <option v-for="opt in THINKING_PROTOCOL_OPTIONS" :key="opt.value" :value="opt.value">
+                      {{ opt.label }}
+                    </option>
+                    <option value="custom">自定义档位与参数映射</option>
+                  </select>
+                  <div class="capability-hint">{{ activeThinkingOptionHint }}</div>
+                </div>
+
+                <div v-if="capForm.thinkingMode !== 'standard'" class="capability-custom-box">
+                  <div class="form-group">
+                    <div class="capability-subhead">
+                      <label class="form-label" for="effort-param-field" style="margin:0">档位参数字段名</label>
+                      <button
+                        v-if="!showSwitchFields && !capForm.switchField.trim()"
+                        type="button"
+                        class="btn-text-action"
+                        :disabled="!capForm.valid"
+                        @click="showSwitchFields = true"
+                      >
+                        + 配置开关字段（thinking.field）
+                      </button>
+                    </div>
+                    <input
+                      id="effort-param-field"
+                      class="form-input form-input-sm"
+                      v-model="capForm.effortField"
+                      :disabled="!capForm.valid"
+                      placeholder="如 reasoning_effort、budget_tokens（留空则不传档位）"
+                      @input="onCapabilityFieldInput"
+                    />
+                  </div>
+
+                  <div v-if="capForm.effortField.trim()" class="form-group">
+                    <label class="form-label" style="margin:0">各档位发送值</label>
+                    <div class="effort-tier-grid">
+                      <label
+                        v-for="tier in EFFORT_TIER_FIELDS"
+                        :key="tier.key"
+                        class="effort-tier-item"
+                      >
+                        <span class="effort-tier-label">{{ tier.label }}</span>
+                        <input
+                          class="form-input form-input-sm"
+                          v-model="capForm.effortMap[tier.key]"
+                          :placeholder="tier.placeholder"
+                          :disabled="!capForm.valid"
+                          @input="onCapabilityFieldInput"
+                        />
+                      </label>
+                    </div>
+                    <div class="capability-hint">
+                      留空表示该档位不传值；纯数字（如 8192）自动存为数值，其余存为字符串。
+                    </div>
+                  </div>
+
+                  <div v-if="showSwitchFields || capForm.switchField.trim()" class="form-group">
+                    <label class="form-label" style="margin:0">开关字段（可选）</label>
+                    <div class="switch-field-grid">
+                      <label class="effort-tier-item">
+                        <span class="effort-tier-label">开关字段名</span>
+                        <input
+                          class="form-input form-input-sm"
+                          v-model="capForm.switchField"
+                          placeholder="如 thinking / enable_thinking"
+                          :disabled="!capForm.valid"
+                          @input="onCapabilityFieldInput"
+                        />
+                      </label>
+                      <label class="effort-tier-item">
+                        <span class="effort-tier-label">开启值</span>
+                        <input
+                          class="form-input form-input-sm"
+                          v-model="capForm.enabledValue"
+                          placeholder='如 true / {"type":"enabled"}'
+                          :disabled="!capForm.valid"
+                          @input="onCapabilityFieldInput"
+                        />
+                      </label>
+                      <label class="effort-tier-item">
+                        <span class="effort-tier-label">关闭值</span>
+                        <input
+                          class="form-input form-input-sm"
+                          v-model="capForm.disabledValue"
+                          placeholder='如 false / {"type":"disabled"}'
+                          :disabled="!capForm.valid"
+                          @input="onCapabilityFieldInput"
+                        />
+                      </label>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="capability-checks">
+                  <label v-if="capForm.thinkingMode !== 'standard'" class="capability-check-row">
+                    <input
+                      type="checkbox"
+                      v-model="capForm.removeSampling"
+                      :disabled="!capForm.valid"
+                      @change="onCapabilityToggle"
+                    />
+                    <span>开启思考时移除采样参数（<code>temperature</code> / <code>top_p</code>）</span>
+                  </label>
+
+                  <label
+                    v-if="capForm.thinkingMode !== 'standard' && capForm.thinkingMode !== 'force_only'"
+                    class="capability-check-row"
+                  >
+                    <input
+                      type="checkbox"
+                      v-model="capForm.forceEnabled"
+                      :disabled="!capForm.valid"
+                      @change="onCapabilityToggle"
+                    />
+                    <span>强制开启思考（忽略关闭档位）</span>
+                  </label>
+
+                  <label class="capability-check-row">
+                    <input
+                      type="checkbox"
+                      v-model="capForm.forceJsonOutput"
+                      :disabled="!capForm.valid"
+                      @change="onCapabilityToggle"
+                    />
+                    <span>强制结构化 JSON 输出（<code>response_format: json_object</code>）</span>
+                  </label>
+                </div>
+
+                <div v-if="showRawCapabilitiesJson || !capForm.valid" class="capability-json-wrap">
+                  <textarea
+                    class="form-input capability-json-input"
+                    v-model="mForm.provider_capabilities"
+                    @input="onRawCapabilitiesInput"
+                    rows="7"
+                    spellcheck="false"
+                    placeholder="{}"
+                  ></textarea>
+                  <div class="form-tip">
+                    空对象 <code>{}</code> 为标准兼容请求；上方选项与此处 JSON 实时同步，未知自定义字段会自动保留。
+                  </div>
+                </div>
+              </div>
+
               <div v-if="modelConfigError" class="form-error">⚠️ {{ modelConfigError }}</div>
             </div>
             <div class="modal-footer">
@@ -522,80 +571,9 @@
         </div>
       </Transition>
 
-      <!-- 弹窗: 添加/编辑模型规格 -->
+      <!-- 确认删除弹窗 (平台 / 模型) -->
       <Transition name="fade">
-        <div class="modal-overlay" v-if="showAddSpec || editingSpec" @click.self="closeSpecModal">
-          <div class="modal" style="max-width:520px">
-            <div class="modal-header">
-              <span class="modal-title">{{ editingSpec ? '编辑模型规格' : '新建模型规格' }}</span>
-              <button class="btn-icon" @click="closeSpecModal">
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6L6 18M6 6l12 12"/></svg>
-              </button>
-            </div>
-            <div class="modal-body">
-              <div class="form-group">
-                <label class="form-label">规格名称 / 容量档位 *</label>
-                <input class="form-input" v-model="specForm.name" placeholder="例如：128k 主流标配档、200k 长上下文档、32k 本地轻量档" />
-              </div>
-
-              <div class="form-group">
-                <label class="form-label">物理上下文容量 (Context Window, Tokens) *</label>
-                <input class="form-input" type="number" v-model.number="specForm.context_window" min="1024" step="1024" />
-                <div class="quick-pills">
-                  <span class="quick-pill" @click="specForm.context_window = 32768">32k (32,768)</span>
-                  <span class="quick-pill" @click="specForm.context_window = 65536">64k (65,536)</span>
-                  <span class="quick-pill" @click="specForm.context_window = 128000">128k (128,000)</span>
-                  <span class="quick-pill" @click="specForm.context_window = 200000">200k (200,000)</span>
-                  <span class="quick-pill" @click="specForm.context_window = DEFAULT_MODEL_CONTEXT_WINDOW">256k (256,000)</span>
-                  <span class="quick-pill" @click="specForm.context_window = 1048576">1M (1,048,576)</span>
-                </div>
-              </div>
-
-              <div class="form-group">
-                <label class="form-label">单次最大输出 (Max Tokens) *</label>
-                <input class="form-input" type="number" v-model.number="specForm.max_tokens" min="512" step="512" />
-                <div class="quick-pills">
-                  <span class="quick-pill" @click="specForm.max_tokens = 4096">4k (4,096)</span>
-                  <span class="quick-pill" @click="specForm.max_tokens = 8192">8k (8,192)</span>
-                  <span class="quick-pill" @click="specForm.max_tokens = DEFAULT_MODEL_MAX_TOKENS">16k (16,384)</span>
-                  <span class="quick-pill" @click="specForm.max_tokens = 32768">32k (32,768)</span>
-                </div>
-              </div>
-
-              <div class="form-row" style="display:flex;gap:12px">
-                <div class="form-group" style="flex:1">
-                  <label class="form-label">默认推荐温度</label>
-                  <input class="form-input" type="number" v-model.number="specForm.default_temperature" min="0" max="2" step="0.1" />
-                </div>
-                <div class="form-group" style="flex:1;display:flex;flex-direction:column;justify-content:center">
-                  <label class="form-label">特性支持</label>
-                  <label style="display:flex;align-items:center;gap:6px;cursor:pointer;margin-top:6px">
-                    <input type="checkbox" v-model="specForm.supports_thinking" />
-                    <span style="font-size:13px;color:var(--text-1)">🧠 支持深度思考 (Reasoning)</span>
-                  </label>
-                </div>
-              </div>
-
-              <div class="form-group">
-                <label class="form-label">规格描述说明</label>
-                <textarea class="form-textarea" v-model="specForm.description" placeholder="关于此型号的特点、官方介绍或适用场景备注..." rows="2"></textarea>
-              </div>
-
-              <div v-if="specFormError" class="form-error">⚠️ {{ specFormError }}</div>
-            </div>
-            <div class="modal-footer">
-              <button class="btn btn-ghost" @click="closeSpecModal">取消</button>
-              <button class="btn btn-primary" @click="saveModelSpec">
-                {{ editingSpec ? '更新规格' : '保存规格' }}
-              </button>
-            </div>
-          </div>
-        </div>
-      </Transition>
-
-      <!-- 确认删除弹窗 (平台 / 模型 / 规格) -->
-      <Transition name="fade">
-        <div class="modal-overlay" v-if="deletingPlatform || deletingModelItem || deletingSpec" @click.self="clearAllDeleteModals">
+        <div class="modal-overlay" v-if="deletingPlatform || deletingModelItem" @click.self="clearAllDeleteModals">
           <div class="modal" style="max-width:400px">
             <div class="modal-header">
               <span class="modal-title">⚠️ 确认删除操作</span>
@@ -607,10 +585,6 @@
               </p>
               <p v-else-if="deletingModelItem" style="color:var(--text-2)">
                 确定要删除模型 <strong style="color:var(--text-1)">{{ deletingModelItem.name }}</strong> 吗？
-              </p>
-              <p v-else-if="deletingSpec" style="color:var(--text-2)">
-                确定要删除模型物理规格 <strong style="color:var(--text-1)">{{ deletingSpec.name }}</strong> 吗？<br/>
-                已绑定该规格的现有模型不会受影响，但后续将无法一键代入。
               </p>
             </div>
             <div class="modal-footer">
@@ -722,7 +696,7 @@
               <div class="loading-spinner-large"></div>
               <h4>正在向平台接口获取模型列表…</h4>
               <p class="text-sub">正在请求 <code>{{ targetPlatformForFetch?.base_url }}/models</code></p>
-              <p class="text-sub-hint">系统将自动结合本地【规格词典】匹配上下文容量与推荐参数</p>
+              <p class="text-sub-hint">正在解析平台返回的模型列表与默认参数</p>
             </div>
 
             <!-- 报错状态 -->
@@ -787,9 +761,6 @@
                       <span v-if="m.supports_thinking" class="badge-tag badge-tag-thinking">🧠 深度思考</span>
                     </div>
                     <div class="remote-model-sub-row">
-                      <span v-if="m.matched_spec_name" class="spec-match-tag">
-                        ⚡ 匹配规格: <strong>{{ m.matched_spec_name }}</strong>
-                      </span>
                       <template v-if="!m.exists || m.matched_spec_id">
                         <span class="param-tag">窗口: {{ formatTok(m.context_window) }}</span>
                         <span class="param-tag">输出: {{ formatTok(m.max_tokens) }}</span>
@@ -834,11 +805,21 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, nextTick, onMounted } from 'vue'
+import { ref, computed, onMounted } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
+import PlatformKeyUsage from '../components/PlatformKeyUsage.vue'
 import ModelConfigTransfer from '../components/ModelConfigTransfer.vue'
-import SpecSelectDropdown from '../components/common/SpecSelectDropdown.vue'
 import { DEFAULT_MODEL_CONTEXT_WINDOW, DEFAULT_MODEL_MAX_TOKENS } from '../utils/modelConfigTransfer'
+import {
+  EFFORT_TIER_FIELDS,
+  THINKING_PROTOCOL_OPTIONS,
+  applyThinkingPreset,
+  parseCapabilityForm,
+  serializeCapabilityForm,
+  summarizeCapabilityForm,
+  type CapabilityFormState,
+  type ThinkingProtocolMode,
+} from '../utils/modelCapabilities'
 
 const emit = defineEmits<{
   'models-updated': [];
@@ -849,22 +830,8 @@ const goBack = () => {
   emit('back');
 }
 
-// 标签页状态
-const activeTab = ref<'platforms' | 'specs'>('platforms')
-
 interface PlatformData {
-  id: string; name: string; base_url: string; api_key: string; created_at: string;
-}
-
-interface ModelSpecData {
-  id: string;
-  name: string;
-  context_window: number;
-  max_tokens: number;
-  supports_thinking: boolean;
-  default_temperature: number;
-  description: string;
-  created_at: string;
+  id: string; name: string; base_url: string; api_key: string; key_round_robin: boolean; shared_rate_limit: boolean; created_at: string;
 }
 
 interface DiagnosticsData {
@@ -913,8 +880,6 @@ interface FetchRemoteModelsResult {
 // 响应式数据
 const platforms = ref<PlatformData[]>([])
 const models = ref<ModelData[]>([])
-const modelSpecs = ref<ModelSpecData[]>([])
-const specSearchQuery = ref('')
 const selectedPlatformId = ref('')
 
 // 远程拉取模型状态
@@ -931,13 +896,10 @@ const importSuccessMsg = ref('')
 const showAddPlatform = ref(false)
 const editingPlatform = ref<PlatformData | null>(null)
 const editingModel = ref<ModelData | null>(null)
-const showAddSpec = ref(false)
-const editingSpec = ref<ModelSpecData | null>(null)
 
 // 删除确认
 const deletingPlatform = ref<PlatformData | null>(null)
 const deletingModelItem = ref<ModelData | null>(null)
-const deletingSpec = ref<ModelSpecData | null>(null)
 
 // 诊断模态
 const diagModalModel = ref<ModelData | null>(null)
@@ -946,10 +908,8 @@ const copiedDiag = ref(false)
 // 快速添加模型
 const newModelName = ref('')
 const newModelInput = ref<HTMLInputElement | null>(null)
-const quickSelectedSpecId = ref('')
 const showKey = ref(false)
 const formError = ref('')
-const specFormError = ref('')
 
 // 批量测试
 const isTestingCurrentPlatform = ref(false)
@@ -959,34 +919,26 @@ const batchTestSummary = ref('')
 const batchTestPlatformId = ref('')
 const modelConfigError = ref('')
 const configRefreshError = ref('')
+const showRawCapabilitiesJson = ref(false)
+const showSwitchFields = ref(false)
+const capForm = ref<CapabilityFormState>(parseCapabilityForm('{}'))
 
 // 表单对象
-const pForm = ref({ name: '', base_url: '', api_key: '' })
+const pForm = ref({ name: '', base_url: '', api_key: '', key_round_robin: false, shared_rate_limit: false })
 const mForm = ref({
   display_name: '',
   max_tokens: DEFAULT_MODEL_MAX_TOKENS,
   context_window: DEFAULT_MODEL_CONTEXT_WINDOW,
   provider_capabilities: '{}',
 })
-const specForm = ref({
-  name: '',
-  context_window: DEFAULT_MODEL_CONTEXT_WINDOW,
-  max_tokens: DEFAULT_MODEL_MAX_TOKENS,
-  supports_thinking: false,
-  default_temperature: 0.7,
-  description: '',
-})
 
 // 计算属性
 const currentPlatform = computed(() => platforms.value.find(p => p.id === selectedPlatformId.value))
-const activeQuickSpec = computed(() => modelSpecs.value.find(s => s.id === quickSelectedSpecId.value))
-
-const filteredModelSpecs = computed(() => {
-  if (!specSearchQuery.value.trim()) return modelSpecs.value
-  const q = specSearchQuery.value.toLowerCase()
-  return modelSpecs.value.filter(
-    s => s.name.toLowerCase().includes(q) || s.description.toLowerCase().includes(q)
-  )
+const capabilitySummary = computed(() => summarizeCapabilityForm(capForm.value))
+const activeThinkingOptionHint = computed(() => {
+  const matched = THINKING_PROTOCOL_OPTIONS.find(opt => opt.value === capForm.value.thinkingMode)
+  if (matched) return matched.hint
+  return '检测到自定义 JSON 结构，上方常见选项仍可调整，原有未知字段会保留。'
 })
 
 interface ApiKeyItem {
@@ -1063,7 +1015,7 @@ function getKeyBadge(rawKey: string) {
     title = '未配置 API Key'
   } else if (disabled === 0) {
     label = `${total} ${total === 1 ? 'Key' : 'Keys'}`
-    title = `已配置 ${total} 个 API Key (全部启用，自动故障转移/轮换)`
+    title = `已配置 ${total} 个 API Key (全部启用，自动故障转移)`
   } else {
     label = `${enabled}/${total} Keys`
     title = `已配置 ${total} 个 API Key (${enabled} 个启用，${disabled} 个已禁用/跳过)`
@@ -1156,10 +1108,6 @@ async function loadPlatforms() {
   await refreshModelCounts()
 }
 
-async function loadModelSpecs() {
-  modelSpecs.value = await invoke<ModelSpecData[]>('get_model_specs')
-}
-
 async function selectPlatform(id: string) {
   selectedPlatformId.value = id
   models.value = await invoke<ModelData[]>('get_models', { platformId: id })
@@ -1169,7 +1117,7 @@ async function selectPlatform(id: string) {
 // ==================== 平台增删改 ====================
 function editPlatform(p: PlatformData) {
   editingPlatform.value = p
-  pForm.value = { name: p.name, base_url: p.base_url, api_key: p.api_key }
+  pForm.value = { name: p.name, base_url: p.base_url, api_key: p.api_key, key_round_robin: !!p.key_round_robin, shared_rate_limit: !!p.shared_rate_limit }
   showKey.value = false
   formError.value = ''
 }
@@ -1177,7 +1125,7 @@ function editPlatform(p: PlatformData) {
 function closePlatformModal() {
   showAddPlatform.value = false
   editingPlatform.value = null
-  pForm.value = { name: '', base_url: '', api_key: '' }
+  pForm.value = { name: '', base_url: '', api_key: '', key_round_robin: false, shared_rate_limit: false }
   formError.value = ''
 }
 
@@ -1194,12 +1142,16 @@ async function savePlatform() {
         name: pForm.value.name,
         baseUrl: pForm.value.base_url,
         apiKey: pForm.value.api_key,
+        keyRoundRobin: pForm.value.key_round_robin,
+        sharedRateLimit: pForm.value.shared_rate_limit,
       })
     } else {
       await invoke('add_platform', {
         name: pForm.value.name,
         baseUrl: pForm.value.base_url,
         apiKey: pForm.value.api_key,
+        keyRoundRobin: pForm.value.key_round_robin,
+        sharedRateLimit: pForm.value.shared_rate_limit,
       })
     }
     closePlatformModal()
@@ -1215,30 +1167,20 @@ function confirmDeletePlatform(p: PlatformData) {
 }
 
 // ==================== 模型增删改 ====================
-function clearQuickSpec() {
-  quickSelectedSpecId.value = ''
-}
-
 async function addModel() {
   if (!newModelName.value.trim() || !selectedPlatformId.value) return
 
-  const spec = activeQuickSpec.value
-  const ctx = spec && spec.context_window > 0 ? spec.context_window : DEFAULT_MODEL_CONTEXT_WINDOW
-  const maxTok = spec && spec.max_tokens > 0 ? spec.max_tokens : DEFAULT_MODEL_MAX_TOKENS
-  const temp = spec ? spec.default_temperature : 0.7
-  const dispName = newModelName.value.trim()
-
+  const modelName = newModelName.value.trim()
   await invoke('add_model_with_spec', {
     platformId: selectedPlatformId.value,
-    name: newModelName.value.trim(),
-    displayName: dispName,
-    maxTokens: maxTok,
-    temperature: temp,
-    contextWindow: ctx,
+    name: modelName,
+    displayName: modelName,
+    maxTokens: DEFAULT_MODEL_MAX_TOKENS,
+    temperature: 0.7,
+    contextWindow: DEFAULT_MODEL_CONTEXT_WINDOW,
   })
 
   newModelName.value = ''
-  quickSelectedSpecId.value = ''
   await selectPlatform(selectedPlatformId.value)
   await refreshModelCounts()
   emit('models-updated')
@@ -1246,101 +1188,63 @@ async function addModel() {
 
 function editModel(m: ModelData) {
   editingModel.value = m
+  let formattedCapabilities = (m.provider_capabilities || '{}').trim() || '{}'
+  try {
+    const parsed = JSON.parse(formattedCapabilities)
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      formattedCapabilities = Object.keys(parsed).length === 0 ? '{}' : JSON.stringify(parsed, null, 2)
+    }
+  } catch {}
   mForm.value = {
     display_name: m.display_name || m.name,
     max_tokens: m.max_tokens > 0 ? m.max_tokens : DEFAULT_MODEL_MAX_TOKENS,
     context_window: m.context_window > 0 ? m.context_window : DEFAULT_MODEL_CONTEXT_WINDOW,
-    provider_capabilities: m.provider_capabilities || '{}',
+    provider_capabilities: formattedCapabilities,
   }
+  capForm.value = parseCapabilityForm(formattedCapabilities)
+  showSwitchFields.value = Boolean(capForm.value.switchField.trim())
+  showRawCapabilitiesJson.value =
+    !capForm.value.valid || capForm.value.thinkingMode === 'custom' || capForm.value.hasExtraFields
   modelConfigError.value = ''
 }
 
-function onApplySpecToEditModel(specId: string, spec: any) {
-  const selected = spec ?? modelSpecs.value.find(s => s.id === specId)
-  if (selected) {
-    mForm.value.context_window = selected.context_window > 0 ? selected.context_window : DEFAULT_MODEL_CONTEXT_WINDOW
-    mForm.value.max_tokens = selected.max_tokens > 0 ? selected.max_tokens : DEFAULT_MODEL_MAX_TOKENS
-  }
+function syncCapabilitiesFromForm() {
+  mForm.value.provider_capabilities = serializeCapabilityForm(
+    mForm.value.provider_capabilities,
+    capForm.value,
+  )
+  capForm.value = parseCapabilityForm(mForm.value.provider_capabilities)
 }
 
-function applyStandardCapability(type: 'standard' | 'google_gemini' | 'reasoning_effort' | 'budget_tokens' | 'thinking_bool' | 'json_mode' | 'kimi_k3' | 'deepseek_r1') {
-  if (type === 'standard' || type === 'google_gemini') {
-    mForm.value.provider_capabilities = '{}'
-  } else if (type === 'kimi_k3') {
-    mForm.value.provider_capabilities = JSON.stringify({
-      thinking: {
-        force_enabled: true,
-        remove_sampling_when_enabled: true,
-        effort: {
-          field: "reasoning_effort",
-          map: {
-            off: "low",
-            low: "low",
-            medium: "high",
-            high: "max",
-            max: "max",
-            auto: "max"
-          },
-          default: "max"
-        }
-      },
-      response_format: { type: "json_object" }
-    }, null, 2)
-  } else if (type === 'deepseek_r1') {
-    mForm.value.provider_capabilities = JSON.stringify({
-      thinking: {
-        force_enabled: true,
-        remove_sampling_when_enabled: true
-      },
-      response_format: { type: "json_object" }
-    }, null, 2)
-  } else if (type === 'reasoning_effort') {
-    mForm.value.provider_capabilities = JSON.stringify({
-      thinking: {
-        field: "reasoning_effort",
-        enabled_value: "medium",
-        disabled_value: "none",
-        effort: {
-          field: "reasoning_effort",
-          map: {
-            off: "none",
-            low: "low",
-            medium: "medium",
-            high: "high"
-          }
-        },
-        remove_sampling_when_enabled: true
-      }
-    }, null, 2)
-  } else if (type === 'budget_tokens') {
-    mForm.value.provider_capabilities = JSON.stringify({
-      thinking: {
-        field: "thinking",
-        enabled_value: { type: "enabled" },
-        disabled_value: { type: "disabled" },
-        effort: {
-          field: "budget_tokens",
-          map: {
-            low: 2048,
-            medium: 8192,
-            high: 32768
-          }
-        },
-        remove_sampling_when_enabled: true
-      }
-    }, null, 2)
-  } else if (type === 'thinking_bool') {
-    mForm.value.provider_capabilities = JSON.stringify({
-      thinking: {
-        field: "thinking",
-        enabled_value: true,
-        disabled_value: false
-      }
-    }, null, 2)
-  } else if (type === 'json_mode') {
-    mForm.value.provider_capabilities = JSON.stringify({
-      response_format: { type: "json_object" }
-    }, null, 2)
+function onThinkingModeChange(event: Event) {
+  const mode = (event.target as HTMLSelectElement).value as ThinkingProtocolMode
+  mForm.value.provider_capabilities = applyThinkingPreset(
+    mForm.value.provider_capabilities,
+    mode,
+  )
+  capForm.value = parseCapabilityForm(mForm.value.provider_capabilities)
+  showSwitchFields.value = mode === 'custom' || Boolean(capForm.value.switchField.trim())
+}
+
+function onCapabilityFieldInput() {
+  mForm.value.provider_capabilities = serializeCapabilityForm(
+    mForm.value.provider_capabilities,
+    capForm.value,
+  )
+  const nextParsed = parseCapabilityForm(mForm.value.provider_capabilities)
+  capForm.value.thinkingMode = nextParsed.thinkingMode
+  capForm.value.valid = nextParsed.valid
+  capForm.value.hasExtraFields = nextParsed.hasExtraFields
+}
+
+function onCapabilityToggle() {
+  syncCapabilitiesFromForm()
+}
+
+function onRawCapabilitiesInput() {
+  capForm.value = parseCapabilityForm(mForm.value.provider_capabilities)
+  if (capForm.value.switchField.trim()) {
+    showSwitchFields.value = true
   }
 }
 
@@ -1385,86 +1289,10 @@ function confirmDeleteModel(m: ModelData) {
   deletingModelItem.value = m
 }
 
-// ==================== 规格词典增删改 ====================
-function openAddSpecModal() {
-  editingSpec.value = null
-  specForm.value = {
-    name: '',
-    context_window: DEFAULT_MODEL_CONTEXT_WINDOW,
-    max_tokens: DEFAULT_MODEL_MAX_TOKENS,
-    supports_thinking: false,
-    default_temperature: 0.7,
-    description: '',
-  }
-  specFormError.value = ''
-  showAddSpec.value = true
-}
-
-function editSpec(spec: ModelSpecData) {
-  editingSpec.value = spec
-  specForm.value = {
-    name: spec.name,
-    context_window: spec.context_window,
-    max_tokens: spec.max_tokens,
-    supports_thinking: spec.supports_thinking,
-    default_temperature: spec.default_temperature,
-    description: spec.description,
-  }
-  specFormError.value = ''
-  showAddSpec.value = true
-}
-
-function closeSpecModal() {
-  showAddSpec.value = false
-  editingSpec.value = null
-  specFormError.value = ''
-}
-
-async function saveModelSpec() {
-  specFormError.value = ''
-  if (!specForm.value.name.trim()) {
-    specFormError.value = '规格名称不能为空'
-    return
-  }
-  if (specForm.value.context_window <= 0) {
-    specFormError.value = '上下文窗口必须大于 0'
-    return
-  }
-
-  try {
-    await invoke('upsert_model_spec', {
-      id: editingSpec.value ? editingSpec.value.id : null,
-      name: specForm.value.name.trim(),
-      contextWindow: specForm.value.context_window,
-      maxTokens: specForm.value.max_tokens,
-      supportsThinking: specForm.value.supports_thinking,
-      defaultTemperature: specForm.value.default_temperature,
-      description: specForm.value.description,
-    })
-    closeSpecModal()
-    await loadModelSpecs()
-  } catch (e: any) {
-    specFormError.value = '保存失败: ' + (e?.message || e)
-  }
-}
-
-function confirmDeleteSpec(spec: ModelSpecData) {
-  deletingSpec.value = spec
-}
-
-async function quickApplySpecToPlatform(spec: ModelSpecData) {
-  if (!selectedPlatformId.value) return
-  quickSelectedSpecId.value = spec.id
-  activeTab.value = 'platforms'
-  await nextTick()
-  newModelInput.value?.focus()
-}
-
 // ==================== 统一确认删除处理器 ====================
 function clearAllDeleteModals() {
   deletingPlatform.value = null
   deletingModelItem.value = null
-  deletingSpec.value = null
 }
 
 async function executeConfirmedDelete() {
@@ -1485,10 +1313,6 @@ async function executeConfirmedDelete() {
     }
     await refreshModelCounts()
     emit('models-updated')
-  } else if (deletingSpec.value) {
-    await invoke('delete_model_spec', { idOrName: deletingSpec.value.id })
-    deletingSpec.value = null
-    await loadModelSpecs()
   }
 }
 
@@ -1673,7 +1497,7 @@ async function executeImportRemoteModels() {
 }
 
 onMounted(async () => {
-  await Promise.all([loadPlatforms(), loadModelSpecs()])
+  await loadPlatforms()
   if (platforms.value.length > 0 && !selectedPlatformId.value) {
     await selectPlatform(platforms.value[0].id)
   }

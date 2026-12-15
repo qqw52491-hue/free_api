@@ -326,6 +326,7 @@ mod draft_header_tests {
 /// the MCP handshake and tool discovery. It does not generate a capability card.
 #[tauri::command]
 pub async fn configure_mcp_draft(
+    app: tauri::AppHandle,
     state: State<'_, DbState>,
     name: String,
     remote_url: Option<String>,
@@ -400,6 +401,9 @@ pub async fn configure_mcp_draft(
         invalidate_plugin(&name);
         return Ok(0);
     }
+    if config.url.is_none() {
+        ensure_stdio_runtime_for_command(Some(&app), &config.command).await?;
+    }
     let client = McpClient::spawn(config).map_err(|error| format!("无法启动客户端：{error}"))?;
     client.initialize().await.map_err(|error| format!("连接握手失败：{error}"))?;
     let tools = client.list_tools().await.map_err(|error| format!("读取工具列表失败：{error}"))?;
@@ -450,11 +454,18 @@ pub async fn get_mcp_tool_catalog(
 
 #[tauri::command]
 pub async fn refresh_mcp_plugin_connection(
+    app: tauri::AppHandle,
     state: State<'_, DbState>,
     name: String,
 ) -> Result<McpCatalogStatus, String> {
     let config = enabled_mcp_config(state.inner(), &name)?;
     invalidate_plugin(&name);
+    if config.url.is_none() {
+        if let Err(e) = ensure_stdio_runtime_for_command(Some(&app), &config.command).await {
+            record_plugin_health(state.inner(), &name, Err(e.clone()));
+            return Err(e);
+        }
+    }
     // 健康持久化：握手成败都落库（last_ok_at/last_error/tool_count），
     // 卡片状态显示落库真相而非目录缓存猜测。
     let client = McpClient::spawn(config.clone()).map_err(|e| {
@@ -697,12 +708,16 @@ pub struct BatchMcpImportResult {
     pub error: Option<String>,
 }
 
-#[tauri::command]
-pub async fn batch_import_mcp_plugins(
-    state: State<'_, DbState>,
-    import_payload: String,
-    model_id: Option<String>,
-) -> Result<Vec<BatchMcpImportResult>, String> {
+fn normalize_auth_header(raw: &str) -> String {
+    let v = raw.trim();
+    if v.is_empty() || v.contains(char::is_whitespace) {
+        v.to_string()
+    } else {
+        format!("Bearer {v}")
+    }
+}
+
+pub(crate) fn parse_batch_mcp_payload(import_payload: &str) -> Result<Vec<PluginConfig>, String> {
     let trimmed = import_payload.trim();
     if trimmed.is_empty() {
         return Err("导入内容不能为空".to_string());
@@ -751,18 +766,37 @@ pub async fn batch_import_mcp_plugins(
                             capability_card: None,
                         });
                     } else if let Some(url_str) = item.get("url").and_then(|v| v.as_str()) {
-                        // 原生 HTTP 直连：token 进 Authorization 头，不再搭 uvx/mcp-stdio 桥
+                        // 原生 HTTP 直连：优先提取 headers 对象，再按需回填 token/bearer_token
                         let mut headers = std::collections::HashMap::new();
-                        if let Some(token) = item
-                            .get("token")
-                            .or_else(|| item.get("bearer_token"))
-                            .and_then(|v| v.as_str())
-                            .filter(|t| !t.trim().is_empty())
-                        {
-                            headers.insert(
-                                "Authorization".to_string(),
-                                format!("Bearer {}", token.trim()),
-                            );
+                        if let Some(hdrs) = item.get("headers").and_then(|v| v.as_object()) {
+                            for (k, v) in hdrs {
+                                let key = k.trim();
+                                let Some(val) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                                    continue;
+                                };
+                                if key.is_empty() {
+                                    continue;
+                                }
+                                let final_val = if key.eq_ignore_ascii_case("authorization") {
+                                    normalize_auth_header(val)
+                                } else {
+                                    val.to_string()
+                                };
+                                headers.insert(key.to_string(), final_val);
+                            }
+                        }
+                        if !headers.keys().any(|k| k.eq_ignore_ascii_case("authorization")) {
+                            if let Some(token) = item
+                                .get("token")
+                                .or_else(|| item.get("bearer_token"))
+                                .and_then(|v| v.as_str())
+                                .filter(|t| !t.trim().is_empty())
+                            {
+                                headers.insert(
+                                    "Authorization".to_string(),
+                                    normalize_auth_header(token),
+                                );
+                            }
                         }
                         parsed_configs.push(PluginConfig {
                             name: name.clone(),
@@ -796,7 +830,7 @@ pub async fn batch_import_mcp_plugins(
 
                 let mut headers = std::collections::HashMap::new();
                 if let Some(t) = token.filter(|t| !t.trim().is_empty()) {
-                    headers.insert("Authorization".to_string(), format!("Bearer {}", t.trim()));
+                    headers.insert("Authorization".to_string(), normalize_auth_header(&t));
                 }
 
                 parsed_configs.push(PluginConfig {
@@ -819,20 +853,31 @@ pub async fn batch_import_mcp_plugins(
         );
     }
 
-    let model_cfg = if let Some(ref mid) = model_id.filter(|s| !s.trim().is_empty()) {
-        ModelConfig::from_db(&state, mid)?
+    Ok(parsed_configs)
+}
+
+#[tauri::command]
+pub async fn batch_import_mcp_plugins(
+    app: tauri::AppHandle,
+    state: State<'_, DbState>,
+    import_payload: String,
+    model_id: Option<String>,
+) -> Result<Vec<BatchMcpImportResult>, String> {
+    let parsed_configs = parse_batch_mcp_payload(&import_payload)?;
+
+    let model_cfg: Option<ModelConfig> = if let Some(ref mid) = model_id.filter(|s| !s.trim().is_empty()) {
+        Some(ModelConfig::from_db(&state, mid)?)
     } else {
-        let conn = state.0.lock().map_err(|e| e.to_string())?;
-        let mut stmt = conn
-            .prepare("SELECT m.id FROM models m JOIN platforms p ON p.id = m.platform_id WHERE m.enabled = 1 ORDER BY m.created_at DESC")
-            .map_err(|e| e.to_string())?;
-        let model_ids: Vec<String> = stmt
-            .query_map([], |row| row.get(0))
-            .ok()
-            .map(|rows| rows.flatten().collect())
-            .unwrap_or_default();
-        drop(stmt);
-        drop(conn);
+        let model_ids: Vec<String> = {
+            let conn = state.0.lock().map_err(|e| e.to_string())?;
+            let mut stmt = conn
+                .prepare("SELECT m.id FROM models m JOIN platforms p ON p.id = m.platform_id WHERE m.enabled = 1 ORDER BY m.created_at DESC")
+                .map_err(|e| e.to_string())?;
+            stmt.query_map([], |row| row.get(0))
+                .ok()
+                .map(|rows| rows.flatten().collect())
+                .unwrap_or_default()
+        };
 
         let mut found = None;
         for id in model_ids {
@@ -841,12 +886,24 @@ pub async fn batch_import_mcp_plugins(
                 break;
             }
         }
-        found.ok_or_else(|| "未找到可用的大模型配置，请先在模型管理中配置 API Key".to_string())?
+        found
     };
 
     let mut results = Vec::new();
     for config in parsed_configs {
         let name = config.name.clone();
+        if config.url.is_none() {
+            if let Err(e) = ensure_stdio_runtime_for_command(Some(&app), &config.command).await {
+                results.push(BatchMcpImportResult {
+                    name,
+                    success: false,
+                    tool_count: 0,
+                    capability_card: String::new(),
+                    error: Some(e),
+                });
+                continue;
+            }
+        }
         match McpClient::spawn(config.clone()) {
             Ok(client) => {
                 if let Err(e) = client.initialize().await {
@@ -862,11 +919,13 @@ pub async fn batch_import_mcp_plugins(
                 match client.list_tools().await {
                     Ok(tools) => {
                         let tool_count = tools.len();
-                        let capability_card = crate::agent::mcp_catalog::generate_llm_mcp_card(
-                            &name, &tools, &model_cfg,
-                        )
-                        .await
-                        .unwrap_or_default();
+                        let capability_card = if let Some(ref cfg) = model_cfg {
+                            crate::agent::mcp_catalog::generate_llm_mcp_card(&name, &tools, cfg)
+                                .await
+                                .unwrap_or_default()
+                        } else {
+                            String::new()
+                        };
 
                         let id = uuid::Uuid::new_v4().to_string();
                         let now = chrono::Utc::now().to_rfc3339();
@@ -1026,6 +1085,163 @@ pub fn delete_mcp_plugin(state: State<'_, DbState>, name: String) -> Result<(), 
     Ok(())
 }
 
+/// 为本地 stdio 命令自动补齐托管运行时（uv/uvx 或 node/npm/npx）；非这两类命令直接放行。
+pub(crate) async fn ensure_stdio_runtime_for_command(
+    app: Option<&tauri::AppHandle>,
+    command: &str,
+) -> Result<(), String> {
+    if crate::agent::uv_runtime::is_uv_invocation(command) {
+        crate::agent::uv_runtime::ensure_uv_optional(app)
+            .await
+            .map(|_| ())
+            .map_err(|e| format!("uv 运行时就绪失败: {e}"))
+    } else if crate::agent::node_runtime::is_node_invocation(command) {
+        crate::agent::node_runtime::ensure_node()
+            .await
+            .map(|_| ())
+            .map_err(|e| format!("Node.js 运行时就绪失败: {e}"))
+    } else {
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RuntimeToolStatus {
+    pub ready: bool,
+    pub path: Option<String>,
+    /// "managed" | "system" | "missing"
+    pub source: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpRuntimeStatus {
+    pub uv: RuntimeToolStatus,
+    pub node: RuntimeToolStatus,
+    pub chrome: RuntimeToolStatus,
+}
+
+fn is_exec_file(p: &std::path::Path) -> bool {
+    if !p.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        p.metadata()
+            .map(|m| m.permissions().mode() & 0o111 != 0)
+            .unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn detect_system_chrome() -> Option<std::path::PathBuf> {
+    let bin_names: &[&str] = if cfg!(windows) {
+        &["chrome.exe", "msedge.exe"]
+    } else {
+        &[
+            "google-chrome-stable",
+            "google-chrome",
+            "chromium",
+            "chromium-browser",
+            "microsoft-edge-stable",
+            "microsoft-edge",
+        ]
+    };
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            for bin in bin_names {
+                let cand = dir.join(bin);
+                if is_exec_file(&cand) {
+                    return Some(cand);
+                }
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        for p in [
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            "/Applications/Chromium.app/Contents/MacOS/Chromium",
+            "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+        ] {
+            let cand = std::path::PathBuf::from(p);
+            if is_exec_file(&cand) {
+                return Some(cand);
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        let mut bases = Vec::new();
+        for key in ["PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA"] {
+            if let Ok(v) = std::env::var(key) {
+                bases.push(std::path::PathBuf::from(v));
+            }
+        }
+        for base in bases {
+            for rel in [
+                "Google/Chrome/Application/chrome.exe",
+                "Chromium/Application/chrome.exe",
+                "Microsoft/Edge/Application/msedge.exe",
+            ] {
+                let cand = base.join(rel);
+                if is_exec_file(&cand) {
+                    return Some(cand);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn classify_runtime_path(
+    found: Option<std::path::PathBuf>,
+    managed_root: Option<std::path::PathBuf>,
+) -> RuntimeToolStatus {
+    match found {
+        Some(path) => {
+            let is_managed = managed_root
+                .as_ref()
+                .is_some_and(|root| path.starts_with(root));
+            RuntimeToolStatus {
+                ready: true,
+                path: Some(path.to_string_lossy().to_string()),
+                source: if is_managed { "managed" } else { "system" }.to_string(),
+            }
+        }
+        None => RuntimeToolStatus {
+            ready: false,
+            path: None,
+            source: "missing".to_string(),
+        },
+    }
+}
+
+/// 探测本地 MCP 运行环境（uv / Node.js / Chrome），只读零下载。
+#[tauri::command]
+pub fn get_mcp_runtime_status(app: tauri::AppHandle) -> McpRuntimeStatus {
+    let uv_path = crate::agent::uv_runtime::resolve_uv(Some(&app));
+    let uv_managed = crate::agent::uv_runtime::app_uv_root(Some(&app));
+    let node_path = crate::agent::node_runtime::resolve_node();
+    let node_managed = crate::agent::node_runtime::app_node_dir();
+    let chrome_path = detect_system_chrome();
+    McpRuntimeStatus {
+        uv: classify_runtime_path(uv_path, uv_managed),
+        node: classify_runtime_path(node_path, node_managed),
+        chrome: classify_runtime_path(chrome_path, None),
+    }
+}
+
+/// 一键预装 Node.js/npx 托管运行时（官方 LTS + sha256 校验，缓存于应用数据目录）。
+#[tauri::command]
+pub async fn ensure_node_runtime() -> Result<String, String> {
+    let path = crate::agent::node_runtime::ensure_node().await?;
+    Ok(path.to_string_lossy().to_string())
+}
+
 /// 一键安装类入口的就绪探针：前端"安装 MCP"按钮可先调本命令，
 /// 返回 uv 解析结果或（缺失时）自动下载官方 release 后的路径。
 /// 就绪后 stdio 插件的 uvx 调用由 spawn 层自动改写到该路径。
@@ -1033,4 +1249,69 @@ pub fn delete_mcp_plugin(state: State<'_, DbState>, name: String) -> Result<(), 
 pub async fn ensure_uv_runtime(app: tauri::AppHandle) -> Result<String, String> {
     let path = crate::agent::uv_runtime::ensure_uv(&app).await?;
     Ok(path.to_string_lossy().to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_batch_mcp_payload_handles_stdio_remote_headers_and_urls() {
+        let json_payload = r#"{
+            "mcpServers": {
+                "playwright": {
+                    "command": "npx",
+                    "args": ["-y", "@playwright/mcp@latest", "--browser", "chrome"],
+                    "env": { "DEBUG": "1" }
+                },
+                "remote-headers": {
+                    "url": "https://mcp.example.com/sse",
+                    "headers": {
+                        "X-API-Key": "secret-key",
+                        "Authorization": "raw-token"
+                    },
+                    "token": "ignored-when-auth-header-present"
+                },
+                "remote-token": {
+                    "url": "https://mcp2.example.com/mcp",
+                    "bearer_token": "tok-123"
+                }
+            }
+        }"#;
+        let parsed = parse_batch_mcp_payload(json_payload).expect("should parse valid json");
+        assert_eq!(parsed.len(), 3);
+
+        let pw = parsed.iter().find(|p| p.name == "playwright").unwrap();
+        assert_eq!(pw.command, "npx");
+        assert_eq!(pw.args, vec!["-y", "@playwright/mcp@latest", "--browser", "chrome"]);
+        assert_eq!(pw.env.get("DEBUG").map(String::as_str), Some("1"));
+        assert!(pw.url.is_none());
+
+        let rh = parsed.iter().find(|p| p.name == "remote-headers").unwrap();
+        assert_eq!(rh.url.as_deref(), Some("https://mcp.example.com/sse"));
+        assert_eq!(rh.headers.get("X-API-Key").map(String::as_str), Some("secret-key"));
+        assert_eq!(rh.headers.get("Authorization").map(String::as_str), Some("Bearer raw-token"));
+
+        let rt = parsed.iter().find(|p| p.name == "remote-token").unwrap();
+        assert_eq!(rt.headers.get("Authorization").map(String::as_str), Some("Bearer tok-123"));
+
+        let line_payload = "https://api.foo.com/mcp my-secret custom-foo";
+        let line_parsed = parse_batch_mcp_payload(line_payload).expect("should parse http line");
+        assert_eq!(line_parsed.len(), 1);
+        assert_eq!(line_parsed[0].name, "custom-foo");
+        assert_eq!(line_parsed[0].url.as_deref(), Some("https://api.foo.com/mcp"));
+        assert_eq!(
+            line_parsed[0].headers.get("Authorization").map(String::as_str),
+            Some("Bearer my-secret")
+        );
+
+        assert!(parse_batch_mcp_payload("   ").is_err());
+        assert!(parse_batch_mcp_payload("not json and not url").is_err());
+    }
+
+    #[tokio::test]
+    async fn ensure_stdio_runtime_skips_non_uv_non_node_commands() {
+        assert!(ensure_stdio_runtime_for_command(None, "python3").await.is_ok());
+        assert!(ensure_stdio_runtime_for_command(None, "/usr/local/bin/my-mcp").await.is_ok());
+    }
 }

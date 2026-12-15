@@ -172,6 +172,20 @@ pub fn ensure_node_blocking(app_root: &Path) -> Result<PathBuf, String> {
     Ok(path)
 }
 
+/// 异步就绪 node：先同步解析，未命中则在阻塞线程池拉取官方 LTS tarball 并缓存。
+pub async fn ensure_node() -> Result<PathBuf, String> {
+    if let Some(p) = resolve_node() {
+        return Ok(p);
+    }
+    let app_root = dirs_next::data_dir()
+        .or_else(dirs_next::data_local_dir)
+        .map(|d| d.join("free-api-chat"))
+        .ok_or_else(|| "无法定位应用数据目录".to_string())?;
+    tokio::task::spawn_blocking(move || ensure_node_blocking(&app_root))
+        .await
+        .map_err(|e| format!("Node.js 下载任务异常: {e}"))?
+}
+
 fn download_and_install(target_dir: &Path) -> Result<PathBuf, String> {
     let suffix = platform_suffix().ok_or_else(|| {
         format!("当前平台无可用 node 预编译包（{}）", std::env::consts::OS)

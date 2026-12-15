@@ -59,6 +59,7 @@ impl Fixture {
             context_window: 32768,
             provider_capabilities: "{}".into(),
             timeout_secs: 5,
+            routing: Default::default(),
             requires_alternating_roles: 0,
         };
         let (interrupt, _) = tokio::sync::watch::channel(0);

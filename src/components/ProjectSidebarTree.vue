@@ -681,8 +681,8 @@ onMounted(() => {
   align-items: center;
   justify-content: space-between;
   padding: 0 8px 6px;
-  color: var(--theme-text-muted, #71717a);
-  font-size: 11px;
+  color: var(--theme-text-secondary, #a1a1aa);
+  font-size: 12px;
   font-weight: 700;
   letter-spacing: 0.05em;
   text-transform: uppercase;
@@ -734,17 +734,18 @@ onMounted(() => {
   overflow: hidden;
 }
 
-/* 项目行：与侧边栏 task-row 高度与样式完全一致 */
+/* 项目行：与侧边栏突出层级匹配 */
 .project-row {
   display: flex;
-  height: 32px;
+  height: 36px;
   align-items: center;
-  gap: 7px;
+  gap: 8px;
   padding: 0 8px;
   border-radius: 7px;
-  color: var(--theme-text-secondary, #a1a1aa);
+  color: var(--theme-text-primary, #e4e4e7);
   cursor: pointer;
-  font-size: 12.5px;
+  font-size: 14px;
+  font-weight: 500;
   user-select: none;
   transition: all 0.12s ease;
 }
@@ -752,6 +753,12 @@ onMounted(() => {
 .project-row:hover {
   background: rgba(var(--theme-foreground-rgb), 0.04);
   color: var(--theme-text-primary, #f4f4f5);
+}
+
+.project-row.active {
+  background: var(--theme-bg-raised, #27272a);
+  color: var(--theme-text-primary, #ffffff);
+  font-weight: 600;
 }
 
 .project-row.expanded {
@@ -786,12 +793,19 @@ onMounted(() => {
 }
 
 .project-icon-svg {
-  width: 15px;
-  height: 15px;
+  width: 16px;
+  height: 16px;
   fill: none;
   stroke: currentColor;
   stroke-width: 1.8;
+  color: var(--theme-text-secondary, #a1a1aa);
   flex-shrink: 0;
+}
+
+.project-row:hover .project-icon-svg,
+.project-row.expanded .project-icon-svg,
+.project-row.active .project-icon-svg {
+  color: var(--theme-text-primary, #f4f4f5);
 }
 
 .project-name {
@@ -855,14 +869,14 @@ onMounted(() => {
 
 .child-leaf-row {
   display: flex;
-  height: 28px;
+  height: 30px;
   align-items: center;
   gap: 7px;
   padding: 0 8px;
   border-radius: 6px;
-  color: var(--theme-text-secondary, #a1a1aa);
+  color: var(--theme-text-secondary, #b4b4bc);
   cursor: pointer;
-  font-size: 12px;
+  font-size: 13px;
   transition: all 0.12s ease;
 }
 
@@ -889,8 +903,8 @@ onMounted(() => {
 }
 
 .child-icon-svg {
-  width: 13px;
-  height: 13px;
+  width: 14px;
+  height: 14px;
   fill: none;
   stroke: currentColor;
   stroke-width: 1.8;

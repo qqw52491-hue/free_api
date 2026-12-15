@@ -542,7 +542,7 @@ pub(crate) async fn run_triage<R: tauri::Runtime>(
     ];
 
     let model_config = match ModelConfig::from_db_state(db, &model_id) {
-        Ok(cfg) => cfg,
+        Ok(cfg) => cfg.for_session(session_id),
         Err(e) => {
             let mut v = TriageVerdict::fallback(&format!("加载分流模型配置失败: {}", e));
             v.model_id = model_id;

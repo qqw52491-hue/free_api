@@ -337,7 +337,8 @@ pub(crate) async fn run_agent_main_loop_in_workspace_inner(
     } else {
         model_routing.vision.clone()
     };
-    let model_cfg_res = crate::llm::ModelConfig::from_db(&state, &conversation_model_id);
+    let model_cfg_res = crate::llm::ModelConfig::from_db(&state, &conversation_model_id)
+        .map(|cfg| cfg.for_session(&final_session_id));
     let maybe_model_cfg = model_cfg_res.as_ref().ok();
 
     // 5. 查询所有 MCP Server 的工具列表并提前预热/升级当前会话的智能能力卡

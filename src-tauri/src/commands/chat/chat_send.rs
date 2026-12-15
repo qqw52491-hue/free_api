@@ -55,7 +55,7 @@ pub async fn send_chat(
     messages: Vec<serde_json::Value>,
     attachments: Option<Vec<AttachmentInfo>>,
 ) -> Result<String, String> {
-    let config = ModelConfig::from_db(&state, &model_id)?;
+    let config = ModelConfig::from_db(&state, &model_id)?.for_session(&session_id);
 
     // 处理附件/图片
     let mut api_messages = messages.clone();

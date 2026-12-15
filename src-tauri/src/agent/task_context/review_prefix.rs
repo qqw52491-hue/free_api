@@ -908,6 +908,7 @@ mod tests {
             }"#
             .into(),
             timeout_secs: 10,
+            routing: Default::default(),
             requires_alternating_roles: 0,
         }
     }

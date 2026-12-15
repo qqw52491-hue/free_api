@@ -678,6 +678,10 @@ pub fn init_db(path: &PathBuf) -> Result<Connection> {
         [],
     );
 
+    for column in ["key_round_robin", "shared_rate_limit"] {
+        let _ = conn.execute(&format!("ALTER TABLE platforms ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0"), []);
+    }
+
     // agent_llm_calls 逐调用口径扩展（旧库自愈）：从"成功返回的快照"升级为
     // "每一次实际请求尝试的记录"——失败、JSON 修复重发、中断均各占一行。
     let _ = conn.execute(

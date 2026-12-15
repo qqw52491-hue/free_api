@@ -738,7 +738,7 @@ pub(crate) async fn spawn_child_reviewer_with_plan_reuse(
                 );
             }
             let stream_result = crate::agent::review_stream::stream_review(
-                &config, &messages, &cur_effort, &mut interrupt_rx,
+                &config.clone().for_session(&format!("task-{child_run_id_clone}")), &messages, &cur_effort, &mut interrupt_rx,
                 None, cur_timeout_secs, &mut on_stream_event,
             ).await;
             let stream_result = match stream_result {

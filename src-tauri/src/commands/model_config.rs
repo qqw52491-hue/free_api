@@ -21,6 +21,10 @@ pub struct ConfigPlatform {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_key: Option<String>,
     #[serde(default)]
+    pub key_round_robin: bool,
+    #[serde(default)]
+    pub shared_rate_limit: bool,
+    #[serde(default)]
     pub models: Vec<ConfigModel>,
 }
 
@@ -130,7 +134,7 @@ pub async fn preview_model_config(json: String) -> Result<ModelConfig, String> {
 
 fn export_config(conn: &Connection, include_api_keys: bool) -> Result<ModelConfig, String> {
     let mut statement = conn
-        .prepare("SELECT id, name, base_url, api_key FROM platforms ORDER BY name, base_url, id")
+        .prepare("SELECT id, name, base_url, api_key, key_round_robin, shared_rate_limit FROM platforms ORDER BY name, base_url, id")
         .map_err(|e| e.to_string())?;
     let platforms = statement
         .query_map([], |row| {
@@ -139,13 +143,15 @@ fn export_config(conn: &Connection, include_api_keys: bool) -> Result<ModelConfi
                 row.get::<_, String>(1)?,
                 row.get::<_, String>(2)?,
                 row.get::<_, String>(3)?,
+                row.get::<_, bool>(4)?,
+                row.get::<_, bool>(5)?,
             ))
         })
         .map_err(|e| e.to_string())?
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| e.to_string())?;
     let mut result = Vec::new();
-    for (id, name, base_url, key) in platforms {
+    for (id, name, base_url, key, key_round_robin, shared_rate_limit) in platforms {
         let mut statement = conn.prepare("SELECT name, display_name, max_tokens, temperature, context_window, enabled, provider_capabilities FROM models WHERE platform_id = ?1 ORDER BY name, id")
             .map_err(|e| e.to_string())?;
         let rows = statement
@@ -175,6 +181,8 @@ fn export_config(conn: &Connection, include_api_keys: bool) -> Result<ModelConfi
             name,
             base_url,
             api_key: include_api_keys.then_some(key),
+            key_round_robin,
+            shared_rate_limit,
             models,
         });
     }
@@ -223,8 +231,8 @@ fn import_config(conn: &mut Connection, config: ModelConfig) -> Result<ConfigImp
         } else {
             let id = Uuid::new_v4().to_string();
             let key = platform.api_key.unwrap_or_default();
-            tx.execute("INSERT INTO platforms (id, name, base_url, api_key, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![id, platform.name, platform.base_url, key, now]).map_err(|e| e.to_string())?;
+            tx.execute("INSERT INTO platforms (id, name, base_url, api_key, created_at, key_round_robin, shared_rate_limit) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![id, platform.name, platform.base_url, key, now, platform.key_round_robin, platform.shared_rate_limit]).map_err(|e| e.to_string())?;
             result.added_platforms += 1;
             (id, key)
         };
@@ -288,6 +296,7 @@ mod tests {
         serde_json::from_value(serde_json::json!({
             "version": 1,
             "platforms": [{"name":"测试平台", "base_url":"https://example.test/v1/",
+                "key_round_robin":true, "shared_rate_limit":true,
                 "api_key":"[{\"key\":\"secret-one\",\"enabled\":false},{\"key\":\"secret-two\",\"enabled\":true}]",
                 "models":[{"name":"model-a", "display_name":"模型 A", "enabled":false,
                     "max_tokens":8192, "context_window":128000, "temperature":0.2,
@@ -302,6 +311,7 @@ mod tests {
         let result = import_config(&mut source, config()).unwrap();
         assert_eq!((result.added_platforms, result.added_models), (1, 2));
         let public = serde_json::to_string(&export_config(&source, false).unwrap()).unwrap();
+        assert!(public.contains(r#""key_round_robin":true"#) && public.contains(r#""shared_rate_limit":true"#));
         assert!(!public.contains("secret-one"));
         assert!(!public.contains("api_key"));
         assert!(!public.contains("latency_ms"));
@@ -420,6 +430,8 @@ mod tests {
             name: "bad".into(),
             base_url: "file:///tmp/local".into(),
             api_key: None,
+            key_round_robin: false,
+            shared_rate_limit: false,
             models: vec![],
         });
         assert!(import_config(&mut db, invalid).is_err());

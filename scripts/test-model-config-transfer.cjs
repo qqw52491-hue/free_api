@@ -8,7 +8,7 @@ const context = {exports: {}};
 vm.runInNewContext(compiled, context);
 const {selectConfig, selectedConfig, toggleConfigPlatform, MODEL_CONFIG_EXAMPLE} = context.exports;
 const config = {version: 1, platforms: [
-  {name: 'A', base_url: 'https://a.test/v1', api_key: 'private-a', models: [{name: 'one', enabled: true}, {name: 'two', enabled: false}]},
+  {name: 'A', base_url: 'https://a.test/v1', api_key: 'private-a', key_round_robin: true, shared_rate_limit: true, models: [{name: 'one', enabled: true}, {name: 'two', enabled: false}]},
   {name: 'B', base_url: 'https://b.test/v1', api_key: 'private-b', models: [{name: 'three'}]},
   {name: 'Empty', base_url: 'http://localhost:11434/v1', models: []},
 ]};
@@ -18,6 +18,8 @@ assert.equal(rows.length, 3);
 assert(rows.every(r => r.selected && r.models.every(m => m.selected)), 'imports and exports default to all selected, including disabled models');
 assert(!JSON.stringify(selectedConfig(rows, false)).includes('private-'), 'public exports omit keys');
 assert(!JSON.stringify(selectedConfig(rows, false)).includes('api_key'));
+assert.equal(selectedConfig(rows, false).platforms[0].key_round_robin, true);
+assert.equal(selectedConfig(rows, false).platforms[0].shared_rate_limit, true);
 rows[0].models[1].selected = false;
 toggleConfigPlatform(rows[1], false);
 let selected = selectedConfig(rows, true);
@@ -64,25 +66,26 @@ const aliasRows = selectConfig({version: 1, platforms: [{name: '供应商甲', b
 assert.equal(filterConfigPlatforms(aliasRows, '中文别名')[0].models[0].model.name, 'actual-api-id');
 console.log('PASS config search: platform/endpoint/model/alias matching, case and whitespace, reference preservation, scoped batch choices, no credential matching, platform-only and empty results');
 
-// Execute the real model-add handlers: a capacity preset must never invent an API model name.
+// Execute the real model-add handlers and verify no spec-dictionary or hardcoded vendor UI remains.
 const managerSource = fs.readFileSync('src/views/ApiManager.vue', 'utf8');
+for (const forbidden of ['SpecSelectDropdown', '规格词典', 'Moonshot', 'GPT-5', 'Anthropic', '火山方舟']) {
+  assert(!managerSource.includes(forbidden), `ApiManager.vue must not contain ${forbidden}`);
+}
 const managerScript = managerSource.split('<script setup lang="ts">')[1].split('</script>')[0];
 const ast = ts.createSourceFile('manager.ts', managerScript, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
-const handlerNames = ['addModel', 'quickApplySpecToPlatform', 'executeImportRemoteModels'];
+const handlerNames = ['editPlatform', 'closePlatformModal', 'savePlatform', 'addModel', 'executeImportRemoteModels'];
 const handlers = ast.statements.filter(n => ts.isFunctionDeclaration(n) && handlerNames.includes(n.name?.text));
 assert.equal(handlers.length, handlerNames.length);
-assert(!managerSource.includes('onQuickSpecSelect'), 'selecting a spec must not fill the model-name input');
-const preset = {id: 'capacity-128k', name: '128K 通用规格', context_window: 128000, max_tokens: 8192, default_temperature: 0.5};
-const modelName = {value: ''}, selectedSpec = {value: ''}, tab = {value: 'specs'}, ipc = [];
-const activeQuickSpec = {value: preset};
+const modelName = {value: ''}, ipc = [];
 const remoteFetchResult = {value: null};
-let focused = 0;
 const handlerCode = ts.transpileModule(handlers.map(n => n.getText(ast)).join('\n') + `\n({${handlerNames.join(', ')}});`, {compilerOptions: {target: ts.ScriptTarget.ES2022}}).outputText;
+const pForm = {value: {}};
 const actual = vm.runInNewContext(handlerCode, {
   ...context.exports,
-  selectedPlatformId: {value: 'platform-a'}, activeQuickSpec, newModelName: modelName,
-  quickSelectedSpecId: selectedSpec, activeTab: tab, nextTick: async () => {},
-  newModelInput: {value: {focus: () => {focused++;}}}, invoke: async (name, args) => {
+  pForm, editingPlatform: {value: null}, showAddPlatform: {value: false},
+  showKey: {value: false}, formError: {value: ''}, loadPlatforms: async () => {},
+  selectedPlatformId: {value: 'platform-a'}, newModelName: modelName,
+  invoke: async (name, args) => {
     ipc.push({name, args});
     return {added_count: 1, updated_count: 1};
   },
@@ -91,31 +94,163 @@ const actual = vm.runInNewContext(handlerCode, {
   selectPlatform: async () => {}, refreshModelCounts: async () => {}, emit: () => {},
 });
 async function testModelNaming() {
-  await actual.quickApplySpecToPlatform(preset);
-  assert.equal(modelName.value, '');
-  assert.equal(selectedSpec.value, preset.id);
-  assert.equal(tab.value, 'platforms');
-  assert.equal(ipc.length, 0, 'using a spec must not insert a guessed model');
-  assert.equal(focused, 1);
   await actual.addModel();
   assert.equal(ipc.length, 0, 'empty model name must not be submitted');
   modelName.value = '  my-real-model  ';
-  await actual.quickApplySpecToPlatform(preset);
-  assert.equal(modelName.value, '  my-real-model  ', 'preset selection preserves user input');
   await actual.addModel();
   assert.equal(ipc.length, 1);
   assert.equal(ipc[0].name, 'add_model_with_spec');
   assert.equal(ipc[0].args.name, 'my-real-model');
-  assert.equal(ipc[0].args.displayName, 'my-real-model', 'display name must not be replaced by the capacity preset name');
-  assert.equal(ipc[0].args.contextWindow, 128000);
-  assert.equal(ipc[0].args.maxTokens, 8192);
+  assert.equal(ipc[0].args.displayName, 'my-real-model');
+  assert.equal(ipc[0].args.contextWindow, 256000);
+  assert.equal(ipc[0].args.maxTokens, 16384);
   assert.equal(modelName.value, '');
-  activeQuickSpec.value = null;
-  modelName.value = 'unmatched-provider-model';
-  await actual.addModel();
-  assert.equal(ipc[1].args.contextWindow, 256000);
-  assert.equal(ipc[1].args.maxTokens, 16384);
-  console.log('PASS model naming: specs only supply parameters, no guessed name or implicit insert; explicit model name and display name are preserved');
+  console.log('PASS model naming: explicit model name trimmed, default limits applied, and no spec dictionary or hardcoded vendor presets');
+}
+
+function testModelCapabilities() {
+  const capSource = fs.readFileSync('src/utils/modelCapabilities.ts', 'utf8');
+  const capCompiled = ts.transpileModule(capSource, {compilerOptions: {module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022}}).outputText;
+  const capContext = {exports: {}};
+  vm.runInNewContext(capCompiled, capContext);
+  const {
+    EFFORT_TIER_FIELDS,
+    THINKING_PROTOCOL_OPTIONS,
+    applyThinkingPreset,
+    defaultTogglesForMode,
+    parseCapabilityForm,
+    serializeCapabilityForm,
+    summarizeCapabilityForm,
+  } = capContext.exports;
+
+  assert.equal(EFFORT_TIER_FIELDS.length, 6);
+  assert.equal(THINKING_PROTOCOL_OPTIONS.length, 6);
+  for (const opt of THINKING_PROTOCOL_OPTIONS) {
+    assert(!/openai|anthropic|claude|gemini|deepseek|kimi|moonshot|gpt-|火山|字节/i.test(opt.label + opt.hint), `option should be vendor/model agnostic: ${opt.label}`);
+  }
+
+  for (const mode of ['standard', 'reasoning_effort', 'reasoning_effort_max', 'budget_tokens', 'thinking_bool', 'force_only']) {
+    for (const forceJsonOutput of [false, true]) {
+      const toggles = defaultTogglesForMode(mode);
+      const serialized = serializeCapabilityForm('{}', {
+        thinkingMode: mode,
+        removeSampling: toggles.removeSampling,
+        forceEnabled: toggles.forceEnabled,
+        forceJsonOutput,
+      });
+      const reparsed = parseCapabilityForm(serialized);
+      assert.equal(reparsed.valid, true);
+      assert.equal(reparsed.thinkingMode, mode);
+      assert.equal(reparsed.removeSampling, mode === 'standard' ? false : toggles.removeSampling);
+      assert.equal(reparsed.forceEnabled, mode === 'standard' ? false : toggles.forceEnabled);
+      assert.equal(reparsed.forceJsonOutput, forceJsonOutput);
+    }
+  }
+
+  const withExtra = serializeCapabilityForm('{"mid_conversation_system":true}', {
+    thinkingMode: 'reasoning_effort',
+    removeSampling: true,
+    forceEnabled: false,
+    forceJsonOutput: true,
+  });
+  const parsedWithExtra = parseCapabilityForm(withExtra);
+  assert.equal(parsedWithExtra.valid, true);
+  assert.equal(parsedWithExtra.thinkingMode, 'reasoning_effort');
+  assert.equal(parsedWithExtra.forceJsonOutput, true);
+  assert.equal(parsedWithExtra.hasExtraFields, true);
+  assert.equal(JSON.parse(withExtra).mid_conversation_system, true);
+
+  const customRaw = JSON.stringify({thinking: {field: 'custom_think', enabled_value: 'yes', disabled_value: 'no'}});
+  const customParsed = parseCapabilityForm(customRaw);
+  assert.equal(customParsed.valid, true);
+  assert.equal(customParsed.thinkingMode, 'custom');
+  const customUpdated = serializeCapabilityForm(customRaw, {
+    thinkingMode: 'custom',
+    removeSampling: true,
+    forceEnabled: false,
+    forceJsonOutput: true,
+  });
+  const customJson = JSON.parse(customUpdated);
+  assert.equal(customJson.thinking.field, 'custom_think');
+  assert.equal(customJson.thinking.remove_sampling_when_enabled, true);
+  assert.deepEqual(customJson.response_format, {type: 'json_object'});
+
+  const invalidParsed = parseCapabilityForm('{broken');
+  assert.equal(invalidParsed.valid, false);
+  assert.equal(summarizeCapabilityForm(invalidParsed), 'JSON 格式错误');
+
+  for (const mode of ['standard', 'reasoning_effort', 'reasoning_effort_max', 'budget_tokens', 'thinking_bool', 'force_only', 'custom']) {
+    const presetRaw = applyThinkingPreset('{"mid_conversation_system":true}', mode);
+    const presetObj = JSON.parse(presetRaw);
+    assert.equal(presetObj.mid_conversation_system, true);
+    const reparsed = parseCapabilityForm(presetRaw);
+    assert.equal(reparsed.valid, true);
+    assert.equal(reparsed.thinkingMode, mode);
+    assert.equal(reparsed.hasExtraFields, true);
+  }
+
+  const customizedRaw = serializeCapabilityForm('{}', {
+    thinkingMode: 'custom',
+    removeSampling: true,
+    forceEnabled: false,
+    forceJsonOutput: false,
+    switchField: 'enable_thinking',
+    enabledValue: 'true',
+    disabledValue: 'false',
+    effortField: 'thinking_level',
+    effortMap: {
+      auto: '',
+      off: '',
+      low: '1024',
+      medium: 'medium',
+      high: 'xhigh',
+      default: 'medium',
+    },
+  });
+  const customizedJson = JSON.parse(customizedRaw);
+  assert.equal(customizedJson.thinking.field, 'enable_thinking');
+  assert.strictEqual(customizedJson.thinking.enabled_value, true);
+  assert.strictEqual(customizedJson.thinking.disabled_value, false);
+  assert.equal(customizedJson.thinking.effort.field, 'thinking_level');
+  assert.strictEqual(customizedJson.thinking.effort.map.low, 1024);
+  assert.equal(customizedJson.thinking.effort.map.high, 'xhigh');
+  assert.equal(customizedJson.thinking.effort.default, 'medium');
+  assert(!('auto' in customizedJson.thinking.effort.map));
+  assert(!('off' in customizedJson.thinking.effort.map));
+
+  const customizedParsed = parseCapabilityForm(customizedRaw);
+  assert.equal(customizedParsed.switchField, 'enable_thinking');
+  assert.equal(customizedParsed.enabledValue, 'true');
+  assert.equal(customizedParsed.disabledValue, 'false');
+  assert.equal(customizedParsed.effortField, 'thinking_level');
+  assert.equal(customizedParsed.effortMap.low, '1024');
+  assert.equal(customizedParsed.effortMap.high, 'xhigh');
+  assert.equal(customizedParsed.effortMap.default, 'medium');
+
+  const objectSwitchRaw = serializeCapabilityForm('{}', {
+    thinkingMode: 'custom',
+    removeSampling: false,
+    forceEnabled: false,
+    forceJsonOutput: false,
+    switchField: 'thinking',
+    enabledValue: '{"type":"enabled"}',
+    disabledValue: '{"type":"disabled"}',
+    effortField: '',
+    effortMap: {auto: '', off: '', low: '', medium: '', high: '', default: ''},
+  });
+  assert.deepEqual(JSON.parse(objectSwitchRaw).thinking.enabled_value, {type: 'enabled'});
+  assert.deepEqual(JSON.parse(objectSwitchRaw).thinking.disabled_value, {type: 'disabled'});
+
+  const maxSeed = applyThinkingPreset('{"mid_conversation_system":true}', 'reasoning_effort_max');
+  const maxParsed = parseCapabilityForm(maxSeed);
+  maxParsed.effortMap.high = 'ultra';
+  const maxUpdatedRaw = serializeCapabilityForm(maxSeed, maxParsed);
+  const maxUpdatedJson = JSON.parse(maxUpdatedRaw);
+  assert.equal(maxUpdatedJson.mid_conversation_system, true);
+  assert.equal(maxUpdatedJson.thinking.effort.map.max, 'max');
+  assert.equal(maxUpdatedJson.thinking.effort.map.high, 'ultra');
+
+  console.log('PASS model capabilities: 6 protocol modes + custom presets, scalar/object parsing, tier mapping round-trip, and extra field preservation');
 }
 
 async function testRemoteDefaults() {
@@ -135,4 +270,22 @@ async function testRemoteDefaults() {
   console.log('PASS remote import: fallback limits apply to new models and preserve existing limits');
 }
 
-testModelNaming().then(testRemoteDefaults).catch(error => {console.error(error); process.exitCode = 1;});
+async function testPlatformRouting() {
+  actual.editPlatform({...config.platforms[0], id: 'p'});
+  assert.equal(pForm.value.key_round_robin, true);
+  assert.equal(pForm.value.shared_rate_limit, true);
+  pForm.value.key_round_robin = false;
+  await actual.savePlatform();
+  assert.equal(ipc.at(-1).name, 'update_platform');
+  assert.equal(ipc.at(-1).args.keyRoundRobin, false);
+  assert.equal(ipc.at(-1).args.sharedRateLimit, true);
+  assert.equal(pForm.value.shared_rate_limit, false);
+  Object.assign(pForm.value, {name: 'new', base_url: 'https://example.test', api_key: 'fake'});
+  await actual.savePlatform();
+  assert.equal(ipc.at(-1).name, 'add_platform');
+  assert.equal(ipc.at(-1).args.keyRoundRobin, false);
+  assert.equal(ipc.at(-1).args.sharedRateLimit, false);
+  console.log('PASS platform key routing: edit, reset, new platform defaults and IPC');
+}
+
+testModelNaming().then(() => testModelCapabilities()).then(testRemoteDefaults).then(testPlatformRouting).catch(error => {console.error(error); process.exitCode = 1;});

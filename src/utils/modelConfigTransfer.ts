@@ -12,6 +12,8 @@ export interface ConfigPlatform {
   name: string
   base_url: string
   api_key?: string | null
+  key_round_robin?: boolean
+  shared_rate_limit?: boolean
   models: ConfigModel[]
 }
 
@@ -40,6 +42,8 @@ export function selectedConfig(rows: SelectablePlatform[], includeKeys: boolean)
     platforms: rows.filter(row => row.selected).map(({ platform, models }) => ({
       name: platform.name,
       base_url: platform.base_url,
+      key_round_robin: platform.key_round_robin,
+      shared_rate_limit: platform.shared_rate_limit,
       ...(includeKeys && platform.api_key != null ? { api_key: platform.api_key } : {}),
       models: models.filter(item => item.selected).map(item => ({ ...item.model })),
     })),

@@ -68,9 +68,6 @@ pub async fn generate_llm_summary(
     if history_messages.is_empty() {
         return Err("无历史可压缩".to_string());
     }
-    let client = config.build_client()?;
-    let url = config.endpoint_url();
-    let headers = config.auth_headers();
 
     let mut msgs: Vec<ChatMessage> = Vec::new();
     // M0 system + M1 任务目标锚点：与 assemble_messages 完全同构
@@ -139,11 +136,7 @@ pub async fn generate_llm_summary(
     let json_resp: serde_json::Value = tokio::time::timeout(
         std::time::Duration::from_secs(90),
         async {
-            let resp = client
-                .post(&url)
-                .headers(headers)
-                .json(&body)
-                .send()
+            let resp = config.post_json(&body)
                 .await
                 .map_err(|e| format!("LLM 摘要网络请求失败: {}", e))?;
             let status = resp.status();

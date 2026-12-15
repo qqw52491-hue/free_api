@@ -673,11 +673,11 @@ pub fn default_repos_dir() -> PathBuf {
 /// 主命令：自由引用 → 解析 → 握手验证 → 落库。
 #[tauri::command]
 pub async fn install_mcp_from_ref(
-    _app: tauri::AppHandle,
+    app: tauri::AppHandle,
     state: State<'_, DbState>,
     reference: String,
 ) -> Result<RefInstallResult, String> {
-    install_from_ref_core(state.inner(), &reference, &default_repos_dir()).await
+    install_from_ref_core_with_app(state.inner(), &reference, &default_repos_dir(), Some(&app)).await
 }
 
 /// 核心实现：UI 命令与 mcp_manager(install_ref) 共用。
@@ -686,6 +686,15 @@ pub async fn install_from_ref_core(
     state: &DbState,
     reference: &str,
     repos_dir: &Path,
+) -> Result<RefInstallResult, String> {
+    install_from_ref_core_with_app(state, reference, repos_dir, None).await
+}
+
+async fn install_from_ref_core_with_app(
+    state: &DbState,
+    reference: &str,
+    repos_dir: &Path,
+    app: Option<&tauri::AppHandle>,
 ) -> Result<RefInstallResult, String> {
     let kind = classify_reference(reference)?;
 
@@ -743,9 +752,17 @@ pub async fn install_from_ref_core(
         }
     };
 
-    // 安装期运行时预检：候选里有 node/npm/npx 调用但解析不到 node 时，
-    // 联网自动就绪（nodejs.org 官方 dist + sha256）。失败不致命——
+    // 安装期运行时预检：候选里有 uv/uvx 或 node/npm/npx 调用但解析不到时，
+    // 联网自动就绪（官方 release + sha256）。失败不致命——
     // 握手自然败出并带 command not found 原错。
+    let needs_uv = candidates
+        .iter()
+        .any(|c| crate::agent::uv_runtime::is_uv_invocation(&c.command));
+    if needs_uv && crate::agent::uv_runtime::resolve_uv(app).is_none() {
+        if let Err(e) = crate::agent::uv_runtime::ensure_uv_optional(app).await {
+            eprintln!("[mcp_ref_install] uv 自动就绪失败（握手将以 command not found 败出）: {e}");
+        }
+    }
     let needs_node = candidates
         .iter()
         .any(|c| crate::agent::node_runtime::is_node_invocation(&c.command));

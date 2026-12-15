@@ -193,7 +193,7 @@ pub(crate) async fn run_retriage<R: tauri::Runtime>(
     ];
 
     let model_config = match ModelConfig::from_db_state(db, &model_id) {
-        Ok(cfg) => cfg,
+        Ok(cfg) => cfg.for_session(session_id),
         Err(e) => {
             revision.decision = "continue".to_string();
             revision.model_id = model_id;

@@ -1342,6 +1342,7 @@ dependencies = [
  "dirs-next",
  "futures",
  "futures-util",
+ "httpdate",
  "libc",
  "pdf-extract",
  "qrcode",

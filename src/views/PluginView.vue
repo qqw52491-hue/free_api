@@ -34,6 +34,49 @@
       </button>
     </nav>
 
+    <section v-if="activeTab === 'installed' || activeTab === 'market'" class="runtime-env-bar" aria-label="本地 MCP 运行环境">
+      <div class="runtime-env-main">
+        <span class="runtime-env-label">运行环境</span>
+        <div class="runtime-chips">
+          <div class="runtime-chip" :class="{ ready: runtimeStatus?.uv?.ready }" :title="runtimeStatus?.uv?.path || '用于 Python / uvx MCP；首次用到时也会自动下载'">
+            <span class="runtime-dot" :class="{ ready: runtimeStatus?.uv?.ready }"></span>
+            <span class="runtime-name">uv (Python)</span>
+            <span v-if="runtimeStatus?.uv?.ready" class="runtime-state">{{ runtimeSourceLabel(runtimeStatus.uv.source) }}</span>
+            <template v-else>
+              <span class="runtime-state missing">未就绪</span>
+              <button type="button" class="runtime-install-btn" :disabled="Boolean(installingRuntime)" @click="preinstallRuntime('uv')">
+                {{ installingRuntime === 'uv' ? '安装中…' : '一键预装' }}
+              </button>
+            </template>
+          </div>
+
+          <div class="runtime-chip" :class="{ ready: runtimeStatus?.node?.ready }" :title="runtimeStatus?.node?.path || '用于 Node.js / npx MCP；首次用到时也会自动下载'">
+            <span class="runtime-dot" :class="{ ready: runtimeStatus?.node?.ready }"></span>
+            <span class="runtime-name">Node.js (npx)</span>
+            <span v-if="runtimeStatus?.node?.ready" class="runtime-state">{{ runtimeSourceLabel(runtimeStatus.node.source) }}</span>
+            <template v-else>
+              <span class="runtime-state missing">未就绪</span>
+              <button type="button" class="runtime-install-btn" :disabled="Boolean(installingRuntime)" @click="preinstallRuntime('node')">
+                {{ installingRuntime === 'node' ? '安装中…' : '一键预装' }}
+              </button>
+            </template>
+          </div>
+
+          <div class="runtime-chip" :class="{ ready: runtimeStatus?.chrome?.ready }" :title="runtimeStatus?.chrome?.path || '未检测到系统 Chrome/Edge；浏览器 MCP 可复用本机 Chrome 或自动使用 Playwright 内核'">
+            <span class="runtime-dot" :class="{ ready: runtimeStatus?.chrome?.ready }"></span>
+            <span class="runtime-name">Chrome</span>
+            <span v-if="runtimeStatus?.chrome?.ready" class="runtime-state">{{ runtimeSourceLabel(runtimeStatus.chrome.source) }}</span>
+            <span v-else class="runtime-state missing">未检测到</span>
+          </div>
+        </div>
+        <button type="button" class="runtime-refresh-btn" :disabled="runtimeLoading || Boolean(installingRuntime)" title="重新检测本地运行环境" @click="refreshRuntimeStatus">
+          {{ runtimeLoading ? '检测中…' : '刷新' }}
+        </button>
+      </div>
+      <p v-if="runtimeNotice" class="runtime-feedback is-ok" role="status">{{ runtimeNotice }}</p>
+      <p v-if="runtimeError" class="runtime-feedback is-err" role="alert">⚠️ {{ runtimeError }}</p>
+    </section>
+
     <section v-if="activeTab === 'installed'" class="capability-summary" aria-label="能力概览">
       <article class="capability-card">
         <div class="capability-card-heading"><span class="capability-kicker">MCP 连接</span><strong>{{ plugins.filter((plugin) => plugin.enabled).length }} 已启用</strong></div>
@@ -188,7 +231,7 @@
         <div>
           <span class="library-kicker">MCP REGISTRY</span>
           <h2>MCP 市场</h2>
-          <p>官方 Registry 在线检索。本地包安装时经内置 uv 实际下载并握手验证（首次数十秒，含 Python 运行时），失败不入库；远程 HTTP 直连零安装。</p>
+          <p>官方 Registry 在线检索。本地 Python (uvx) 与 Node.js (npx) 插件均支持按需自动拉取运行环境并握手验证（首次约数十秒），失败不入库；远程 HTTP 直连零安装。</p>
         </div>
       </div>
       <div class="market-search">
@@ -383,10 +426,7 @@
             <div class="label-with-action">
               <label>技能触发卡 / 说明（保存至 SQLite，进系统提示词）</label>
               <div class="ai-gen-toolbar" v-if="instructionForm.kind === 'skill'">
-                <select v-model="instructionForm.selectedModelId" class="compact-model-select">
-                  <option value="">默认模型</option>
-                  <option v-for="m in allModels" :key="m.id" :value="m.id">{{ m.display_name || m.name }}</option>
-                </select>
+                <ModelSelectDropdown v-model="instructionForm.selectedModelId" :models="allModels" size="sm" placeholder="默认模型" clear-option-label="默认模型" :auto-fetch="false" class="compact-model-select" />
                 <button type="button" class="ai-gen-btn" :disabled="generatingSkillCard || !instructionForm.name.trim() || !instructionForm.content.trim()" @click="generateSkillCard">
                   {{ generatingSkillCard ? '提炼中…' : '🤖 AI 提炼技能卡' }}
                 </button>
@@ -411,10 +451,7 @@
           <div class="form-group">
             <div class="label-with-action">
               <label>AI 补充缺失说明（可选）</label>
-              <select v-model="batchSkillModelId" class="compact-model-select">
-                <option value="">仅导入原文</option>
-                <option v-for="m in allModels" :key="m.id" :value="m.id">{{ m.display_name || m.name }}</option>
-              </select>
+              <ModelSelectDropdown v-model="batchSkillModelId" :models="allModels" size="sm" placeholder="仅导入原文" clear-option-label="仅导入原文" :auto-fetch="false" class="compact-model-select" />
             </div>
             <textarea v-model="batchSkillText" rows="10" placeholder="示例 Markdown 批量格式：&#10;### 代码审查规范&#10;这是代码审查步骤和检查清单...&#10;&#10;### 提交信息格式化&#10;这是 Git 提交规范..."></textarea>
           </div>
@@ -521,9 +558,9 @@
           </details>
           <p v-if="mcpDraftFeedback" role="status" :class="{ 'refresh-error': mcpDraftFeedback.error }">{{ mcpDraftFeedback.text }}</p>
           <div class="form-actions">
-            <button class="cancel-btn" :disabled="mcpDraftBusy" @click="closeMcpModal">取消</button>
-            <button class="cancel-btn" :disabled="!remoteDraftReady || mcpDraftBusy" @click="testMcpDraft(true)">{{ mcpDraftBusy === 'test' ? '测试中…' : '测试连接' }}</button>
-            <button class="save-btn" :disabled="!remoteDraftReady || mcpDraftBusy" @click="saveRemoteMcp">{{ mcpDraftBusy === 'save' ? '保存中…' : '保存配置' }}</button>
+            <button class="cancel-btn" type="button" :disabled="Boolean(mcpDraftBusy)" @click="closeMcpModal">取消</button>
+            <button class="cancel-btn" type="button" :disabled="!remoteDraftReady || Boolean(mcpDraftBusy)" @click="testMcpDraft(true)">{{ mcpDraftBusy === 'test' ? '测试中…' : '测试连接' }}</button>
+            <button class="save-btn" type="button" :disabled="!remoteDraftReady || Boolean(mcpDraftBusy)" @click="saveRemoteMcp">{{ mcpDraftBusy === 'save' ? '保存中…' : '保存配置' }}</button>
           </div>
         </div>
 
@@ -582,11 +619,8 @@
             <div class="label-with-action">
               <label>AI 提炼模型</label>
               <div class="ai-gen-toolbar">
-                <select v-model="form.selectedModelId" class="compact-model-select">
-                  <option value="">默认模型</option>
-                  <option v-for="m in allModels" :key="m.id" :value="m.id">{{ m.display_name || m.name }}</option>
-                </select>
-                <button type="button" class="ai-gen-btn" :disabled="mcpDraftBusy || generatingMcpCard || !form.name.trim() || !form.command.trim()" @click="generateMcpCard">
+                <ModelSelectDropdown v-model="form.selectedModelId" :models="allModels" size="sm" placeholder="默认模型" clear-option-label="默认模型" :auto-fetch="false" class="compact-model-select" />
+                <button type="button" class="ai-gen-btn" :disabled="Boolean(mcpDraftBusy) || generatingMcpCard || !form.name.trim() || !form.command.trim()" @click="generateMcpCard">
                   {{ generatingMcpCard ? '正在生成…' : '🤖 AI 提炼能力卡' }}
                 </button>
               </div>
@@ -595,9 +629,9 @@
           </details>
           <p v-if="mcpDraftFeedback" role="status" :class="{ 'refresh-error': mcpDraftFeedback.error }">{{ mcpDraftFeedback.text }}</p>
           <div class="form-actions">
-            <button class="cancel-btn" :disabled="mcpDraftBusy" @click="closeMcpModal">取消</button>
-            <button class="cancel-btn" :disabled="!form.name || !form.command || mcpDraftBusy || generatingMcpCard" @click="testMcpDraft(false)">{{ mcpDraftBusy === 'test' ? '测试中…' : '测试连接' }}</button>
-            <button class="save-btn" @click="savePlugin" :disabled="!form.name || !form.command || generatingMcpCard || mcpDraftBusy">
+            <button class="cancel-btn" type="button" :disabled="Boolean(mcpDraftBusy)" @click="closeMcpModal">取消</button>
+            <button class="cancel-btn" type="button" :disabled="!form.name || !form.command || Boolean(mcpDraftBusy) || generatingMcpCard" @click="testMcpDraft(false)">{{ mcpDraftBusy === 'test' ? '测试中…' : '测试连接' }}</button>
+            <button class="save-btn" type="button" @click="savePlugin" :disabled="!form.name || !form.command || generatingMcpCard || Boolean(mcpDraftBusy)">
               保存配置
             </button>
           </div>
@@ -609,10 +643,7 @@
           <div class="form-group">
             <div class="label-with-action">
               <label>提炼能力卡所用大模型</label>
-              <select v-model="batchMcpModelId" class="compact-model-select">
-                <option value="">默认模型</option>
-                <option v-for="m in allModels" :key="m.id" :value="m.id">{{ m.display_name || m.name }}</option>
-              </select>
+              <ModelSelectDropdown v-model="batchMcpModelId" :models="allModels" size="sm" placeholder="自动提炼（无模型仅导入）" clear-option-label="自动提炼（无模型仅导入）" :auto-fetch="false" class="compact-model-select" />
             </div>
             <textarea v-model="batchMcpText" rows="9" placeholder='示例 1 (Cursor / Claude JSON 格式)：&#10;{&#10;  "mcpServers": {&#10;    "excel": { "command": "uvx", "args": ["excel-mcp-server", "stdio"] }&#10;  }&#10;}&#10;&#10;示例 2 (多行 HTTP URL 格式)：&#10;https://mcp.example.com/mcp sk-my-token-123 my-custom-mcp'></textarea>
           </div>
@@ -643,6 +674,7 @@
 import { computed, ref, onMounted, watch } from 'vue';
 import { useRouter, useRoute } from 'vue-router';
 import { invoke } from '@tauri-apps/api/core';
+import ModelSelectDropdown from '../components/common/ModelSelectDropdown.vue';
 
 const emit = defineEmits(['back']);
 const router = useRouter();
@@ -658,6 +690,45 @@ const goBack = () => {
 const plugins = ref([]);
 const customInstructions = ref([]);
 const allModels = ref([]);
+const runtimeStatus = ref(null);
+const runtimeLoading = ref(false);
+const installingRuntime = ref('');
+const runtimeNotice = ref('');
+const runtimeError = ref('');
+
+const runtimeSourceLabel = (source) => {
+  if (source === 'managed') return '内置';
+  if (source === 'system') return '系统';
+  return '未就绪';
+};
+
+const refreshRuntimeStatus = async () => {
+  runtimeLoading.value = true;
+  try {
+    runtimeStatus.value = await invoke('get_mcp_runtime_status');
+  } catch (err) {
+    console.warn('检测运行环境失败:', err);
+  } finally {
+    runtimeLoading.value = false;
+  }
+};
+
+const preinstallRuntime = async (kind) => {
+  if (installingRuntime.value) return;
+  installingRuntime.value = kind;
+  runtimeNotice.value = '';
+  runtimeError.value = '';
+  try {
+    const cmd = kind === 'uv' ? 'ensure_uv_runtime' : 'ensure_node_runtime';
+    const path = await invoke(cmd);
+    runtimeNotice.value = `${kind === 'uv' ? 'uv (Python)' : 'Node.js (npx)'} 已就绪：${path}`;
+    await refreshRuntimeStatus();
+  } catch (err) {
+    runtimeError.value = String(err);
+  } finally {
+    installingRuntime.value = '';
+  }
+};
 
 // MCP Modal
 const showAddModal = ref(false);
@@ -893,6 +964,7 @@ const installEntry = async (entry, secrets) => {
     });
     installTarget.value = null;
     await loadPlugins();
+    void refreshRuntimeStatus();
     // 留在市场页：卡片变"已安装"，顶部提示工具数——不抢跳页
     marketNotice.value = `✅ ${installedLeaf(entry.name)} 已安装并就绪（${res.tool_count} 个工具）——可在「已接入」页查看`;
   } catch (err) {
@@ -931,6 +1003,7 @@ const refreshConnection = async (name) => {
     const updated = await invoke('refresh_mcp_plugin_connection', { name });
     catalogMap.value = { ...catalogMap.value, [name]: updated };
     await loadPlugins();
+    void refreshRuntimeStatus();
   } catch (err) {
     refreshError.value = { ...refreshError.value, [name]: String(err) };
     await loadPlugins();
@@ -951,6 +1024,7 @@ onMounted(() => {
   loadPlugins();
   loadCustomInstructions();
   loadAllModels();
+  void refreshRuntimeStatus();
 });
 
 const openAddModal = () => {
@@ -1039,6 +1113,7 @@ const testMcpDraft = async (remote) => {
     if (JSON.stringify(draft) === JSON.stringify(mcpDraft(remote))) {
       mcpDraftFeedback.value = { text: `连接成功，发现 ${count} 个工具。这次测试未保存配置。` };
     }
+    if (!remote) void refreshRuntimeStatus();
   } catch (error) {
     mcpDraftFeedback.value = { error: true, text: String(error) };
   } finally {
@@ -1080,6 +1155,7 @@ const handleRefInstall = async () => {
     refSecrets.value = {};
     (res.required_env || []).forEach((k) => { refSecrets.value[k] = ''; });
     await loadPlugins();
+    void refreshRuntimeStatus();
   } catch (err) {
     refResult.value = { ok: false, error: String(err) };
   } finally {
@@ -1118,11 +1194,12 @@ const handleBatchImportMcp = async () => {
   batchMcpResults.value = [];
   try {
     const results = await invoke('batch_import_mcp_plugins', {
-      inputText: batchMcpText.value.trim(),
+      importPayload: batchMcpText.value.trim(),
       modelId: batchMcpModelId.value || null,
     });
     batchMcpResults.value = results;
     await loadPlugins();
+    void refreshRuntimeStatus();
   } catch (err) {
     alert('批量导入失败: ' + err);
   } finally {
@@ -1421,6 +1498,105 @@ h1 {
   box-shadow: 0 2px 8px rgba(0, 0, 0, 0.2);
 }
 
+.runtime-env-bar {
+  margin-bottom: 16px;
+  padding: 10px 14px;
+  border: 1px solid rgba(var(--theme-foreground-rgb), 0.08);
+  border-radius: 10px;
+  background: var(--theme-bg-panel, #18181b);
+}
+.runtime-env-main {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.runtime-env-label {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--theme-text-secondary, #a1a1aa);
+  white-space: nowrap;
+}
+.runtime-chips {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  flex: 1;
+  min-width: 0;
+}
+.runtime-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid rgba(var(--theme-foreground-rgb), 0.1);
+  background: rgba(var(--theme-foreground-rgb), 0.03);
+  font-size: 11.5px;
+  color: var(--theme-text-secondary, #a1a1aa);
+}
+.runtime-chip.ready {
+  border-color: rgba(52, 211, 153, 0.25);
+  background: rgba(52, 211, 153, 0.07);
+}
+.runtime-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--theme-status-warning, #fbbf24);
+  flex-shrink: 0;
+}
+.runtime-dot.ready {
+  background: var(--theme-status-success, #34d399);
+}
+.runtime-name {
+  color: var(--theme-text-primary, #e4e4e7);
+  font-weight: 550;
+}
+.runtime-state {
+  font-size: 11px;
+  color: var(--theme-status-success, #34d399);
+}
+.runtime-state.missing {
+  color: var(--theme-status-warning, #fbbf24);
+}
+.runtime-install-btn,
+.runtime-refresh-btn {
+  border: 1px solid rgba(var(--theme-foreground-rgb), 0.14);
+  background: rgba(var(--theme-foreground-rgb), 0.06);
+  color: var(--theme-text-primary, #e4e4e7);
+  border-radius: 5px;
+  padding: 2px 8px;
+  font-size: 11px;
+  font-weight: 550;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 0.12s ease, border-color 0.12s ease, opacity 0.12s ease;
+}
+.runtime-install-btn:hover:not(:disabled),
+.runtime-refresh-btn:hover:not(:disabled) {
+  background: rgba(var(--theme-foreground-rgb), 0.12);
+  border-color: rgba(var(--theme-foreground-rgb), 0.24);
+}
+.runtime-install-btn:disabled,
+.runtime-refresh-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.runtime-feedback {
+  margin: 7px 0 0;
+  font-size: 11.5px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+.runtime-feedback.is-ok {
+  color: var(--theme-status-success, #34d399);
+}
+.runtime-feedback.is-err {
+  color: var(--theme-status-danger, #fca5a5);
+}
+
 .capability-summary {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -1671,10 +1847,11 @@ input:checked + .slider::before { background: var(--on-accent); transform: trans
 .form-group label { display: block; margin-bottom: 4px; font-size: 11.5px; color: var(--theme-text-secondary, #a1a1aa); font-weight: 500; }
 .form-group .review-tool-option { display: flex; align-items: center; gap: 8px; padding: 4px 0; overflow-wrap: anywhere; }
 .review-tool-option input { width: auto; flex: none; }
-.label-with-action { display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px; }
-.ai-gen-toolbar { display: flex; gap: 6px; align-items: center; }
-.compact-model-select { width: auto; padding: 3px 8px; font-size: 11px; border-radius: 4px; }
-.ai-gen-btn { background: linear-gradient(135deg, var(--accent), var(--accent-dark)); color: var(--on-accent); border: none; padding: 3px 10px; border-radius: 4px; font-size: 11px; font-weight: 600; cursor: pointer; white-space: nowrap; transition: all 0.15s; }
+.label-with-action { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 6px; }
+.label-with-action > label { margin-bottom: 0; }
+.ai-gen-toolbar { display: flex; gap: 6px; align-items: center; min-width: 0; }
+.compact-model-select { width: 210px; max-width: 100%; flex-shrink: 0; }
+.ai-gen-btn { min-height: 32px; background: linear-gradient(135deg, var(--accent), var(--accent-dark)); color: var(--on-accent); border: none; padding: 5px 11px; border-radius: 6px; font-size: 11.5px; font-weight: 600; cursor: pointer; white-space: nowrap; transition: all 0.15s; }
 .ai-gen-btn:hover:not(:disabled) { filter: brightness(1.1); transform: translateY(-1px); }
 .ai-gen-btn:disabled { opacity: 0.45; cursor: not-allowed; }
 .form-tip { font-size: 11px; color: var(--theme-text-muted, #71717a); margin: 4px 0 0 0; }

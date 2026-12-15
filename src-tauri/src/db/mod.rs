@@ -114,6 +114,8 @@ pub struct Platform {
     pub name: String,
     pub base_url: String,
     pub api_key: String,
+    pub key_round_robin: bool,
+    pub shared_rate_limit: bool,
     pub created_at: String,
 }
 

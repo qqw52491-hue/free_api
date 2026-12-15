@@ -73,9 +73,6 @@ pub async fn generate_llm_mcp_card(
         return Ok("无可用工具".to_string());
     }
 
-    let client = config.build_client()?;
-    let url = config.endpoint_url();
-    let headers = config.auth_headers();
 
     let mut tools_desc = String::new();
     for t in tools.iter().take(15) {
@@ -126,7 +123,7 @@ pub async fn generate_llm_mcp_card(
 
     let resp = tokio::time::timeout(
         Duration::from_secs(120),
-        client.post(&url).headers(headers).json(&body).send(),
+        config.post_json(&body),
     )
     .await
     .map_err(|_| "LLM 生成 MCP 能力卡超时 (120s)".to_string())?

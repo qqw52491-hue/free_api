@@ -447,22 +447,10 @@ pub async fn install_mcp_registry_entry(
                 .clone()
                 .filter(|p| !p.trim().is_empty())
                 .ok_or_else(|| "缺少 npm 包标识符".to_string())?;
-            // npx 无运行时兜底（Node 不是单二进制，装它需要 nvm/fnm 级别的版本管理器，
-            // 超出 uv 自动就绪的工程量级）——提前探测，缺了就给可操作的明确指引，
-            // 别让 spawn 失败的原始错漏到用户面前。
-            if std::process::Command::new("npx")
-                .arg("--version")
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status()
-                .map(|s| !s.success())
-                .unwrap_or(true)
-            {
-                return Err(
-                    "此插件为 npm 包（npx 形态），但当前系统 PATH 中未找到 Node.js/npx。\n请安装 Node.js（如 pacman -S nodejs npm 或官网 LTS 版）后重试安装。"
-                        .to_string(),
-                );
-            }
+            // Node.js/npx 运行时自动就绪（首次联网下载官方 LTS + sha256 校验，缓存于应用数据目录）
+            crate::agent::node_runtime::ensure_node()
+                .await
+                .map_err(|e| format!("Node.js 运行时就绪失败: {e}"))?;
             let mut a = vec!["-y".to_string(), pkg];
             a.extend(runtime_args.clone().unwrap_or_default());
             ("npx".to_string(), a, None, Default::default(), env_values.unwrap_or_default())
