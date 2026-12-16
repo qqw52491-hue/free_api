@@ -63,6 +63,19 @@ async function main() {
     assert(jsonBody.startsWith('```json\n'));
     assert.deepEqual(JSON.parse(jsonBody.slice(8, -4)), JSON.parse(props.content));
 
+    const explanation = '**Shell 通道不可用**\n\n### 卡点证据\n' + '- 检查失败\n'.repeat(15)
+        + '\n```sh\npwd\n```\n' + '后续说明'.repeat(250);
+    const footer = '已有改动、证据和未完成事项已保留；处理原因后可续跑，审查要求不会自动解除。';
+    for (const warning of ['', '\n⚠️ 后台任务收停失败']) {
+        props.content = `任务未完成，已停止。\n原因：${explanation}\n${footer}${warning}`;
+        await vue.nextTick();
+        assert.equal(all(root, el => el.type === 'details').length, 0, 'show the report immediately');
+        assert.equal(bodies()[0].props.content, explanation);
+        assert(!text(card()).includes('卡点证据'), 'report is outside the status card');
+        assert(text(root).includes(footer + warning));
+        assert.equal(text(root).split('卡点证据').length, 2);
+    }
+
     const report = '本次同步未完成。\n\n' + 'java.sql.SQLException: operation failed\n    at example.Service.sync(Service.java:42)\n'.repeat(25) + '完整诊断末尾_END';
     props.content = report; await vue.nextTick();
     let disclosure = all(root, el => el.type === 'details')[0];

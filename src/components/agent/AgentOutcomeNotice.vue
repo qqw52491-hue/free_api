@@ -1,5 +1,5 @@
 <template>
-    <section class="outcome-notice" :class="[`is-${kind}`, { 'is-compact': isCompact }]" role="status" :aria-label="title">
+    <section class="outcome-notice" :class="[`is-${kind}`, { 'is-compact': report || isCompact }]" role="status" :aria-label="title">
         <header class="outcome-heading">
             <span class="outcome-icon" aria-hidden="true">
                 <svg v-if="kind === 'cancelled'" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
@@ -11,13 +11,13 @@
             </span>
             <div class="outcome-labels">
                 <h3>{{ title }}</h3>
-                <span class="outcome-caption">本轮尚未完成交付</span>
+                <span v-if="!report" class="outcome-caption">本轮尚未完成交付</span>
             </div>
         </header>
-        <div class="outcome-body">
+        <div v-if="!report" class="outcome-body">
             <RichContentRenderer :content="preview" :compact-html="true" @open-preview="$emit('open-preview', $event)" />
         </div>
-        <details v-if="hasDetails" class="outcome-details" :open="expanded" @toggle="onToggle">
+        <details v-if="!report && hasDetails" class="outcome-details" :open="expanded" @toggle="onToggle">
             <summary>
                 <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="m6 3 5 5-5 5" /></svg>
                 <span>{{ expanded ? '收起完整信息' : '查看完整信息' }}</span>
@@ -27,6 +27,12 @@
             </div>
         </details>
     </section>
+    <template v-if="report">
+        <div class="summary-rich failure-report">
+            <RichContentRenderer :content="report.body" :compact-html="true" @open-preview="$emit('open-preview', $event)" />
+        </div>
+        <div class="failure-note">{{ report.note }}</div>
+    </template>
 </template>
 
 <script setup lang="ts">
@@ -47,6 +53,21 @@ const fullText = computed(() => {
         return '收到新的任务目标，本轮已在安全边界停止。';
     }
     return content || (props.kind === 'cancelled' ? '任务已停止。' : '本次运行未能完成。');
+});
+// Both live and historical failures use the envelope in agent/failure.rs.
+// Only unwrap that exact format, preserving any runtime warnings after the footer.
+const report = computed(() => {
+    if (props.kind !== 'failed') return null;
+    const prefix = '任务未完成，已停止。\n原因：';
+    const footer = '\n已有改动、证据和未完成事项已保留；处理原因后可续跑，审查要求不会自动解除。';
+    const text = fullText.value;
+    const end = text.lastIndexOf(footer);
+    if (!text.startsWith(prefix) || end <= prefix.length) return null;
+    const body = text.slice(prefix.length, end);
+    // Keep structured errors and stack traces in the diagnostic disclosure.
+    const rendered = formatted(body);
+    if (rendered !== body) return null;
+    return { body, note: text.slice(end + 1) };
 });
 const hasDetails = computed(() => fullText.value.length > 900 || fullText.value.split('\n').length > 12);
 const isCompact = computed(() => !hasDetails.value && !fullText.value.includes('\n') && !fullText.value.includes('```') && fullText.value.length <= 140);
@@ -78,6 +99,9 @@ watch(() => [props.kind, props.content], () => { expanded.value = false; });
 </script>
 
 <style scoped>
+.failure-report { margin-top: 12px; min-width: 0; overflow-wrap: anywhere; }
+.failure-note { margin-top: 10px; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--theme-text-muted); font-size: 12px; }
+.outcome-notice.is-compact .outcome-heading:only-child { border-right: 0; padding-right: 0; }
 .outcome-notice {
     --outcome-accent: var(--theme-status-danger, #f87171);
     --outcome-border: color-mix(in srgb, var(--outcome-accent) 24%, transparent);
