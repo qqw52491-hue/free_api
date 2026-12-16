@@ -26,7 +26,7 @@
         <div
           class="project-row"
           :class="{ expanded: isExpanded(project.id), active: activeProjectId === project.id }"
-          @click="handleProjectRowClick(project)"
+          @click="toggleExpand(project.id)"
         >
           <button
             type="button"
@@ -45,6 +45,15 @@
 
           <!-- 悬浮操作 -->
           <div class="project-hover-actions" @click.stop>
+            <button
+              type="button"
+              class="tree-act-btn project-details-btn"
+              title="查看项目详情"
+              :aria-label="`查看 ${project.name} 的项目详情`"
+              @click="emit('select-project', project)"
+            >
+              <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v6M12 7v2"/></svg>
+            </button>
             <button
               type="button"
               class="tree-act-btn"
@@ -376,10 +385,6 @@ const projectResourcesMap = reactive<Record<string, AgentProjectResource[]>>({})
 const expandedProjectIds = ref<Set<string>>(new Set());
 const busy = ref(false);
 
-function handleProjectRowClick(project: AgentProject) {
-  emit("select-project", project);
-}
-
 const renamingId = ref<string | null>(null);
 const renameText = ref("");
 
@@ -677,6 +682,7 @@ onMounted(() => {
 }
 
 .section-title {
+  flex-shrink: 0;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -728,6 +734,7 @@ onMounted(() => {
 }
 
 .project-tree-item {
+  flex-shrink: 0;
   display: flex;
   flex-direction: column;
   border-radius: 7px;
@@ -737,7 +744,7 @@ onMounted(() => {
 /* 项目行：与侧边栏突出层级匹配 */
 .project-row {
   display: flex;
-  height: 36px;
+  height: 32px;
   align-items: center;
   gap: 8px;
   padding: 0 8px;
@@ -745,7 +752,7 @@ onMounted(() => {
   color: var(--theme-text-primary, #e4e4e7);
   cursor: pointer;
   font-size: 14px;
-  font-weight: 500;
+  font-weight: 400;
   user-select: none;
   transition: all 0.12s ease;
 }
@@ -758,12 +765,12 @@ onMounted(() => {
 .project-row.active {
   background: var(--theme-bg-raised, #27272a);
   color: var(--theme-text-primary, #ffffff);
-  font-weight: 600;
+  font-weight: 500;
 }
 
 .project-row.expanded {
   color: var(--theme-text-primary, #f4f4f5);
-  font-weight: 600;
+  font-weight: 500;
 }
 
 .tree-arrow {
@@ -821,8 +828,13 @@ onMounted(() => {
   gap: 2px;
 }
 
-.project-row:hover .project-hover-actions {
+.project-row:hover .project-hover-actions,
+.project-row:focus-within .project-hover-actions {
   display: flex;
+}
+
+@media (hover: none) {
+  .project-hover-actions { display: flex; }
 }
 
 .tree-act-btn {

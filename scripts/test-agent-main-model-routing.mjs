@@ -158,7 +158,7 @@ try {
     await choose('vision', '新视觉');
     assert.deepEqual(await selections(), ['新规划', '新执行', '新视觉']);
     assert.equal(await text(chipName), '新规划', 'the chip must see models added after the page loaded');
-    assert.equal(await text('.agent-panel-frame .flash-tag'), '快速 · 新执行');
+    assert.equal(await text('.agent-panel-frame .flash-tag'), '执行 · 新执行');
     assert.equal(await evaluate(`!!${element(hint)}`), false);
     assert.equal(await evaluate(`${element(submit)}.disabled`), false);
     const { pro, flash, vision } = await stored();
@@ -196,8 +196,16 @@ try {
     assert.equal(launched.state_card_level, 'minimal', 'valid preference survives reload and reaches launch');
     await evaluate(`${element('.agent-panel-frame')}.dataset.sameSession = 'mounted'`);
 
-    await click('.project-row');
+    await click('.project-name');
+    await waitFor(`!!${element('.project-children')}`, 'expanded project');
+    assert.equal(await evaluate(`!!${element('.project-workspace-view')}`), false);
+    await click('.tree-arrow');
+    await waitFor(`!${element('.project-children')}`, 'collapsed project');
+    await evaluate(`${element('.tree-arrow')}.focus()`);
+    assert.equal(await evaluate(`${element('.project-details-btn')}.offsetWidth > 0`), true);
+    await click('.project-details-btn');
     await waitFor(`!!${element('.project-workspace-view .model-chip')}`, 'project workspace');
+    assert.equal(await evaluate(`!!${element('.project-children')}`), false, 'details must not toggle the tree');
     const beforeProjectRefresh = await evaluate('fixture.modelReads');
     await click('.project-workspace-view .model-chip');
     await waitFor(`fixture.modelReads > ${beforeProjectRefresh}`, 'project catalog refresh');
@@ -214,7 +222,7 @@ try {
     await click('.nav-row[title="Agent 对话"]');
     await waitFor(`${element(chipName)}?.textContent.trim() === '项目规划'`, 'model change in the already open conversation');
     assert.equal(await evaluate(`${element('.agent-panel-frame')}.dataset.sameSession`), 'mounted');
-    assert.equal(await text('.agent-panel-frame .flash-tag'), '快速 · 新执行');
+    assert.equal(await text('.agent-panel-frame .flash-tag'), '执行 · 新执行');
     await enterGoal();
     await click(submit);
     await waitFor('fixture.launches.length === 2', 'second launch from the same conversation');
@@ -225,7 +233,7 @@ try {
     await click(chip);
     await choose('pro', '新规划');
     await click('.model-routing-popover .close-popover-btn');
-    await click('.project-row');
+    await click('.project-details-btn');
     await waitFor(`${element('.project-workspace-view .model-badge-chip')}?.textContent.trim() === '新规划'`, 'session changes visible on the project page');
 
     console.log('PASS: project and mounted conversation share model changes, exact launch payloads, legacy effort migration, reload and clear');

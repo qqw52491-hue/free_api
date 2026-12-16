@@ -134,7 +134,7 @@
                 </button>
             </nav>
 
-            <!-- 📁 & 💬 下方工作内容统一平滑滚动容器 (Projects + Tasks) -->
+            <!-- 项目和任务共用滚动区域 -->
             <div v-if="!sidebarCollapsed" class="sidebar-scrollable-body">
                 <!-- 1. 📁 项目树形区域 (Projects 树形折叠展开) -->
                 <div class="sidebar-section projects-tree-section">
@@ -1467,6 +1467,9 @@ onUnmounted(() => {
 
 /* 导航项：舒适舒展吸顶，恢复 31px 优雅高度与自然呼吸感 */
 .primary-nav {
+    max-height: 42%;
+    overflow-y: auto;
+    overflow-x: hidden;
     display: flex;
     flex-direction: column;
     gap: 2.5px;
@@ -1476,12 +1479,15 @@ onUnmounted(() => {
 }
 
 .app-sidebar.collapsed .primary-nav {
+    max-height: none;
+    flex-shrink: 1;
     padding: 10px 0;
     align-items: center;
     gap: 4px;
 }
 
 .nav-row {
+    flex-shrink: 0;
     display: flex;
     height: 33px; /* 优雅舒适高度，再也不局促拥挤 */
     align-items: center;
@@ -1545,7 +1551,6 @@ onUnmounted(() => {
     height: 19px;
 }
 
-/* 📁 & 💬 下方工作内容统一平滑滚动容器 (Projects + Tasks) */
 .sidebar-scrollable-body {
     flex: 1;
     min-height: 0;
@@ -1606,13 +1611,8 @@ onUnmounted(() => {
     flex-direction: column;
 }
 
-.task-list {
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-}
-
 .task-search-bar {
+    flex-shrink: 0;
     display: flex;
     align-items: center;
     gap: 6px;
@@ -1657,8 +1657,9 @@ onUnmounted(() => {
 }
 
 .task-row {
+    flex-shrink: 0;
     display: flex;
-    height: 34px;
+    height: 32px;
     align-items: center;
     gap: 8px;
     padding: 0 10px;

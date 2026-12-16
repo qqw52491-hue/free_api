@@ -153,7 +153,7 @@ const paneDropHandlers = new Map<"left" | "right", (sessionId: string, toIndex: 
 </script>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 
 export interface SessionTabBarItem {
     id: string;
@@ -257,6 +257,29 @@ function onTabClick(id: string) {
     }
     emit("select", id);
 }
+
+function revealActiveTab() {
+    const strip = stripRef.value;
+    const tab = strip?.querySelector<HTMLElement>('[aria-selected="true"]');
+    if (!strip || !tab || !strip.clientWidth) return;
+    const bounds = strip.getBoundingClientRect();
+    const item = tab.getBoundingClientRect();
+    if (item.left < bounds.left) strip.scrollLeft += item.left - bounds.left;
+    else if (item.right > bounds.right) strip.scrollLeft += item.right - bounds.right;
+}
+
+// 只跟踪影响当前标签位置和宽度的变化，避免运行状态刷新打断手动滚动。
+const activeIndex = computed(() => props.tabs.findIndex(tab => tab.id === props.activeId));
+const projectTabCount = computed(() =>
+    props.tabs.slice(0, activeIndex.value + 1).filter(tab => tab.projectName).length,
+);
+watch([() => props.activeId, activeIndex, projectTabCount], revealActiveTab, { flush: "post" });
+
+let stripObserver: ResizeObserver | undefined;
+onMounted(() => {
+    stripObserver = new ResizeObserver(revealActiveTab);
+    if (stripRef.value) stripObserver.observe(stripRef.value);
+});
 
 function onStripWheel(event: WheelEvent) {
     const el = stripRef.value;
@@ -374,6 +397,7 @@ function onTabPointerDown(event: PointerEvent, sessionId: string, index: number)
 }
 
 onBeforeUnmount(() => {
+    stripObserver?.disconnect();
     activePointerCleanup?.();
     clearSuppressClickTimer();
     if (paneDropHandlers.get(props.pane) === handleIncomingDrop) {
@@ -414,23 +438,27 @@ onBeforeUnmount(() => {
     display: flex;
     align-items: flex-end;
     gap: 3px;
-    padding-top: 4px;
+    padding-top: 2px;
     overflow-x: auto;
     overflow-y: hidden;
     -webkit-user-select: none;
     user-select: none;
-    scrollbar-width: none;
 }
 .session-tab-strip::-webkit-scrollbar {
-    display: none;
+    height: 4px;
+}
+.session-tab-strip::-webkit-scrollbar-thumb {
+    background: var(--theme-border-strong, rgba(128, 128, 128, 0.45));
+    border-radius: 4px;
 }
 
 .session-tab-item {
     position: relative;
-    flex: 0 1 auto;
-    min-width: 84px;
-    max-width: 176px;
-    height: 30px;
+    box-sizing: border-box;
+    flex: 0 0 auto;
+    width: min(168px, 100%);
+    min-width: 0;
+    height: 28px;
     display: inline-flex;
     align-items: center;
     gap: 6px;
@@ -448,7 +476,7 @@ onBeforeUnmount(() => {
     transition: background-color 0.12s ease, color 0.12s ease, border-color 0.12s ease;
 }
 .session-tab-item.has-project {
-    max-width: 244px;
+    width: min(232px, 100%);
 }
 .session-tab-item:hover {
     background: var(--v3-control, rgba(255, 255, 255, 0.06));
@@ -459,8 +487,6 @@ onBeforeUnmount(() => {
     color: var(--theme-text-primary, #ededed);
     border-color: var(--theme-border, rgba(255, 255, 255, 0.08));
     font-weight: 600;
-    margin-bottom: -1px;
-    padding-bottom: 1px;
 }
 .session-tab-item.is-draft:not(.active) .tab-title {
     font-style: italic;
@@ -509,7 +535,7 @@ onBeforeUnmount(() => {
 
 .tab-project-badge {
     flex-shrink: 0;
-    max-width: 78px;
+    max-width: 35%;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;

@@ -23,7 +23,7 @@
     font-size: 14px;
     font-weight: 400;
 }
-.app-layout[data-appearance="v3"] :is(.task-label, .session-leaf .leaf-label) { font-size: 14px; font-weight: 600; }
+.app-layout[data-appearance="v3"] :is(.task-label, .session-leaf .leaf-label) { font-size: 14px; font-weight: 400; }
 .app-layout[data-appearance="v3"] :is(.nav-row, .task-row):is(.active, :hover, .new-task) {
     background: var(--v3-control);
     color: var(--theme-text-primary);
@@ -31,7 +31,7 @@
     font-weight: 500;
 }
 @media (min-height: 775px) {
-    .app-layout[data-appearance="v3"] :is(.nav-row:not(.icon-only), .task-row) { height: 35px; }
+    .app-layout[data-appearance="v3"] .nav-row:not(.icon-only) { height: 35px; }
 }
 
 .app-layout[data-appearance="v3"] .manus-chat-header {
@@ -153,7 +153,7 @@
     color: var(--theme-text-primary);
 }
 .app-layout[data-appearance="v3"] .app-sidebar :is(.task-row, .session-leaf):is(.active, :hover) :is(.task-label, .leaf-label) {
-    font-weight: 650;
+    font-weight: 500;
 }
 .app-layout[data-appearance="v3"] .app-sidebar .task-row.active .task-state,
 .app-layout[data-appearance="v3"] .app-sidebar .task-state.running {
