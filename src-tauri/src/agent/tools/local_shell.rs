@@ -543,6 +543,11 @@ pub(crate) fn dispatch_in_run(
 
 fn shell_command(script: &str, receipt: Option<&Path>) -> std::io::Result<std::process::Command> {
     let mut command = if let Some(path) = receipt {
+        // A rebuild can unlink the running image. On Linux current_exe() then
+        // returns a stale "... (deleted)" path. Exec the live image directly.
+        #[cfg(target_os = "linux")]
+        let mut command = std::process::Command::new("/proc/self/exe");
+        #[cfg(not(target_os = "linux"))]
         let mut command = std::process::Command::new(std::env::current_exe()?);
         command.arg(crate::shell_receipt::MODE).arg(path).arg(script);
         command
@@ -720,7 +725,7 @@ fn spawn_background_shell(
             let _ = crate::agent::job_engine::finish_job(
                 db, &job_id, "failed", 0, None, Some(&e.to_string()),
             );
-            let (_, _, _, _, msg) = format_spawn_error(e, cmd_str, cwd, &enriched_path);
+            let (_, _, _, _, msg) = format_spawn_error(e, cwd, receipt.is_some());
             return DispatchResult { view: None,
                 stdout: String::new(),
                 stderr: msg,
@@ -1116,17 +1121,18 @@ fn execute_command_blocking(
             }
         }
     } else { None };
+    let supervised = receipt.is_some();
     let command = shell_command(cmd_str, receipt.as_ref().map(|(_, path)| path.as_path()));
     let fut = async move {
         let mut command = match command {
             Ok(command) => tokio::process::Command::from(command),
-            Err(error) => return ExecWaitOutcome::Finished(Err(format_spawn_error(error, cmd_str, cwd, &enriched_path))),
+            Err(error) => return ExecWaitOutcome::Finished(Err(format_spawn_error(error, cwd, supervised))),
         };
         command.current_dir(cwd);
         apply_child_env(&mut command, &enriched_path, &session_tmp_str, custom_env.as_ref());
         let mut child = match command.spawn() {
             Ok(child) => child,
-            Err(error) => return ExecWaitOutcome::Finished(Err(format_spawn_error(error, cmd_str, cwd, &enriched_path))),
+            Err(error) => return ExecWaitOutcome::Finished(Err(format_spawn_error(error, cwd, supervised))),
         };
 
         let child_pid = child.id();
@@ -1659,7 +1665,7 @@ fn cwd_tmp_is_session_tmp(cwd: &Path, session_tmp: &Path) -> bool {
 }
 
 /// 友好详细的进程启动异常诊断
-fn format_spawn_error(e: std::io::Error, cmd: &str, cwd: &Path, path_env: &str) -> (String, bool, bool, String, String) {
+fn format_spawn_error(e: std::io::Error, cwd: &Path, supervised: bool) -> (String, bool, bool, String, String) {
     if e.kind() == std::io::ErrorKind::NotFound {
         if !cwd.exists() {
             (
@@ -1670,15 +1676,13 @@ fn format_spawn_error(e: std::io::Error, cmd: &str, cwd: &Path, path_env: &str) 
                 format!("执行工作目录不存在: '{}' (请核对路径有效性)", cwd.display()),
             )
         } else {
+            let target = if supervised { "Shell 回执辅助进程" } else { "系统 Shell" };
             (
-                "command_not_found".to_string(),
+                "spawn_error".to_string(),
                 false,
                 true,
-                "check_command_path_and_permissions".to_string(),
-                format!(
-                    "未在系统 PATH 中找到待执行命令 (spawn ENOENT)。\n待执行: {}\n补充后的 PATH: {}\n建议：检查该工具是否已安装或提供完整可执行文件绝对路径。",
-                    cmd, path_env
-                ),
+                "check_shell_launcher".to_string(),
+                format!("{target}启动失败 (spawn ENOENT)：{e}。用户命令尚未执行，请检查应用安装和运行环境。"),
             )
         }
     } else {
@@ -1715,6 +1719,18 @@ fn truncate_output(s: &str, max_bytes: usize) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn shell_receipt_uses_live_image_after_rebuild() {
+        let command = super::shell_command("pwd", Some(std::path::Path::new("receipt"))).unwrap();
+        assert_eq!(command.get_program(), "/proc/self/exe");
+        assert_eq!(command.get_args().next().unwrap(), crate::shell_receipt::MODE);
+        let err = std::io::Error::from_raw_os_error(libc::ENOENT);
+        let (kind, _, _, _, message) = super::format_spawn_error(err, std::path::Path::new("."), true);
+        assert_eq!(kind, "spawn_error");
+        assert!(message.contains("回执辅助进程") && !message.contains("PATH"));
+    }
+
     #[test]
     fn synchronous_shell_registration_failure_does_not_execute_command() {
         let temp = TempDirGuard::new();
