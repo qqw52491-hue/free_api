@@ -117,6 +117,12 @@ pub fn is_write_or_side_effect_tool(inst: &AgentInstruction) -> bool {
         }
     }
 
+    if raw_tool == "mcp_manager" {
+        return crate::agent::context::AuditLedger::is_mutating_side_effect_with_action(
+            &raw_tool, &action, &inst.get_params(),
+        );
+    }
+
     // 0. local_file 原生工具精准判定：read/list 绝不拦截；write/edit 必须严格由门禁把关！
     if tool.eq_ignore_ascii_case("local_file") {
         // 与 local_file::resolve_act 同一容错口径：外层 action 槽误填写动词、

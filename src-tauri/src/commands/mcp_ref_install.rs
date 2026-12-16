@@ -90,10 +90,7 @@ fn classify_reference(reference: &str) -> Result<RefKind, String> {
 async fn handshake(config: PluginConfig) -> Result<(PluginConfig, Vec<McpToolDef>), String> {
     let client =
         McpClient::spawn(config.clone()).map_err(|e| format!("启动进程失败: {e}"))?;
-    let tools = tokio::time::timeout(std::time::Duration::from_secs(120), async {
-        client.initialize().await?;
-        client.list_tools().await
-    })
+    let tools = tokio::time::timeout(std::time::Duration::from_secs(120), client.probe_tools())
     .await
     .map_err(|_| "握手超时（120s）".to_string())?
     .map_err(|e| format!("MCP 初始化失败: {e}"))?;
@@ -107,6 +104,11 @@ async fn prepare_node_dir(dir: &Path, entry_exists: bool, has_build: bool) {
     if entry_exists && dir.join("node_modules").is_dir() {
         return;
     }
+    // 本地包可能需要先执行 npm install，此时还没进入候选命令的运行时预检。
+    if let Err(error) = crate::agent::node_runtime::ensure_node().await {
+        eprintln!("[mcp_ref_install] Node 运行时准备失败: {error}");
+        return;
+    }
     // npm 经 rewrite 解析（PATH → app 缓存），自带 PATH prepend 找 node 本体。
     let (npm_prog, npm_args, npm_env) =
         crate::agent::node_runtime::rewrite_node_invocation("npm", &[]);
@@ -118,7 +120,11 @@ async fn prepare_node_dir(dir: &Path, entry_exists: bool, has_build: bool) {
         }
         c
     };
-    let install = mk_npm(&["install", "--omit=dev"]).output().await;
+    let install = if has_build && !entry_exists {
+        mk_npm(&["install", "--include=dev", "--no-package-lock"]).output().await
+    } else {
+        mk_npm(&["install", "--omit=dev", "--no-package-lock"]).output().await
+    };
     match install {
         Ok(o) if !o.status.success() => {
             eprintln!(
@@ -600,6 +606,7 @@ async fn materialize_mcpb(mcpb: &Path, repos_dir: &Path) -> Result<(PathBuf, Str
         }
     }
 
+    validate_install_name(&plugin_name)?;
     let target = repos_dir.join(&plugin_name);
     let staging = target.with_extension("staging");
     let _ = std::fs::remove_dir_all(&staging);
@@ -670,6 +677,23 @@ pub fn default_repos_dir() -> PathBuf {
         .join("mcp_repos")
 }
 
+fn validate_install_name(name: &str) -> Result<(), String> {
+    if name.trim().is_empty() || matches!(name, "." | "..") || name.contains(['/', '\\', ':']) {
+        return Err("插件名必须是单个目录名".into());
+    }
+    Ok(())
+}
+
+pub(crate) fn require_new_plugin(state: &DbState, name: &str) -> Result<(), String> {
+    let exists: bool = state.0.lock().map_err(|e| e.to_string())?
+        .query_row("SELECT EXISTS(SELECT 1 FROM mcp_plugins WHERE name=?1)", [name], |r| r.get(0))
+        .map_err(|e| e.to_string())?;
+    if exists || crate::commands::mcp::scan_yaml_plugins().iter().any(|p| p.name == name) {
+        return Err(format!("插件 [{name}] 已存在，未覆盖。可先查看配置或使用新名称。"));
+    }
+    Ok(())
+}
+
 /// 主命令：自由引用 → 解析 → 握手验证 → 落库。
 #[tauri::command]
 pub async fn install_mcp_from_ref(
@@ -677,7 +701,7 @@ pub async fn install_mcp_from_ref(
     state: State<'_, DbState>,
     reference: String,
 ) -> Result<RefInstallResult, String> {
-    install_from_ref_core_with_app(state.inner(), &reference, &default_repos_dir(), Some(&app)).await
+    install_with_options(state.inner(), &reference, &default_repos_dir(), Some(&app), Default::default()).await
 }
 
 /// 核心实现：UI 命令与 mcp_manager(install_ref) 共用。
@@ -687,26 +711,53 @@ pub async fn install_from_ref_core(
     reference: &str,
     repos_dir: &Path,
 ) -> Result<RefInstallResult, String> {
-    install_from_ref_core_with_app(state, reference, repos_dir, None).await
+    install_with_options(state, reference, repos_dir, None, Default::default()).await
 }
 
-async fn install_from_ref_core_with_app(
+#[derive(Default)]
+pub(crate) struct InstallOptions {
+    pub env: std::collections::HashMap<String, String>,
+    pub append_args: Vec<String>,
+}
+
+pub(crate) async fn install_with_options(
     state: &DbState,
     reference: &str,
     repos_dir: &Path,
     app: Option<&tauri::AppHandle>,
+    options: InstallOptions,
 ) -> Result<RefInstallResult, String> {
     let kind = classify_reference(reference)?;
+    // 每次安装使用独立目录，避免重复安装时更新旧 Git 检出或覆盖已解包的插件。
+    let install_dir = repos_dir.join(uuid::Uuid::new_v4().to_string());
+    struct StagedRepo(Option<PathBuf>);
+    impl Drop for StagedRepo {
+        fn drop(&mut self) {
+            if let Some(path) = self.0.take() {
+                let _ = std::fs::remove_dir_all(path);
+            }
+        }
+    }
+    let mut staged = StagedRepo(None);
+    if matches!(kind, RefKind::GitRepo(_) | RefKind::McpbBundle(_)) {
+        std::fs::create_dir_all(repos_dir).map_err(|e| e.to_string())?;
+        std::fs::create_dir(&install_dir).map_err(|e| e.to_string())?;
+        staged.0 = Some(install_dir.clone());
+    }
 
     let mut resolved_dir: Option<PathBuf> = None;
     let (plugin_name, candidates, resolved_kind) = match kind {
         RefKind::PackageName(name) => {
+            if !options.env.is_empty() || !options.append_args.is_empty() {
+                return Err("带环境变量或启动参数的裸包请用 add_stdio 明确指定 npx 或 uvx。".into());
+            }
             // 作用域包名取后段会撞名（@playwright/mcp → "mcp"）；
             // 插件名用完整形（@scope/pkg → scope-pkg），有辨识度且唯一。
             let short = name
                 .trim_start_matches('@')
                 .replace('/', "-")
                 .to_string();
+            require_new_plugin(state, &short)?;
             let mk = |nm: &str, command: &str, args: Vec<String>| PluginConfig {
                 name: nm.to_string(),
                 command: command.to_string(),
@@ -728,6 +779,7 @@ async fn install_from_ref_core_with_app(
                 .and_then(|n| n.to_str())
                 .unwrap_or("local-plugin")
                 .to_string();
+            require_new_plugin(state, &name)?;
             let cands = resolve_local_dir(&dir, &name).await?;
             resolved_dir = Some(dir);
             (name, cands, "local_dir")
@@ -739,13 +791,16 @@ async fn install_from_ref_core_with_app(
                 .next()
                 .unwrap_or("repo-plugin")
                 .to_string();
-            let dir = materialize_git_repo(repos_dir, &url, &name).await?;
+            validate_install_name(&name)?;
+            require_new_plugin(state, &name)?;
+            let dir = materialize_git_repo(&install_dir, &url, &name).await?;
             let cands = resolve_local_dir(&dir, &name).await?;
             resolved_dir = Some(dir);
             (name, cands, "git_repo")
         }
         RefKind::McpbBundle(path) => {
-            let (dir, name) = materialize_mcpb(&path, repos_dir).await?;
+            let (dir, name) = materialize_mcpb(&path, &install_dir).await?;
+            require_new_plugin(state, &name)?;
             let cands = resolve_local_dir(&dir, &name).await?;
             resolved_dir = Some(dir);
             (name, cands, "mcpb_bundle")
@@ -781,30 +836,31 @@ async fn install_from_ref_core_with_app(
     }
 
     let mut last_err = String::new();
-    for config in candidates {
+    for mut config in candidates {
+        config.args.extend(options.append_args.iter().cloned());
+        config.env.extend(options.env.clone());
         match handshake(config.clone()).await {
             Ok((cfg, tools)) => {
-                crate::agent::mcp_catalog::remember_tools(&cfg, &tools);
                 let tool_count = tools.len();
                 let conn = state.0.lock().map_err(|e| e.to_string())?;
                 let id = uuid::Uuid::new_v4().to_string();
                 let now = chrono::Utc::now().to_rfc3339();
                 conn.execute(
                     "INSERT INTO mcp_plugins (id, name, command, args, env, capability_card, enabled, created_at, url, headers)
-                     VALUES (?1, ?2, ?3, ?4, '{}', '', 1, ?5, '', '{}')
-                     ON CONFLICT(name) DO UPDATE SET
-                        command = excluded.command,
-                        args = excluded.args,
-                        enabled = 1",
+                     VALUES (?1, ?2, ?3, ?4, ?6, '', 1, ?5, '', '{}')",
                     rusqlite::params![
                         id,
                         plugin_name,
                         cfg.command,
                         serde_json::to_string(&cfg.args).map_err(|e| e.to_string())?,
                         now,
+                        serde_json::to_string(&cfg.env).map_err(|e| e.to_string())?,
                     ],
                 )
                 .map_err(|e| format!("保存插件失败: {e}"))?;
+                staged.0 = None;
+                drop(conn);
+                crate::agent::mcp_catalog::save_catalog(state, &cfg, &tools);
                 crate::commands::record_plugin_health(state, &plugin_name, Ok(tool_count));
                 let required_env = resolved_dir
                     .as_deref()

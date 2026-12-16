@@ -118,27 +118,9 @@ async fn load_single_tool_manual(
             registry.plugin_names().contains(&tool_key)
         };
         if is_registered_plugin {
-            // 命中插件但目录缓存为空/过期：现场刷新一次再生成说明书，
-            // 让懒加载在长会话中依旧有效，而不是静默返回空。
-            let client = {
-                let registry = registry_state.lock().await;
-                registry.get(tool_key)
-            };
+            let client = registry_state.lock().await.get(tool_key);
             if let Some(client) = client {
-                if crate::agent::mcp_catalog::cached_tools(&client.config)
-                    .map_or(true, |tools| tools.is_empty())
-                {
-                    match client.list_tools().await {
-                        Ok(tools) => println!(
-                            "🔄 [Tool Manifest] 目录缓存为空，已现场刷新 [{}]（{} 个工具）",
-                            tool_key,
-                            tools.len()
-                        ),
-                        Err(error) => {
-                            eprintln!("⚠️ [Tool Manifest] 现场刷新 [{}] 失败: {}", tool_key, error)
-                        }
-                    }
-                }
+                crate::agent::mcp_catalog::warm_catalogs(db, [client]).await;
             }
             let registry = registry_state.lock().await;
             // 完整目标直通 format_tool_detail："plugin/tool" 取单工具 Schema，

@@ -109,11 +109,30 @@ pub(crate) fn validate_native(tool: &str, action: &str, params: &Value) -> Resul
             optional(&tool, params, "force", "boolean")?;
         }
         "mcp_manager" => {
+            let normalized = super::mcp_manager::action_name(action.as_str(), params);
+            let act = normalized.as_str();
             match act {
                 "add_http" | "quick_connect" => text(&tool, params, &["url"], false)?,
-                "delete" | "toggle" => text(&tool, params, &["name"], false)?,
+                "delete" | "toggle" | "update" | "list_tools" | "diagnose" | "refresh" => text(&tool, params, &["name"], false)?,
+                "test" if params.get("url").is_none() && params.get("command").is_none() => text(&tool, params, &["name"], false)?,
+                "ensure_runtime" => text(&tool, params, &["runtime"], false)?,
+                "search_registry" => text(&tool, params, &["query"], false)?,
+                "add_stdio" => {
+                    text(&tool, params, &["name"], false)?;
+                    text(&tool, params, &["command"], false)?;
+                }
                 "install_ref" => text(&tool, params, &["reference", "package", "url"], false)?,
                 _ => {}
+            }
+            for field in ["name","command","url","token","bearer_token","transport","http_transport","capability_card","model_id"] {
+                optional(&tool, params, field, "string")?;
+            }
+            for field in ["args","append_args"] { optional(&tool, params, field, "string[]")?; }
+            for field in ["env","headers"] {
+                optional(&tool, params, field, "object")?;
+                if params[field].as_object().is_some_and(|m|m.values().any(|v|!v.is_string())) {
+                    return Err(format!("mcp_manager.{field} 要求字符串键值对，未执行"));
+                }
             }
             if act == "toggle" {
                 optional(&tool, params, "enabled", "boolean")?;

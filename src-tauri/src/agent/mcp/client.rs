@@ -18,8 +18,8 @@ pub struct McpClient {
     request_tx: Option<mpsc::Sender<RequestEnvelope>>,
     notification_tx: Option<mpsc::Sender<serde_json::Value>>,
     http_client: reqwest::Client,
-    session_pool: Arc<RwLock<HashMap<String, String>>>,
-    global_session_id: Arc<RwLock<Option<String>>>,
+    // 空键仅供独立目录发现。值为 None 表示握手成功的无状态服务器。
+    session_pool: RwLock<HashMap<String, Option<String>>>,
     session_locks: Arc<RwLock<HashMap<String, Arc<Mutex<()>>>>>,
     global_init_lock: Arc<Mutex<()>>,
     // stdio 进程生命周期内只允许一次 initialize 握手；ready 标志让并发调用方
@@ -49,17 +49,13 @@ impl McpClient {
 
         if let Some(ref url) = config.url {
             if !url.trim().is_empty() {
-                println!(
-                    "🌐 [MCP:{}] 初始化原生 HTTP 直连客户端: {}",
-                    config.name, url
-                );
+                println!("🌐 [MCP:{}] 初始化原生 HTTP 直连客户端", config.name);
                 return Ok(Self {
                     config,
                     request_tx: None,
                     notification_tx: None,
                     http_client,
-                    session_pool: Arc::new(RwLock::new(HashMap::new())),
-                    global_session_id: Arc::new(RwLock::new(None)),
+                    session_pool: RwLock::new(HashMap::new()),
                     session_locks: Arc::new(RwLock::new(HashMap::new())),
                     global_init_lock: Arc::new(Mutex::new(())),
                     stdio_ready: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -88,7 +84,7 @@ impl McpClient {
         let (program, args, node_env) =
             crate::agent::node_runtime::rewrite_node_invocation(&program, &args);
         let mut cmd = Command::new(&program);
-        cmd.args(&args)
+        cmd.kill_on_drop(true).args(&args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -133,7 +129,8 @@ impl McpClient {
                     if let Ok(mut g) = buf.lock() {
                         g.push_str(&text);
                         if g.len() > 8192 {
-                            let cut = g.len() - 8192;
+                            let mut cut = g.len() - 8192;
+                            while !g.is_char_boundary(cut) { cut += 1; }
                             *g = g.split_off(cut);
                         }
                     }
@@ -270,8 +267,7 @@ impl McpClient {
             request_tx: Some(request_tx),
             notification_tx: Some(notification_tx),
             http_client,
-            session_pool: Arc::new(RwLock::new(HashMap::new())),
-            global_session_id: Arc::new(RwLock::new(None)),
+            session_pool: RwLock::new(HashMap::new()),
             session_locks: Arc::new(RwLock::new(HashMap::new())),
             global_init_lock: Arc::new(Mutex::new(())),
             stdio_ready: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -298,29 +294,17 @@ impl McpClient {
     }
 
     pub async fn get_session_id(&self, chat_session_id: Option<&str>) -> Option<String> {
-        if let Some(sid) = chat_session_id {
-            if !sid.trim().is_empty() {
-                if let Some(mcp_sid) = self.session_pool.read().await.get(sid) {
-                    return Some(mcp_sid.clone());
-                }
-            }
-        }
-        self.global_session_id.read().await.clone()
+        self.session_pool.read().await.get(chat_session_id.unwrap_or_default()).cloned().flatten()
     }
 
     pub async fn set_session_id(&self, chat_session_id: Option<&str>, new_sid: Option<String>) {
-        if let Some(sid) = chat_session_id {
-            if !sid.trim().is_empty() {
-                let mut w = self.session_pool.write().await;
-                if let Some(ref val) = new_sid {
-                    w.insert(sid.to_string(), val.clone());
-                } else {
-                    w.remove(sid);
-                }
-            }
+        let mut sessions = self.session_pool.write().await;
+        let key = chat_session_id.unwrap_or_default();
+        if let Some(sid) = new_sid {
+            sessions.insert(key.to_owned(), Some(sid));
+        } else {
+            sessions.remove(key);
         }
-        let mut g = self.global_session_id.write().await;
-        *g = new_sid;
     }
 
     pub async fn ensure_session_initialized(
@@ -328,13 +312,13 @@ impl McpClient {
         chat_session_id: Option<&str>,
     ) -> Result<(), String> {
         if self.config.url.is_some() {
-            if self.get_session_id(chat_session_id).await.is_some() {
+            if self.session_pool.read().await.contains_key(chat_session_id.unwrap_or_default()) {
                 return Ok(());
             }
 
             let lock = self.get_session_lock(chat_session_id).await;
             let _guard = lock.lock().await;
-            if self.get_session_id(chat_session_id).await.is_some() {
+            if self.session_pool.read().await.contains_key(chat_session_id.unwrap_or_default()) {
                 return Ok(());
             }
 
@@ -362,8 +346,9 @@ impl McpClient {
         params: serde_json::Value,
     ) -> Result<serde_json::Value, String> {
         if method != "initialize" {
-            let _ = self.ensure_session_initialized(chat_session_id).await;
+            self.ensure_session_initialized(chat_session_id).await?;
         }
+        let previous = self.get_session_id(chat_session_id).await;
         let first_res = self
             .send_raw_request_with_session(chat_session_id, method, params.clone())
             .await;
@@ -375,7 +360,8 @@ impl McpClient {
                     || err_msg.contains("session expired")
                     || err_msg.contains("Invalid session")
                     || err_msg.contains("session destroyed")
-                    || err_msg.contains("401 Unauthorized");
+                    || err_msg.contains("401 Unauthorized")
+                    || (previous.is_some() && err_msg.contains("HTTP 404"));
 
                 if is_session_lost {
                     println!(
@@ -384,12 +370,14 @@ impl McpClient {
                     );
                     let lock = self.get_session_lock(chat_session_id).await;
                     let _guard = lock.lock().await;
-                    self.set_session_id(chat_session_id, None).await;
-                    if let Ok(()) = self.initialize_for_session(chat_session_id).await {
-                        return self
-                            .send_raw_request_with_session(chat_session_id, method, params)
-                            .await;
+                    // 同一聊天的另一请求可能已完成重连，不清除新会话。
+                    let current = self.get_session_id(chat_session_id).await;
+                    if current == previous || current.is_none() {
+                        self.set_session_id(chat_session_id, None).await;
+                        self.initialize_for_session(chat_session_id).await?;
                     }
+                    drop(_guard);
+                    return self.send_raw_request_with_session(chat_session_id, method, params).await;
                 }
             }
         }
@@ -428,17 +416,19 @@ impl McpClient {
                 .json(&req);
 
             for (k, v) in &self.config.headers {
-                let val = resolve_env_value(v).unwrap_or_else(|_| v.clone());
+                // 传输会话标识只由当前会话的握手产生，静态配置不可跨聊天复用。
+                if k.eq_ignore_ascii_case("mcp-session-id") { continue; }
+                let val = resolve_env_value(v)?;
                 req_builder = req_builder.header(k, val);
             }
 
-            let current_sid = self.get_session_id(chat_session_id).await;
+            let current_sid = if method == "initialize" { None } else { self.get_session_id(chat_session_id).await };
             if let Some(ref sid) = current_sid {
                 req_builder = req_builder.header("mcp-session-id", sid);
             }
             println!(
                 "🚀 [MCP:{}] 发送 HTTP 请求 ({:?}): method={}, id={}, has_sid={:?}",
-                self.config.name, chat_session_id, method, id, current_sid
+                self.config.name, chat_session_id, method, id, current_sid.is_some()
             );
 
             let tool_name_in_params = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
@@ -466,28 +456,10 @@ impl McpClient {
                 };
 
             let resp_status = resp.status();
-            let resp_headers = resp.headers().clone();
-
-            for hname in &[
-                "mcp-session-id",
-                "mcp_session_id",
-                "x-session-id",
-                "session-id",
-            ] {
-                if let Some(sid_header) = resp_headers.get(*hname) {
-                    if let Ok(sid_str) = sid_header.to_str() {
-                        let clean = sid_str.trim().to_string();
-                        if !clean.is_empty() {
-                            println!(
-                                "🔑 [MCP:{}] 捕获到 Session ID ({:?}): {}",
-                                self.config.name, chat_session_id, clean
-                            );
-                            self.set_session_id(chat_session_id, Some(clean)).await;
-                            break;
-                        }
-                    }
-                }
-            }
+            let header_sid = ["mcp-session-id", "mcp_session_id", "x-session-id", "session-id"]
+                .iter()
+                .find_map(|key| resp.headers().get(*key)?.to_str().ok()
+                    .map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned));
 
             let mut raw_body_bytes = Vec::new();
             let max_bytes = 10 * 1024 * 1024;
@@ -513,34 +485,22 @@ impl McpClient {
                 raw_body.push_str("\n\n[ERROR: MCP 响应超过 10MB 大小限制，已被截断以保护内存，请分段读取或检查工具调用]");
             }
 
-            let body_preview: String = raw_body.chars().take(120).collect();
-            println!(
-                "📥 [MCP:{}] 收到 HTTP 响应 (Status {}): len={}, body_preview={}",
-                self.config.name,
-                resp_status,
-                raw_body.len(),
-                body_preview
-            );
+            if !resp_status.is_success() {
+                return Err(format!("[MCP:{}] HTTP {}", self.config.name, resp_status));
+            }
 
             let json_resp = parse_mcp_response_text(&raw_body)
                 .map_err(|e| format!("[MCP:{}] {}", self.config.name, e))?;
 
-            if let Some(res_obj) = json_resp.result.as_ref().and_then(|r| r.as_object()) {
-                if let Some(sid_val) = res_obj.get("sessionId").and_then(|v| v.as_str()) {
-                    self.set_session_id(chat_session_id, Some(sid_val.to_string()))
-                        .await;
-                } else if let Some(meta_sid) = res_obj
-                    .get("_meta")
-                    .and_then(|m| m.get("sessionId"))
-                    .and_then(|v| v.as_str())
-                {
-                    self.set_session_id(chat_session_id, Some(meta_sid.to_string()))
-                        .await;
-                }
-            }
-
             if let Some(err) = json_resp.error {
                 return Err(format!("[MCP:{}] RPC 错误: {}", self.config.name, err));
+            }
+            if method == "initialize" {
+                let result = json_resp.result.as_ref().filter(|r|r.is_object())
+                    .ok_or_else(||format!("[MCP:{}] initialize 响应缺少 result 对象",self.config.name))?;
+                let sid = header_sid.or_else(|| result.get("sessionId").or_else(||result.pointer("/_meta/sessionId"))
+                    .and_then(|v|v.as_str()).map(str::trim).filter(|s|!s.is_empty()).map(str::to_owned));
+                self.session_pool.write().await.insert(chat_session_id.unwrap_or_default().to_owned(),sid);
             }
             return Ok(json_resp.result.unwrap_or(serde_json::Value::Null));
         }
@@ -633,7 +593,7 @@ impl McpClient {
     }
 
     pub async fn initialize(&self) -> Result<(), String> {
-        self.initialize_for_session(None).await
+        self.ensure_session_initialized(None).await
     }
 
     pub async fn initialize_for_session(
@@ -653,22 +613,47 @@ impl McpClient {
             .await;
 
         match res {
-            Ok(v) => {
-                println!("✅ [MCP:{}] 握手成功: {:?}", self.config.name, v);
+            Ok(_) => {
+                println!("✅ [MCP:{}] 握手成功", self.config.name);
                 let _ = self
                     .send_notification("notifications/initialized", json!({}))
                     .await;
                 Ok(())
             }
             Err(e) => {
-                println!("❌ [MCP:{}] 握手失败: {}", self.config.name, e);
+                println!("❌ [MCP:{}] 握手失败", self.config.name);
                 Err(e)
             }
         }
     }
 
     pub async fn list_tools(&self) -> Result<Vec<McpToolDef>, String> {
+        let defs = self.discover_tools().await?;
+        *self
+            .cached_tools
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = defs.clone();
+        crate::agent::mcp_catalog::remember_tools(&self.config, &defs);
+        Ok(defs)
+    }
+
+    /// 目录请求使用独立的管理会话。先验证，再由调用者决定是否发布到缓存。
+    pub(crate) async fn discover_tools(&self) -> Result<Vec<McpToolDef>, String> {
         let result = self.send_request("tools/list", json!({})).await?;
+        let tools = result.get("tools").and_then(|v|v.as_array())
+            .ok_or("tools/list: 缺少 tools 数组")?;
+        if tools.iter().any(|t| t.get("name").and_then(|v|v.as_str()).is_none_or(|s|s.trim().is_empty())) {
+            return Err("tools/list: 工具名称无效".into());
+        }
+        Ok(Self::parse_tool_defs(result))
+    }
+
+    pub(crate) async fn probe_tools(&self) -> Result<Vec<McpToolDef>, String> {
+        self.initialize().await.map_err(|e| format!("initialize: {e}"))?;
+        self.discover_tools().await.map_err(|e|format!("tools/list: {e}"))
+    }
+
+    fn parse_tool_defs(result: serde_json::Value) -> Vec<McpToolDef> {
         let tools = result
             .get("tools")
             .and_then(|v| v.as_array())
@@ -696,12 +681,7 @@ impl McpClient {
                 })
             })
             .collect();
-        *self
-            .cached_tools
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = defs.clone();
-        crate::agent::mcp_catalog::remember_tools(&self.config, &defs);
-        Ok(defs)
+        defs
     }
 
     /// 目录缓存 TTL 过期后的兜底：返回本进程内最近一次成功 tools/list 的结果。

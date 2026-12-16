@@ -112,6 +112,7 @@ const SESSION_CLEANUP_EXEMPT: &[(&str, &str)] = &[
     ("agent_role_cards", "全局角色卡配置"),
     ("agent_custom_instructions", "全局自定义提示词/Skill"),
     ("mcp_plugins", "全局 MCP 插件配置"),
+    ("mcp_tool_catalog_cache", "跨会话工具目录，不包含会话 ID 或调用结果"),
     ("model_specs", "全局模型规格词典"),
 ];
 

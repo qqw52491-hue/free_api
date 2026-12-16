@@ -2,19 +2,17 @@ use crate::agent::mcp::{McpToolDef, PluginConfig};
 use crate::llm::ModelConfig;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashMap};
-use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::collections::BTreeMap;
+#[cfg(test)]
+use std::collections::HashMap;
+use std::time::Duration;
 
-const CATALOG_TTL: Duration = Duration::from_secs(10 * 60);
-
-#[derive(Debug, Clone)]
-struct CachedCatalog {
-    fingerprint: String,
-    tools: Vec<McpToolDef>,
-    capability_card: Option<String>,
-    refreshed_at: Instant,
-}
+mod storage;
+pub use storage::{
+    cached_capability_card, cached_tools, invalidate_plugin, remember_tools, restore_catalog,
+    save_catalog, set_cached_capability_card, warm_catalogs,
+};
+pub(crate) use storage::tool_count;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct McpCatalogStatus {
@@ -29,12 +27,6 @@ pub struct McpCatalogStatus {
     pub last_ok_at: String,
     #[serde(default)]
     pub last_error: String,
-}
-
-static CATALOGS: OnceLock<Mutex<HashMap<String, CachedCatalog>>> = OnceLock::new();
-
-fn catalogs() -> &'static Mutex<HashMap<String, CachedCatalog>> {
-    CATALOGS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 pub(crate) fn fingerprint(config: &PluginConfig) -> String {
@@ -197,72 +189,6 @@ pub async fn generate_llm_mcp_card(
     Ok(content)
 }
 
-pub fn remember_tools(config: &PluginConfig, tools: &[McpToolDef]) {
-    let fp = fingerprint(config);
-    let mut capability_card = None;
-
-    if let Some(ref explicit_card) = config.capability_card {
-        let trimmed = explicit_card.trim();
-        if !trimmed.is_empty() {
-            capability_card = Some(trimmed.to_string());
-        }
-    }
-
-    if capability_card.is_none() {
-        if let Ok(cache) = catalogs().lock() {
-            if let Some(existing) = cache.get(&config.name) {
-                if existing.fingerprint == fp && existing.capability_card.is_some() {
-                    capability_card = existing.capability_card.clone();
-                }
-            }
-        }
-    }
-
-    let entry = CachedCatalog {
-        fingerprint: fp,
-        tools: tools.to_vec(),
-        capability_card,
-        refreshed_at: Instant::now(),
-    };
-    if let Ok(mut cache) = catalogs().lock() {
-        cache.insert(config.name.clone(), entry);
-    }
-}
-
-pub fn cached_tools(config: &PluginConfig) -> Option<Vec<McpToolDef>> {
-    let cache = catalogs().lock().ok()?;
-    let entry = cache.get(&config.name)?;
-    if entry.fingerprint != fingerprint(config) || entry.refreshed_at.elapsed() > CATALOG_TTL {
-        return None;
-    }
-    Some(entry.tools.clone())
-}
-
-pub fn cached_capability_card(config: &PluginConfig) -> Option<String> {
-    if let Some(ref explicit_card) = config.capability_card {
-        let trimmed = explicit_card.trim();
-        if !trimmed.is_empty() {
-            return Some(trimmed.to_string());
-        }
-    }
-    let cache = catalogs().lock().ok()?;
-    let entry = cache.get(&config.name)?;
-    if entry.fingerprint != fingerprint(config) || entry.refreshed_at.elapsed() > CATALOG_TTL {
-        return None;
-    }
-    entry.capability_card.clone()
-}
-
-pub fn set_cached_capability_card(config: &PluginConfig, card: String) {
-    if let Ok(mut cache) = catalogs().lock() {
-        if let Some(entry) = cache.get_mut(&config.name) {
-            if entry.fingerprint == fingerprint(config) {
-                entry.capability_card = Some(card);
-            }
-        }
-    }
-}
-
 pub fn status(config: &PluginConfig) -> McpCatalogStatus {
     match cached_tools(config) {
         Some(tools) => {
@@ -273,7 +199,7 @@ pub fn status(config: &PluginConfig) -> McpCatalogStatus {
                 tools,
                 capability_card: card,
                 cached: true,
-                refreshed_at_ms: None,
+                refreshed_at_ms: storage::refreshed_at(config),
                 last_ok_at: String::new(),
                 last_error: String::new(),
             }
@@ -288,12 +214,6 @@ pub fn status(config: &PluginConfig) -> McpCatalogStatus {
             last_ok_at: String::new(),
             last_error: String::new(),
         },
-    }
-}
-
-pub fn invalidate_plugin(name: &str) {
-    if let Ok(mut cache) = catalogs().lock() {
-        cache.remove(name);
     }
 }
 
@@ -631,3 +551,6 @@ mod tests {
         assert!(rendered.contains("…+8"), "应标记剩余 8 个未列出: {}", rendered);
     }
 }
+
+#[cfg(test)]
+mod tests_storage;

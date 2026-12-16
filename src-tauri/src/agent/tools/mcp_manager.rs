@@ -1,14 +1,18 @@
 use crate::agent::mcp_catalog::invalidate_plugin;
 use crate::agent::types::DispatchResult;
 use crate::db::DbState;
-use reqwest::Url;
+use serde_json::{json, Value};
+mod config;
+#[cfg(test)]
+mod integration;
+mod runtime;
 
 /// 确定性 args 脱敏：旗标名（按完整单词）命中 token/secret/key/auth/password 等
 /// 敏感词时，其值（`--flag=value` 或下一个独立参数）替换为 `[REDACTED]`；
 /// `Bearer xxx` 前缀同理。只按命名约定做确定匹配，不做语义猜测。
 /// 返回 (脱敏后的 args, 是否发生了脱敏)。
 fn redact_sensitive_args(args: &[serde_json::Value]) -> (Vec<serde_json::Value>, bool) {
-    const SENSITIVE_WORDS: [&str; 9] = [
+    const SENSITIVE_WORDS: [&str; 12] = [
         "token",
         "secret",
         "key",
@@ -18,6 +22,9 @@ fn redact_sensitive_args(args: &[serde_json::Value]) -> (Vec<serde_json::Value>,
         "password",
         "passwd",
         "credential",
+        "header",
+        "headers",
+        "cookie",
     ];
 
     let flag_is_sensitive = |flag: &str| -> bool {
@@ -38,7 +45,7 @@ fn redact_sensitive_args(args: &[serde_json::Value]) -> (Vec<serde_json::Value>,
             continue;
         };
 
-        if expect_value_next && !text.starts_with('-') {
+        if expect_value_next {
             // 上一个是敏感旗标，本参数是它的值
             out.push(serde_json::json!("[REDACTED]"));
             redacted_any = true;
@@ -47,6 +54,13 @@ fn redact_sensitive_args(args: &[serde_json::Value]) -> (Vec<serde_json::Value>,
         }
         expect_value_next = false;
 
+        if text.contains("://") && (text.contains('?') || text.contains('@'))
+            || text.to_ascii_lowercase().starts_with("authorization:")
+        {
+            out.push(json!("[REDACTED]"));
+            redacted_any = true;
+            continue;
+        }
         if text.to_ascii_lowercase().starts_with("bearer ") {
             out.push(serde_json::json!("Bearer [REDACTED]"));
             redacted_any = true;
@@ -70,19 +84,104 @@ fn redact_sensitive_args(args: &[serde_json::Value]) -> (Vec<serde_json::Value>,
     (out, redacted_any)
 }
 
+pub(crate) fn is_readonly_action(act: &str) -> bool {
+    matches!(act, "list" | "runtime_status" | "search_registry")
+}
+
+pub(crate) fn action_name(action: &str, params: &Value) -> String {
+    if action.is_empty() || action.eq_ignore_ascii_case("mcp_manager") {
+        params["action"]
+            .as_str()
+            .unwrap_or("list")
+            .to_ascii_lowercase()
+    } else {
+        action.to_ascii_lowercase()
+    }
+}
+
+async fn operation(db: &DbState, act: &str, p: &Value) -> Result<Value, String> {
+    match act {
+        "ensure_runtime" => runtime::ensure(p["runtime"].as_str().unwrap_or_default()).await,
+        "search_registry" => {
+            let entries = crate::commands::mcp_registry::search_mcp_registry(
+                p["query"].as_str().unwrap_or_default().into(),
+            )
+            .await?;
+            Ok(json!(entries))
+        }
+        "install_ref" => {
+            use crate::commands::mcp_ref_install as installer;
+            let reference = p
+                .get("reference")
+                .or_else(|| p.get("package"))
+                .or_else(|| p.get("url"))
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .trim();
+            let options = installer::InstallOptions {
+                env: serde_json::from_value(p.get("env").cloned().unwrap_or(json!({})))
+                    .map_err(|_| "env 需要字符串映射")?,
+                append_args: serde_json::from_value(
+                    p.get("append_args").cloned().unwrap_or(json!([])),
+                )
+                .map_err(|_| "append_args 需要字符串数组")?,
+            };
+            let r = installer::install_with_options(
+                db,
+                reference,
+                &installer::default_repos_dir(),
+                None,
+                options,
+            )
+            .await
+            .map_err(|e| {
+                if e.contains("已存在，未覆盖") || e.starts_with("带环境变量或启动参数的裸包")
+                {
+                    e
+                } else {
+                    format!("引用安装失败：{}", config::diagnostic(&e))
+                }
+            })?;
+            Ok(
+                json!({"name":r.plugin_name,"resolved_kind":r.resolved_kind,"tool_count":r.tool_count,"required_env":r.required_env,"saved":true,"activation":"下一次任务同步时挂载"}),
+            )
+        }
+        _ => config::execute(db, act, p).await,
+    }
+}
+
+// 同步分发器可从阻塞线程或无 Tokio 上下文的本地入口调用。
+// 在独立线程内创建运行时，避免嵌套 block_on 以及异步会话启动时缺少 reactor。
+fn run_operation(db: &DbState, act: &str, p: &Value) -> Result<Value, String> {
+    if act == "runtime_status" {
+        return Ok(runtime::status());
+    }
+    std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|e| e.to_string())?
+                    .block_on(operation(db, act, p))
+            })
+            .join()
+            .map_err(|_| "MCP 工作线程异常，需重新查询配置状态")?
+    })
+}
+
 pub fn dispatch(db: &DbState, action: &str, params: &serde_json::Value) -> DispatchResult {
-    if let Some(result) = crate::agent::tools::input_validation::native_rejection("mcp_manager", action, params) {
+    let normalized = action_name(action, params);
+    let act = normalized.as_str();
+    if let Some(result) =
+        crate::agent::tools::input_validation::native_rejection("mcp_manager", act, params)
+    {
         return result;
     }
-    let act = if !action.is_empty() {
-        action
-    } else {
-        params
-            .get("action")
-            .and_then(|v| v.as_str())
-            .unwrap_or("list")
-    };
-
+    if !is_readonly_action(act) && params.get("dry_run").is_some_and(|v| v != false) {
+        return DispatchResult{view:None,success:false,stdout:String::new(),route:"mcp_manager:dry_run".into(),
+            stderr:"未执行。dry_run 不启动程序或写入；只读检查可使用 list 或 runtime_status，test 会实际执行。".into()};
+    }
     match act {
         "list" => {
             let conn = match db.0.lock() {
@@ -94,7 +193,7 @@ pub fn dispatch(db: &DbState, action: &str, params: &serde_json::Value) -> Dispa
                     route: "mcp_manager:list".to_string(),
                 },
             };
-            let mut stmt = match conn.prepare("SELECT id, name, command, args, env, capability_card, enabled, created_at FROM mcp_plugins ORDER BY created_at DESC") {
+            let mut stmt = match conn.prepare("SELECT id, name, command, args, env, capability_card, enabled, created_at, url, headers FROM mcp_plugins ORDER BY created_at DESC") {
                 Ok(s) => s,
                 Err(e) => return DispatchResult { view: None,
                     stdout: String::new(),
@@ -118,7 +217,11 @@ pub fn dispatch(db: &DbState, action: &str, params: &serde_json::Value) -> Dispa
                         .and_then(|v| v.as_array().cloned())
                         .unwrap_or_default();
                 let (safe_args, args_redacted) = redact_sensitive_args(&raw_args);
+                let url:String=row.get(8)?;
+                let headers=serde_json::from_str::<Value>(&row.get::<_,String>(9)?).unwrap_or_default();
                 let mut record = serde_json::json!({
+                    "transport": if url.is_empty() {"stdio"} else {"streamable-http"},
+                    "header_keys":headers.as_object().map(|h|h.keys().collect::<Vec<_>>()).unwrap_or_default(),
                     "id": row.get::<_, String>(0)?,
                     "name": row.get::<_, String>(1)?,
                     "command": row.get::<_, String>(2)?,
@@ -141,207 +244,26 @@ pub fn dispatch(db: &DbState, action: &str, params: &serde_json::Value) -> Dispa
                 route: "mcp_manager:list".to_string(),
             }
         }
-        "add_http" | "quick_connect" => {
-            let raw_url = params.get("url").or_else(|| params.get("remote_url")).and_then(|v| v.as_str()).unwrap_or("").trim();
-            if raw_url.is_empty() {
-                return DispatchResult { view: None,
-                    stdout: String::new(),
-                    stderr: "❌ 缺少必填参数 url。请提供远端 MCP URL (如 https://example.com/mcp)".to_string(),
-                    success: false,
-                    route: "mcp_manager:add_http".to_string(),
-                };
-            }
-            let token = params.get("token").or_else(|| params.get("bearer_token")).and_then(|v| v.as_str());
-            let name = params.get("name").and_then(|v| v.as_str());
-            let transport = params.get("transport").or_else(|| params.get("http_transport")).and_then(|v| v.as_str()).unwrap_or("streamable-http");
-            let model_id = params.get("model_id").and_then(|v| v.as_str()).map(|s| s.to_string());
-
-            let plugin_name = if let Some(n) = name.filter(|s| !s.trim().is_empty()) {
-                n.trim().to_string()
-            } else {
-                Url::parse(raw_url)
-                    .ok()
-                    .and_then(|u| u.host_str().map(|h| h.replace(['.', ':'], "-")))
-                    .unwrap_or_else(|| "remote-mcp".to_string())
-            };
-
-            // 原生 HTTP 直连：不经 uvx/mcp-stdio 桥，消除子进程依赖与 stdio 握手竞态。
-            // 当前仅支持 streamable-http 传输；显式拒绝其它值（如 sse），不做静默降级。
-            let transport_normalized = transport.trim().to_ascii_lowercase();
-            if !transport.is_empty() && transport_normalized != "streamable-http" {
-                return DispatchResult { view: None,
-                    stdout: String::new(),
-                    stderr: format!(
-                        "❌ 不支持的传输协议 transport='{}'。当前仅支持 \"streamable-http\"；SSE 暂不支持。",
-                        transport
-                    ),
-                    success: false,
-                    route: "mcp_manager:add_http:unsupported_transport".to_string(),
-                };
-            }
-            let command = String::new();
-            let args: Vec<String> = Vec::new();
-            let mut headers_map = std::collections::HashMap::new();
-            if let Some(t) = token.filter(|s| !s.trim().is_empty()) {
-                headers_map.insert("Authorization".to_string(), format!("Bearer {}", t.trim()));
-            }
-            let env_map = std::collections::HashMap::new();
-
-            let config = crate::agent::mcp::PluginConfig {
-                name: plugin_name.clone(),
-                command: command.clone(),
-                args: args.clone(),
-                url: Some(raw_url.to_string()),
-                headers: headers_map.clone(),
-                env: env_map.clone(),
-                capability_card: None,
-            };
-
-            let client = match crate::agent::mcp::McpClient::spawn(config) {
-                Ok(c) => c,
-                Err(e) => return DispatchResult { view: None,
-                    stdout: String::new(),
-                    stderr: format!("启动客户端失败: {}", e),
-                    success: false,
-                    route: "mcp_manager:add_http".to_string(),
-                },
-            };
-
-            let block_res: Result<(usize, Option<String>), String> = (|| {
-                let handle = tokio::runtime::Handle::try_current();
-                let f = async {
-                    client.initialize().await.map_err(|e| format!("初始化握手失败: {}", e))?;
-                    let tools = client.list_tools().await.map_err(|e| format!("获取工具失败: {}", e))?;
-
-                    // 模型查找是能力卡的子依赖：找不到模型只影响卡片，不阻断接入
-                    let model_cfg: Option<crate::llm::ModelConfig> =
-                        if let Some(ref mid) = model_id.filter(|s| !s.trim().is_empty()) {
-                            match crate::llm::ModelConfig::from_db_state(db, mid) {
-                                Ok(cfg) => Some(cfg),
-                                Err(error) => {
-                                    eprintln!(
-                                        "⚠️ [mcp_manager] 指定模型加载失败，插件 [{}] 能力卡将跳过: {}",
-                                        plugin_name, error
-                                    );
-                                    None
-                                }
-                            }
-                        } else {
-                            let model_cfg: Result<Option<crate::llm::ModelConfig>, String> = (|| {
-                                let conn = db.0.lock().map_err(|e| e.to_string())?;
-                                let mut stmt = conn
-                                    .prepare("SELECT m.id FROM models m JOIN platforms p ON p.id = m.platform_id WHERE m.enabled = 1 ORDER BY m.created_at DESC")
-                                    .map_err(|e| e.to_string())?;
-                                let model_ids: Vec<String> = stmt
-                                    .query_map([], |row| row.get(0))
-                                    .ok()
-                                    .map(|rows| rows.flatten().collect())
-                                    .unwrap_or_default();
-                                drop(stmt);
-                                drop(conn);
-
-                                for id in model_ids {
-                                    if let Ok(cfg) = crate::llm::ModelConfig::from_db_state(db, &id) {
-                                        return Ok(Some(cfg));
-                                    }
-                                }
-                                Ok(None)
-                            })();
-                            match model_cfg {
-                                Ok(cfg) => cfg,
-                                Err(error) => {
-                                    eprintln!(
-                                        "⚠️ [mcp_manager] 默认模型查找失败，插件 [{}] 能力卡将跳过: {}",
-                                        plugin_name, error
-                                    );
-                                    None
-                                }
-                            }
-                        };
-
-                    // 能力卡是可选子结果：失败不阻断配置入库，但必须显式可见
-                    let card = match model_cfg {
-                        Some(cfg) => {
-                            match crate::agent::mcp_catalog::generate_llm_mcp_card(&plugin_name, &tools, &cfg).await {
-                                Ok(card) => Some(card),
-                                Err(error) => {
-                                    // 只记录错误类别与插件名，不回显 URL/token 等敏感内容
-                                    eprintln!(
-                                        "⚠️ [mcp_manager] 插件 [{}] 能力卡生成失败: {}",
-                                        plugin_name, error
-                                    );
-                                    None
-                                }
-                            }
-                        }
-                        None => {
-                            eprintln!(
-                                "⚠️ [mcp_manager] 插件 [{}] 无可用模型配置，能力卡未生成",
-                                plugin_name
-                            );
-                            None
-                        }
+        "add_http" | "quick_connect" | "install_ref" | "runtime_status" | "ensure_runtime"
+        | "search_registry" | "add_stdio" | "update" | "test" | "diagnose" | "list_tools" | "refresh" => {
+            if let Some(transport) = params.get("transport").or_else(|| params.get("http_transport")).and_then(Value::as_str) {
+                if !transport.is_empty() && !transport.trim().eq_ignore_ascii_case("streamable-http") {
+                    return DispatchResult {
+                        view: None,
+                        success: false,
+                        stdout: String::new(),
+                        stderr: "不支持的传输协议，远程仅支持 streamable-http".into(),
+                        route: format!("mcp_manager:{act}:unsupported_transport"),
                     };
-                    Ok((tools.len(), card))
-                };
-                if let Ok(h) = handle {
-                    h.block_on(f)
-                } else {
-                    futures::executor::block_on(f)
                 }
-            })();
-
-            match block_res {
-                Ok((tool_count, card)) => {
-                    let conn = match db.0.lock() {
-                        Ok(c) => c,
-                        Err(e) => return DispatchResult { view: None,
-                            stdout: String::new(),
-                            stderr: format!("数据库锁获取失败: {}", e),
-                            success: false,
-                            route: "mcp_manager:add_http".to_string(),
-                        },
-                    };
-                    let id = uuid::Uuid::new_v4().to_string();
-                    let now = chrono::Utc::now().to_rfc3339();
-                    let args_json = serde_json::to_string(&args).unwrap_or("[]".to_string());
-                    let env_json = serde_json::to_string(&env_map).unwrap_or("{}".to_string());
-                    let headers_json = serde_json::to_string(&headers_map).unwrap_or("{}".to_string());
-
-                    if let Err(e) = conn.execute(
-                        "INSERT INTO mcp_plugins (id, name, command, args, env, capability_card, enabled, created_at, url, headers)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, ?7, ?8, ?9)
-                         ON CONFLICT(name) DO UPDATE SET command=?3, args=?4, env=?5, capability_card=?6, url=?8, headers=?9",
-                        rusqlite::params![id, plugin_name, command, args_json, env_json, card, now, raw_url, headers_json],
-                    ) {
-                        return DispatchResult { view: None,
-                            stdout: String::new(),
-                            stderr: format!("插件 [{}] 连接验证成功，但配置写库失败: {}", plugin_name, e),
-                            success: false,
-                            route: "mcp_manager:add_http:db_error".to_string(),
-                        };
-                    }
-                    invalidate_plugin(&plugin_name);
-
-                    // 配置保存与能力卡是两个子结果：卡片失败时配置仍算成功，但绝不伪造空卡
-                    let card_note = match card.as_deref().map(str::trim) {
-                        Some(c) if !c.is_empty() => format!("💡 智能能力卡: {}", c),
-                        _ => "⚠️ 智能能力卡未生成（连接与配置保存成功；可稍后重试接入或手动填写）".to_string(),
-                    };
-
-                    DispatchResult { view: None,
-                        stdout: format!("✅ 成功接入 MCP 插件 [{}] (包含 {} 个工具)！\n{}", plugin_name, tool_count, card_note),
-                        stderr: String::new(),
-                        success: true,
-                        route: "mcp_manager:add_http".to_string(),
-                    }
-                }
-                Err(e) => DispatchResult { view: None,
-                    stdout: String::new(),
-                    stderr: format!("连接并提炼 MCP 失败: {}", e),
-                    success: false,
-                    route: "mcp_manager:add_http".to_string(),
-                },
+            }
+            let result = run_operation(db, act, params);
+            DispatchResult {
+                view: None,
+                success: result.is_ok(),
+                route: format!("mcp_manager:{act}"),
+                stdout: result.as_ref().map(Value::to_string).unwrap_or_default(),
+                stderr: result.err().unwrap_or_default(),
             }
         }
         "delete" => {
@@ -406,51 +328,6 @@ pub fn dispatch(db: &DbState, action: &str, params: &serde_json::Value) -> Dispa
         }
         // 引用式安装：包名/GitHub 地址/本地目录 → 解析+真实握手+落库。
         // 复用 UI「引用安装」同一核心；目录落点用应用数据目录的约定子路径。
-        "install_ref" => {
-            let reference = params
-                .get("reference")
-                .or_else(|| params.get("package"))
-                .or_else(|| params.get("url"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .trim();
-            if reference.is_empty() {
-                return DispatchResult { view: None,
-                    stdout: String::new(),
-                    stderr: "❌ 缺少必填参数 reference（包名 / github 仓库地址 / 本地目录路径 / .mcpb 打包文件）".to_string(),
-                    success: false,
-                    route: "mcp_manager:install_ref:missing_param".to_string(),
-                };
-            }
-            let repos_dir = crate::commands::mcp_ref_install::default_repos_dir();
-            let handle = tokio::runtime::Handle::try_current();
-            let fut = crate::commands::mcp_ref_install::install_from_ref_core(
-                db, reference, &repos_dir,
-            );
-            // 与 add_http 同模式：spawn_blocking 线程上 Handle::block_on 合法。
-            let res = if let Ok(h) = handle {
-                h.block_on(fut)
-            } else {
-                futures::executor::block_on(fut)
-            };
-            match res {
-                Ok(r) => DispatchResult { view: None,
-                    stdout: format!(
-                        "✅ 已安装 MCP 插件 [{}]（形态: {}，握手实拉 {} 个工具）\n启动命令: {} {}\n将在下一次任务会话同步时生效",
-                        r.plugin_name, r.resolved_kind, r.tool_count, r.command, r.args.join(" ")
-                    ),
-                    stderr: String::new(),
-                    success: true,
-                    route: "mcp_manager:install_ref".to_string(),
-                },
-                Err(e) => DispatchResult { view: None,
-                    stdout: String::new(),
-                    stderr: format!("❌ 引用安装失败: {e}"),
-                    success: false,
-                    route: "mcp_manager:install_ref:failed".to_string(),
-                },
-            }
-        }
         "toggle" => {
             let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
             let enabled = params.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
@@ -497,7 +374,7 @@ pub fn dispatch(db: &DbState, action: &str, params: &serde_json::Value) -> Dispa
         }
         _ => DispatchResult { view: None,
             stdout: String::new(),
-            stderr: format!("❌ 未知的 mcp_manager 动作 action='{}'。支持的动作: list, add_http, quick_connect (add_http 的别名), install_ref (包名/GitHub地址/本地目录粘贴即装), toggle, delete", act),
+            stderr: format!("❌ 未知的 mcp_manager 动作 action='{}'。支持的动作: list, runtime_status, ensure_runtime, search_registry, install_ref, add_http, quick_connect, add_stdio, update, test, diagnose, refresh, list_tools, toggle, delete", act),
             success: false,
             route: "mcp_manager:unknown".to_string(),
         },
@@ -511,7 +388,7 @@ mod tests {
     use serde_json::json;
     use std::sync::{Arc, Mutex};
 
-    fn test_db() -> DbState {
+    pub(super) fn test_db() -> DbState {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(
             "CREATE TABLE mcp_plugins (
@@ -524,6 +401,9 @@ mod tests {
                 enabled INTEGER NOT NULL DEFAULT 1,
                 created_at TEXT NOT NULL,
                 url TEXT NOT NULL DEFAULT '',
+                last_ok_at TEXT NOT NULL DEFAULT '',
+                last_error TEXT NOT NULL DEFAULT '',
+                tool_count INTEGER NOT NULL DEFAULT -1,
                 headers TEXT NOT NULL DEFAULT '{}'
             );",
         )
@@ -544,7 +424,7 @@ mod tests {
     #[test]
     fn unknown_action_lists_only_implemented_actions() {
         let db = test_db();
-        let result = dispatch(&db, "add_stdio", &json!({}));
+        let result = dispatch(&db, "unknown", &json!({}));
         assert!(!result.success);
         // stderr 开头会回显用户传入的 action 名（合理）；
         // 关键是"支持的动作"推荐清单不得包含未实现 action
@@ -553,7 +433,7 @@ mod tests {
             .split("支持的动作:")
             .nth(1)
             .unwrap_or_default();
-        assert!(!supported_list.contains("add_stdio"));
+        assert!(supported_list.contains("add_stdio"));
         assert!(!supported_list.contains("batch_import"));
         assert!(supported_list.contains("list"));
         assert!(supported_list.contains("add_http"));
@@ -566,7 +446,7 @@ mod tests {
     #[test]
     fn tool_manual_does_not_advertise_unimplemented_actions() {
         let manual = include_str!("../../../prompts/tools/mcp_manager.md");
-        for action in ["add_stdio", "batch_import"] {
+        for action in ["batch_import"] {
             for line in manual.lines() {
                 if line.contains(action) {
                     assert!(

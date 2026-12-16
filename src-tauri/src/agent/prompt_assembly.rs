@@ -228,14 +228,17 @@ const BUILTIN_TOOL_SPECS: &[BuiltinToolSpec] = &[
     },
     BuiltinToolSpec {
         name: "mcp_manager",
-        summary: "接入、启停、批量导入和删除外部 MCP 插件",
+        summary: "按供应商文档安装、诊断和增量配置 MCP。先查已有配置。除 list/runtime_status/search_registry 外传 confirm:true，用户已委托的安装和验证不逐步追问。普通工具调用无需重连。",
         actions: &[
-            "list()",
-            "add_http(url: string, bearer_token?|token?|name?|transport?|model_id?)",
-            "add_stdio(name: string, command: string, args?|env?|capability_card?)",
-            "batch_import(input_text: string, model_id?)",
-            "toggle(name: string, enabled: boolean)",
-            "delete(name: string, confirm: true)",
+            "list() / runtime_status() / search_registry(query: string)",
+            "ensure_runtime(runtime: node|npm|npx|uv|uvx)",
+            "install_ref(reference: 包名|GitHub URL|本地目录|.mcpb, env?|append_args?；裸包传参用 add_stdio)",
+            "add_http(url: string, name?|headers?|bearer_token?|model_id?|capability_card?)",
+            "add_stdio(name: string, command: string, args?: string[], env?: object, capability_card?)",
+            "update(name: string, env?|headers?|bearer_token?|append_args?|capability_card?) 仅增补，冲突不覆盖",
+            "test(name 或 command+args?/url，可带 env/headers)，真实握手不保存",
+            "diagnose(name) / list_tools(name) / refresh(name) 刷新目录，配置下次任务同步生效",
+            "toggle(name: string, enabled: boolean) / delete(name: string, confirm: true)",
         ],
     },
     BuiltinToolSpec {
@@ -390,6 +393,10 @@ mod tests {
     #[test]
     fn builtin_catalog_exposes_first_turn_required_fields_and_confirmation() {
         let menu = build_local_tools_menu();
+        for action in ["add_stdio", "install_ref", "runtime_status", "ensure_runtime", "search_registry", "diagnose", "list_tools", "refresh"] {
+            assert!(menu.contains(&format!("{action}(")));
+        }
+        assert!(!menu.contains("batch_import(input_text"));
         assert!(menu.contains("add(name: string, content: string"));
         assert!(menu.contains("delete(id|name: string, confirm: true)"));
         assert!(menu.contains("upsert_records(resource_id: string, records: array)"));

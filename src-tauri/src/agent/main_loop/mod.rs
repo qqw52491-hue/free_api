@@ -343,11 +343,8 @@ pub(crate) async fn run_agent_main_loop_in_workspace_inner(
 
     // 5. 查询所有 MCP Server 的工具列表并提前预热/升级当前会话的智能能力卡
     let (mcp_tools_menu, compact_tools_index, review_mcp_menu) = {
-        let registry = registry_state.lock().await;
-        registry
-            .prime_tool_catalog_for_session(&final_session_id, maybe_model_cfg)
-            .await;
-        registry.prewarm_all_for_session(&final_session_id);
+        let registry = registry_state.lock().await.clone();
+        crate::agent::mcp_catalog::warm_catalogs(state.inner(), registry.clients.values().cloned()).await;
 
         // Progressive disclosure：工具总量超阈值时不再平铺全部工具名
         // （每轮决策指令的固定开销），降级为"插件名(数量)"，细节走

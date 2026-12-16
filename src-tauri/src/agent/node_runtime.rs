@@ -126,10 +126,12 @@ pub fn rewrite_node_invocation(
         // npm/npx 是同目录脚本，直接以 node 运行对应 cli.js 最稳
         // （免 shebang 依赖 PATH 顺序）：npm → npm-cli.js，npx → npx-cli.js
         "npm" | "npx" => {
-            let cli = node_bin
-                .parent()
-                .unwrap_or(&node_bin)
-                .join("lib")
+            let prefix = if cfg!(windows) {
+                node_bin.clone()
+            } else {
+                node_bin.parent().unwrap_or(&node_bin).join("lib")
+            };
+            let cli = prefix
                 .join("node_modules")
                 .join("npm")
                 .join("bin")

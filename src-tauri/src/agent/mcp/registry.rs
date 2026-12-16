@@ -1,9 +1,7 @@
 use crate::agent::mcp::client::McpClient;
 use crate::agent::mcp::types::{clean_tool_schema, McpToolDef, PluginConfig};
-use crate::task_registry::{TaskKind, TaskRegistry};
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Duration;
 
 /// 插件注册来源。DB 对账只作用于 ManagedDb 项，绝不移除 Yaml 项。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -145,18 +143,6 @@ impl PluginRegistry {
             let name = config.name.clone();
             if let Ok(client) = McpClient::spawn(config) {
                 let client_arc = Arc::new(client);
-                let c = client_arc.clone();
-                let n = name.clone();
-                TaskRegistry::global().spawn(
-                    TaskKind::McpInit,
-                    format!("mcp-init:{}", n),
-                    async move {
-                        let _ = c.ensure_session_initialized(None).await;
-                        if let Ok(tools) = c.list_tools().await {
-                            println!("🚀 插件就绪: {} (共 {} 个工具)", n, tools.len());
-                        }
-                    },
-                );
                 // YAML 内同名后文件覆盖：同一来源内的重复以最后加载为准（保持原行为）
                 let _ = registry.insert_with_source(name, client_arc, PluginSource::Yaml);
             } else {
@@ -168,84 +154,6 @@ impl PluginRegistry {
 
     pub fn get(&self, name: &str) -> Option<Arc<McpClient>> {
         self.clients.get(name).cloned()
-    }
-
-    pub async fn prime_tool_catalog_for_session(
-        &self,
-        chat_session_id: &str,
-        _model_config: Option<&crate::llm::ModelConfig>,
-    ) {
-        for client in self.clients.values() {
-            let client = client.clone();
-            let session_id = chat_session_id.to_string();
-            let needs_catalog = crate::agent::mcp_catalog::cached_tools(&client.config)
-                .map_or(true, |tools| tools.is_empty());
-            if !needs_catalog {
-                continue;
-            }
-
-            let plugin_cfg = client.config.clone();
-            let plugin_name_log = client.config.name.clone();
-            let client_for_timeout = client.clone();
-            let outcome = tokio::time::timeout(Duration::from_secs(8), async move {
-                client_for_timeout.ensure_session_initialized(Some(&session_id)).await?;
-                let tools = match client_for_timeout.list_tools().await {
-                    Ok(tools) => tools,
-                    Err(first_error) => {
-                        // 吸收握手竞态与瞬时抖动：短退避后重试一次，仍失败才向上报错。
-                        tokio::time::sleep(Duration::from_millis(400)).await;
-                        client_for_timeout.list_tools().await.map_err(|retry_error| {
-                            format!("tools/list 首次失败: {first_error}; 重试失败: {retry_error}")
-                        })?
-                    }
-                };
-
-                // 🌟 能力卡获取原则：优先使用数据库/配置中已有的 capability_card；
-                // 若用户尚未生成过，直接使用 0 延迟、0 消耗的本地规则能力卡兜底，绝不在会话预热期间调用 LLM！
-                if crate::agent::mcp_catalog::cached_capability_card(&plugin_cfg).is_none() {
-                    let fallback_card = crate::agent::mcp_catalog::generate_rule_based_mcp_card(&tools);
-                    crate::agent::mcp_catalog::set_cached_capability_card(&plugin_cfg, fallback_card);
-                }
-
-                Ok::<(), String>(())
-            })
-            .await;
-            match outcome {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => {
-                    eprintln!(
-                        "❌ MCP 工具目录预热失败 [{}]：{}（已从可用工具目录中屏蔽，避免注入无效工具）",
-                        plugin_name_log, error
-                    );
-                    crate::agent::mcp_catalog::remember_tools(&client.config, &[]);
-                    *client.cached_tools.write().unwrap_or_else(|p| p.into_inner()) = Vec::new();
-                }
-                Err(_) => {
-                    eprintln!(
-                        "⏰ MCP 工具目录预热超时 [{}]（已从可用工具目录中屏蔽，避免注入无效工具）",
-                        plugin_name_log
-                    );
-                    crate::agent::mcp_catalog::remember_tools(&client.config, &[]);
-                    *client.cached_tools.write().unwrap_or_else(|p| p.into_inner()) = Vec::new();
-                }
-            }
-        }
-    }
-
-    pub fn prewarm_all_for_session(&self, chat_session_id: &str) {
-        for client in self.clients.values() {
-            if client.config.url.is_some() {
-                let c = client.clone();
-                let sid = chat_session_id.to_string();
-                TaskRegistry::global().spawn(
-                    TaskKind::McpSessionInit,
-                    format!("mcp-session-init:{}", sid),
-                    async move {
-                        let _ = c.ensure_session_initialized(Some(&sid)).await;
-                    },
-                );
-            }
-        }
     }
 
     pub async fn ping_plugin(

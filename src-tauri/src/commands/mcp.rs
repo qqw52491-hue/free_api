@@ -1,6 +1,6 @@
 use crate::agent::mcp::{McpClient, PluginConfig};
 use crate::agent::mcp_catalog::{
-    invalidate_plugin, remember_tools, status as catalog_status, McpCatalogStatus,
+    invalidate_plugin, restore_catalog, save_catalog, status as catalog_status, McpCatalogStatus,
 };
 use crate::db::DbState;
 use crate::llm::ModelConfig;
@@ -42,7 +42,7 @@ pub struct ManagedMcpPlugin {
     pub enabled: bool,
 }
 
-fn scan_yaml_plugins() -> Vec<PluginConfig> {
+pub(crate) fn scan_yaml_plugins() -> Vec<PluginConfig> {
     let mut list = Vec::new();
     let search_paths = vec![
         std::path::PathBuf::from("plugins"),
@@ -207,6 +207,9 @@ pub async fn get_mcp_plugins(state: State<'_, DbState>) -> Result<Vec<McpPluginR
     let managed = load_managed_mcp_plugins(state.inner())?;
     // 健康三列按 name 单独拉一张索引（避免改 load_managed 的返回形状波及调用方）
     let health = plugin_health_map(state.inner());
+    for plugin in managed.iter().filter(|plugin| plugin.enabled) {
+        restore_catalog(state.inner(), &plugin.config);
+    }
     let rows = managed
         .into_iter()
         .map(|m| McpPluginRow {
@@ -238,7 +241,9 @@ pub async fn get_mcp_plugins(state: State<'_, DbState>) -> Result<Vec<McpPluginR
             },
             last_ok_at: health.get(&m.config.name).map(|h| h.0.clone()).unwrap_or_default(),
             last_error: health.get(&m.config.name).map(|h| h.1.clone()).unwrap_or_default(),
-            tool_count: health.get(&m.config.name).map(|h| h.2).unwrap_or(-1),
+            tool_count: crate::agent::mcp_catalog::tool_count(&m.config)
+                .map(|count| count as i64)
+                .or_else(|| health.get(&m.config.name).map(|h| h.2)).unwrap_or(-1),
         })
         .collect();
     Ok(rows)
@@ -253,7 +258,7 @@ pub(crate) fn editable_header_names(headers: &std::collections::HashMap<String, 
     names
 }
 
-fn apply_mcp_header_edits(
+pub(crate) fn apply_mcp_header_edits(
     headers: &mut std::collections::HashMap<String, String>,
     updates: Vec<(String, String)>,
     removals: Vec<String>,
@@ -405,8 +410,7 @@ pub async fn configure_mcp_draft(
         ensure_stdio_runtime_for_command(Some(&app), &config.command).await?;
     }
     let client = McpClient::spawn(config).map_err(|error| format!("无法启动客户端：{error}"))?;
-    client.initialize().await.map_err(|error| format!("连接握手失败：{error}"))?;
-    let tools = client.list_tools().await.map_err(|error| format!("读取工具列表失败：{error}"))?;
+    let tools = client.probe_tools().await.map_err(|error| format!("测试连接失败：{error}"))?;
     Ok(tools.len())
 }
 
@@ -437,13 +441,14 @@ pub async fn get_mcp_tool_catalog(
                 .unwrap_or(true)
         })
         .map(|plugin| {
+            restore_catalog(state.inner(), &plugin.config);
             let mut s = catalog_status(&plugin.config);
             // 落库健康列合并进目录状态：内存目录为空但库里有握手记录时
             // 抽屉照样能显示"上次成功/失败"，不再一律"等待验证"
             if let Some((ok_at, err, tc)) = health.get(&plugin.config.name) {
                 s.last_ok_at = ok_at.clone();
                 s.last_error = err.clone();
-                if s.tool_count == 0 && *tc > 0 {
+                if !s.cached && *tc > 0 {
                     s.tool_count = *tc as usize;
                 }
             }
@@ -459,7 +464,6 @@ pub async fn refresh_mcp_plugin_connection(
     name: String,
 ) -> Result<McpCatalogStatus, String> {
     let config = enabled_mcp_config(state.inner(), &name)?;
-    invalidate_plugin(&name);
     if config.url.is_none() {
         if let Err(e) = ensure_stdio_runtime_for_command(Some(&app), &config.command).await {
             record_plugin_health(state.inner(), &name, Err(e.clone()));
@@ -476,11 +480,11 @@ pub async fn refresh_mcp_plugin_connection(
         record_plugin_health(state.inner(), &name, Err(e.clone()));
         e
     })?;
-    let tools = client.list_tools().await.map_err(|e| {
+    let tools = client.discover_tools().await.map_err(|e| {
         record_plugin_health(state.inner(), &name, Err(e.clone()));
         e
     })?;
-    remember_tools(&config, &tools);
+    save_catalog(state.inner(), &config, &tools);
     record_plugin_health(state.inner(), &name, Ok(tools.len()));
 
     let card = crate::agent::mcp_catalog::cached_capability_card(&config);
@@ -563,7 +567,7 @@ pub async fn generate_mcp_capability_card(
 
     let client = McpClient::spawn(config.clone())?;
     client.initialize().await?;
-    let tools = client.list_tools().await?;
+    let tools = client.discover_tools().await?;
 
     let card = crate::agent::mcp_catalog::generate_llm_mcp_card(&name, &tools, &model_cfg).await?;
     Ok(card)
@@ -624,7 +628,7 @@ pub async fn quick_connect_and_save_mcp(
         .await
         .map_err(|e| format!("MCP 握手失败: {}", e))?;
     let tools = client
-        .list_tools()
+        .discover_tools()
         .await
         .map_err(|e| format!("获取工具列表失败: {}", e))?;
 
@@ -679,7 +683,8 @@ pub async fn quick_connect_and_save_mcp(
         rusqlite::params![id, plugin_name, command, args_json, env_json, capability_card, now, raw_url, headers_json],
     ).map_err(|e| format!("保存插件到数据库失败: {}", e))?;
 
-    invalidate_plugin(&plugin_name);
+    drop(conn);
+    save_catalog(state.inner(), &config, &tools);
 
     Ok(McpPluginRow {
         id,
@@ -916,7 +921,7 @@ pub async fn batch_import_mcp_plugins(
                     });
                     continue;
                 }
-                match client.list_tools().await {
+                match client.discover_tools().await {
                     Ok(tools) => {
                         let tool_count = tools.len();
                         let capability_card = if let Some(ref cfg) = model_cfg {
@@ -935,8 +940,8 @@ pub async fn batch_import_mcp_plugins(
                         let headers_json =
                             serde_json::to_string(&config.headers).unwrap_or_default();
 
-                        if let Ok(conn) = state.0.lock() {
-                            let _ = conn.execute(
+                        let saved = state.0.lock().map_err(|e| e.to_string()).and_then(|conn| {
+                            conn.execute(
                                 "INSERT INTO mcp_plugins (id, name, command, args, env, capability_card, enabled, created_at, url, headers)
                                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, ?7, ?8, ?9)
                                  ON CONFLICT(name) DO UPDATE SET
@@ -948,9 +953,15 @@ pub async fn batch_import_mcp_plugins(
                                      url = excluded.url,
                                      headers = excluded.headers",
                                 rusqlite::params![id, name, config.command, args_json, env_json, capability_card, now, url_saved, headers_json],
-                            );
-                            invalidate_plugin(&name);
+                            ).map_err(|e| e.to_string())
+                        });
+                        if let Err(error) = saved {
+                            results.push(BatchMcpImportResult {
+                                name, success: false, tool_count: 0, capability_card: String::new(), error: Some(error),
+                            });
+                            continue;
                         }
+                        save_catalog(state.inner(), &config, &tools);
 
                         results.push(BatchMcpImportResult {
                             name,
@@ -1120,7 +1131,7 @@ pub struct McpRuntimeStatus {
     pub chrome: RuntimeToolStatus,
 }
 
-fn is_exec_file(p: &std::path::Path) -> bool {
+pub(crate) fn is_exec_file(p: &std::path::Path) -> bool {
     if !p.is_file() {
         return false;
     }
@@ -1138,6 +1149,12 @@ fn is_exec_file(p: &std::path::Path) -> bool {
 }
 
 fn detect_system_chrome() -> Option<std::path::PathBuf> {
+    #[cfg(target_os = "linux")]
+    for path in ["/opt/google/chrome/chrome", "/opt/microsoft/msedge/msedge"] {
+        if is_exec_file(std::path::Path::new(path)) {
+            return Some(path.into());
+        }
+    }
     let bin_names: &[&str] = if cfg!(windows) {
         &["chrome.exe", "msedge.exe"]
     } else {
@@ -1197,7 +1214,7 @@ fn detect_system_chrome() -> Option<std::path::PathBuf> {
     None
 }
 
-fn classify_runtime_path(
+pub(crate) fn classify_runtime_path(
     found: Option<std::path::PathBuf>,
     managed_root: Option<std::path::PathBuf>,
 ) -> RuntimeToolStatus {
@@ -1223,8 +1240,12 @@ fn classify_runtime_path(
 /// 探测本地 MCP 运行环境（uv / Node.js / Chrome），只读零下载。
 #[tauri::command]
 pub fn get_mcp_runtime_status(app: tauri::AppHandle) -> McpRuntimeStatus {
-    let uv_path = crate::agent::uv_runtime::resolve_uv(Some(&app));
-    let uv_managed = crate::agent::uv_runtime::app_uv_root(Some(&app));
+    runtime_status(Some(&app))
+}
+
+pub(crate) fn runtime_status(app: Option<&tauri::AppHandle>) -> McpRuntimeStatus {
+    let uv_path = crate::agent::uv_runtime::resolve_uv(app);
+    let uv_managed = crate::agent::uv_runtime::app_uv_root(app);
     let node_path = crate::agent::node_runtime::resolve_node();
     let node_managed = crate::agent::node_runtime::app_node_dir();
     let chrome_path = detect_system_chrome();

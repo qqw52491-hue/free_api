@@ -492,7 +492,7 @@ pub async fn install_mcp_registry_entry(
             .map_err(|e| format!("启动 MCP 进程失败: {e}"))?;
         let tools = tokio::time::timeout(std::time::Duration::from_secs(120), async {
             client.initialize().await?;
-            client.list_tools().await
+            client.discover_tools().await
         })
         .await
         .map_err(|_| "MCP 握手/拉包超时（120s）".to_string())?
@@ -576,7 +576,6 @@ pub async fn install_mcp_registry_entry(
             }
         }
     };
-    crate::agent::mcp_catalog::remember_tools(&config, &tools);
 
     let conn = state.0.lock().map_err(|e| e.to_string())?;
     let id = uuid::Uuid::new_v4().to_string();
@@ -605,7 +604,7 @@ pub async fn install_mcp_registry_entry(
     .map_err(|e| format!("保存插件失败: {e}"))?;
     drop(conn);
 
-    crate::agent::mcp_catalog::invalidate_plugin(&plugin_name);
+    crate::agent::mcp_catalog::save_catalog(state.inner(), &config, &tools);
 
     Ok(McpRegistryInstallResult {
         row: McpPluginRow {

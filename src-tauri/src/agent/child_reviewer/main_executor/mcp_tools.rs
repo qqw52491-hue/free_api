@@ -43,6 +43,7 @@ pub(crate) fn set_configured_tools(
         .filter(|name| !previous.contains(name))
         .peekable();
     if added.peek().is_some() {
+        crate::agent::mcp_catalog::restore_catalog(db, config);
         let catalog = crate::agent::mcp_catalog::cached_tools(config)
             .ok_or("请先刷新 MCP 连接以获取工具目录。")?;
         for name in added {

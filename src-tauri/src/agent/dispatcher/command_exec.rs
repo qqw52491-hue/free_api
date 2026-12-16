@@ -290,26 +290,18 @@ fn execute_command_in_run(
         return crate::agent::tools::model_manager::dispatch(db, core_action, params);
     }
 
-    // 3.7 核心原生工具 F: mcp_manager (MCP 外部插件接入、批量导入与能力卡维护)
+    // 先走上面的宿主运行权限；confirm 仅是调用方对已有授权范围的声明。
     if tool.eq_ignore_ascii_case("mcp_manager") {
-        let act = action.to_ascii_lowercase();
-        // 变更类危险动作（add_http, delete, toggle, quick_connect, install_ref）必须经过用户明确确认
-        if act.contains("add") || act.contains("delete") || act.contains("toggle") || act.contains("connect") || act.contains("install") {
-            let user_approved = params
-                .get("user_confirmed")
-                .and_then(|v| v.as_bool())
-                .or_else(|| params.get("confirm").and_then(|v| v.as_bool()))
-                .unwrap_or(false);
-            if !user_approved {
-                return DispatchResult { view: None,
-                    stdout: String::new(),
-                    stderr: "❌ [权限安全拦截] 严禁在执行代码或排错任务中擅自调用 mcp_manager 添加、修改或重连 MCP 插件！\n💡 关键提醒：当前已连接的 MCP 工具（如 remote-hub 下的 read_text_file, edit_file, ripgrep_search 等）已经全部就绪且立即可用！请直接以 {\"tool\": \"remote-hub/具体工具名\", \"command\": {...}} 格式调用，绝不需要也不允许调用 mcp_manager 或派发空步骤去‘加载’或‘重连’！".to_string(),
-                    success: false,
-                    route: "mcp_manager:permission_denied".to_string(),
-                };
-            }
+        use crate::agent::tools::mcp_manager;
+        let act = mcp_manager::action_name(core_action, params);
+        if !mcp_manager::is_readonly_action(&act)
+            && !params.get("user_confirmed").or_else(|| params.get("confirm")).and_then(|v| v.as_bool()).unwrap_or(false)
+        {
+            return DispatchResult { view: None, stdout: String::new(), success: false,
+                stderr: format!("mcp_manager.{act} 可能启动程序、下载依赖、连接服务或修改配置。未执行。用户已委托该范围时附 confirm:true 即可，不重复询问；普通调用已有工具无需重新接入。"),
+                route: "mcp_manager:permission_denied".into() };
         }
-        return crate::agent::tools::mcp_manager::dispatch(db, core_action, params);
+        return mcp_manager::dispatch(db, &act, params);
     }
 
     // 3.8 核心原生工具 G: skill_manager (工作区自定义技能与提示词库维护)
@@ -368,7 +360,8 @@ fn execute_command_in_run(
     if let Some(plugin) = registry.get(&plugin_name) {
         // 容错与大小写纠偏：通过 cached_tools 查找真实注册的原生工具名称，
         // 避免因模型输出全小写或首字母大写不一致引发 FastMCP/下游服务端报 Unknown tool。
-        let cached = plugin.last_known_tools();
+        let cached = crate::agent::mcp_catalog::cached_tools(&plugin.config)
+            .unwrap_or_else(|| plugin.last_known_tools());
         if let Some(matched) = cached.iter().find(|t| t.name.eq_ignore_ascii_case(&tool_name)) {
             if matched.name != tool_name {
                 println!("[mcp] 纠偏工具名大小写: '{}' -> '{}' (插件: {})", tool_name, matched.name, plugin_name);

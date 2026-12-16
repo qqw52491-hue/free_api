@@ -314,6 +314,17 @@ pub fn init_db(path: &PathBuf) -> Result<Connection> {
             review_read_tools TEXT NOT NULL DEFAULT ''
         );
 
+        CREATE TABLE IF NOT EXISTS mcp_tool_catalog_cache (
+            name TEXT PRIMARY KEY,
+            fingerprint TEXT NOT NULL,
+            tools_json TEXT NOT NULL,
+            refreshed_at_ms INTEGER NOT NULL
+        );
+        CREATE TRIGGER IF NOT EXISTS mcp_catalog_delete AFTER DELETE ON mcp_plugins
+        BEGIN
+            DELETE FROM mcp_tool_catalog_cache WHERE name=OLD.name;
+        END;
+
         -- 用户维护的自定义提示词与 Skill。它们作为普通上下文追加，不能替换内置系统约束。
         CREATE TABLE IF NOT EXISTS agent_custom_instructions (
             id TEXT PRIMARY KEY,

@@ -28,7 +28,6 @@ pub async fn sync_mcp_plugins_for_session(
             "description": "🔍 正在同步 MCP 插件与存活状态..."
         }),
     );
-    let mut newly_spawned = Vec::new();
     // 需要 uv/uvx 但运行时未就绪的插件：先延迟，锁块外 ensure_uv 后补 spawn
     let mut uv_deferred: Vec<crate::commands::ManagedMcpPlugin> = Vec::new();
     // 同上，node/npm/npx 系插件走 node 延迟队列
@@ -122,7 +121,6 @@ pub async fn sync_mcp_plugins_for_session(
                                 crate::agent::mcp::registry::PluginSource::ManagedDb,
                             ) {
                                 Ok(()) => {
-                                    newly_spawned.push((name.clone(), client_arc));
                                     println!("🔌 挂载新 DB 插件: {}", name);
                                 }
                                 Err(error) => {
@@ -189,7 +187,6 @@ pub async fn sync_mcp_plugins_for_session(
                                 crate::agent::mcp::registry::PluginSource::ManagedDb,
                             ) {
                                 Ok(()) => {
-                                    newly_spawned.push((name.clone(), client_arc));
                                     println!("🔌 挂载延迟的 DB 插件: {}", name);
                                 }
                                 Err(error) => {
@@ -249,7 +246,6 @@ pub async fn sync_mcp_plugins_for_session(
                                 crate::agent::mcp::registry::PluginSource::ManagedDb,
                             ) {
                                 Ok(()) => {
-                                    newly_spawned.push((name.clone(), client_arc));
                                     println!("🔌 挂载延迟的 DB 插件: {}", name);
                                 }
                                 Err(error) => {
@@ -273,42 +269,6 @@ pub async fn sync_mcp_plugins_for_session(
         }
     }
 
-    if !newly_spawned.is_empty() {
-        println!(
-            "⏳ [MCP同步] 正在等待 {} 个新挂载 DB 插件完成握手与工具发现...",
-            newly_spawned.len()
-        );
-        let mut handles = Vec::new();
-        for (name, client) in newly_spawned {
-            handles.push(tokio::spawn(async move {
-                let init_res = tokio::time::timeout(
-                    std::time::Duration::from_secs(5),
-                    async {
-                        let _ = client.ensure_session_initialized(None).await;
-                        client.list_tools().await
-                    },
-                )
-                .await;
-                match init_res {
-                    Ok(Ok(tools)) => {
-                        println!("🔌 DB 插件就绪: {} ({} 个工具)", name, tools.len());
-                    }
-                    Ok(Err(err)) => {
-                        eprintln!("⚠️ DB 插件 [{}] 初始化或获取工具失败: {}", name, err);
-                    }
-                    Err(_) => {
-                        eprintln!(
-                            "⚠️ DB 插件 [{}] 初始握手超时 (5s)，已降级放行由后台继续尝试",
-                            name
-                        );
-                    }
-                }
-            }));
-        }
-        for handle in handles {
-            let _ = handle.await;
-        }
-    }
-
+    // 工具目录统一在主循环注册表快照上预热，避免重复握手和等待。
     Ok(())
 }
