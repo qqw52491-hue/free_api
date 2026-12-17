@@ -105,6 +105,7 @@ pub async fn run_agent_main_loop(
         let conn = state.0.lock().map_err(|e| e.to_string())?;
         model_routing.validate_desktop_start(&conn)?;
     }
+    let mut task_start_mode = task_start_mode;
     let (run_id, admitted) = if desktop_run_id.is_some() || waiting_checkpoint_version.is_some() {
         let session = session_id.as_deref().ok_or("需要会话标识以登记本次运行")?;
         let run_id = desktop_run_id.map(|id| {
@@ -115,7 +116,10 @@ pub async fn run_agent_main_loop(
             if task_start_mode != Some(crate::agent::conversation::TaskStartMode::Resume) {
                 return Err("已保存的人工确认只能用于续跑原任务".into());
             }
-            crate::agent::checkpoint::load_waiting_checkpoint(state.inner(), session, version)?;
+            let saved = crate::agent::checkpoint::load_waiting_checkpoint(state.inner(), session, version)?;
+            if saved.waiting_for_gate_intervention() {
+                task_start_mode = Some(crate::agent::conversation::TaskStartMode::GateReply(version));
+            }
         }
         {
             let conn = state.0.lock().map_err(|error| error.to_string())?;

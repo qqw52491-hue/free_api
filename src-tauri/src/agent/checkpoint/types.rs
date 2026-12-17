@@ -43,21 +43,21 @@ impl AgentPhase {
     }
 }
 
-/// 批准前方案审查的轮数默认上限（门禁与投影共用同一事实源）。
-/// 可用 FREE_API_PLAN_REVIEW_MAX_ROUNDS 调整（钳位 1..=6）——reviewer 的
-/// invalid_output 连发会消耗请求方预算（虽已可退款），默认 2 轮在高抖动
-/// 通道下偏紧（实测：glm 62 分→改进→预算耗尽→ask_human 弃赛）。
+/// 缺省为成本参考；显式环境变量仍按原范围限制派发。
 pub const MAX_PLAN_REVIEWER_RETRIES: u32 = 2;
 
-pub fn max_plan_reviewer_rounds() -> u32 {
+pub fn plan_review_limit() -> Option<u32> {
     std::env::var("FREE_API_PLAN_REVIEW_MAX_ROUNDS")
         .ok()
         .and_then(|v| v.trim().parse::<u32>().ok())
         .map(|v| v.clamp(1, 6))
-        .unwrap_or(MAX_PLAN_REVIEWER_RETRIES)
 }
 
-/// 阶段级写入审查的次数硬上限（独立于方案审查预算，语义不同不可混用）
+pub fn max_plan_reviewer_rounds() -> u32 {
+    plan_review_limit().unwrap_or(MAX_PLAN_REVIEWER_RETRIES)
+}
+
+/// 阶段审查的建议次数（独立于方案审查预算，语义不同不可混用）
 pub const MAX_STAGE_REVIEWS: u32 = 5;
 
 /// 方案制定与前置审查门禁的生命周期阶段

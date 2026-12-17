@@ -10,7 +10,7 @@
 
     <div v-if="renderedTitle" class="intervention-title-md md-content" v-html="renderedTitle"></div>
     <h3 v-else class="intervention-title">{{ formTitle }}</h3>
-    <div v-if="isManualFinalReview && formDescription" class="intervention-desc-wrapper manual-review-evidence" v-text="formDescription"></div>
+    <div v-if="(isManualFinalReview || formKind === 'gate_intervention') && formDescription" class="intervention-desc-wrapper manual-review-evidence" v-text="formDescription"></div>
     <div v-else-if="renderedDescription" class="intervention-desc-wrapper" :class="{ 'is-plan': formKind === 'plan_approval' }">
       <button
         v-if="formKind === 'plan_approval'"
@@ -105,12 +105,29 @@
       </div>
     </div>
 
+    <div v-if="formKind === 'gate_intervention'" class="options-container text-input-box">
+      <button v-if="keepPaused" type="button" class="choice-btn" @click="keepPaused = false">已暂停 · 查看处理选项</button>
+      <template v-else>
+        <textarea v-model="customWriteInText" class="intervention-textarea" rows="3"
+          placeholder="可补充处理指令，留空则让模型调整做法" />
+        <div class="plan-decision-actions">
+          <button type="button" class="choice-btn approve-btn" :disabled="isSending"
+            @click="submitAnswer(customWriteInText.trim() || '【门禁介入】继续执行，请调整处理方式。')">
+            {{ customWriteInText.trim() ? '补充指令并继续' : '继续执行' }}
+          </button>
+          <button type="button" class="choice-btn" :disabled="isSending" @click="keepPaused = true">保持暂停</button>
+          <button type="button" class="choice-btn revise-btn" :disabled="isSending"
+            @click="submitAnswer('【门禁介入】结束任务。')">结束任务</button>
+        </div>
+      </template>
+    </div>
+
     <div v-if="formKind === 'stage_review_arbitration'" class="plan-decision-actions">
       <button type="button" class="choice-btn approve-btn" :disabled="isSending || !humanForm?.requestId" @click="approveStageRepair">
-        允许继续修复
+        移交终审核对
       </button>
-      <button type="button" class="choice-btn revise-btn" :disabled="isSending" @click="submitAnswer('【阶段仲裁】不批准继续修复。')">
-        不批准
+      <button type="button" class="choice-btn revise-btn" :disabled="isSending" @click="submitAnswer('【阶段仲裁】保留原记录。')">
+        保留原记录
       </button>
     </div>
 
@@ -232,7 +249,7 @@
 
     <!-- 7. 兜底/附加补充输入框 (在选择题/确认题下方提供可选补充说明) -->
     <div
-      v-if="formKind !== 'custom_html' && formKind !== 'text' && formKind !== 'plan_approval' && formKind !== 'stage_review_arbitration' && !isManualFinalReview && !customHtmlCode"
+      v-if="formKind !== 'custom_html' && formKind !== 'text' && formKind !== 'plan_approval' && formKind !== 'stage_review_arbitration' && formKind !== 'gate_intervention' && !isManualFinalReview && !customHtmlCode"
       class="write-in-wrap"
       @click="focusWriteInInput"
     >
@@ -251,7 +268,7 @@
     </div>
 
     <!-- 提交动作栏 (非自定义 HTML 时展示标准提交按钮) -->
-    <div v-if="formKind !== 'custom_html' && formKind !== 'plan_approval' && formKind !== 'stage_review_arbitration' && !isManualFinalReview && !customHtmlCode" class="intervention-actions">
+    <div v-if="formKind !== 'custom_html' && formKind !== 'plan_approval' && formKind !== 'stage_review_arbitration' && formKind !== 'gate_intervention' && !isManualFinalReview && !customHtmlCode" class="intervention-actions">
       <button
         type="button"
         class="submit-intervention-btn"
@@ -289,6 +306,7 @@ function submitAnswer(answer: string) {
   emit("submit", answer, props.waitKey);
 }
 
+const keepPaused = ref(false);
 const formKind = computed<AgentHumanFormKind>(() => {
   if (props.humanForm?.kind) return props.humanForm.kind;
   if (props.humanForm?.html) return "custom_html";
@@ -374,6 +392,7 @@ const formTypeLabel = computed(() => {
     case "multi_select": return "多项选择";
     case "file_picker": return "文件上传";
     case "custom_html": return "自定义交互应用";
+    case "gate_intervention": return "门禁介入";
     case "stage_review_arbitration": return "阶段审查仲裁";
     case "manual_final_review_finding": return "终审逐条复核";
     case "final_review_takeover": return "终审接管";
@@ -401,7 +420,7 @@ function toggleRevisionInput() {
 function approveStageRepair() {
   const id = props.humanForm?.requestId;
   if (!id || props.isSending) return;
-  submitAnswer(`【阶段仲裁】允许继续修复，问题移交终审。\n<!--stage-review-approval:${id}-->`);
+  submitAnswer(`【阶段仲裁】问题移交终审核对。\n<!--stage-review-approval:${id}-->`);
 }
 
 function submitFinalReviewDecision(confirmedFixed: boolean) {

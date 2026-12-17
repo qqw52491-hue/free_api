@@ -638,9 +638,8 @@ async fn evaluate_finish_diff_once<R: tauri::Runtime>(
         ));
     }
 
-    // 阶段审查 final_only 记账（carry-over）：最终交付前必须逐条解决的义务
     if !stage_carry_over.is_empty() {
-        review_material.push_str("\n\n【上一阶段 final_only 记账（最终交付前必须逐条解决，本阶段审查未覆盖）】\n");
+        review_material.push_str("\n\n【阶段发现待核验】结合最新产物、修改、反证和验证结果独立判断。已修复或被证伪的问题不再打回，执行方自述不能代替证据。仍成立的严重缺陷列入 blocking_issues，仅交付说明不实列入 correction_issues，普通建议列入 nit_issues。不得仅因未填写状态或未调用核销工具拒绝。\n");
         for line in stage_carry_over {
             review_material.push_str(&format!("- {}\n", line));
         }

@@ -1,4 +1,4 @@
-//! 中途重新分流（retriage）：探索期的一次性 supervisor 复核。
+//! 中途重新分流（retriage）：按需申请 supervisor 复核。
 //!
 //! 定位（对应设计宪法的「认知流水线」）：
 //! - 触发是事实边界：模型主动申请（request_retriage）或资源里程点（可选 flag）；
@@ -35,12 +35,11 @@ pub(crate) fn final_review_revision(checkpoint: &AgentCheckpoint) -> Option<&Tri
 }
 
 /// 每 run 允许的 retriage 次数（0 = 整个机制关闭）。env 可调，封顶 3。
-pub(crate) fn max_retriage_per_run() -> u32 {
+pub(crate) fn retriage_limit() -> Option<u32> {
     std::env::var("FREE_API_RETRIAGE_MAX_PER_RUN")
         .ok()
         .and_then(|v| v.trim().parse::<u32>().ok())
         .map(|v| v.min(3))
-        .unwrap_or(DEFAULT_MAX_RETRIAGE_PER_RUN)
 }
 
 /// 通道 B（实验，默认关）：资源里程点步数阈值。>0 时，探索相位走到该步数
@@ -212,6 +211,7 @@ pub(crate) async fn run_retriage<R: tauri::Runtime>(
         &mut ignore_stream,
     );
 
+    let started = std::time::Instant::now();
     let stream_result =
         match tokio::time::timeout(Duration::from_secs(RETRIAGE_TIMEOUT_SECS), call).await {
             Ok(res) => res,
@@ -249,6 +249,8 @@ pub(crate) async fn run_retriage<R: tauri::Runtime>(
             match serde_json::from_str::<TriageRevision>(&clean) {
                 Ok(parsed) => {
                     let mut rev = normalize_revision(parsed);
+                    rev.elapsed_ms = started.elapsed().as_millis() as u64;
+                    rev.tokens = output.usage.as_ref().map_or(0, |u| u.prompt_tokens as u64 + u.completion_tokens as u64);
                     rev.at_step = checkpoint.step_id;
                     rev.trigger = trigger.to_string();
                     rev.model_id = model_id;
@@ -292,7 +294,7 @@ pub(crate) fn apply_retriage_revision(
     revision: &TriageRevision,
 ) -> String {
     if revision.fallback.is_none() {
-        checkpoint.retriage_used += 1;
+        checkpoint.retriage_used = checkpoint.retriage_used.saturating_add(1);
     }
     checkpoint.triage_revisions.push(revision.clone());
 
@@ -305,6 +307,14 @@ pub(crate) fn apply_retriage_revision(
         }
     );
 
+    let header = if checkpoint.retriage_used >= DEFAULT_MAX_RETRIAGE_PER_RUN {
+        let elapsed: u64 = checkpoint.triage_revisions.iter().map(|r| r.elapsed_ms).sum();
+        let tokens: u64 = checkpoint.triage_revisions.iter().map(|r| r.tokens).sum();
+        let next = if retriage_limit().is_some_and(|n| checkpoint.retriage_used >= n) {
+            "已达配置上限。"
+        } else { "可复用已有结论，有新风险仍可申请。" };
+        format!("{header}\n已复核 {} 次，已记录 {elapsed}ms、{tokens} tokens。{next}", checkpoint.retriage_used)
+    } else { header };
     match revision.decision.as_str() {
         "narrow" => {
             let qs = if revision.next_questions.is_empty() {
@@ -371,6 +381,8 @@ mod tests {
     fn revision(decision: &str) -> TriageRevision {
         TriageRevision {
             at_step: 30,
+            elapsed_ms: 45,
+            tokens: 12,
             trigger: "agent_request".to_string(),
             decision: decision.to_string(),
             reason: "测试判决".to_string(),
@@ -424,6 +436,9 @@ mod tests {
         assert_eq!(cp.retriage_used, 1, "降级判决不得消耗配额");
         assert_eq!(cp.triage_revisions.len(), 2, "降级判决仍须入审计历史");
         assert_eq!(cp.triage_revisions[1].decision, "escalate");
+        let message = apply_retriage_revision(&mut ctx, &mut cp, &rev);
+        assert_eq!(cp.retriage_used, 2);
+        assert!(message.contains("已复核 2 次") && message.contains("tokens"));
     }
 
     #[test]

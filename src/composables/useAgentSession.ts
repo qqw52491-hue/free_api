@@ -324,6 +324,7 @@ export function normalizeHumanForm(raw: unknown, fallbackTitle: string): AgentHu
         confirm: "confirm", confirmation: "confirm", text: "text", input: "text",
         file: "file_picker", file_picker: "file_picker", upload: "file_picker", files: "file_picker",
         custom_html: "custom_html", html: "custom_html", custom: "custom_html",
+        gate_intervention: "gate_intervention",
         stage_review_arbitration: "stage_review_arbitration",
         manual_final_review_finding: "manual_final_review_finding",
         final_review_takeover: "final_review_takeover",

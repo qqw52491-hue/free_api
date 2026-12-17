@@ -155,7 +155,9 @@ where
 
 fn agent_paused_reason(payload: &str) -> Option<String> {
     let value = serde_json::from_str::<Value>(payload).ok()?;
-    if value.get("type").and_then(Value::as_str) != Some("agent_paused") {
+    // 门禁介入必须保留现场等用户处理，不向其注入评测器的合成回答。
+    if value.get("type").and_then(Value::as_str) != Some("agent_paused")
+        || value["form"]["kind"] == "gate_intervention" {
         return None;
     }
     Some(
@@ -632,9 +634,7 @@ pub async fn start_background_agent_evaluation(
         let human_wait_session_id = worker_session_id.clone();
         let human_wait_evaluation_id = worker_evaluation_id.clone();
         let human_wait_reason_for_observer = human_wait_reason.clone();
-        // 【无人值守自动仲裁】ask_human 不再必然终止评测：注入合成裁决（方案审查类
-        // 暂停自动补 2 轮预算），封顶 3 次后才安全停止。实测教训：pro×glm 坏配对下
-        // 模型按门禁指引 ask_human，评测器却因"无人应答"直接取消——问人反而成了死法。
+        // 普通评测询问仍可注入有次数限制的合成回复，不改写配置的审查预算。
         // FREE_API_EVAL_ASK_HUMAN_MODE=cancel 可回退旧行为。
         let ask_human_auto = std::env::var("FREE_API_EVAL_ASK_HUMAN_MODE")
             .ok()
@@ -664,27 +664,11 @@ pub async fn start_background_agent_evaluation(
                     }
                     let arbitration_index =
                         auto_arbitrations_for_observer.fetch_add(1, Ordering::SeqCst);
-                    let budget_related = reason.contains("审查轮数")
-                        || reason.contains("预算已耗尽")
-                        || reason.contains("预算上限");
                     if ask_human_auto && arbitration_index < MAX_AUTO_ARBITRATIONS {
-                        // 方案审查类暂停：从 checkpoint 退还 2 轮预算后再注入裁决
-                        if budget_related {
-                            let arb_state = human_wait_app.state::<DbState>();
-                            if let Ok(Some(mut cp)) =
-                                crate::agent::checkpoint::load_checkpoint(arb_state.inner(), &human_wait_session_id)
-                            {
-                                cp.plan_reviewer_retry_count =
-                                    cp.plan_reviewer_retry_count.saturating_sub(2);
-                                cp.plan_reviewer_consumed = false;
-                                let _ = crate::agent::checkpoint::save_checkpoint(arb_state.inner(), &mut cp);
-                            }
-                        }
                         let reply = format!(
-                            "【无人值守自动仲裁 {}/{}】人工不在场，按以下裁决继续：{}                             1) 若为审查轮次耗尽——已补充 2 轮方案审查预算，请继续按门禁流程与审查员迭代；\n                             2) 若审查员持续技术故障（invalid_output/超时/连接失败），请在 reflection 中记录后改用其他解套路径，不要反复派发同一审查；\n                             3) 在没有新的实质性阻塞前，禁止再次 ask_human。",
+                            "【无人值守评测 {}/{}】人工不在场，未授予额外权限或审批。请在现有权限和资源范围内调整做法，保留尚未取得的结论。",
                             arbitration_index + 1,
                             MAX_AUTO_ARBITRATIONS,
-                            if budget_related { "本暂停属审查预算耗尽，预算已补充。" } else { "" }
                         );
                         let channels = crate::agent::control::intervention_channels().lock().await;
                         let answered: Result<(), String> = channels
@@ -817,6 +801,9 @@ mod tests {
         ));
         assert!(!is_agent_paused_payload(r#"{"type":"agent_progress"}"#));
         assert!(!is_agent_paused_payload("not-json"));
+        assert!(!is_agent_paused_payload(
+            r#"{"type":"agent_paused","form":{"kind":"gate_intervention"}}"#
+        ));
     }
 
     #[tokio::test]

@@ -279,6 +279,10 @@ pub struct RetriageRequest {
 /// 终审可回看「判决 A 被什么证据推翻成判决 B」的完整链条。
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct TriageRevision {
+    #[serde(default)]
+    pub elapsed_ms: u64,
+    #[serde(default)]
+    pub tokens: u64,
     /// 判决发生时的步数
     #[serde(default)]
     pub at_step: usize,

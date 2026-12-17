@@ -304,7 +304,7 @@ impl ReviewScorecard {
 pub struct ReviewFinding {
     pub id: String,                 // F1..F5 —— 供反驳时定位
     pub severity: String,           // blocking | suggestion | question
-    /// blocking 细分：regardless（无论后续阶段如何都是错的，阶段审查据此拦截写入）
+    /// blocking 细分：regardless（无论后续阶段如何都是错的，阶段审查据此提示优先修复）
     /// | final_only（最终交付前必须解决，中间态可接受，只记账带入收尾审查）。
     /// 缺省按 regardless 处理（fail-closed）。
     #[serde(default)]
@@ -504,7 +504,7 @@ impl ReviewerDeliveryData {
             .count() as u32
     }
 
-    /// 阶段审查的拦截判据：未撤回且 finality != final_only 的 blocking 数。
+    /// 阶段审查的待核验计数：未撤回且 finality != final_only 的 blocking 数。
     /// final_only（仅最终交付前必须解决）不拦截中间态写入，只记账带入收尾审查。
     pub fn stage_blocking_open(&self) -> u32 {
         self.findings
@@ -595,7 +595,7 @@ impl ChildReviewResult {
         self.to_reviewer_delivery().unwithdrawn_blocking_count()
     }
 
-    /// 阶段审查的拦截判据（委托至领域交付数据）
+    /// 阶段审查的待核验计数（委托至领域交付数据）
     pub fn stage_blocking_open(&self) -> u32 {
         self.to_reviewer_delivery().stage_blocking_open()
     }

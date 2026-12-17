@@ -80,7 +80,7 @@ const BUILTIN_TOOL_SPECS: &[BuiltinToolSpec] = &[
         name: "ask_human",
         summary: "请求人类输入、选择或确认；form支持 single_select|multi_select|confirm|text|file_picker|custom_html",
         actions: &[
-            "ask_human(message: string, kind?: plan_approval|stage_review_arbitration|final_review_takeover|manual_final_review_finding, form?: {kind, title, options?: [{id, label}]}) — 阶段仲裁用于修复写入被阶段审查拦截，message 说明拟修改内容和验证方法",
+            "ask_human(message: string, kind?: plan_approval|stage_review_arbitration|final_review_takeover|manual_final_review_finding, form?: {kind, title, options?: [{id, label}]}) — 普通询问不授予审批。方案审批须明确指定 plan_approval；阶段争议可选人工仲裁，修复无需先仲裁",
             "终审接管：{\"tool\":\"ask_human\",\"params\":{\"kind\":\"final_review_takeover\"}}。终审未取得结论时由宿主提供确认卡，用户可接管本任务并直接继续。",
             "人工接管终审后，按宿主列出的 FR 编号逐条复核。示例：{\"tool\":\"ask_human\",\"params\":{\"kind\":\"manual_final_review_finding\",\"finding_id\":1,\"evidence\":\"已修复空值处理；src/parser.rs:20，测试回执 output_id=实际ID\"}}。证据写实际修复、出处与结果。用户点确认只关闭这条，验证照常执行。",
         ],
@@ -132,7 +132,7 @@ const BUILTIN_TOOL_SPECS: &[BuiltinToolSpec] = &[
     },
     BuiltinToolSpec {
         name: "request_stage_review",
-        summary: "按需发起本任务的正式阶段审查，单独调用。可在关键接口定稿、后续修改依赖当前决定时发起，无需等文件数量提醒。已关闭时不派发。自动带上近期变更、可用证据和复核线索，派发后可继续独立工作或 wait_jobs 等待。方案审查、终审仍按原配置执行",
+        summary: "按需发起本任务的正式阶段审查，单独调用。可直接修复审查发现，问题保留给终审核验。可在关键接口定稿、后续修改依赖当前决定时发起，无需等文件数量提醒。已关闭时不派发。自动带上近期变更、可用证据和复核线索，派发后可继续独立工作或 wait_jobs 等待。方案审查、终审仍按原配置执行",
         actions: &["request_stage_review(question?: string [希望核实的具体问题], inherit_parent_context?: boolean [默认允许按条件复用父上下文])"],
     },
     BuiltinToolSpec {

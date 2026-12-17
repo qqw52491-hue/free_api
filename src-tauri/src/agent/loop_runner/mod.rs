@@ -375,13 +375,13 @@ pub async fn run_tool_phase(
                 stderr: "【⚠️ request_retriage 已拒绝】必须填写 reason：发现了什么证据让原分流判决可能失效。".to_string(),
                 route: "plan_liveness:retriage_rejected".to_string(),
             }
-        } else if checkpoint.retriage_used >= crate::agent::retriage::max_retriage_per_run() {
+        } else if crate::agent::retriage::retriage_limit().is_some_and(|limit| checkpoint.retriage_used >= limit) {
             DispatchResult { view: None,
                 success: false,
                 stdout: String::new(),
                 stderr: format!(
                     "【⚠️ request_retriage 已拒绝】本轮分流复核配额已用尽（{} 次）。请基于现有证据继续：证据成熟则 submit_plan，方向存疑则先收敛取证范围。",
-                    crate::agent::retriage::max_retriage_per_run()
+                    checkpoint.retriage_used
                 ),
                 route: "plan_liveness:retriage_rejected".to_string(),
             }
@@ -512,18 +512,6 @@ pub async fn run_tool_phase(
         || inst.get_action().eq_ignore_ascii_case("child_writer");
 
     if is_write_tool {
-        // 僵尸 blocker 清账：blocker 出生阶段已被宿主判分越过 → 自动清零放行
-        // （final_only 记账带入收尾）。oracle 缺失/未越过时不动，对质与仲裁仍是出口。
-        if checkpoint.stage_review_blockers_open > 0 {
-            if let Some((idx, _, _)) = crate::agent::eval_oracle::query_active_progress().await {
-                if let Some(note) = checkpoint.clear_stale_stage_blockers(idx as u32) {
-                    let _ = app.emit_agent_log(
-                        &final_session_id,
-                        note,
-                    );
-                }
-            }
-        }
         // 入口复杂度是建议。显式流程、已派审查、破坏性动作与旧任务兜底单独处理。
         let floor_reason =
             crate::agent::triage::write_floor_violation(inst, context, final_session_id);
@@ -556,21 +544,23 @@ pub async fn run_tool_phase(
         );
         let rejection = if delegated_rejection.is_some() {
             delegated_rejection
+        } else if let Some(blocked) = crate::agent::plan_gate::command_policy_without_discussion(
+            checkpoint, context, inst,
+        ) {
+            Some(blocked)
         } else if plan_needed {
-            check_pre_write_gatekeeper(
-                checkpoint,
-                context,
-                state.inner(),
-                parent_run_id,
-                step_id,
-                false,
-            )
+            let previous = checkpoint.policy_decision_summary.clone();
+            let decision = check_pre_write_gatekeeper(
+                checkpoint, context, state.inner(), parent_run_id, step_id, false,
+            );
+            if decision.is_none() && previous != checkpoint.policy_decision_summary {
+                if let Some(note) = &checkpoint.policy_decision_summary {
+                    context.add_host_feedback(note);
+                }
+            }
+            decision
         } else {
-            // 分流放行 ≠ 放行一切：已判出的阶段 blocker（中间态错误）仍须拦住写入
-            crate::agent::plan_gate::stage_blocker_interception(checkpoint, state.inner())
-                .or_else(|| crate::agent::plan_gate::command_policy_without_discussion(
-                    checkpoint, context, inst, floor_reason == Some("multi_file_spread"),
-                ))
+            None
         };
         if let Some(rejection) = rejection {
             crate::agent::telemetry::record_gate_fire(

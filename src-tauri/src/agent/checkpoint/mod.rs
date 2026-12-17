@@ -118,7 +118,7 @@ pub struct AgentCheckpoint {
     /// 方案制定与前置门禁阶段
     #[serde(default)]
     pub plan_phase: PlanPhase,
-    /// 方案审查重试计数（防子 Agent 内部讨论死循环，上限 2 轮）
+    /// 方案审查轮数（默认 2 轮后提醒，显式配置才限制）
     #[serde(default)]
     pub plan_reviewer_retry_count: u32,
     /// 最终批准的方案摘要（用于防方案漂移与核对）
@@ -178,7 +178,7 @@ pub struct AgentCheckpoint {
     /// 1v1 方案评审是否裁决必须升级多专家联合会审（Some 时存储建议拉起的专家角色列表）
     #[serde(default)]
     pub plan_escalation_required: Option<Vec<String>>,
-    /// 本轮已消耗的 retriage（重新分流）次数（每 run 限额，防监管循环）
+    /// 本轮有效分流复核次数（默认仅作成本提醒）
     #[serde(default)]
     pub retriage_used: u32,
     /// retriage 判决历史：追加式，永不覆盖原 triage_verdict（审计链完整）
@@ -266,13 +266,10 @@ pub struct AgentCheckpoint {
     pub stage_review_rebuttal_run_id: Option<String>,
     #[serde(default, skip_serializing)]
     pub stage_review_completed_run_ids: Vec<String>,
-    /// 兼容旧检查点的投影：当前有未完对质的批次/逻辑任务键；不再用执行 ID 计数。
-    #[serde(default)]
-    pub stage_review_confrontation_target: Option<String>,
     /// 覆盖基线：上次成功阶段审查时的副作用台账长度（之后的新增 = 未覆盖写入）
     #[serde(default)]
     pub stage_review_baseline_side_effects: u32,
-    /// 阶段审查未解决的 blocking_regardless 数（>0 时拦截写入，直到对质撤回）
+    /// 阶段审查未解决的 blocking_regardless 数（待终审核验，不限制写入）
     #[serde(default)]
     pub stage_review_blockers_open: u32,
     /// 产出当前未解决 blocker 的审查 child_run_id——run_ids 是在途表，
@@ -280,17 +277,6 @@ pub struct AgentCheckpoint {
     ///（实测 goal_anchor：blocker 门禁打出 child_run_id:"" 空串，模型无处可去重试烧光预算）
     #[serde(default)]
     pub stage_review_blocker_source_run_id: Option<String>,
-    /// 兼容旧检查点的展示投影；各成员的实际对质次数由 stage_review_state 推导。
-    /// 同一任务两轮维持后沿用现有 final_only 移交策略，防止三方锁死
-    /// （审查员不撤 + 写入全禁 + 模型无处可去 = 实测死锁形态）。
-    #[serde(default)]
-    pub stage_review_confrontation_failures: u32,
-    /// 僵尸 blocker 治理：blockers_open 变为 >0 时的宿主判分阶段索引（oracle 的
-    /// 「下一未解阶段」index，0 基）。宿主判分越过该索引 = 该阶段的实现已被客观
-    /// 判定通过，遗留的阶段审查拦截属僵尸 blocker，写入门禁自动清账（final_only
-    /// 记账）。实测（09-07 pro 终局）：阶段 07 已过判分，旧 blocker 仍全局拦写。
-    #[serde(default)]
-    pub stage_review_blocker_stage: Option<u32>,
     /// ---- 方案审查者故障转移链（failover）----
     /// 已执行的自动故障转移次数（invalid_output 重试 1 次 + 超时切换备用审查员，封顶 2）
     #[serde(default)]
@@ -306,11 +292,11 @@ pub struct AgentCheckpoint {
     /// 门禁文案显式指示模型去 ask_human（如预算耗尽转人工）时置位：此时求助是合法的，冷却豁免
     #[serde(default)]
     pub gate_human_escape_directed: bool,
-    /// 连续"整步只产出门禁/求助拒绝"的派发计数（P3 降级逃生口依据）：
-    /// 写门禁拦截 + 审查轮数耗尽 + ask_human 冷却/配额 会构成互相推诿的死循环
-    /// （门禁让求助→冷却让回门禁→回门禁再被拦），任何一步真实产出即清零。
+    /// 连续拒绝及其简短回执。等待期间保存，人工继续后只重置此窗口。
     #[serde(default)]
     pub consecutive_gate_blocked: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gate_rejections: Vec<String>,
     /// shell 类工具造成的文件变更累计数（git 探针实测；非 git 环境按每次调用计 1）。
     /// 防旁路：shell_exec 一条命令可改 N 个文件且全部绕过 write_file 门禁，
     /// 该计数用于阶段审查的变更提醒。
@@ -504,17 +490,15 @@ impl AgentCheckpoint {
             stage_review_run_ids: Vec::new(),
             stage_review_rebuttal_run_id: None,
             stage_review_completed_run_ids: Vec::new(),
-            stage_review_confrontation_target: None,
             stage_review_baseline_side_effects: 0,
             stage_review_blockers_open: 0,
             stage_review_blocker_source_run_id: None,
-            stage_review_confrontation_failures: 0,
-            stage_review_blocker_stage: None,
             plan_reviewer_failover_count: 0,
             plan_reviewer_last_dispatch: None,
             recent_gate_block_step: None,
             gate_human_escape_directed: false,
             consecutive_gate_blocked: 0,
+            gate_rejections: Vec::new(),
             uncovered_shell_mutations: 0,
             stage_review_shell_baseline: 0,
             stage_review_final_only: Vec::new(),
@@ -1060,7 +1044,8 @@ impl AgentCheckpointSummary {
     pub(crate) fn from_checkpoint(cp: AgentCheckpoint) -> Self {
         let can_take_over_final_review = cp.can_take_over_final_review();
         let can_disable_stage_review = cp.can_disable_stage_review();
-        let form = (cp.phase == AgentPhase::WaitUser).then(|| cp.manual_final_review_form()).flatten()
+        let form = cp.gate_intervention_form()
+            .or_else(|| (cp.phase == AgentPhase::WaitUser).then(|| cp.manual_final_review_form()).flatten())
             .or_else(|| cp.stage_arbitration.as_ref()
             .filter(|_| cp.phase == AgentPhase::WaitUser)
             .map(|request| request.form(cp.last_error.as_deref().unwrap_or_default())))

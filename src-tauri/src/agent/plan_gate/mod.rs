@@ -12,8 +12,7 @@ use crate::db::DbState;
 const PLAN_DECISION_MARKER_PREFIX: &str = "<!--plan-decision:";
 const PLAN_DECISION_MARKER_SUFFIX: &str = "-->";
 
-/// 分流失败不是复杂度判决。只在 auto 模式下，按物理边界豁免本会话 tmp 写入。
-/// 有效判决、工作区写入、显式审批及阶段 blocker 仍走既有规则。
+/// 判决缺失或分流失败不改变用户选择的流程。明确的破坏性动作仍进入安全检查。
 pub(crate) fn pre_write_plan_required(
     checkpoint: &AgentCheckpoint,
     context: &crate::agent::context::SandwichContext,
@@ -32,12 +31,6 @@ pub(crate) fn pre_write_plan_required(
         && crate::agent::triage::write_floor_violation(inst, context, session_id) == Some("destructive_action")
     { return true; }
     match checkpoint.triage_verdict.as_ref() {
-        Some(v) if v.fallback.is_some() => {
-            checkpoint.plan_mode != PlanExecutionMode::Auto
-                || !crate::agent::path_guard::is_confined_session_tmp_write(
-                    inst, session_id, workspace,
-                )
-        }
         Some(_) => false,
         None => !crate::agent::path_guard::is_plan_gate_exempt_write(
             inst,
@@ -54,13 +47,8 @@ pub(crate) fn command_policy_without_discussion(
     cp: &AgentCheckpoint,
     context: &crate::agent::context::SandwichContext,
     inst: &crate::agent::types::AgentInstruction,
-    spread: bool,
 ) -> Option<DispatchResult> {
-    if cp.plan_mode != PlanExecutionMode::Auto || cp.stages.plan == Some(false)
-        || !cp.triage_verdict.as_ref().is_some_and(|v| v.is_complex_route() || spread)
-    {
-        return None;
-    }
+    if cp.plan_mode != PlanExecutionMode::Auto { return None; }
     let command = crate::agent::dispatcher::extract_shell_command_string(inst)?;
     let workspace = context.resource_scope.primary_filesystem()
         .map(|binding| std::path::Path::new(&binding.locator));
@@ -253,7 +241,7 @@ pub(crate) fn submit_plan_rejection(
     }
     // 修订轮（已批准后带 revision_reason 重提）每次重新给一套审查次数，不受上一轮用尽的限制
     if !checkpoint.plan_phase.is_approved()
-        && checkpoint.plan_reviewer_retry_count >= crate::agent::checkpoint::max_plan_reviewer_rounds()
+        && checkpoint.plan_review_limit_reached()
     {
         return Some(gate_messages::reviewer_retry_limit());
     }
@@ -380,36 +368,14 @@ pub(crate) fn strip_plan_decision_marker(reply: &str) -> String {
     }
 }
 
+pub(crate) fn is_plan_approval_kind(kind: &str) -> bool {
+    matches!(kind, "plan_approval" | "plan" | "approval")
+}
+
 /// 仅解析前端的明确结构化按钮结果；自然语言由主模型下一轮判断。
 /// 无有效按钮结果时不修改审批状态，不按关键词或“非空回复”放行。
 pub(crate) fn parse_plan_approval_decision(reply: &str) -> Option<bool> {
     extract_plan_decision(reply).map(|decision| decision.approved)
-}
-
-/// 阶段审查拦截判定（独立于方案门禁：Approved 后的写入也要过阶段审查这一关）。
-/// blocking_regardless 未解决 → 拦截写入；解套唯一路径是 resume_child 对质撤回。
-/// final_only 不在此拦截，由收尾审查兜底。
-/// triage 分流豁免方案门时本拦截仍须执行——它是已判出中间态错误的物理拦杆。
-pub(crate) fn stage_blocker_interception(checkpoint: &AgentCheckpoint, db: &DbState) -> Option<DispatchResult> {
-    if checkpoint.stage_review_blockers_open == 0 {
-        return None;
-    }
-    // resume 指路：优先 blocker 产出者，否则取当前阶段批次的最新成员（台账推导）
-    let stage_run_id = checkpoint
-        .stage_review_resume_hint(db)
-        .unwrap_or_default();
-    let final_only_summary = checkpoint.stage_review_final_only.join("\n");
-    Some(DispatchResult {
-        view: None,
-        success: false,
-        stdout: String::new(),
-        stderr: crate::agent::gate_messages::stage_review_blocking_open(
-            checkpoint.stage_review_blockers_open,
-            &stage_run_id,
-            &final_only_summary,
-        ),
-        route: "stage_review:blocking_open".to_string(),
-    })
 }
 
 /// 委派子任务写入前核对一个上级任务的方案状态。只读取已落账状态：不派审、不清理台账、
@@ -542,11 +508,7 @@ pub(crate) fn check_pre_write_gatekeeper(
     step_id: usize,
     is_resume_child: bool,
 ) -> Option<DispatchResult> {
-    // ---- 阶段级审查拦截先于方案门（triage 分流豁免方案门时它仍单独执行）----
     checkpoint.refresh_review_sources(db);
-    if let Some(blocked) = stage_blocker_interception(checkpoint, db) {
-        return Some(blocked);
-    }
     if !submitted_review_active(checkpoint) && checkpoint.plan_mode != PlanExecutionMode::PlanApproval {
         if checkpoint.stages.plan == Some(false) { return None; }
         // CrossReview already reports the specific batch state (in flight,
@@ -563,12 +525,12 @@ pub(crate) fn check_pre_write_gatekeeper(
             stderr:"Agent 方案审查不替代人工批准；请在本批结果收齐后 ask_human(kind: plan_approval) 呈报方案与意见。".into(),
             route:"plan_gatekeeper:need_human_approval".into() });
     }
-    if checkpoint.plan_phase.is_approved() && checkpoint.stage_review_blockers_open == 0 {
+    if checkpoint.plan_phase.is_approved() {
         checkpoint.recent_gate_block_step = None;
         return None;
     }
 
-    let interception = gate_interception(checkpoint, context, db, parent_run_id, step_id, is_resume_child);
+    let interception = gate_interception(checkpoint, context, db, parent_run_id, is_resume_child);
     match &interception {
         Some(result) => {
             // 记录拦截步（ask_human 冷却依据）；预算耗尽这类"指示去求助"的拦截豁免冷却
@@ -597,7 +559,6 @@ fn gate_interception(
     context: &crate::agent::context::SandwichContext,
     db: &DbState,
     parent_run_id: &str,
-    step_id: usize,
     is_resume_child: bool,
 ) -> Option<DispatchResult> {
     // 正式提交后已派出的审查是事实；Auto 不能在本批未收口时又走免审写入。
@@ -677,8 +638,7 @@ fn gate_interception(
             } else if checkpoint.plan_review_deliveries.is_empty()
                 && checkpoint.plan_review_failed_count(db) > 0
             {
-                let budget_exhausted = checkpoint.plan_reviewer_retry_count
-                    >= crate::agent::checkpoint::max_plan_reviewer_rounds();
+                let budget_exhausted = checkpoint.plan_review_limit_reached();
                 // 失败原因从台账 error_kind 直查（台账是唯一事实源）
                 let reasons: Vec<String> = checkpoint
                     .plan_review_batch_id
@@ -708,8 +668,7 @@ fn gate_interception(
                 } else {
                     req_roles.join(", ")
                 };
-                let budget_exhausted = checkpoint.plan_reviewer_retry_count
-                    >= crate::agent::checkpoint::max_plan_reviewer_rounds();
+                let budget_exhausted = checkpoint.plan_review_limit_reached();
                 Some(DispatchResult { view: None,
                     success: false,
                     stdout: String::new(),
@@ -732,8 +691,7 @@ fn gate_interception(
                     route: "plan_gatekeeper:reviewer_result_missing".to_string(),
                 })
             } else {
-                let budget_exhausted = checkpoint.plan_reviewer_retry_count
-                    >= crate::agent::checkpoint::max_plan_reviewer_rounds();
+                let budget_exhausted = checkpoint.plan_review_limit_reached();
                 let unwithdrawn_blockings = checkpoint.plan_stage_blocking_sources();
                 let blocking_count = checkpoint.plan_stage_blocking_count();
 
@@ -806,90 +764,59 @@ fn gate_interception(
             }
         }
         crate::agent::checkpoint::PlanExecutionMode::Auto => {
-            if !is_resume_child && step_id == 0 && context.turns_history.is_empty() {
-                Some(DispatchResult { view: None,
-                    success: false,
-                    stdout: String::new(),
-                    stderr: crate::agent::gate_messages::auto_mode_need_plan(),
-                    route: "plan_gatekeeper:need_plan".to_string(),
-                })
-            } else {
-                // 🌟 智能自适应策略准入评估：
-                let ws_path = context
-                    .resource_scope
-                    .primary_filesystem()
-                    .map(|b| std::path::Path::new(&b.locator));
-                let policy = crate::agent::agent_policy::PolicyConfig::load_from_workspace_or_default(ws_path);
+            // 🌟 智能自适应策略准入评估：
+            let ws_path = context
+                .resource_scope
+                .primary_filesystem()
+                .map(|b| std::path::Path::new(&b.locator));
+            let policy = crate::agent::agent_policy::PolicyConfig::load_from_workspace_or_default(ws_path);
 
-                let mut target_files = Vec::new();
-                let mut commands = Vec::new();
+            let mut target_files = Vec::new();
+            let mut commands = Vec::new();
 
-                if let Some(ref inst) = checkpoint.prepared_instruction {
-                    if let Some(cmd) = crate::agent::dispatcher::extract_shell_command_string(inst) {
-                        commands.push(cmd);
-                    }
-                    let params = inst.get_params();
-                    if let Some(p) = params.get("path")
-                        .or_else(|| params.get("file_path"))
-                        .or_else(|| params.get("target"))
-                        .and_then(|v| v.as_str())
-                    {
-                        target_files.push(p.to_string());
+            if let Some(ref inst) = checkpoint.prepared_instruction {
+                if let Some(cmd) = crate::agent::dispatcher::extract_shell_command_string(inst) {
+                    commands.push(cmd);
+                }
+                let params = inst.get_params();
+                if let Some(p) = params.get("path")
+                    .or_else(|| params.get("file_path"))
+                    .or_else(|| params.get("target"))
+                    .and_then(|v| v.as_str())
+                {
+                    target_files.push(p.to_string());
+                }
+            }
+
+            if let Some(ref approved) = checkpoint.approved_target_files {
+                for f in approved {
+                    if !target_files.contains(f) {
+                        target_files.push(f.clone());
                     }
                 }
+            }
 
-                if let Some(ref approved) = checkpoint.approved_target_files {
-                    for f in approved {
-                        if !target_files.contains(f) {
-                            target_files.push(f.clone());
-                        }
+            let plan_text = format!("{} {}", context.effective_goal(), context.progress_summary);
+            let decision = crate::agent::agent_policy::evaluate_plan_policy(
+                &policy,
+                &target_files,
+                &commands,
+                &plan_text,
+            );
+
+            checkpoint.policy_decision_summary = Some(decision.summary());
+
+            match decision {
+                crate::agent::agent_policy::PolicyDecision::FastPass { .. } => {
+                    if !target_files.is_empty() && checkpoint.approved_target_files.is_none() {
+                        checkpoint.approved_target_files = Some(target_files);
                     }
+                    checkpoint.plan_phase = crate::agent::checkpoint::PlanPhase::Approved;
+                    None
                 }
-
-                let plan_text = format!("{} {}", context.effective_goal(), context.progress_summary);
-                let decision = crate::agent::agent_policy::evaluate_plan_policy(
-                    &policy,
-                    &target_files,
-                    &commands,
-                    &plan_text,
-                );
-
-                checkpoint.policy_decision_summary = Some(decision.summary());
-
-                match decision {
-                    crate::agent::agent_policy::PolicyDecision::FastPass { .. } => {
-                        if !target_files.is_empty() && checkpoint.approved_target_files.is_none() {
-                            checkpoint.approved_target_files = Some(target_files);
-                        }
-                        checkpoint.plan_phase = crate::agent::checkpoint::PlanPhase::Approved;
-                        None
-                    }
-                    crate::agent::agent_policy::PolicyDecision::EscalateToReview { .. }
-                        if checkpoint.stages.plan_review == Some(false) => None,
-                    crate::agent::agent_policy::PolicyDecision::EscalateToReview {
-                        reason,
-                        matched_pattern,
-                        suggested_roles,
-                    } => {
-                        checkpoint.set_execution_mode(crate::agent::checkpoint::PlanExecutionMode::CrossReview);
-                        let stderr = format!(
-                            "【智能自适应门禁：触发按需升级审查】\n\
-                             原因: {}\n\
-                             命中规则: `{}`\n\
-                             系统已将任务切换为方案审查模式。在动笔修改代码前，请按顺序完成两步：\n\
-                             1. 单独输出 submit_plan，提交 plan_summary、target_files、evidence_refs、root_cause、assumptions、open_questions、intended_verification；宿主同时登记结构化方案并异步派发审查。tech_lead 缺失时使用基础 reviewer 加载相同方案审查协议，无需重建专业卡；\n\
-                             2. 调用 wait_jobs 收取裁决：approved 放行，rebuttal 修订后重新 submit_plan，escalate 按裁决指定的可用专家（策略建议：{}）派发联合会审。缺少角色时明确报告，不伪造角色或跳过审查。",
-                            reason, matched_pattern, suggested_roles.join(", ")
-                        );
-                        Some(DispatchResult { view: None,
-                            success: false,
-                            stdout: String::new(),
-                            stderr,
-                            route: "plan_gatekeeper:escalated_to_cross_review".to_string(),
-                        })
-                    }
-                    crate::agent::agent_policy::PolicyDecision::Block { reason } => Some(policy_block(reason)),
-                }
+                // 路径、后缀、命令类型只是建议，不能篡改用户选择或自动批准正式讨论。
+                crate::agent::agent_policy::PolicyDecision::EscalateToReview { .. } => None,
+                crate::agent::agent_policy::PolicyDecision::Block { reason } => Some(policy_block(reason)),
             }
         }
     }

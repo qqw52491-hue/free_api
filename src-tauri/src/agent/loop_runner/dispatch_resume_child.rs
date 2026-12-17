@@ -207,19 +207,6 @@ pub(super) async fn dispatch_resume_child(
                                 if kind == "writer" {
                                     // 🛑 前置方案门禁：恢复(resume_child)写入型子任务等同于开启新的写入路径，
                                     // 未获批准前必须拦截，防止绕过派发门禁（B1.8）通过旧 writer 子任务改代码。
-                                    // 僵尸 blocker 清账同主写入门禁（见 B1.8 注释）。
-                                    if ctx.checkpoint.stage_review_blockers_open > 0 {
-                                        if let Some((idx, _, _)) =
-                                            crate::agent::eval_oracle::query_active_progress().await
-                                        {
-                                            if let Some(note) = ctx.checkpoint.clear_stale_stage_blockers(idx as u32) {
-                                                let _ = ctx.app.emit_agent_log(
-                                                    &ctx.final_session_id,
-                                                    note,
-                                                );
-                                            }
-                                        }
-                                    }
                                     if let Some(rejection) = check_pre_write_gatekeeper(
                                         ctx.checkpoint,
                                         ctx.context,

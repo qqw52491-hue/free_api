@@ -152,7 +152,7 @@ impl PolicyDecision {
                 matched_pattern,
                 suggested_roles,
             } => format!(
-                "【按需升级审查】{} (命中: {}, 建议专家: {})",
+                "【可选审查建议】{} (命中: {}, 建议专家: {})",
                 reason,
                 matched_pattern,
                 suggested_roles.join(", ")
@@ -420,7 +420,7 @@ pub fn evaluate_plan_policy(
         && !commands.iter().all(|c| command_is_mechanically_benign(c))
     {
         return PolicyDecision::EscalateToReview {
-            reason: format!("Plan 包含 {} 条待执行终端命令，需确认安全性与执行目的", commands.len()),
+            reason: format!("Plan 包含 {} 条待执行终端命令，建议核对安全性与执行目的", commands.len()),
             matched_pattern: "action:run_command".to_string(),
             suggested_roles: vec!["security".to_string(), "architecture".to_string()],
         };

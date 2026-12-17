@@ -516,6 +516,7 @@ function normalizeHumanForm(raw, fallbackTitle) {
     confirm: "confirm", confirmation: "confirm", text: "text", input: "text",
     file: "file_picker", file_picker: "file_picker", upload: "file_picker", files: "file_picker",
     custom_html: "custom_html", html: "custom_html", custom: "custom_html",
+    gate_intervention: "gate_intervention",
     stage_review_arbitration: "stage_review_arbitration",
     plan_approval: "plan_approval", plan: "plan_approval", approval: "plan_approval",
   };
@@ -561,6 +562,8 @@ function renderAskCard(run) {
   }
 
   const kindLabels = {
+    gate_intervention: "操作连续被拒绝",
+    stage_review_arbitration: "阶段仲裁",
     plan_approval: "📋 方案审查与审批",
     confirm: "操作确认",
     single_select: "单项选择",
@@ -571,11 +574,12 @@ function renderAskCard(run) {
   };
   const formTypeLabel = kindLabels[form.kind] || "问答输入";
 
+  const gate = form.kind === "gate_intervention";
   let bodyHtml = "";
   if (form.kind === "stage_review_arbitration") {
     bodyHtml = `<div class="human-confirm-box">
-      <button type="button" class="human-choice-btn confirm-btn" onclick="submitMobilePlanApproval(true)">允许继续修复</button>
-      <button type="button" class="human-choice-btn" onclick="submitMobilePlanApproval(false)">不批准</button>
+      <button type="button" class="human-choice-btn confirm-btn" onclick="submitMobilePlanApproval(true)">移交终审核对</button>
+      <button type="button" class="human-choice-btn" onclick="submitMobilePlanApproval(false)">保留原记录</button>
     </div>`;
   } else if (form.kind === "plan_approval") {
     bodyHtml = `
@@ -656,7 +660,8 @@ function renderAskCard(run) {
         }).join("")}
       </div>
     `;
-  } else if (form.kind === "text") {
+  } else if (form.kind === "text" || gate) {
+    if (gate) form.placeholder = "可补充指令，留空则让模型调整做法";
     bodyHtml = `
       <div class="human-text-wrap">
         <textarea class="human-textarea" id="humanTextInput" placeholder="${esc(form.placeholder || '请输入你的回复或指示…')}" rows="3" oninput="S.humanForm.writeInText=this.value">${esc(S.humanForm.writeInText)}</textarea>
@@ -666,7 +671,7 @@ function renderAskCard(run) {
 
   // 非纯文本问答或方案审批时展示可选补充输入框
   let writeInHtml = "";
-  if (form.kind !== "text" && form.kind !== "custom_html" && form.kind !== "plan_approval" && form.kind !== "stage_review_arbitration") {
+  if (!gate && form.kind !== "text" && form.kind !== "custom_html" && form.kind !== "plan_approval" && form.kind !== "stage_review_arbitration") {
     writeInHtml = `
       <div class="human-write-in-wrap">
         <label class="human-write-in-label" for="humanWriteInInput">补充说明 / 自定义要求（可选）:</label>
@@ -679,7 +684,7 @@ function renderAskCard(run) {
   const actionsBarHtml = ["plan_approval", "stage_review_arbitration"].includes(form.kind) ? "" : `
       <div class="human-actions-bar">
         <button type="button" class="human-submit-btn" id="btnSubmitHuman" onclick="submitHumanIntervention()" ${isSubmitting ? "disabled" : ""}>
-          <span>${isSubmitting ? "提交中…" : "提交反馈"}</span>
+          <span>${isSubmitting ? "提交中…" : gate ? "继续执行" : "提交反馈"}</span>
           <svg viewBox="0 0 24 24"><path d="M5 12h14M12 5l7 7-7 7"/></svg>
         </button>
       </div>
@@ -695,10 +700,13 @@ function renderAskCard(run) {
         <span class="human-type-label">${esc(formTypeLabel)}</span>
       </div>
       <h3 class="human-title">${formatMarkdown(form.title)}</h3>
-      ${form.kind !== "plan_approval" && form.description ? `<div class="human-desc">${formatMarkdown(form.description)}</div>` : ""}
-      ${bodyHtml}
-      ${writeInHtml}
-      ${actionsBarHtml}
+      ${form.kind !== "plan_approval" && form.description ? `<div class="human-desc">${gate ? esc(form.description).replace(/\n/g, "<br>") : formatMarkdown(form.description)}</div>` : ""}
+      ${gate ? `<details open><summary>已暂停 · 展开或收起处理选项</summary>
+        ${bodyHtml}${actionsBarHtml}
+        <div class="human-confirm-box">
+          <button type="button" class="human-choice-btn" onclick="this.closest('details').open=false">保持暂停</button>
+          <button type="button" class="human-choice-btn cancel-btn" onclick="submitHumanIntervention('end')" ${isSubmitting ? "disabled" : ""}>结束任务</button>
+        </div></details>` : bodyHtml + writeInHtml + actionsBarHtml}
     </section>
   `;
 }
@@ -862,8 +870,8 @@ window.submitMobilePlanApproval = async function(approved) {
   if (stage) {
     if (approved && !form.requestId) return;
     text = approved
-      ? `【阶段仲裁】允许继续修复，问题移交终审。\n<!--stage-review-approval:${form.requestId}-->`
-      : "【阶段仲裁】不批准继续修复。";
+      ? `【阶段仲裁】移交终审核对。\n<!--stage-review-approval:${form.requestId}-->`
+      : "【阶段仲裁】保留原记录。";
   } else if (approved) {
     text = "【方案已批准】批准方案，请开始执行后续写入与测试步骤。\n<!--plan-decision:{\"approved\":true}-->";
   } else {
@@ -920,21 +928,23 @@ window.selectHumanMultiAll = function(selectAll) {
   updateAskCardDom();
 };
 
-window.submitHumanIntervention = async function() {
+window.submitHumanIntervention = async function(action) {
   const f = currentFlow();
   if (f?.sessionUnavailable || f?.run?.status !== "waiting_human" || !hasCurrentHumanForm(f.run) || S.humanForm.isSubmitting) return;
   const form = normalizeHumanForm(f.run.paused_form, f.run.paused_reason || "");
   const parts = [];
 
-  if (form.kind === "text") {
+  const gate = form.kind === "gate_intervention";
+  if (action === "end" && !gate) return;
+  if (form.kind === "text" || gate) {
     const textInput = $("humanTextInput");
     if (textInput) S.humanForm.writeInText = textInput.value;
     const txt = S.humanForm.writeInText.trim();
-    if (!txt) {
+    if (!txt && !gate) {
       toast("请输入回复内容");
       return;
     }
-    parts.push(txt);
+    parts.push(action === "end" ? "【门禁介入】结束任务。" : txt || "【门禁介入】继续执行，请调整处理方式。");
   } else {
     if (form.kind === "confirm") {
       parts.push(`【确认状态】: ${S.humanForm.confirmValue ? "确认执行" : "取消操作"}`);
@@ -970,7 +980,7 @@ window.submitHumanIntervention = async function() {
       body: JSON.stringify({ text: answerText, wait_id: f.run.wait_id }),
     });
     if (isOpenSession(f.sessionId)) {
-      toast("已提交反馈，Agent 继续执行");
+      toast(action === "end" ? "已请求结束任务" : "已提交反馈，Agent 继续执行");
       if (hasCurrentHumanForm(f.run)) {
         S.humanForm.runId = "";
         S.humanForm.writeInText = "";

@@ -266,6 +266,9 @@ fn append_message(
 pub enum TaskStartMode {
     Resume,
     New,
+    /// 仅由已校验保存版本的桌面入口构造，普通续跑不能代答门禁。
+    #[serde(skip)]
+    GateReply(i64),
 }
 
 pub fn should_start_new_turn(
@@ -274,6 +277,10 @@ pub fn should_start_new_turn(
 ) -> Result<bool, String> {
     match task_start_mode {
         Some(TaskStartMode::New) => Ok(true),
+        Some(TaskStartMode::GateReply(version)) => match existing {
+            Some(cp) if cp.version == version && cp.waiting_for_gate_intervention() => Ok(false),
+            _ => Err("门禁等待已变化，请重新查看任务。".into()),
+        },
         Some(TaskStartMode::Resume) => match existing {
             Some(cp) if cp.phase != crate::agent::checkpoint::AgentPhase::Done => Ok(false),
             Some(_) => Err("上一任务已完成；请选择新任务，不能恢复已交付任务。".to_string()),

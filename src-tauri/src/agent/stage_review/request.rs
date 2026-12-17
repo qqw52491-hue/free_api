@@ -20,10 +20,7 @@ pub(super) fn unavailable(
     if cp.stage_review_in_flight(db) {
         return Some("上一批阶段审查尚未回收，可继续独立工作或用 wait_jobs 等待。");
     }
-    if cp.stage_review_blockers_open > 0 {
-        return Some("还有未解决的阶段审查阻塞，可用 resume_child 提交新证据复核原发现。");
-    }
-    if cp.stage_review_budget_used >= stage_review_budget_max() {
+    if stage_review_limit().is_some_and(|limit| cp.stage_review_budget_used >= limit) {
         return Some("本任务的阶段审查预算已用完，后续证据可交终审核对。");
     }
     None

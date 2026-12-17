@@ -2,8 +2,7 @@
 //!
 //! 变更数量只触发提醒。执行方通过 request_stage_review 主动派发。
 //!
-//! 拦截语义：blocking_regardless（中间态即错）未解决时拦截写入，解套唯一路径是
-//! resume_child 对质撤回；blocking_if_final 只记账带入收尾审查。
+//! 阶段意见保留给终审核验，不拦截后续写入；执行方可直接修复或提供反证。
 //! 基础设施失败（超时/取消）不烧预算且该阶段视为「未审」——可按需重新申请。
 
 mod request;
@@ -31,13 +30,12 @@ fn stage_review_enabled() -> bool {
     )
 }
 
-/// 阶段审查预算上限：默认常量 5；长任务可通过 FREE_API_STAGE_REVIEW_MAX_ROUNDS 放宽（上限 40）
-fn stage_review_budget_max() -> u32 {
+/// 仅显式设置 FREE_API_STAGE_REVIEW_MAX_ROUNDS 时限制派发，沿用原有范围。
+pub(crate) fn stage_review_limit() -> Option<u32> {
     std::env::var("FREE_API_STAGE_REVIEW_MAX_ROUNDS")
         .ok()
         .and_then(|v| v.trim().parse::<u32>().ok())
         .map(|v| v.clamp(1, 40))
-        .unwrap_or(MAX_STAGE_REVIEWS)
 }
 
 fn stage_review_max_files() -> u32 {
@@ -242,13 +240,11 @@ fn record_stage_dispatch(
     if checkpoint.stage_review_batch_id.as_deref() == Some(batch_id) {
         return;
     }
-    // Only reset the previous stage after a real child was registered.
-    // Existing blocking findings preclude a new request. Keep final_only across batches.
-    checkpoint.clear_stage_review_blockers();
+    // 批次只标记当前派发。旧发现继续按批次和审查任务归属保留。
     checkpoint.stage_review_batch_id = Some(batch_id.to_owned());
     checkpoint.stage_review_milestone_cutoff = checkpoint.stage_review_pending_milestones
         .last().map(|(step, _)| *step);
-    checkpoint.stage_review_budget_used += 1;
+    checkpoint.stage_review_budget_used = checkpoint.stage_review_budget_used.saturating_add(1);
     checkpoint.stage_review_shell_baseline = checkpoint.uncovered_shell_mutations;
     checkpoint.stage_review_baseline_side_effects = context.side_effects.len() as u32;
 }
@@ -616,37 +612,31 @@ fn append_stage_review_details(
 }
 
 /// 消费阶段审查交付回执（成功或基础设施失败均走这里）。
-/// oracle_index：宿主判分「下一未解阶段」索引（None = 无 oracle 场景）。
-/// blockers>0 时记录出生索引，供僵尸 blocker 清账判定。
 /// 单一事实源：主循环自动注入与 wait_jobs 手动收取都经 reducer 汇聚到本函数。
 pub fn apply_stage_receipt(
     checkpoint: &mut AgentCheckpoint,
     db: &DbState,
     receipt: &crate::agent::protocol::DeliveryReceipt,
-    oracle_index: Option<u32>,
+    _oracle_index: Option<u32>,
 ) -> StageReceiptOutcome {
     let source = crate::agent::checkpoint::ReviewDeliverySource::from_run(db, &receipt.child_run_id);
-    if source.batch_id.is_some() && checkpoint.stage_review_batch_id != source.batch_id {
+    let was_rebuttal = checkpoint.is_rebuttal_run(db, &receipt.child_run_id);
+    let previous_batch = source.batch_id.is_some() && checkpoint.stage_review_batch_id != source.batch_id;
+    if previous_batch && !(was_rebuttal && checkpoint.has_stage_member(&source)) {
         return StageReceiptOutcome { note: "该回执属于旧阶段批次，保留历史，不更新当前阶段阻塞。".into(), refund_pending: false };
     }
-    // 对质判定由台账 purpose='rebuttal' 盖章承担（resume 落库时盖戳），
-    // 不再需要 checkpoint 维护"当前对质指针"
-    let was_rebuttal = checkpoint.is_rebuttal_run(db, &receipt.child_run_id);
     let parsed_kind = receipt
         .error_kind
         .as_deref()
         .map(crate::agent::types::ChildErrorKind::parse);
 
     // 对质子任务技术性失败特判（须先于通用 infra 分支与完成登记）：
-    // 审查员输出非法 = 未产生有效裁决。原 blocking 异议必须保留——不能因
-    // 空 findings 误清账（那会把"审查员失联"当成"异议撤回"）；不计对质拒
-    // 撤回次数、不退还阶段次数；允许重新 resume_child 对质，或等宿主判分
-    // 越过该阶段自动清账。
+    // 未形成有效裁决时保留原发现。
     if was_rebuttal
         && parsed_kind == Some(crate::agent::types::ChildErrorKind::InvalidOutput)
     {
         return StageReceiptOutcome {
-            note: "⚖️ 对质子任务技术性失败（审查员输出非法，未产生有效裁决）：原 blocking 异议保留，可重新 resume_child 对质，或等宿主判分越过该阶段自动清账。".to_string(),
+            note: "⚖️ 对质子任务技术性失败（审查员输出非法，未产生有效裁决）：原 blocking 异议保留，可重新 resume_child 对质，或直接修复后交终审核验。".to_string(),
             refund_pending: false,
         };
     }
@@ -655,8 +645,8 @@ pub fn apply_stage_receipt(
     // 退款不在此内联结算——标记 refund_pending 由调用方批后统一 settle。
     if !receipt.is_success() {
         return StageReceiptOutcome {
-            note: "⚠️ 阶段审查任务未正常完成。本批未取得有效结论。可按需重新调用 request_stage_review，或将未核实事项交终审。".to_string(),
-            refund_pending: true,
+            note: "⚠️ 阶段审查任务未正常完成。该成员未取得有效结论。可按需重新调用 request_stage_review，或将未核实事项交终审。".to_string(),
+            refund_pending: !was_rebuttal,
         };
     }
 
@@ -665,13 +655,6 @@ pub fn apply_stage_receipt(
     // writes_since，由下一次触发（todo 推进/文件数阈值）安排复检。
     let new_blockers = receipt.stage_blocking_open();
     let ownership_note = checkpoint.record_stage_review_receipt(db, receipt, was_rebuttal);
-
-    // 僵尸 blocker 治理：记录出生阶段索引（无 blocker 时清空，避免陈旧索引干扰）
-    if checkpoint.stage_review_blockers_open > 0 {
-        checkpoint.stage_review_blocker_stage = oracle_index;
-    } else if !checkpoint.stage_review_in_flight(db) {
-        checkpoint.stage_review_blocker_stage = None;
-    }
 
     // 当前移交项由带来源的观察视图更新，不能再次把本次原始文字累加回去。
     checkpoint.stage_review_final_only.sort();
@@ -707,12 +690,10 @@ pub fn apply_stage_receipt(
     text.push_str(&ownership_note);
     append_stage_review_details(&mut text, receipt);
     if checkpoint.stage_review_blockers_open > 0 {
-        text.push_str(&format!(
-            "\n🚨 后续写入已被拦截。已有新证据可用 resume_child 逐项复核；认可问题但修复写入也受阻时，可通过 ask_human（kind: stage_review_arbitration）说明情况请求裁决（child_run_id 见门禁提示）。"
-        ));
+        text.push_str("\n可直接修复、补充验证或用 resume_child 提交反证。待核验问题保留给终审，无需先对质或申请放行。");
     }
     if !checkpoint.stage_review_final_only.is_empty() {
-        text.push_str("\n【final_only 记账（最终交付前必须解决）】");
+        text.push_str("\n【阶段发现（留待终审核验）】");
         for line in &checkpoint.stage_review_final_only {
             text.push_str(&format!("\n- {}", line));
         }

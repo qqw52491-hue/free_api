@@ -438,17 +438,6 @@ async fn rejected_review_reuses_real_frozen_execution_but_changed_artifact_runs_
     assert_eq!(std::fs::read_to_string(workspace.join("frozen-count")).unwrap(), "x");
     cp.pending_finalization = Some(first.receipt);
     cp.stage_review_blockers_open = 1;
-    let blocked = evaluate_completion(app.handle(), &mock.db, &mut c, &mut cp,
-        "frozen-run", "frozen-session", 11, &workspace, &baseline, start, &routing,
-        &mut rx, &finish("等待阶段阻塞解除"), CompletionMode::Finish, false, false).await;
-    assert!(!blocked.receipt.is_ready());
-    assert!(blocked.receipt.frozen_verification_run.is_some(),
-        "中途被阶段 Blocking 拦下不应丢失旧的真实验证回执");
-    assert_eq!(mock.requests.lock().unwrap().len(), 1,
-        "未解决的阶段阻塞应继续生效，不应放行 Reviewer");
-    assert_eq!(std::fs::read_to_string(workspace.join("frozen-count")).unwrap(), "x");
-    cp.pending_finalization = Some(blocked.receipt);
-    cp.stage_review_blockers_open = 0;
     // 新登记的审查证据只会刷新 Reviewer，不应无故使真实冻结验证重跑。
     let registered = crate::agent::task_store::dispatch(&mock.db, "frozen-session", "evidence_record",
         &json!({"subject":"交付说明", "purpose":"补充说明依据"}));
@@ -463,6 +452,7 @@ async fn rejected_review_reuses_real_frozen_execution_but_changed_artifact_runs_
         .as_str().unwrap().to_string();
     assert!(second_prompt.contains("旧契约验证宿主执行回执"));
     assert!(second_prompt.contains("补充说明依据"));
+    assert!(second_prompt.contains("1 项重大问题待核验"));
     assert!(second.receipt.frozen_verification_run.is_some());
     cp.pending_finalization = Some(second.receipt);
 
@@ -826,10 +816,8 @@ async fn completed_report_todos_do_not_infer_a_requirement_to_write_code() {
             false,
         )
         .await;
-        assert!(
-            blockers.iter().any(|b| b.contains("阶段审查仍有 1 条")),
-            "真实阶段缺陷仍应阻塞: {blockers:?}"
-        );
+        assert!(blockers.is_empty(), "{blockers:?}");
+        assert!(!cp.stage_handoff().is_empty());
     }
 }
 
@@ -889,7 +877,7 @@ mod advisory_workflow_tests {
         cp.stage_review_blockers_open = 1;
         let (blockers, _, _) = collect_checks(&f.db, &c, &cp, "run", "session", 2,
             &workspace, &baseline, Utc::now(), false, false).await;
-        assert!(blockers.iter().any(|b| b.contains("阶段审查")), "实质审查阻塞不被降为建议");
+        assert!(blockers.is_empty(), "{blockers:?}");
     }
 
     #[tokio::test]

@@ -90,7 +90,7 @@ pub(crate) async fn collect(
             &[],
         )?;
         super::settle_milestones(cp, env.db);
-        if cp.stage_review_blockers_open > 0 || cp.pending_task_failure.is_some() {
+        if cp.pending_task_failure.is_some() {
             break;
         }
     }

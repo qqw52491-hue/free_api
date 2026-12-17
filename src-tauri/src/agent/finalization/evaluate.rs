@@ -22,6 +22,19 @@ pub(crate) struct CompletionEvaluation {
     pub review_result: Option<ReviewResult>,
 }
 
+/// 主循环和遥测共用同一终审分类，复用验收回执时也按原裁决处理。
+pub(crate) fn review_route(review: &ReviewResult) -> &'static str {
+    if review.is_service_failure() {
+        "finish_review:service_failure"
+    } else if review.is_passed() {
+        "finish_review:passed"
+    } else if review.blocking_issues.iter().all(|issue| issue.correction) {
+        "finish_review:correction"
+    } else {
+        "finish_review:blocking"
+    }
+}
+
 /// “检查过”与重试次数不是验收结果。重试预算只影响修复/仲裁指引。
 pub(crate) fn review_acceptance(review: &ReviewResult) -> ReceiptReview {
     if review.is_passed() {
@@ -47,6 +60,7 @@ pub(crate) fn acceptance_fingerprint(
     finish_payload: &Value,
 ) -> String {
     use sha2::{Digest, Sha256};
+    let stage_findings = checkpoint.stage_handoff();
     let mut raw = json!({
         "version": 9,
         "current_goal": context.effective_goal(),
@@ -59,7 +73,7 @@ pub(crate) fn acceptance_fingerprint(
         "plan": checkpoint.submitted_plan,
         "approved_targets": checkpoint.approved_target_files,
         "human_waivers": checkpoint.human_waiver_text(),
-        "stage_findings": checkpoint.stage_review_final_only,
+        "stage_findings": stage_findings,
         "stage_blockers": checkpoint.stage_review_blockers_open,
         "plan_phase": checkpoint.plan_phase,
         "plan_mode": checkpoint.plan_mode,
@@ -70,6 +84,10 @@ pub(crate) fn acceptance_fingerprint(
         "details": finish_payload.get("details"),
         "delivery_files": (["artifacts", "files", "created_files", "paths"].map(|key| finish_payload.get(key))),
     });
+    // 仅使带阶段问题的旧收据失效，避免恢复时直接复用含内部审查材料的披露。
+    if !stage_findings.is_empty() {
+        raw["stage_disclosure_version"] = json!(1);
+    }
     if let Some(at) = &checkpoint.manual_final_review_at {
         raw["manual_final_review_at"] = json!(at);
         raw["manual_final_review_decisions"] = json!(checkpoint.manual_final_review_decisions);
@@ -475,22 +493,25 @@ pub(crate) async fn evaluate_completion<R: tauri::Runtime>(
             )));
         } else {
             review = ReceiptReview::NotRequired;
-            material_notices.push("按本轮配置未新增独立终审；实际验证及已有阻塞继续保留。".into());
             blockers.extend(previous_blockers.iter().map(|issue| {
                 format!("已有审查阻塞未核销：{} [{}] {}", issue.label(), issue.file, issue.issue)
             }));
         }
-        if !checkpoint.stage_review_final_only.is_empty() {
+        let (_, issues) = checkpoint.stage_issue_summaries();
+        if !issues.is_empty() {
             material_notices.push(format!(
-                "以下阶段发现已保留，尚未经独立终审核对：\n{}",
-                checkpoint.stage_review_final_only.join("\n")
+                "以下问题来自阶段审查，尚未经独立终审核验。\n- {}",
+                issues.join("\n- ")
             ));
+        } else if !manual_review {
+            material_notices.push("按本轮配置未新增独立终审；实际验证及已有阻塞继续保留。".into());
         }
         if let Some(focus) = &review_focus {
             material_notices.push(format!("本轮按当前设置处理执行中的复核建议，未派发独立终审。\n{focus}"));
         }
     }
     if review_enabled && blockers.is_empty() && !interrupted_since(interrupt_rx, generation) {
+        let stage_handoff = checkpoint.stage_handoff();
         if let Some(previous) = checkpoint.review_followup(context) {
             notices.push(previous);
         }
@@ -536,7 +557,7 @@ pub(crate) async fn evaluate_completion<R: tauri::Runtime>(
                     } else {
                         None
                     },
-                    &checkpoint.stage_review_final_only,
+                    &stage_handoff,
                     evidence.as_deref(),
                     human_waivers.as_deref(),
                     &notices,
@@ -630,15 +651,7 @@ pub(crate) async fn evaluate_completion<R: tauri::Runtime>(
                 session_id,
                 step_id: step_id as i64,
                 gate: "finish_review",
-                route: if result.is_service_failure() {
-                    "finish_review:service_failure"
-                } else if !result.blocking_issues.is_empty() && result.blocking_issues.iter().all(|i| i.correction) {
-                    "finish_review:correction"
-                } else if result.is_passed() {
-                    "finish_review:passed"
-                } else {
-                    "finish_review:blocking"
-                },
+                route: review_route(&result),
             },
         );
         review_result = Some(result);
@@ -942,12 +955,6 @@ async fn collect_checks(
             ));
             }
         }
-    }
-    if checkpoint.stage_review_blockers_open > 0 {
-        open_todos.push(format!(
-        "阶段审查仍有 {} 条未解决的 blocking 缺陷：已有新证据时可调用 resume_child 逐项复核；认可问题但修复写入受阻时，可调用 ask_human（kind: stage_review_arbitration）说明受阻改动和验证方法，请求人工裁决。",
-        checkpoint.stage_review_blockers_open
-    ));
     }
     collect_scope_and_targets(
         context,

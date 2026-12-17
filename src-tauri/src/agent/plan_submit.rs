@@ -79,7 +79,7 @@ pub async fn handle_submit_plan(
     if let Some(reason) =
         crate::agent::plan_gate::submit_plan_rejection(checkpoint, submission)
     {
-        let route = if reason.contains("审查轮数已达上限") {
+        let route = if checkpoint.plan_review_limit_reached() && reason == crate::agent::gate_messages::reviewer_retry_limit() {
             "plan_gatekeeper:reviewer_retry_limit"
         } else if reason.contains("在途") {
             "plan_liveness:submit_plan_in_flight"

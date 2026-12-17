@@ -277,7 +277,7 @@ mod tests_inner {
     }
 
     #[test]
-    fn auto_mode_first_step_write_is_blocked_until_plan_stated() {
+    fn auto_mode_first_step_write_does_not_require_a_plan() {
         let temp_dir = std::env::temp_dir().join(format!("gatekeeper-auto-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&temp_dir).unwrap();
         let conn = crate::db::init_db(&temp_dir.join("test.db")).unwrap();
@@ -287,13 +287,10 @@ mod tests_inner {
         let mut checkpoint = AgentCheckpoint::new("test_run".to_string(), &context);
         checkpoint.set_execution_mode(crate::agent::checkpoint::PlanExecutionMode::Auto);
 
-        // 首轮、上下文为空就动笔 -> 拦截 need_plan
-        let rej = crate::agent::loop_runner::check_pre_write_gatekeeper(
+        assert!(crate::agent::loop_runner::check_pre_write_gatekeeper(
             &mut checkpoint, &context, &db, "test_run", 0, false,
-        );
-        assert!(rej.is_some());
-        assert_eq!(rej.unwrap().route, "plan_gatekeeper:need_plan");
-        assert!(!checkpoint.plan_phase.is_approved());
+        ).is_none());
+        assert!(checkpoint.submitted_plan.is_none());
 
         // 已有只读排查痕迹（上下文非空）-> 放行
         context.turns_history.push(context::types::ChatMessage {
@@ -338,7 +335,7 @@ mod tests_inner {
         let context = context::SandwichContext::new("system".to_string(), "实现系统运维脚本".to_string());
         let mut checkpoint = AgentCheckpoint::new("test_run".to_string(), &context);
         checkpoint.set_execution_mode(crate::agent::checkpoint::PlanExecutionMode::CrossReview);
-        checkpoint.plan_reviewer_retry_count = 2; // 预算已耗尽
+        checkpoint.plan_reviewer_retry_count = 2; // 达到建议轮数，仍可修订或申请仲裁
         checkpoint.plan_reviewer_consumed = true;
 
         approved_review(&mut checkpoint);
@@ -362,7 +359,7 @@ mod tests_inner {
     }
 
     #[test]
-    fn stage_review_blocker_cleared_by_human_arbitration() {
+    fn stage_review_allows_writer_resume_without_arbitration() {
         let temp_dir = std::env::temp_dir().join(format!("gatekeeper-stage-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&temp_dir).unwrap();
         let conn = crate::db::init_db(&temp_dir.join("test.db")).unwrap();
@@ -374,21 +371,10 @@ mod tests_inner {
         checkpoint.plan_phase = crate::agent::checkpoint::PlanPhase::Approved;
         checkpoint.stage_review_blockers_open = 1;
 
-        // 存在未解决的 stage review blocker -> 拦截写入
-        let rej = crate::agent::loop_runner::check_pre_write_gatekeeper(
-            &mut checkpoint, &context, &db, "test_run", 5, false,
-        );
-        assert!(rej.is_some());
-        let rej_res = rej.unwrap();
-        assert_eq!(rej_res.route, "stage_review:blocking_open");
-        assert!(rej_res.stderr.contains("ask_human"), "阶段拦截必须提供 ask_human 人工仲裁路径");
-
-        // 人工仲裁放行：解除 stage_review_blockers_open
-        checkpoint.stage_review_blockers_open = 0;
-        let pass = crate::agent::loop_runner::check_pre_write_gatekeeper(
-            &mut checkpoint, &context, &db, "test_run", 6, false,
-        );
-        assert!(pass.is_none(), "阶段 blocker 解除后门禁放行");
+        assert!(crate::agent::loop_runner::check_pre_write_gatekeeper(
+            &mut checkpoint, &context, &db, "test_run", 5, true,
+        ).is_none());
+        assert_eq!(checkpoint.stage_review_blockers_open, 1);
 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }

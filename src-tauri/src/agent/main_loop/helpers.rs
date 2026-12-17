@@ -48,32 +48,141 @@ pub(crate) fn token_budget_stop_reason(
         format!("任务在消耗 {} prompt tokens 后触发 token 上限 {}", spent_prompt_tokens, cap)
     })
 }
-/// 正常会话只做短暂态请求重试；后台回归可显式提高到上限以避免 Provider 波动中断取证。
-
-/// P3 降级逃生口阈值：连续 N 次派发全部落在门禁/求助拒绝路由上（零真实产出）
-/// 即判定跨门禁死锁，改写为 RUN_INTERRUPTED_ROUTE 强制降级终止。
-
-/// 门禁/求助拒绝路由判定：这些路由代表宿主拒绝了本次派发、未产生任何真实工作。
-/// 真实工具失败（路径错、参数错等模型已尝试的调用）不计入——模型在尝试，只是失败，
-/// 由失败重试/无进展检测各自兜底；这里只管"每步都被宿主拒之门外"的死锁形态。
+/// 只统计仍会返回的拒绝路由。普通工具失败和审查服务故障不计入。
 pub(crate) fn is_gate_block_route(route: &str) -> bool {
-    route.starts_with("plan_gatekeeper:")
-        || route.starts_with("finish_review:")
-        || matches!(
-            route,
-            "stage_review:blocking_open"
-                | "host_rejection:ask_human_cooldown"
-                | "host_rejection:ask_human_duplicate"
-                | "host_rejection:ask_human_quota_exhausted"
-                | "host_rejection:plan_approval_content_missing"
-                | "host_rejection:repeat_read"
-                | "host_rejection:batch_circuit_breaker"
-                | "parallel_contract_rejected"
-                | "plan_tree_parallel_rejected"
-                | "plan_liveness:retriage_rejected"
-                | "scope_guard:outside"
-                | "watch:rejected"
-        )
+    matches!(route,
+            "plan_gatekeeper:configured_plan_required"
+            | "plan_gatekeeper:no_submitted_plan"
+            | "plan_gatekeeper:parent_plan_pending"
+            | "plan_gatekeeper:policy_blocked"
+            | "plan_gatekeeper:need_human_approval"
+            | "plan_gatekeeper:need_reviewer_dispatch"
+            | "plan_gatekeeper:need_wait_reviewer_jobs"
+            | "plan_gatekeeper:reviewer_result_missing"
+            | "plan_gatekeeper:reviewer_all_failed"
+            | "plan_gatekeeper:reviewer_retry_limit"
+            | "plan_gatekeeper:escalation_required"
+            | "plan_gatekeeper:blocking_findings_open"
+            | "plan_gatekeeper:review_revisions_required"
+            | "finish_review:blocking" | "finish_review:correction"
+            | "host_rejection:plan_approval_content_missing"
+            | "parallel_contract_rejected" | "plan_tree_parallel_rejected"
+            | "plan_liveness:submit_plan_in_flight" | "plan_liveness:retriage_rejected" | "scope_guard:outside" | "watch:rejected")
+}
+
+impl AgentCheckpoint {
+    pub(crate) fn reset_gate_rejections(&mut self) {
+        self.consecutive_gate_blocked = 0;
+        self.gate_rejections.clear();
+    }
+
+    pub(super) fn continue_after_gate(&mut self, context: &mut context::SandwichContext, reply: &str) {
+        context.add_host_feedback(&format!("【门禁介入 · 用户指令】{reply}\n请根据最近的拒绝原因调整做法。权限、审批与审查记录未改变。"));
+        self.reset_gate_rejections();
+        self.begin_planning(self.step_id, context);
+    }
+
+    pub(crate) fn waiting_for_gate_intervention(&self) -> bool {
+        self.phase == AgentPhase::WaitUser && self.pending.is_none()
+            && self.consecutive_gate_blocked >= MAX_CONSECUTIVE_GATE_BLOCKS
+            && !self.gate_rejections.is_empty()
+    }
+
+    pub(crate) fn gate_intervention_form(&self) -> Option<serde_json::Value> {
+        self.waiting_for_gate_intervention().then(|| json!({
+            "kind": "gate_intervention", "title": "连续操作被拒绝", "description": self.last_error,
+        }))
+    }
+
+    pub(super) fn apply_gate_reply(
+        &mut self, db: &DbState, run: &str, context: &mut context::SandwichContext, reply: &str,
+    ) -> Result<Option<String>, String> {
+        if reply.trim() == "【门禁介入】结束任务。" {
+            return Ok(Some("用户选择结束任务。".into()));
+        }
+        self.continue_after_gate(context, reply);
+        crate::agent::checkpoint::save_checkpoint_and_claim_chats(db, self, run, context)?;
+        Ok(None)
+    }
+
+    pub(super) fn record_gate_result(
+        &mut self,
+        result: &DispatchResult,
+        rejected_review: Option<&crate::agent::reviewer_gatekeeper::ReviewResult>,
+        context: &context::SandwichContext,
+    ) {
+        let (route, detail) = if let Some(review) = rejected_review {
+            let issue = review.blocking_issues.iter().find(|i| !i.correction)
+                .or_else(|| review.blocking_issues.first());
+            (crate::agent::finalization::review_route(review),
+                issue.map_or(review.summary.as_str(), |i| i.issue.as_str()))
+        } else if !result.success {
+            let detail = if result.stderr.trim().is_empty() { &result.stdout } else { &result.stderr };
+            (result.route.as_str(), detail.as_str())
+        } else {
+            self.reset_gate_rejections();
+            return;
+        };
+        if !is_gate_block_route(route) {
+            self.reset_gate_rejections();
+            return;
+        }
+        self.consecutive_gate_blocked = self.consecutive_gate_blocked.saturating_add(1);
+        self.gate_rejections.push(format!("{route} · {}",
+            detail.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(180).collect::<String>()));
+        if self.consecutive_gate_blocked < MAX_CONSECUTIVE_GATE_BLOCKS { return; }
+
+        let changes = context.side_effects.iter().rev().take(4).map(|effect| {
+            let detail = if effect.affected_paths.is_empty() {
+                effect.description.clone()
+            } else { effect.affected_paths.join(", ") };
+            format!("{} {}", effect.tool, detail.chars().take(120).collect::<String>())
+        }).collect::<Vec<_>>().join("、");
+        let (stage_count, stage) = self.stage_issue_summaries();
+        let mut issues = self.plan_stage_blockings().into_iter().map(|f| f.display_line())
+            .chain(self.last_final_review_blockers.iter().map(|f| f.issue.clone()))
+            .chain(stage)
+            .take(4).map(|line| line.chars().take(160).collect::<String>()).collect::<Vec<_>>();
+        if let Some(summary) = context.progress_summary.trim().lines().next() {
+            issues.insert(0, format!("进展摘要（执行方记录） {}", summary.chars().take(200).collect::<String>()));
+        }
+        let reason = format!(
+            "连续 {} 次操作被拒绝，任务已暂停。\n\n已记录 {} 步，{} 条变更记录。{}\n\n方案状态 {}，方案异议 {} 项，阶段待核验 {} 项，终审问题 {} 项。\n{}\n\n最近的拒绝原因\n\n- {}\n\n可补充指令或继续调整做法。继续不会授予权限或批准方案。也可保持暂停或结束任务。",
+            self.consecutive_gate_blocked, self.step_id, context.side_effects.len(), changes,
+            self.plan_phase.as_str(), self.plan_stage_blocking_count(), stage_count,
+            self.last_final_review_blockers.len(), issues.join("\n"), self.gate_rejections.join("\n- ")
+        );
+        self.wait_for_human(reason, context);
+    }
+}
+
+/// 正常执行和重启复用同一人工入口。回复只作为下一轮指令，不进入审批或命令授权路径。
+pub(super) async fn wait_for_gate_intervention(
+    app: &AppHandle, db: &DbState, session: &str, run: &str, machine: &mut AgentRunMachine,
+    cp: &mut AgentCheckpoint, context: &mut context::SandwichContext, rx: &mut mpsc::Receiver<HumanControl>,
+) -> Result<Option<String>, String> {
+    let question = cp.last_error.clone().unwrap_or_else(|| "操作连续被拒绝，任务已暂停。".into());
+    advance_run_state(app, session, run, machine, AgentRunEvent::WaitForHuman { question: question.clone() })?;
+    let wait = crate::agent::control::HumanWait::open(session, run);
+    app.emit_agent_progress(session, json!({
+        "run_id":run, "type":"agent_paused", "wait_id":wait.id, "message":question,
+        "form":cp.gate_intervention_form()
+    })).map_err(|e| e.to_string())?;
+    let answer = rx.recv().await;
+    drop(wait);
+    match answer {
+        Some(HumanControl::Answer(reply, cursor)) => {
+            context.acknowledge_chat(cursor);
+            if let Some(reason) = cp.apply_gate_reply(db, run, context, &reply)? {
+                return Ok(Some(reason));
+            }
+            advance_run_state(app, session, run, machine, AgentRunEvent::HumanReplyReceived)?;
+            Ok(None)
+        }
+        Some(HumanControl::Cancel) => Ok(Some("用户请求停止当前任务。".into())),
+        Some(HumanControl::ReplaceGoal(goal)) => Ok(Some(format!("用户提交了新的任务目标：{goal}"))),
+        None => Err("人工回复通道已关闭，检查点保留在等待状态。".into()),
+    }
 }
 
 /// 统一步骤记录里的 token/耗时指标块（run_trace_steps 的 metrics/token_usage 字段）。

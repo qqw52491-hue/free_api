@@ -42,10 +42,15 @@ pub(super) async fn dispatch_ask_human(
         let is_stage_arbitration = ask_kind == "stage_review_arbitration";
         let is_manual_final_review = matches!(ask_kind.as_str(), "manual_final_review_finding" | "final_review_takeover");
 
-        // 与前端 normalizeHumanForm 的别名表保持一致（plan_approval / plan / approval），
-        // 显式声明为审批/门禁放行类型的表单
-        let is_plan_approval_kind =
-            ask_kind == "plan_approval" || ask_kind == "plan" || ask_kind == "approval";
+        if ask_kind == "gate_intervention" {
+            return Ok(ArmOutcome::Early(DispatchResult {
+                view: None, success: false, stdout: String::new(),
+                stderr: "门禁介入由宿主触发。普通询问请直接提供 message。".into(),
+                route: "host_rejection:reserved_form".into(),
+            }));
+        }
+        // 宿主登记的正式审批也会显式派发 plan_approval。审查历史不改变普通提问的用途。
+        let is_plan_approval_kind = crate::agent::plan_gate::is_plan_approval_kind(&ask_kind);
 
         if is_plan_approval_kind {
             if let Some(notice) = ask_human_recent_gate_notice(ctx.checkpoint, ctx.step_id) {
@@ -84,20 +89,11 @@ pub(super) async fn dispatch_ask_human(
             ctx.checkpoint.record_asked_question(&ask_msg);
         }
 
-        // 人工仲裁与放行上下文识别：
-        // 明确带有 plan_approval/plan/approval kind，或门禁阻断/审查耗尽显式指示仲裁。
-        let asks_git_operation = ctx.checkpoint.git_destructive_pending.iter().any(|command| ask_msg.contains(command));
-        let is_approval_context = !is_stage_arbitration && !is_manual_final_review && (is_plan_approval_kind || (!asks_git_operation && ( ctx.checkpoint.gate_human_escape_directed
-            || ctx.checkpoint.last_review_blocking_count > 0
-            || (form_val.is_none()
-                && ctx.checkpoint.plan_reviewer_retry_count
-                    >= crate::agent::checkpoint::max_plan_reviewer_rounds()))));
-
         // 若处于仲裁/审批上下文但模型未提供 form，自动补齐 plan_approval 结构化表单，
         // 使得前端直接渲染【批准方案】【打回修改】等可点击卡片，提升人机协作效率。
         let mut final_form_val: Option<serde_json::Value> = if form_val.is_some() {
             form_val.cloned()
-        } else if is_approval_context {
+        } else if is_plan_approval_kind {
             Some(json!({
                 "kind": "plan_approval",
                 "title": "方案与安全审查人工仲裁",
@@ -107,20 +103,16 @@ pub(super) async fn dispatch_ask_human(
             None
         };
 
-        if is_approval_context {
-            // Explicit non-approval questions (credentials, clarification, etc.)
-            // remain available while the configured review is still running.
-            if is_plan_approval_kind || ask_kind.is_empty() {
-                match crate::agent::plan_gate::human_plan_review_material(ctx.checkpoint, ctx.state.inner()) {
-                    Err(result) => return Ok(ArmOutcome::Early(result)),
-                    Ok(Some(material)) => {
-                        if let Some(object)=final_form_val.as_mut().and_then(Value::as_object_mut) {
-                            object.insert("description".into(),json!(&material));
-                        }
-                        waiver_question=material;
+        if is_plan_approval_kind {
+            match crate::agent::plan_gate::human_plan_review_material(ctx.checkpoint, ctx.state.inner()) {
+                Err(result) => return Ok(ArmOutcome::Early(result)),
+                Ok(Some(material)) => {
+                    if let Some(object) = final_form_val.as_mut().and_then(Value::as_object_mut) {
+                        object.insert("description".into(), json!(&material));
                     }
-                    Ok(None) => {}
+                    waiver_question = material;
                 }
+                Ok(None) => {}
             }
             if let Err(reject_msg) = normalize_approval_description(
                 &mut final_form_val, params.get("message").and_then(Value::as_str),
@@ -175,7 +167,7 @@ pub(super) async fn dispatch_ask_human(
         println!("⏸️ [阻塞点] 模型触发 ask_human 挂起，正在死等前端人类唤醒...");
 
         // 方案审批与仲裁挂起时，将阶段设为 AwaitingApproval，供前端及 Checkpoint 呈现等待审批状态
-        if is_approval_context {
+        if is_plan_approval_kind {
             ctx.checkpoint.plan_phase = crate::agent::checkpoint::PlanPhase::AwaitingApproval;
         }
 
@@ -266,7 +258,7 @@ pub(super) async fn dispatch_ask_human(
         }
         ctx.context.add_error_feedback(&format!("【人类回复】{}", reply));
         // 按钮是明确结构化操作；自由文本留给主模型正常下一轮理解。
-        let explicit_plan = (received_human_reply && is_approval_context).then(|| parse_plan_approval_decision(&reply)).flatten();
+        let explicit_plan = (received_human_reply && is_plan_approval_kind).then(|| parse_plan_approval_decision(&reply)).flatten();
         if let Some(approved) = explicit_plan {
             let clean_reply = strip_plan_decision_marker(&reply);
             ctx.checkpoint.apply_explicit_plan_decision(ctx.state.inner(), ctx.context, approved, &waiver_question, &clean_reply);
@@ -275,8 +267,8 @@ pub(super) async fn dispatch_ask_human(
             // 自由文本仍由主模型判断；不重复弹出同一方案。
             ctx.checkpoint.auto_plan_approval_pending = false;
         }
-        if received_human_reply && !is_manual_final_review {
-            ctx.checkpoint.register_human_reply(if is_approval_context {&waiver_question} else {&ask_msg}, &reply, is_approval_context && explicit_plan.is_none());
+        if received_human_reply && !is_manual_final_review && !is_stage_arbitration {
+            ctx.checkpoint.register_human_reply(if is_plan_approval_kind {&waiver_question} else {&ask_msg}, &reply, is_plan_approval_kind && explicit_plan.is_none());
         }
         ctx.checkpoint.begin_planning(ctx.step_id, ctx.context);
         crate::agent::checkpoint::save_checkpoint_and_claim_chats(

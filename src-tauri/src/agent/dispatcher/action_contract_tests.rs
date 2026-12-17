@@ -285,7 +285,7 @@ fn action_contract_fallback_tmp_write_succeeds_without_approving_the_project() {
     );
 
     let source = serde_json::from_value(json!({"tool":"local_file","action":"write","params":{"path":"src/main.rs","content":"fn main() {}"}})).unwrap();
-    assert!(required(&checkpoint, &source));
+    assert!(!required(&checkpoint, &source));
     for mode in [
         PlanExecutionMode::PlanApproval,
         PlanExecutionMode::CrossReview,
@@ -304,7 +304,8 @@ fn action_contract_fallback_tmp_write_succeeds_without_approving_the_project() {
     checkpoint.stages.plan = None;
     checkpoint.triage_verdict = Some(TriageVerdict::fallback("test"));
     checkpoint.stage_review_blockers_open = 1;
-    assert!(crate::agent::plan_gate::stage_blocker_interception(&checkpoint, &f.db).is_some());
+    assert!(!required(&checkpoint, &source));
+    assert_eq!(checkpoint.stage_review_blockers_open, 1);
 }
 
 #[test]

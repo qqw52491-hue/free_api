@@ -260,7 +260,7 @@ impl ContextRenderer {
         // 4.1 尚未派发审查员 —— 探索节奏由模型自定；宿主不按步数催促收敛
         if !gate.reviewer_dispatched {
             return format!(
-                "【方案门禁状态】🔍 交叉审查 (cross_review) | 审查: 尚未派发（预算 {}/{}）\n指引: 首次写入前必须先完成方案审查。{SUBMIT_PLAN_HINT} submit_plan 是顶层独立动作，勿放进 tool/action/params。也可调用 child_reviewer 手动派发；直接写工具将被门禁拦截。若探索中发现任务实际形状与初始分流不符（范围骤扩/方向被证伪），可单独输出 {{\"request_retriage\": {{\"reason\": \"...\", \"unresolved_questions\": [...]}}}} 申请一次独立复核分流。\n\n",
+                "【方案门禁状态】🔍 交叉审查 (cross_review) | 审查: 尚未派发（轮次参考 {}/{}）\n指引: 首次写入前必须先完成方案审查。{SUBMIT_PLAN_HINT} submit_plan 是顶层独立动作，勿放进 tool/action/params。也可调用 child_reviewer 手动派发；直接写工具将被门禁拦截。若探索中发现任务实际形状与初始分流不符（范围骤扩/方向被证伪），可单独输出 {{\"request_retriage\": {{\"reason\": \"...\", \"unresolved_questions\": [...]}}}} 申请一次独立复核分流。\n\n",
                 gate.reviewer_budget_used, gate.reviewer_budget_max
             );
         }
@@ -285,7 +285,7 @@ impl ContextRenderer {
 
         // 4.5 审查结论已回收且无 Blocking 缺陷（等待门禁最终校验放行）
         format!(
-            "【方案门禁状态】🔍 交叉审查 (cross_review) | 审查: 结论已消费（预算 {}/{}）\n指引: 审查结论已研判闭合（无 Blocking 缺陷）；请输出完善后的技术方案，门禁核验通过后放行写入。\n\n",
+            "【方案门禁状态】🔍 交叉审查 (cross_review) | 审查: 结论已消费（轮次参考 {}/{}）\n指引: 未发现当前方案阻塞项。若裁决要求修订或升级，请继续讨论；有效通过后可实施。\n\n",
             gate.reviewer_budget_used, gate.reviewer_budget_max
         )
     }

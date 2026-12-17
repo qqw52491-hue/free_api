@@ -275,7 +275,7 @@ impl TriageVerdict {
             final_review_roles: Vec::new(),
             evidence_policy: "code_refs".to_string(),
             confidence: 0.0,
-            reason: "分流调用失败，任务复杂度未判定；审查保留，写前方案门按实际操作边界判定".to_string(),
+            reason: "未取得有效分流判决。沿用用户目标、工作区和权限，自主调查和规划；可直接实施或按需申请方案、阶段或专项审查。显式配置照常生效".to_string(),
             escalation_triggers: Vec::new(),
             investigation_questions: Vec::new(),
             required_evidence: Vec::new(),
@@ -332,7 +332,7 @@ pub fn merge_brief_into_inputs(
         .filter(|t| !t.is_empty())
         .map(|t| format!("建议重新评估或进入方案审查的情形：{}（升级条件，不是禁止事项）", t)));
     if let Some(reason) = verdict.fallback.as_deref() {
-        reference.push(format!("分流失败后的保守回退：{}；不代表已核实任务复杂度", reason));
+        reference.push(format!("分流失败后的保守回退：{}；不代表已核实任务复杂度。按原目标自主调查和实施，可按需申请审查", reason));
     }
     if !reference.is_empty() {
         reference.push("以上参考不替代用户目标，也不直接变更当前有效的审批、权限或审查状态。".to_string());

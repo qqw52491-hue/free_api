@@ -103,7 +103,7 @@ impl AgentCheckpoint {
                  FROM agent_child_runs WHERE batch_id=?1 AND COALESCE(purpose,'') != 'rebuttal'",
                 rusqlite::params![batch], |row| Ok((row.get(0)?, row.get(1)?)),
             ).map_err(|e| e.to_string())?;
-        if pending > 0 && delivered == 0 && self.stage_review_blockers_open == 0 {
+        if pending > 0 && delivered == 0 && self.stage_batch_without_delivery() {
             self.stage_review_budget_used = self.stage_review_budget_used.saturating_sub(1);
             self.stage_review_baseline_side_effects = self.data.inherited_side_effects_count as u32;
             self.stage_review_shell_baseline = 0;
@@ -128,6 +128,7 @@ impl AgentCheckpoint {
                 context.add_error_feedback(&format!("【人类回复】{}", reply));
             }
             if self.phase == AgentPhase::WaitUser && self.pending.is_none()
+                && !self.waiting_for_gate_intervention()
                 && !self.auto_plan_approval_pending
                 && !self.is_waiting_for_manual_final_review()
                 && self.stage_arbitration.is_none() {
@@ -180,17 +181,16 @@ impl AgentCheckpoint {
         self.stage_review_run_id = None;
         self.stage_review_run_ids.clear();
         self.stage_review_rebuttal_run_id = None;
-        self.stage_review_confrontation_target = None;
         // 失败续跑会清理旧的在途审查；不能把它当成本次已收齐并自动批准。
         self.auto_plan_approval_pending = false;
         self.retry_count = 0;
         self.recent_gate_block_step = None;
-        self.consecutive_gate_blocked = 0;
+        self.reset_gate_rejections();
         self.gate_human_escape_directed = false;
         // 终态预检需重新确认运行期条件；不是免审收据。
         self.pending_finalization = None;
         self.pending_task_failure = None;
-        self.reviewer_dispatches.clear();
+        self.retain_delivered_stage_dispatches();
         self.prepared_instruction = None;
         self.pending_manual_final_review = None;
         self.pending_final_review_takeover = None;

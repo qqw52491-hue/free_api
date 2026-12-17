@@ -442,3 +442,78 @@ fn handoff_readiness_never_substitutes_for_a_delivery_receipt() {
     let db=db();let mut c=context();let mut cp=AgentCheckpoint::new("s".into(),&c);let mut receipt=ready(&c,&cp);receipt.handoff=true;cp.pending_finalization=Some(receipt);
     assert!(commit(&db,&mut cp,&mut c).unwrap_err().contains("不能复用"));no_terminal_rows(&db);
 }
+
+#[tokio::test]
+async fn disabled_final_review_discloses_stage_issues_without_internal_receipts() {
+    use crate::agent::finalization::{delivery_body, evaluate_completion, CompletionMode};
+    use crate::agent::protocol::DeliveryReceipt;
+
+    let db = DbState(Arc::new(Mutex::new(crate::db::init_db(&":memory:".into()).unwrap())));
+    db.0.lock().unwrap().execute(
+        "INSERT INTO chat_sessions (id,title,model_id,created_at,updated_at) VALUES ('s','test','m','now','now')", [],
+    ).unwrap();
+    let mut c = context();
+    let mut cp = AgentCheckpoint::new("s".into(), &c);
+    cp.stages.final_review = Some(false);
+    cp.reviewer_dispatches.insert("internal-run".into(), serde_json::from_value(json!({
+        "model":"internal-model", "params":{"role":"internal-role"}
+    })).unwrap());
+    let receipt = DeliveryReceipt {
+        child_run_id: "internal-run".into(), task_id: "internal-task".into(), attempt_id: 1,
+        kind: "review".into(), purpose: Some("stage_review".into()), status: "succeeded".into(),
+        duration_ms: 1, completion_tokens: 1, prompt_tokens: 1, error_kind: None, raw_text: None,
+        payload: Some(json!({
+            "confidence":"confirmed", "evidence_refs":["internal-evidence"],
+            "findings":[
+                {"id":"internal-F1","severity":"blocking","why":"翻页后记录重复"},
+                {"id":"internal-F2","severity":"blocking","finality":"final_only","current":"空列表没有提示"},
+                {"id":"internal-F3","severity":"suggestion","why":"微调行高"},
+                {"id":"internal-F4","severity":"blocking","why":"已撤回的问题"}
+            ],
+            "withdrawn_findings":["internal-F4"]
+        })),
+    };
+    cp.record_stage_review_receipt(&db, &receipt, false);
+    cp.stage_review_final_only.push("旧移交记录 internal-legacy".into());
+    let internal = cp.stage_handoff().join("\n");
+    cp.reviewer_dispatches.insert("unfinished".into(), cp.reviewer_dispatches["internal-run"].clone());
+    cp.mark_failed("用户停止任务".into(), &c);
+    cp.restore_task_for_entry(&mut c, "继续");
+    assert!(!cp.reviewer_dispatches.contains_key("unfinished"));
+    assert_eq!(cp.stage_handoff().join("\n"), internal);
+    for field in ["internal-evidence", "internal-role", "internal-model", "internal-F1", "internal-F2"] {
+        assert!(internal.contains(field), "{internal}");
+    }
+
+    let app = tauri::test::mock_app();
+    let (_tx, mut rx) = tokio::sync::watch::channel(0);
+    let inst = serde_json::from_value(json!({"tool":"finish","params":{"summary":"列表已更新"}})).unwrap();
+    let root = std::env::temp_dir().join(format!("stage-disclosure-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&root).unwrap();
+    let evaluation = evaluate_completion(
+        app.handle(), &db, &mut c, &mut cp, "run", "s", 1, &root,
+        &crate::agent::reviewer_gatekeeper::GitBaseline::non_git(), chrono::Utc::now(),
+        &crate::agent::router::ModelRoutingConfig::default(), &mut rx, &inst,
+        CompletionMode::Finish, false, false,
+    ).await;
+    assert_eq!(evaluation.receipt.review, ReceiptReview::NotRequired);
+    assert!(evaluation.receipt.is_ready(), "{:?}", evaluation.receipt.blockers);
+    cp.pending_finalization = Some(evaluation.receipt);
+    let mut cp: AgentCheckpoint = serde_json::from_value(serde_json::to_value(&cp).unwrap()).unwrap();
+    let emitted = commit_completed_run(&db, &mut cp, &mut c, "run", "s", &root, "goal", &[], "done", "m").unwrap();
+    let body = delivery_body(&emitted).unwrap();
+    let saved: String = db.0.lock().unwrap().query_row(
+        "SELECT content FROM chat_messages WHERE role='assistant'", [], |row| row.get(0),
+    ).unwrap();
+    assert_eq!(saved, body);
+    for text in [&body, &emitted["delivery_facts"]["notices"].to_string()] {
+        for issue in ["翻页后记录重复", "空列表没有提示", "1 项问题暂无摘要"] {
+            assert_eq!(text.matches(issue).count(), 1, "{text}");
+        }
+        for hidden in ["internal-", "evidence_refs", "latest_verdicts", "微调行高", "已撤回的问题"] {
+            assert!(!text.contains(hidden), "{text}");
+        }
+    }
+    assert_eq!(cp.stage_handoff().join("\n"), internal);
+    std::fs::remove_dir_all(root).unwrap();
+}

@@ -1,4 +1,4 @@
-//! 阶段审查只保存观察事实；阻塞数和连续对质次数从成员历史推导。
+//! 阶段审查只保存观察事实；待核验项从成员历史推导，不限制写入。
 use super::*;
 use crate::agent::child_reviewer::{ReviewFinding, ReviewerDeliveryData};
 use std::collections::{BTreeMap, BTreeSet};
@@ -16,7 +16,7 @@ impl StageArbitration {
         }).collect::<Vec<_>>().join("\n");
         serde_json::json!({
             "kind": "stage_review_arbitration",
-            "title": "允许继续修复这些问题？",
+            "title": "将这些争议交给终审核对？",
             "description": format!("{issues}\n\n{message}\n\n批准后，上列问题移交终审核对。"),
             "request_id": self.id,
         })
@@ -46,11 +46,19 @@ struct StageReceipt {
 #[derive(Default)]
 struct Member {
     findings: BTreeMap<String, ReviewFinding>,
+    origins: BTreeMap<String, String>,
     withdrawn: BTreeSet<String>,
-    deferred: BTreeSet<String>,
-    maintained_rounds: BTreeMap<String, u32>,
     latest_run: String,
     latest_source: Option<ReviewDeliverySource>,
+}
+
+fn clip(text: &str, max: usize) -> String {
+    let mut chars = text.chars();
+    let mut out: String = chars.by_ref().take(max).collect();
+    if chars.next().is_some() {
+        out.push('…');
+    }
+    out
 }
 
 fn task_key(source: &ReviewDeliverySource) -> String {
@@ -63,10 +71,10 @@ fn is_blocking(finding: &ReviewFinding) -> bool {
 }
 
 impl StageReviewState {
-    fn view(&self) -> (u32, Option<String>, Vec<String>, u32, Option<String>) {
+    fn view(&self) -> (u32, Option<String>, Vec<String>) {
         let mut view = self.reduce(false, &mut Vec::new());
         if !self.cleared_through.is_empty() {
-            // 清账只解除中间态写入阻塞，跨阶段移交仍从完整观察历史重算。
+            // 兼容旧清账快照，不能丢掉跨阶段移交。
             view.2 = self.reduce(true, &mut Vec::new()).2;
         }
         view
@@ -89,12 +97,6 @@ impl StageReviewState {
             let member = members.entry(key).or_default();
             member.latest_run = run.clone();
             member.latest_source = Some(receipt.source.clone());
-            let previous_blockers: BTreeSet<_> = member
-                .findings
-                .iter()
-                .filter(|(id, f)| is_blocking(f) && !member.deferred.contains(*id))
-                .map(|(id, _)| id.clone())
-                .collect();
             let mut withdrawn: BTreeSet<_> = receipt
                 .delivery
                 .withdrawn_findings
@@ -115,8 +117,7 @@ impl StageReviewState {
             for id in &withdrawn {
                 member.withdrawn.insert(id.clone());
                 member.findings.remove(id);
-                member.maintained_rounds.remove(id);
-                member.deferred.remove(id);
+                member.origins.remove(id);
             }
             for (index, finding) in receipt.delivery.findings.iter().enumerate() {
                 if withdrawn.contains(&finding.id) {
@@ -127,108 +128,39 @@ impl StageReviewState {
                 } else {
                     finding.id.clone()
                 };
-                if !is_blocking(finding) {
-                    member.maintained_rounds.remove(&id);
-                    member.deferred.remove(&id);
-                }
                 member.withdrawn.remove(&id);
+                member.origins.insert(id.clone(), run.clone());
                 member.findings.insert(id, finding.clone());
-            }
-            let active: Vec<_> = member
-                .findings
-                .iter()
-                .filter(|(id, finding)| is_blocking(finding) && !member.deferred.contains(*id))
-                .map(|(id, _)| id.clone())
-                .collect();
-            if receipt.rebuttal {
-                // 计数属于具体发现。新问题首次出现、遗漏旧问题都不证明维持了旧异议。
-                let maintained: BTreeSet<_> = receipt
-                    .delivery
-                    .findings
-                    .iter()
-                    .filter(|f| is_blocking(f))
-                    .map(|f| f.id.as_str())
-                    .chain(
-                        receipt.delivery.objection_verdicts.iter()
-                            .filter(|v| v.verdict.eq_ignore_ascii_case("maintain"))
-                            .map(|v| v.finding_id.as_str()),
-                    )
-                    .collect();
-                for id in active {
-                    if !previous_blockers.contains(&id) || !maintained.contains(id.as_str()) {
-                        continue;
-                    }
-                    let rounds = member.maintained_rounds.entry(id.clone()).or_default();
-                    *rounds += 1;
-                    // 沿用两轮明确维持后移交终审的策略，不借用其他发现的轮次。
-                    if *rounds >= 2 {
-                        member.deferred.insert(id.clone());
-                        member.maintained_rounds.remove(&id);
-                    }
-                }
             }
         }
         members
     }
 
-    fn reduce(&self, include_cleared: bool, open_findings: &mut Vec<(String, String, String, String)>) -> (u32, Option<String>, Vec<String>, u32, Option<String>) {
+    fn reduce(&self, include_cleared: bool, open_findings: &mut Vec<(String, String, String, String)>) -> (u32, Option<String>, Vec<String>) {
         let members = self.members(include_cleared);
         let mut final_only = BTreeSet::new();
         let mut count = self.legacy_blockers;
         let mut source = None;
-        let mut rounds = 0;
-        let mut target = None;
-        for (key, mut member) in members {
+        for (key, member) in members {
+            let Some(owner) = &member.latest_source else { continue };
             for (id, finding) in &member.findings {
-                if is_blocking(finding) && !member.deferred.contains(id) {
-                    if self.arbitrated.get(&key).and_then(|ids| ids.get(id)) == Some(&member.latest_run) {
-                        final_only.insert(format!("【人工仲裁移交终审】[审查 {}] {}", member.latest_run, finding.display_line()));
-                        member.deferred.insert(id.clone());
-                    } else {
-                        open_findings.push((key.clone(), member.latest_run.clone(), id.clone(), finding.display_line()));
-                    }
+                if !finding.severity.eq_ignore_ascii_case("blocking") { continue; }
+                let arbitrated = self.arbitrated.get(&key).and_then(|ids| ids.get(id)) == Some(&member.latest_run);
+                if is_blocking(finding) && !arbitrated {
+                    open_findings.push((key.clone(), member.latest_run.clone(), id.clone(), finding.display_line()));
+                    count += 1;
+                    source = Some(member.latest_run.clone());
+                } else {
+                    let kind = if arbitrated { "人工仲裁移交终审" } else { "阶段审查移交" };
+                    final_only.insert(format!(
+                        "【{kind}】[批次 {} / 审查任务 {} / 回执 {}] {}",
+                        owner.batch_id.as_deref().unwrap_or("来源未知"), owner.task_id,
+                        member.latest_run, finding.display_line(),
+                    ));
                 }
-            }
-            if let Some(owner) = member.latest_source.as_ref() {
-                for (id, finding) in &member.findings {
-                    if finding.severity.eq_ignore_ascii_case("blocking")
-                        && (finding.finality.eq_ignore_ascii_case("final_only") || (member.deferred.contains(id) && self.arbitrated.get(&key).and_then(|ids| ids.get(id)) != Some(&member.latest_run)))
-                    {
-                        let kind = if member.deferred.contains(id) {
-                            "对质未撤回自动降级"
-                        } else {
-                            "阶段审查移交"
-                        };
-                        final_only.insert(format!(
-                            "【{kind}】[批次 {} / 审查任务 {}] {}",
-                            owner.batch_id.as_deref().unwrap_or("来源未知"), owner.task_id,
-                            finding.display_line(),
-                        ));
-                    }
-                }
-            }
-            let open = member
-                .findings
-                .iter()
-                .filter(|(id, f)| is_blocking(f) && !member.deferred.contains(*id))
-                .count() as u32;
-            count += open;
-            if open > 0 {
-                source = Some(member.latest_run);
-            }
-            let member_rounds = member.maintained_rounds.values().copied().max().unwrap_or(0);
-            if member_rounds > rounds {
-                rounds = member_rounds;
-                target = Some(key);
             }
         }
-        (
-            count,
-            source,
-            final_only.into_iter().collect(),
-            rounds,
-            target,
-        )
+        (count, source, final_only.into_iter().collect())
     }
 
     fn clear(&mut self) {
@@ -246,7 +178,7 @@ impl AgentCheckpoint {
     pub(crate) fn apply_stage_arbitration_reply(&mut self, reply: &str) -> Option<usize> {
         let request = self.stage_arbitration.as_ref()?;
         let approved = reply.trim_end().ends_with(&format!("<!--stage-review-approval:{}-->", request.id));
-        if !approved && reply.trim() != "【阶段仲裁】不批准继续修复。" {
+        if !approved && !matches!(reply.trim(), "【阶段仲裁】不批准继续修复。" | "【阶段仲裁】保留原记录。") {
             return None;
         }
         let request = self.stage_arbitration.take().unwrap();
@@ -260,6 +192,11 @@ impl AgentCheckpoint {
                 self.stage_review_state = Some(self.hydrate_stage_review_state(db, "", &source));
             }
         }
+    }
+
+    pub(crate) fn has_stage_member(&self, source: &ReviewDeliverySource) -> bool {
+        self.stage_review_state.as_ref().is_some_and(|state| state.receipts.values()
+            .any(|receipt| receipt.source.same_task(source)))
     }
 
     pub(crate) fn stage_arbitration_findings(&self) -> Vec<(String, String, String, String)> {
@@ -278,11 +215,9 @@ impl AgentCheckpoint {
             state.arbitrated.entry(member.clone()).or_default().insert(id.clone(), run.clone());
             applied += 1;
         }
-        let (count, source, final_only, rounds, target) = state.view();
+        let (count, source, final_only) = state.view();
         self.stage_review_blockers_open = count;
         self.stage_review_blocker_source_run_id = source;
-        self.stage_review_confrontation_failures = rounds;
-        self.stage_review_confrontation_target = target;
         self.stage_review_final_only.retain(|line| !state.final_only_projection.contains(line));
         state.final_only_projection = final_only.iter().cloned().collect();
         self.stage_review_final_only.extend(final_only);
@@ -378,15 +313,13 @@ impl AgentCheckpoint {
                     rebuttal,
                 });
         }
-        let (count, source_run, final_only, rounds, target) = state.view();
+        let (count, source_run, final_only) = state.view();
         self.stage_review_blockers_open = count;
         self.stage_review_blocker_source_run_id = source_run.or_else(|| {
             (state.legacy_blockers > 0)
                 .then(|| self.stage_review_blocker_source_run_id.clone())
                 .flatten()
         });
-        self.stage_review_confrontation_failures = rounds;
-        self.stage_review_confrontation_target = target;
         state.final_only_projection = final_only.iter().cloned().collect();
         self.stage_review_final_only.extend(final_only);
         let carry_note = if legacy_carry {
@@ -399,15 +332,85 @@ impl AgentCheckpoint {
         }
     }
 
-    /// 人工放行、旧阶段清账及新批次切换均明确退出旧投影，不让后续回执重放旧计数。
-    pub(crate) fn clear_stage_review_blockers(&mut self) {
-        self.stage_review_state
-            .get_or_insert_with(Default::default)
-            .clear();
-        self.stage_review_blockers_open = 0;
-        self.stage_review_blocker_source_run_id = None;
-        self.stage_review_confrontation_failures = 0;
-        self.stage_review_confrontation_target = None;
+    /// 续跑不复用旧派发任务，但终审核对已收到的阶段发现仍需模型和角色来源。
+    pub(super) fn retain_delivered_stage_dispatches(&mut self) {
+        let state = self.stage_review_state.as_ref();
+        self.reviewer_dispatches.retain(|run, _| state.is_some_and(|s| s.receipts.contains_key(run)));
+    }
+
+    /// 旧批次留下的待核验问题不占用新批次的故障退款。旧快照无法确定归属时保留原计数。
+    pub(super) fn stage_batch_without_delivery(&self) -> bool {
+        let Some(state) = &self.stage_review_state else {
+            return self.stage_review_blockers_open == 0;
+        };
+        state.legacy_blockers == 0 && !state.receipts.values().any(|receipt| {
+            !receipt.rebuttal && receipt.source.batch_id == self.stage_review_batch_id
+        })
+    }
+
+    /// 用户只看仍待核验的问题。旧移交文本可能含内部标识和证据，不能原样展示。
+    pub(crate) fn stage_issue_summaries(&self) -> (usize, Vec<String>) {
+        let count = self.stage_review_blockers_open as usize + self.stage_review_final_only.len();
+        let mut lines = Vec::new();
+        if count == 0 {
+            return (0, lines);
+        }
+        if let Some(state) = &self.stage_review_state {
+            // 与终审共用撤回、降级后的视图。人工移交和 final_only 项仍待独立核验。
+            for member in state.members(false).into_values() {
+                for finding in member.findings.into_values() {
+                    if !finding.severity.eq_ignore_ascii_case("blocking") {
+                        continue;
+                    }
+                    let Some(text) = [finding.why, finding.current, finding.suggestion]
+                        .into_iter().find(|s| !s.trim().is_empty()) else { continue };
+                    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+                    lines.push(clip(&text, 160));
+                }
+            }
+        }
+        let missing = count.saturating_sub(lines.len());
+        if missing > 0 {
+            lines.push(format!("有 {missing} 项问题暂无摘要，仍需核验。"));
+        }
+        (count, lines)
+    }
+
+    /// 复用回执历史生成终审材料。旧快照只有计数时披露缺口，不虚构问题或认定已解决。
+    pub(crate) fn stage_handoff(&self) -> Vec<String> {
+        let mut lines = self.stage_review_final_only.clone();
+        let mut identified = 0;
+        if let Some(state) = &self.stage_review_state {
+            for (key, member) in state.members(false) {
+                for (id, finding) in member.findings {
+                    if !is_blocking(&finding)
+                        || state.arbitrated.get(&key).and_then(|ids| ids.get(&id)) == Some(&member.latest_run)
+                    {
+                        continue;
+                    }
+                    identified += 1;
+                    let run = &member.origins[&id];
+                    let delivery = &state.receipts[run].delivery;
+                    let mut detail = serde_json::json!({
+                        "finding": finding,
+                        "evidence_refs": delivery.evidence_refs,
+                        "missing_evidence": delivery.missing_evidence,
+                        "latest_verdicts": state.receipts[&member.latest_run].delivery.objection_verdicts,
+                    });
+                    if let Some(snapshot) = self.reviewer_dispatches.get(run) {
+                        detail["model"] = serde_json::json!(snapshot.model);
+                        detail["role"] = snapshot.params["role"].clone();
+                    }
+                    lines.push(format!("[批次/任务 {key} · 回执 {run} · {id} · 最新 {}] {detail}", member.latest_run));
+                }
+            }
+        }
+        let unknown = self.stage_review_blockers_open.saturating_sub(identified);
+        if unknown > 0 {
+            lines.push(format!("旧阶段审查有 {unknown} 项重大问题待核验，详情未完整恢复，来源回执 {}。",
+                self.stage_review_blocker_source_run_id.as_deref().unwrap_or("未知")));
+        }
+        lines
     }
 }
 
@@ -418,14 +421,6 @@ impl AgentCheckpoint {
         &self,
         context: &crate::agent::context::SandwichContext,
     ) -> Option<String> {
-        let clip = |s: &str, max| {
-            let mut chars = s.chars();
-            let mut out: String = chars.by_ref().take(max).collect();
-            if chars.next().is_some() {
-                out.push('…');
-            }
-            out
-        };
         let mut rows = Vec::new();
         let baseline = if let Some(batch) = self.stage_review_batch_id.as_ref() {
             if let Some(state) = &self.stage_review_state {
@@ -447,7 +442,7 @@ impl AgentCheckpoint {
                             == Some(&member.latest_run)
                         {
                             "人工移交终审"
-                        } else if member.deferred.contains(id) || f.finality.eq_ignore_ascii_case("final_only") {
+                        } else if f.finality.eq_ignore_ascii_case("final_only") {
                             "留待终审核对"
                         } else {
                             "按当前证据复核"

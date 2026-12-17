@@ -65,6 +65,15 @@ pub(super) async fn dispatch_child_reviewer(
                 route: "plan:review_disabled".into(),
             }));
         }
+        if !ad_hoc && (ctx.checkpoint.plan_review_pending_count(ctx.state.inner()) > 0
+            || crate::agent::child_reviewer::has_running_plan_children(ctx.state.inner(), ctx.parent_run_id))
+        {
+            return Ok(ArmOutcome::Early(DispatchResult {
+                view: None, success: false, stdout: String::new(),
+                stderr: "已有正式方案审查在途或尚未回收，请先用 wait_jobs 取得本批结论。".into(),
+                route: "plan_gatekeeper:need_wait_reviewer_jobs".into(),
+            }));
+        }
         let review_models = crate::agent::review_team::ReviewModels::load(
             ctx.state.inner(), ctx.final_session_id, &ctx.model_routing.disabled_role_cards,
         )?;
@@ -73,9 +82,7 @@ pub(super) async fn dispatch_child_reviewer(
         // 方案审查轮数上限只约束批准前的方案审查讨论；
         // 已批准后的 child_reviewer 属于交付验证等其他用途，不消耗该预算、也不改变方案阶段。
         if !ad_hoc && !ctx.checkpoint.plan_phase.is_approved() {
-            if ctx.checkpoint.plan_reviewer_retry_count
-                >= crate::agent::checkpoint::max_plan_reviewer_rounds()
-            {
+            if ctx.checkpoint.reserve_plan_review_round().is_err() {
                 let limit_msg = crate::agent::gate_messages::reviewer_retry_limit();
                 let result = DispatchResult { view: None,
                     stdout: String::new(),
@@ -109,14 +116,7 @@ pub(super) async fn dispatch_child_reviewer(
                 return Ok(ArmOutcome::Early(result));
             }
 
-            // 仅在尚未批准时进入审查中阶段；若已批准，保留 Approved 状态，避免后续补充审查打回 Reviewing 阻塞修改
-            if !ctx.checkpoint.plan_phase.is_approved() {
-                ctx.checkpoint.plan_phase = crate::agent::checkpoint::PlanPhase::Reviewing;
-            }
-            // 统一走 reserve：与反驳对质共用同一预扣入口，预算语义单一事实源
-            if ctx.checkpoint.reserve_plan_review_round().is_err() {
-                // 上方已做过上限检查，正常不会到这里；兜底不递增
-            }
+            ctx.checkpoint.plan_phase = crate::agent::checkpoint::PlanPhase::Reviewing;
         }
 
         let routing = crate::agent::router::AgentRouter::route_for_role(
@@ -498,9 +498,7 @@ pub(super) async fn dispatch_child_reviewer(
             }
         }
 
-        // 一个审查任务都没起来（角色卡未授权/不存在、参数非法等）时回滚本轮审查预算：
-        // 否则失败也会消耗仅有的 2 轮额度，额度耗尽后派发被限流、结论又永远收不到，
-        // 交叉审查模式将陷入「既派不出、也写不了」的永久阻塞。
+        // 未实际派发时退回本轮预扣，保留原有消费状态。
         if !ad_hoc && success_count == 0 && !ctx.checkpoint.plan_phase.is_approved() {
             ctx.checkpoint.rollback_plan_review_dispatch(pre_dispatch_consumed);
         }

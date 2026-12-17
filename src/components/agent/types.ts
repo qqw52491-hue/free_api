@@ -79,7 +79,7 @@ export interface AgentSessionTelemetry {
     contextWindow: number;
     contextUsagePercent: number;
 }
-export type AgentHumanFormKind = "single_select" | "multi_select" | "confirm" | "file_picker" | "text" | "custom_html" | "plan_approval" | "stage_review_arbitration" | "manual_final_review_finding" | "final_review_takeover";
+export type AgentHumanFormKind = "single_select" | "multi_select" | "confirm" | "file_picker" | "text" | "custom_html" | "plan_approval" | "gate_intervention" | "stage_review_arbitration" | "manual_final_review_finding" | "final_review_takeover";
 export interface AgentHumanFormOption {
     id: string;
     label: string;

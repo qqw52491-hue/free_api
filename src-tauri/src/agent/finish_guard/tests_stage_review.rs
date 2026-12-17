@@ -8,7 +8,7 @@ mod tests_inner {
     use crate::agent::review_contract::ReviewObligation;
 
     #[test]
-    fn stage_review_blockers_intercept_writes_even_when_plan_approved() {
+    fn stage_review_keeps_findings_without_intercepting_writes() {
         let temp_dir = std::env::temp_dir().join(format!("gatekeeper-stage-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&temp_dir).unwrap();
         let conn = crate::db::init_db(&temp_dir.join("test.db")).unwrap();
@@ -21,22 +21,11 @@ mod tests_inner {
         checkpoint.stage_review_blockers_open = 2;
         checkpoint.stage_review_final_only = vec!["F9: 收尾前必须修复".to_string()];
 
-        // 方案已批准，但阶段审查的 regardless 拦截仍然生效
-        let rej = crate::agent::loop_runner::check_pre_write_gatekeeper(
+        assert!(crate::agent::loop_runner::check_pre_write_gatekeeper(
             &mut checkpoint, &context, &db, "test_run", 5, false,
-        );
-        assert!(rej.is_some());
-        let rej = rej.unwrap();
-        assert_eq!(rej.route, "stage_review:blocking_open");
-        assert!(rej.stderr.contains("resume_child"), "必须给出对质解套路径");
-        assert!(rej.stderr.contains("final_only"), "final_only 记账要随拦截文案带出");
-
-        // 清零后放行
-        checkpoint.stage_review_blockers_open = 0;
-        let pass = crate::agent::loop_runner::check_pre_write_gatekeeper(
-            &mut checkpoint, &context, &db, "test_run", 6, false,
-        );
-        assert!(pass.is_none());
+        ).is_none());
+        assert_eq!(checkpoint.stage_review_blockers_open, 2);
+        assert!(checkpoint.stage_handoff().join("").contains("F9"));
 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
@@ -95,13 +84,10 @@ mod tests_inner {
         assert_eq!(checkpoint.plan_reviewer_retry_count, 1);
         assert!(!checkpoint.plan_reviewer_consumed);
 
-        // 到达上限后：反驳对质的预扣必须被拒绝，预算永不被旁路击穿
         checkpoint.plan_reviewer_retry_count = crate::agent::checkpoint::MAX_PLAN_REVIEWER_RETRIES;
-        assert!(checkpoint.reserve_plan_review_round().is_err());
-        assert_eq!(
-            checkpoint.plan_reviewer_retry_count,
-            crate::agent::checkpoint::MAX_PLAN_REVIEWER_RETRIES
-        );
+        checkpoint.reserve_plan_review_round().unwrap();
+        assert_eq!(checkpoint.plan_reviewer_retry_count, 3);
+        assert!(!checkpoint.plan_reviewer_consumed);
     }
 
     #[test]

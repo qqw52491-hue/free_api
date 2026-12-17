@@ -687,7 +687,9 @@ pub(crate) async fn run_agent_main_loop_in_workspace_inner(
             if cp.phase == AgentPhase::Failed {
                 cp.retire_stopped_stage_wait(state.inner())?;
             }
-            cp.restore_task_for_entry(&mut context, &goal);
+            // 门禁卡片的回复由下方专用恢复分支处理，避免再作为普通回复注入。
+            let gate_reply = matches!(task_start_mode, Some(crate::agent::conversation::TaskStartMode::GateReply(_)));
+            cp.restore_task_for_entry(&mut context, if gate_reply { "" } else { &goal });
             match cp.retire_interrupted_plan_wait(state.inner(), &run_id, &mut context) {
                 Ok(true) => {
                     let _ = app.emit_agent_log(
@@ -971,6 +973,9 @@ pub(crate) async fn run_agent_main_loop_in_workspace_inner(
             format!("🧭 任务分流: {} — {}", verdict.route, verdict.reason)
         };
         let _ = app.emit_agent_log(&final_session_id, log_line);
+        if verdict.fallback.is_some() {
+            context.add_host_feedback(&verdict.reason);
+        }
         // 需求歧义判决：提示模型先 ask_human 澄清，澄清前不要写文件（仅注入提示，不改门禁）
         if verdict.needs_user_clarification() {
             context.turns_history.push(crate::agent::context::ChatMessage {
@@ -1297,6 +1302,23 @@ pub(crate) async fn run_agent_main_loop_in_workspace_inner(
             if checkpoint.auto_plan_approval_pending
                 && recovered_instruction.as_ref().is_some_and(|i| i.submit_plan.is_some() || i.get_tool().eq_ignore_ascii_case("request_plan_review")) {
                 recovered_instruction = None;
+            }
+        }
+        RecoveryDecision::ResumeWaiting if checkpoint.waiting_for_gate_intervention() => {
+            let stop = if matches!(task_start_mode, Some(crate::agent::conversation::TaskStartMode::GateReply(_))) {
+                checkpoint.apply_gate_reply(state.inner(), &run_id, &mut context, &goal)?
+            } else {
+                wait_for_gate_intervention(
+                    &app, state.inner(), &final_session_id, &run_id, &mut run_machine,
+                    &mut checkpoint, &mut context, &mut rx,
+                ).await?
+            };
+            if let Some(reason) = stop {
+                finish_interrupted_run(
+                    &app, state.inner(), &final_session_id, &run_id, &goal, &run_trace_steps,
+                    &mut checkpoint, &context, &mut run_machine, reason,
+                ).await?;
+                return Ok(());
             }
         }
         RecoveryDecision::ResumeWaiting if checkpoint.is_waiting_for_manual_final_review() => {

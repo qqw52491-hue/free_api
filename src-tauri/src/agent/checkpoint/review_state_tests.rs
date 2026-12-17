@@ -719,21 +719,14 @@ async fn old_batch_withdrawal_cannot_close_current_batch_f1() {
 }
 
 #[tokio::test]
-async fn exhausted_resume_budget_creates_no_orphan_and_preserves_effective_state() {
+async fn soft_budget_allows_resume_without_self_approval() {
     let mut f = Fixture::new(MockReviewer::new(vec![withdrawn()]).await, true).await;
     f.cp.plan_reviewer_retry_count = max_plan_reviewer_rounds();
     let b = f.b.clone();
-    let error = f.resume(&b).err().unwrap();
-    assert_eq!(error.route, "plan_gatekeeper:reviewer_retry_limit");
+    let id = f.resume(&b).unwrap_or_else(|e| panic!("{}", e.message));
+    assert!(!f.cp.plan_phase.is_approved());
     assert_eq!(f.cp.last_review_blocking_count, 2);
-    let count: i64 = f
-        .mock
-        .db
-        .0
-        .lock()
-        .unwrap()
-        .query_row("SELECT COUNT(*) FROM agent_child_runs", [], |r| r.get(0))
-        .unwrap();
-    assert_eq!(count, 3);
-    assert!(f.mock.requests.lock().unwrap().is_empty());
+    f.mock.wait_terminal(&id).await;
+    f.consume(&id).await;
+    assert_eq!(f.cp.plan_stage_blocking_count(), 1);
 }

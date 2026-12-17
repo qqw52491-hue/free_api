@@ -117,6 +117,7 @@ pub(super) async fn turn_main<'a, 'b>(
             && !checkpoint.auto_plan_approval_pending
             && checkpoint.plan_phase == crate::agent::checkpoint::PlanPhase::Exploring
             && checkpoint.retriage_used == 0
+            && crate::agent::retriage::retriage_limit() != Some(0)
             && checkpoint.step_id >= milestone
         {
             let revision = crate::agent::retriage::run_retriage(
@@ -526,36 +527,6 @@ pub(super) async fn turn_main<'a, 'b>(
         }
         // 结构化路由信号：按真实 DispatchResult 记录成功/失败（替代对反馈文本 ❌ 的脆弱匹配）
         context.record_step_outcome(result.success);
-        // P3 降级逃生口：跨门禁死锁——写门禁拦截→文案指引 ask_human→冷却/配额拒绝→回门禁
-        // 再被拦的推诿循环中，每步派发都只产出门禁拒绝而零真实进展（无真人在 ask_human
-        // 那头时此循环永不收敛）。连续达到阈值即改写为 RUN_INTERRUPTED_ROUTE 借
-        // finish_interrupted_run 强制降级收尾：标记失败、持久化检查点与轨迹、取消子任务，
-        // 留事故记录可查可续，而不是无限空转烧 token。任何一步真实产出即清零，
-        // 不影响正常门禁的"拦一次→照做→放行"节奏。
-        if is_gate_block_route(&result.route) {
-            checkpoint.consecutive_gate_blocked =
-                checkpoint.consecutive_gate_blocked.saturating_add(1);
-            if checkpoint.consecutive_gate_blocked >= MAX_CONSECUTIVE_GATE_BLOCKS {
-                let reason = format!(
-                    "【宿主强制降级终止】连续 {} 次派发均被门禁/求助拒绝且无任何有效产出，判定为跨门禁死锁（写门禁拦截 + 审查预算耗尽 + ask_human 冷却/配额互相推诿，且人工通道无人值守）。未决阻断：阶段审查 {} 项、计划审查已重试 {} 次、阶段审查已重试 {} 次；最后拒绝路由 {}。已完成的步骤、证据与工作区改动仍保留在轨迹与检查点中，可人工介入后续跑。",
-                    checkpoint.consecutive_gate_blocked,
-                    checkpoint.stage_review_blockers_open,
-                    checkpoint.plan_reviewer_retry_count,
-                    checkpoint.reviewer_retry_count,
-                    result.route,
-                );
-                println!("🛑 [GateDeadlock] {}", reason);
-                result = DispatchResult {
-                    view: None,
-                    success: true,
-                    stdout: reason,
-                    stderr: String::new(),
-                    route: RUN_INTERRUPTED_ROUTE.to_string(),
-                };
-            }
-        } else {
-            checkpoint.consecutive_gate_blocked = 0;
-        }
         if result.route == RUN_INTERRUPTED_ROUTE {
             finish_interrupted_run(
                 &app,
@@ -863,6 +834,7 @@ pub(super) async fn turn_main<'a, 'b>(
         let finish_gate_requested = is_finish || is_prepare_finish;
         let completion_generation = *interrupt_rx.borrow();
         let mut finish_challenged = false;
+        let mut rejected_review = None;
         let mut finish_observation = None;
         let late_messages = if finish_gate_requested && result.success {
             crate::agent::channel::set_supplements_closed(&run_id, true);
@@ -1012,6 +984,8 @@ pub(super) async fn turn_main<'a, 'b>(
                 output_text = format!("交付未提交：仍有 {} 项未满足的验收条件。\n{}\n请补正上列事项后重新 prepare_finish 或 finish；确实无法完成时可如实结束为未完成。",
                     receipt.blockers.len(), receipt.blockers.iter().map(|b| format!("- {}", b)).collect::<Vec<_>>().join("\n"));
                 if matches!(receipt.review, crate::agent::finalization::ReceiptReview::Failed { .. }) {
+                    // finish 派发成功只表示收到了草稿。只传递本次正式交付被打回的裁决。
+                    rejected_review = evaluation.review_result;
                     // 宿主反馈已经带回审查意见。完整回执仍用于界面和持久化。
                     finish_observation = Some("交付未提交。审查结论及修复要求见本轮宿主反馈。");
                 }
@@ -1331,6 +1305,7 @@ pub(super) async fn turn_main<'a, 'b>(
         } else {
             // 被质询或失败的 finish 也要推进 durable cursor，恢复后继续下一轮而不是误判终态。
             checkpoint.complete_step(step_id, &context);
+            checkpoint.record_gate_result(&result, rejected_review.as_ref(), &context);
             let mut shell_jobs = Vec::new();
             if let Some(view) = result.view.as_ref() {
                 if let Some(id) = view.get("completed_shell_job_id").and_then(serde_json::Value::as_str) {
@@ -1441,6 +1416,18 @@ pub(super) async fn turn_main<'a, 'b>(
         )
         .map_err(|e| e.to_string())?;
 
+        if checkpoint.waiting_for_gate_intervention() {
+            if let Some(reason) = wait_for_gate_intervention(
+                &app, state.inner(), &final_session_id, &run_id, &mut run_machine,
+                &mut checkpoint, &mut context, &mut rx,
+            ).await? {
+                finish_interrupted_run(
+                    &app, state.inner(), &final_session_id, &run_id, &goal, &run_trace_steps,
+                    &mut checkpoint, &context, &mut run_machine, reason,
+                ).await?;
+                return Ok(ControlFlow::Break(None));
+            }
+        }
         sleep(Duration::from_millis(500)).await;
         ControlFlow::Continue(())
     };

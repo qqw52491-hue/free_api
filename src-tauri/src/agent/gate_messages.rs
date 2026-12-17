@@ -85,20 +85,9 @@ pub fn cross_review_revisions_required(budget_exhausted: bool) -> String {
     let next = if budget_exhausted {
         "审查预算已耗尽；可调用 ask_human(kind: 'plan_approval')，将方案与审查分歧交给用户裁决。"
     } else {
-        "请根据已收到的具体审查意见修订方案，再提交 submit_plan；如有分歧，可附证据复审或向用户申请裁决。"
+        "请根据已收到的具体审查意见修订方案，再提交 submit_plan；如有分歧，可附证据复审或用 ask_human(kind: 'plan_approval') 向用户申请裁决。"
     };
     format!("【方案操作尚未执行】审查员的生效裁决为 rebuttal（要求修订），尚未批准当前方案。\n{}", next)
-}
-
-/// 全自动模式：首轮未完成只读排查与方案阐述即尝试写入
-pub fn auto_mode_need_plan() -> String {
-    "【⚠️ 门禁保护触发：写入已被拦截，目标文件未受任何修改！】\n\
-     【原因】首轮未完成只读排查与方案阐述前尝试直接调用了写代码工具。\n\
-     【必须执行的操作】：\n\
-     1. 优先通过只读工具（如 read_file/grep_search）排查代码并排除错误假设，锁定唯一根因；\n\
-     2. 输出清晰的技术方案与反证推演说明；\n\
-     3. 按配置用 submit_plan 登记方案，需要讨论时再 request_plan_review。\n\
-     方案确认后再执行修改。严禁盲目写入或未写代码假装完成！".to_string()
 }
 
 /// 交叉审查模式：并发审查任务尚未齐套（齐套屏障拦截）
@@ -199,28 +188,11 @@ pub fn delegated_write_paused(reason: &str) -> String {
 
 /// 方案审查轮次预算耗尽的统一提示（常规派发与反驳对质共用）
 pub fn reviewer_retry_limit() -> String {
-    "【❌ 操作受限：方案审查轮数已达上限（2 轮）】\n\
+    "【❌ 操作受限：方案审查轮数已达用户配置上限】\n\
      禁止继续派发审查子 Agent。\n\
      【必须执行的操作】：\n\
      请综合已有审查建议，整理最终技术方案并调用 ask_human（kind: 'plan_approval'）呈报给用户进行人工审批。\n\
      用户在界面批准后，前置门禁将立即解除并放行代码写入。".to_string()
-}
-
-/// 阶段级审查：上一阶段的 blocking_regardless 异议未解决，拦截继续写入。
-/// 解套路径 = resume_child 对质（审查者撤回后自动放行），或 ask_human 人工仲裁放行。
-pub fn stage_review_blocking_open(count: u32, stage_run_id: &str, final_only_summary: &str) -> String {
-    let mut text = format!(
-        "【❌ 执行失败：写入已被拦截，目标文件未做任何修改！】\n\
-         【原因】上一阶段存在 {} 条未解决的 blocking_regardless 异议。\n\
-         【必须执行的操作】：\n\
-         - 路径 1（对质复核）：已有新证据表明原发现不成立或修复已生效时，调用 resume_child（child_run_id: \"{}\"），逐条提交发现编号和证据；全部阻塞异议撤回后自动放行。修复计划不代表写入已完成；\n\
-         - 路径 2（人工仲裁）：若认可发现但修复写入也被拦截，或与审查者存在分歧，调用 ask_human（kind: stage_review_arbitration）向用户说明相关发现、受阻改动、修复方案及验证方法，请求裁决。\n",
-        count, stage_run_id
-    );
-    if !final_only_summary.is_empty() {
-        text.push_str(&format!("\n【final_only 记账（不拦截，但最终交付前必须解决）】\n{}\n", final_only_summary));
-    }
-    text
 }
 
 /// 方案审查未通过且未发生任何写入时尝试 finish 逃避代码写入的拦截提示

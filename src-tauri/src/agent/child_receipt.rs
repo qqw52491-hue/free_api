@@ -320,11 +320,11 @@ pub(crate) async fn reduce_child_receipt(
     // ── 阶段审查/对质回执：独立语义（不占方案审查预算，infra 失败视为未审）──
     // 归属判定由台账 purpose/batch_id 推导（含已交付成员——对质目标是交付过的审查员）
     if checkpoint.is_stage_review_target(env.db, &receipt.child_run_id) {
-        let oracle_index = crate::agent::eval_oracle::query_active_progress()
-            .await
-            .map(|(idx, _, _)| idx as u32);
-        let outcome =
-            crate::agent::stage_review::apply_stage_receipt(checkpoint, env.db, receipt, oracle_index);
+        let mut outcome =
+            crate::agent::stage_review::apply_stage_receipt(checkpoint, env.db, receipt, None);
+        if checkpoint.stage_review_budget_used >= crate::agent::checkpoint::MAX_STAGE_REVIEWS {
+            outcome.note.push_str(&review_cost_notice(env, checkpoint, true));
+        }
         return ReceiptEffects {
             model_text: format!(
                 "【📋 阶段审查 (child_run_id: {})】\n{}{}",
@@ -386,6 +386,9 @@ pub(crate) async fn reduce_child_receipt(
         }
         "review" => {
             effects.model_text = reduce_reviewer_receipt(env, checkpoint, context, receipt, &mut effects).await;
+            if checkpoint.plan_reviewer_retry_count >= crate::agent::checkpoint::MAX_PLAN_REVIEWER_RETRIES {
+                effects.model_text.push_str(&review_cost_notice(env, checkpoint, false));
+            }
             if effects.redispatched_to.is_some() {
                 return effects;
             }
@@ -432,6 +435,32 @@ fn review_scorecard_description(sc: &crate::agent::child_reviewer::ReviewScoreca
 }
 
 /// 审查者（review）回执处理：故障转移 → infra 记账退款 → 交付聚合。
+/// 仅在到达建议轮数后附在实际回执上。多人审查按成员累计耗时，不当作墙钟时间。
+fn review_cost_notice(env: &ReceiptEnv<'_>, cp: &AgentCheckpoint, stage: bool) -> String {
+    let (label, rounds, limit, pending) = if stage {
+        ("阶段", cp.stage_review_budget_used, crate::agent::stage_review::stage_review_limit(),
+            cp.stage_review_blockers_open as usize + cp.stage_review_final_only.len())
+    } else {
+        ("方案", cp.plan_reviewer_retry_count, crate::agent::checkpoint::plan_review_limit(),
+            cp.plan_stage_blocking_count() as usize)
+    };
+    let cost = env.db.0.lock().ok().and_then(|conn| conn.query_row(
+        "SELECT SUM(duration_ms), SUM(prompt_tokens + completion_tokens) FROM agent_child_runs
+         WHERE parent_run_id=?1 AND kind IN ('review','reviewer') AND status!='running'
+         AND ((?2 AND purpose IN ('stage_review','rebuttal')) OR (NOT ?2 AND purpose IN ('plan_review','review')))",
+        rusqlite::params![env.parent_run_id, stage],
+        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+    ).ok()).map(|(ms,tokens)| format!("本次运行已记录成员累计 {ms}ms、{tokens} tokens。")).unwrap_or_default();
+    let next = if limit.is_some_and(|n| rounds >= n) {
+        "已达配置上限。"
+    } else if stage {
+        "如有新风险仍可申请，也可继续修复或交终审核验。"
+    } else {
+        "可继续讨论，正式方案仍须形成有效结论。"
+    };
+    format!("\n{label}审查已计 {rounds} 轮。{cost}待核验重大问题 {pending} 项。可复用已有回执中的结论和证据。{next}")
+}
+
 async fn reduce_reviewer_receipt(
     env: &ReceiptEnv<'_>,
     checkpoint: &mut AgentCheckpoint,
@@ -790,6 +819,23 @@ mod tests {
                 if consumed { Some("2024-01-01T00:00:00Z".to_string()) } else { None }
             ],
         ).unwrap();
+    }
+
+    #[test]
+    fn review_costs_separate_stage_plan_and_ad_hoc_receipts() {
+        let (base, db) = test_db("review-costs");
+        let env = test_env(&db, &base);
+        let context = SandwichContext::new("sys".into(), "goal".into());
+        let cp = AgentCheckpoint::new("run-1".into(), &context);
+        for purpose in ["stage_review", "rebuttal", "plan_review", "ad_hoc"] {
+            seed_run(&db, purpose, "run-1", "batch", purpose, "succeeded", true);
+        }
+        db.0.lock().unwrap().execute(
+            "UPDATE agent_child_runs SET duration_ms=137, prompt_tokens=21, completion_tokens=10", []
+        ).unwrap();
+        assert!(review_cost_notice(&env, &cp, true).contains("274ms、62 tokens"));
+        assert!(review_cost_notice(&env, &cp, false).contains("137ms、31 tokens"));
+        let _ = std::fs::remove_dir_all(base);
     }
 
     #[test]
@@ -1345,6 +1391,17 @@ mod tests {
             "已有专家交付真实 blocking → 本轮有实质产出，不得退款"
         );
         assert_eq!(cp.stage_review_budget_used, 1);
+
+        // 下一批全部超时，旧批次的待核验项不应阻止退还这一轮。
+        seed_run(&db, "stage-next", "run-1", "sb3", "stage_review", "timed_out", true);
+        cp.stage_review_batch_id = Some("sb3".into());
+        cp.stage_review_budget_used += 1;
+        let failed = receipt("review", "stage-next", Some("timeout"), json!({"status":"timed_out"}));
+        let effects = reduce_child_receipt(&env, &mut cp, &mut context, &failed).await;
+        assert!(effects.stage_refund_pending && cp.settle_stage_review_refund(&db));
+        assert_eq!(cp.stage_review_budget_used, 1);
+        assert_eq!(cp.stage_review_blockers_open, 1);
+        assert!(cp.stage_handoff().iter().any(|line| line.contains("stage-ok")));
         let _ = std::fs::remove_dir_all(base);
     }
 

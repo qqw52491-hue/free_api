@@ -640,7 +640,7 @@ impl AgentCheckpoint {
             && !self.plan_reviewer_consumed;
         let delivered_reviewers = self.current_review_deliveries(None).len();
         let expected_reviewers = self.plan_review_expected_count as usize;
-        let budget_exhausted = self.plan_reviewer_retry_count >= max_plan_reviewer_rounds();
+        let budget_exhausted = self.plan_review_limit_reached();
         let human_waived = self.human_waiver_text().is_some();
 
         crate::agent::context::types::PlanGateProjection {
@@ -708,15 +708,17 @@ impl AgentCheckpoint {
         }
     }
 
-    /// 预扣一轮方案审查预算。已到上限返回 Err（调用方应拒绝派发并引导人工放行）。
-    ///
-    /// 只预扣预算和标记在途，不清除其他成员的有效结论。新批次由 set_plan_review_batch 重置。
+    /// 只有显式设置的上限限制派发，默认轮数不决定审批结论。
+    pub fn plan_review_limit_reached(&self) -> bool {
+        plan_review_limit().is_some_and(|limit| self.plan_reviewer_retry_count >= limit)
+    }
+
+    /// 只预扣预算并标记在途，不清除其他成员的有效结论。
     pub fn reserve_plan_review_round(&mut self) -> Result<(), String> {
-        let max_rounds = max_plan_reviewer_rounds();
-        if self.plan_reviewer_retry_count >= max_rounds {
-            return Err(format!("方案审查轮次预算已耗尽（上限 {} 轮）", max_rounds));
+        if let Some(limit) = plan_review_limit().filter(|n| self.plan_reviewer_retry_count >= *n) {
+            return Err(format!("方案审查已达配置上限（{limit} 轮）"));
         }
-        self.plan_reviewer_retry_count += 1;
+        self.plan_reviewer_retry_count = self.plan_reviewer_retry_count.saturating_add(1);
         self.plan_reviewer_consumed = false;
         Ok(())
     }
@@ -746,12 +748,11 @@ impl AgentCheckpoint {
     /// 为什么不能在回执处理循环内逐条结算：completed 回执按序处理，本条 infra
     /// 失败专家刚被消费时后续成功专家的回执尚未被消费，
     /// 台账在途判定会（正确地）视为仍有在途而推迟到批后统一结算。
-    /// 仅当在途清空且无 blocker 留存（本轮无实质产出）时才退还预算；
-    /// 若已有专家交付了真实 blocking，本轮审查有实质输出，不退款。
+    /// 仅当在途清空且本批无有效交付时退还预算。
     /// 返回 true = 实际完成了一次退款。
     pub fn settle_stage_review_refund(&mut self, db: &DbState) -> bool {
         if !self.stage_review_in_flight(db)
-            && self.stage_review_blockers_open == 0
+            && self.stage_batch_without_delivery()
             && self.reviewer_budget_refunds < 3
             && self.stage_review_budget_used > 0
         {
@@ -761,30 +762,6 @@ impl AgentCheckpoint {
         } else {
             false
         }
-    }
-
-    /// 僵尸 blocker 清账：blocker 出生阶段已被宿主判分越过 → 该阶段实现已被客观
-    /// 判定通过，遗留的阶段审查拦截自动清零并以 final_only 记账带入收尾。
-    /// 返回 Some(说明文案) 表示发生了清理。oracle 进度缺失/未越过时不动
-    /// （fail-closed：对质与人工仲裁仍是唯一出口）。旧快照无出生阶段字段时同样不动。
-    pub fn clear_stale_stage_blockers(&mut self, oracle_index: u32) -> Option<String> {
-        if self.stage_review_blockers_open == 0 {
-            return None;
-        }
-        let born = self.stage_review_blocker_stage?;
-        if oracle_index <= born {
-            return None;
-        }
-        self.stage_review_final_only.push(format!(
-            "🧟 僵尸 blocker 清账：出生于阶段索引 {born} 的 {} 条 blocking_regardless，在宿主判分推进到索引 {oracle_index} 后仍未清零，自动降级 final_only 带入收尾",
-            self.stage_review_blockers_open
-        ));
-        self.clear_stage_review_blockers();
-        self.stage_review_blocker_stage = None;
-        self.stage_review_blocker_source_run_id = None;
-        Some(format!(
-            "⏰ 宿主判分已越过历史阶段（blocker 出生索引 {born} < 当前进度 {oracle_index}），遗留的阶段审查 blocker 属僵尸拦截，已自动清账放行；遗留项以 final_only 带入收尾审查。"
-        ))
     }
 
     /// 回滚一次「未产生任何后台任务」的审查派发：归还审查轮次并恢复派发前的消费状态。

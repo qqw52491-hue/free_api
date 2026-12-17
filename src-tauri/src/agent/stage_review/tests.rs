@@ -247,16 +247,9 @@
         let mut cp = approved_checkpoint();
         let routing = default_routing();
         assert!(request::unavailable(&cp, &db, &routing).is_none());
-        cp.stage_review_budget_used = stage_review_budget_max();
-        assert!(request::unavailable(&cp, &db, &routing)
-            .unwrap()
-            .contains("预算"));
-        cp.stage_review_budget_used = 0;
+        cp.stage_review_budget_used = MAX_STAGE_REVIEWS + 1;
         cp.stage_review_blockers_open = 1;
-        assert!(request::unavailable(&cp, &db, &routing)
-            .unwrap()
-            .contains("阻塞"));
-        cp.stage_review_blockers_open = 0;
+        assert!(request::unavailable(&cp, &db, &routing).is_none());
         seed_stage_run(
             &db,
             &cp.run_id,
@@ -353,11 +346,12 @@
             attempt_id: None,
         };
         let note = apply_stage_result(&mut cp, &db, &result, None).note;
-        assert_eq!(cp.stage_review_blockers_open, 1, "仅 regardless 计入拦截");
+        assert_eq!(cp.stage_review_blockers_open, 1, "仅 regardless 计入待核验数");
         assert_eq!(cp.stage_review_final_only.len(), 1, "final_only 仅记账");
         assert_eq!(cp.stage_review_baseline_side_effects, 2, "消费不得覆盖派发时基线（防覆盖记账竞态）");
         assert!(!cp.stage_review_in_flight(&db), "成员已消费 → 无在途");
-        assert!(note.contains("拦截"), "有 regardless 拦截时必须给出解套提示");
+        assert!(note.contains("可直接修复") && !note.contains("已被拦截"));
+        assert_eq!(cp.stage_handoff().len(), 2, "两类问题均需保留给终审");
 
         // 基线推进后：同样写入不再触发
         assert!(first_reminder(&cp, &db, &context, &instruction_with_todo_done(), &default_routing()).is_none());
@@ -672,7 +666,7 @@
     }
 
     #[test]
-    fn owned_stage_different_run_ids_share_task_counter_and_preserve_other_members() {
+    fn maintained_stage_objections_remain_open_across_attempts() {
         let (base,db)=mk_db("owned-rounds");
         let mut cp=approved_checkpoint();
         cp.stage_review_batch_id=Some("owned-stage".into());
@@ -684,11 +678,11 @@
             let r=owned_stage_receipt(&db,&cp,id,task,attempt,true,owned_blocking(),&[]);
             apply_stage_receipt(&mut cp,&db,&r,None);
         }
-        assert_eq!(cp.stage_review_blockers_open,1,"A 连续两次有效对质应只移交 A 的问题");
-        assert!(cp.stage_review_final_only.iter().any(|s| s.contains("F1")));
+        assert_eq!(cp.stage_review_blockers_open, 2);
+        assert_eq!(cp.stage_handoff().len(), 2);
         let r=owned_stage_receipt(&db,&cp,"b-3","task-b",3,true,owned_blocking(),&[]);
         apply_stage_receipt(&mut cp,&db,&r,None);
-        assert_eq!(cp.stage_review_blockers_open,0,"B 的独立计数也应保留");
+        assert_eq!(cp.stage_review_blockers_open, 2);
         std::fs::remove_dir_all(base).unwrap();
     }
 
@@ -706,11 +700,11 @@
         cp=serde_json::from_value(serde_json::to_value(&cp).unwrap()).unwrap();
         let third=owned_stage_receipt(&db,&cp,"third","task",3,true,owned_blocking(),&[]);
         apply_stage_receipt(&mut cp,&db,&third,None);
-        assert_eq!(cp.stage_review_blockers_open,0);
-        let lines=cp.stage_review_final_only.clone();
+        assert_eq!(cp.stage_review_blockers_open,1);
+        let lines=cp.stage_handoff();
         apply_stage_receipt(&mut cp,&db,&initial,None);
-        assert_eq!(cp.stage_review_blockers_open,0,"迟到回执不得恢复旧阻塞");
-        assert_eq!(cp.stage_review_final_only,lines,"重放不重复追加移交项");
+        assert_eq!(cp.stage_review_blockers_open,1);
+        assert_eq!(cp.stage_handoff(), lines);
         std::fs::remove_dir_all(base).unwrap();
     }
 
@@ -764,19 +758,21 @@
     }
 
     #[test]
-    fn owned_stage_old_batch_and_cleared_receipts_cannot_reopen_blockers() {
+    fn owned_stage_old_receipts_remain_bound_to_original_batch() {
         let (base,db)=mk_db("owned-clear");
         let mut cp=approved_checkpoint();
         cp.stage_review_batch_id=Some("owned-stage".into());
         let r=owned_stage_receipt(&db,&cp,"a","task-a",1,false,owned_blocking(),&[]);
         apply_stage_receipt(&mut cp,&db,&r,None);
-        cp.clear_stage_review_blockers(); // 人工放行与宿主旧阶段清账共用此入口
-        apply_stage_receipt(&mut cp,&db,&r,None);
-        assert_eq!(cp.stage_review_blockers_open,0);
         cp.stage_review_batch_id=Some("next-stage".into());
         let note=apply_stage_receipt(&mut cp,&db,&r,None).note;
-        assert_eq!(cp.stage_review_blockers_open,0);
+        assert_eq!(cp.stage_review_blockers_open,1);
         assert!(note.contains("旧阶段批次"));
+        assert!(cp.stage_handoff().join("").contains("task-a"));
+        let withdraw = owned_stage_receipt(&db,&cp,"a-2","task-a",2,true,json!([]),&["F1"]);
+        apply_stage_receipt(&mut cp, &db, &withdraw, None);
+        assert!(cp.stage_handoff().is_empty());
+        assert_eq!(cp.stage_review_batch_id.as_deref(), Some("next-stage"));
         std::fs::remove_dir_all(base).unwrap();
     }
 
@@ -817,7 +813,7 @@
         ]);
         let r = owned_stage_receipt(&db, &cp, "a-3", "task-a", 3, true, both, &[]);
         apply_stage_receipt(&mut cp, &db, &r, None);
-        assert_eq!(cp.stage_review_blockers_open, 1, "F2 首次出现，不能借 F1 的两轮对质移交");
+        assert_eq!(cp.stage_review_blockers_open, 2, "F1 和 F2 均保留");
         assert!(!cp.stage_review_final_only.iter().any(|s| s.contains("F2:")));
         std::fs::remove_dir_all(base).unwrap();
     }
@@ -853,7 +849,7 @@
                 {"finding_id":"F1","verdict":"maintain","reason":"原问题仍然存在"}
             ]);
             apply_stage_receipt(&mut cp, &db, &r, None);
-            assert_eq!(cp.stage_review_blockers_open, if attempt == 2 { 1 } else { 0 });
+            assert_eq!(cp.stage_review_blockers_open, 1);
         }
         let r = owned_stage_receipt(&db, &cp, "a-4", "task-a", 4, true, json!([]), &["F1"]);
         apply_stage_receipt(&mut cp, &db, &r, None);
@@ -883,7 +879,7 @@
     }
 
     #[test]
-    fn owned_stage_auto_deferred_withdrawal_removes_current_carry_after_restore() {
+    fn owned_stage_withdrawal_removes_current_carry_after_restore() {
         let (base, db) = mk_db("owned-deferred-withdraw");
         let mut cp = approved_checkpoint();
         cp.stage_review_batch_id = Some("owned-stage".into());
@@ -892,7 +888,7 @@
                 attempt > 1, owned_blocking(), &[]);
             apply_stage_receipt(&mut cp, &db, &r, None);
         }
-        assert_eq!(cp.stage_review_final_only.len(), 1);
+        assert_eq!(cp.stage_handoff().len(), 1);
         cp = serde_json::from_value(serde_json::to_value(&cp).unwrap()).unwrap();
         let r = owned_stage_receipt(&db, &cp, "a-4", "task-a", 4, true, json!([]), &["F1"]);
         apply_stage_receipt(&mut cp, &db, &r, None);
@@ -910,7 +906,6 @@
         let first = owned_stage_receipt(&db, &cp, "a-1", "task-a", 1, false, f, &[]);
         apply_stage_receipt(&mut cp, &db, &first, None);
         let carried = cp.stage_review_final_only.clone();
-        cp.clear_stage_review_blockers();
         cp.stage_review_batch_id = Some("next-stage".into());
         let new = owned_stage_receipt(&db, &cp, "b-1", "task-b", 1, false, owned_blocking(), &[]);
         db.0.lock().unwrap().execute("UPDATE agent_child_runs SET batch_id='next-stage' WHERE id='b-1'", []).unwrap();
@@ -1304,7 +1299,7 @@ async fn finish_wait_collects_only_current_stage_and_rechecks_the_same_draft() {
         assert!(check!().stage_wait.is_empty());
         mark_consumed(&db, "other", "succeeded");
         cp.stage_review_blockers_open = 1;
-        assert!(check!().stage_wait.is_empty());
+        assert_eq!(check!().stage_wait.len(), 2);
         cp.stage_review_blockers_open = 0;
         let pending = check!();
         assert_eq!(
@@ -1357,12 +1352,8 @@ async fn finish_wait_collects_only_current_stage_and_rechecks_the_same_draft() {
         result.unwrap();
         let after = check!();
         assert!(after.stage_wait.is_empty());
-        assert_eq!(
-            after.receipt.is_ready(),
-            !blocking,
-            "{:?}",
-            after.receipt.blockers
-        );
+        assert!(after.receipt.is_ready(), "{:?}", after.receipt.blockers);
+        assert_eq!(after.receipt.material_notices.iter().any(|s| s.contains("尚未经独立终审")), blocking);
         assert_eq!(after.receipt.finish_payload, pending.receipt.finish_payload);
         assert_eq!(cp.stage_review_blockers_open, u32::from(blocking));
         assert_eq!(db.0.lock().unwrap().query_row("SELECT COUNT(*) FROM agent_child_runs WHERE applied_at IS NOT NULL AND batch_id='batch'",[],|r|r.get::<_,u32>(0)).unwrap(),2);
@@ -1401,7 +1392,6 @@ fn followup_keeps_distinct_reviewers_withdrawal_and_change_boundary() {
         );
         apply_stage_receipt(&mut cp, &db, &receipt, None);
     }
-    cp.clear_stage_review_blockers();
     let saved: AgentCheckpoint =
         serde_json::from_value(serde_json::to_value(&cp).unwrap()).unwrap();
     let note = saved.review_followup(&ctx).unwrap();

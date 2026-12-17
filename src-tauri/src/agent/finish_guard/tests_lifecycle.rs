@@ -204,17 +204,11 @@ mod tests_inner {
         assert!(write_rejection.is_some(), "未审查前写操作必须被门禁拦截");
 
         // 2. 模拟普通缺参提问（无 form 或 kind 为 text/missing_parameter）
-        let form_val: Option<serde_json::Value> = None;
-        let ask_kind = "";
-        let is_plan_approval_kind =
-            ask_kind == "plan_approval" || ask_kind == "plan" || ask_kind == "approval";
-
-        // 核心安全属性验证：普通信息类提问的 is_approval_context 必须为 false！
-        let is_approval_context = is_plan_approval_kind
-            || (form_val.is_none()
-                && (checkpoint.gate_human_escape_directed
-                    || checkpoint.stage_review_blockers_open > 0
-                    || checkpoint.last_review_blocking_count > 0));
+        checkpoint.gate_human_escape_directed = true;
+        checkpoint.stage_review_blockers_open = 1;
+        checkpoint.last_review_blocking_count = 1;
+        checkpoint.plan_reviewer_retry_count = 3;
+        let is_approval_context = crate::agent::plan_gate::is_plan_approval_kind("");
         assert!(!is_approval_context, "普通提问绝不能被误判为 approval 上下文");
 
         // 3. 用户回复“北京”后，写入门禁状态必须保持原样（不得被误判放行）
@@ -302,10 +296,7 @@ mod tests_inner {
         // 环节 3: 用户交互并回复：“北京”
         let human_reply = "北京";
         // 验证 3.1: 协议路由确认该提问不是 approval 上下文
-        let is_approval_context = is_approval_kind
-            || (checkpoint.gate_human_escape_directed
-                || checkpoint.stage_review_blockers_open > 0
-                || checkpoint.last_review_blocking_count > 0);
+        let is_approval_context = crate::agent::plan_gate::is_plan_approval_kind(ask_kind);
         assert!(!is_approval_context, "回答城市不是审批卡片，严禁标记为 approval_context");
 
         if is_approval_context {

@@ -647,9 +647,9 @@
         cp.plan_reviewer_consumed = true;
         assert!(submit_plan_rejection(&cp, &valid_submission()).is_none());
 
-        // 预算耗尽 → 拒绝
+        // 默认轮数仅提示
         cp.plan_reviewer_retry_count = crate::agent::checkpoint::max_plan_reviewer_rounds();
-        assert!(submit_plan_rejection(&cp, &valid_submission()).unwrap().contains("上限"));
+        assert!(submit_plan_rejection(&cp, &valid_submission()).is_none());
     }
 
     #[test]
@@ -758,14 +758,12 @@
         cp.plan_reviewer_retry_count = crate::agent::checkpoint::max_plan_reviewer_rounds();
         assert!(submit_plan_rejection(&cp, &rev).is_none());
 
-        // 非修订轮（审查中、未批准）轮次耗尽仍拒绝（逃生口走 ask_human）
+        // 未批准也可继续讨论，不能因此免审。
         let mut reviewing =
             exploration_checkpoint(PlanExecutionMode::CrossReview, PlanPhase::Reviewing, 1);
         reviewing.plan_reviewer_consumed = true;
         reviewing.plan_reviewer_retry_count = crate::agent::checkpoint::max_plan_reviewer_rounds();
-        assert!(submit_plan_rejection(&reviewing, &valid_submission())
-            .unwrap()
-            .contains("上限"));
+        assert!(submit_plan_rejection(&reviewing, &valid_submission()).is_none());
     }
 
     #[test]
@@ -1258,7 +1256,7 @@
             let inst = serde_json::from_value(serde_json::json!({
                 "tool":"local_shell","params":{"command":cmd}
             })).unwrap();
-            command_policy_without_discussion(&cp, &context, &inst, false)
+            command_policy_without_discussion(&cp, &context, &inst)
         };
         assert!(check("python3 check.py").is_none());
         assert_eq!(check("sudo example").unwrap().route, "plan_gatekeeper:policy_blocked");

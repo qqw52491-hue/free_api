@@ -54,28 +54,15 @@
     }
 
     #[test]
-    fn stale_stage_blocker_clears_when_oracle_passes_birth_stage() {
-        // 09-07 pro 终局实测：阶段 07 已过宿主判分，旧 blocker 仍全局拦写（僵尸拦截）。
-        // 规则：宿主判分越过 blocker 出生索引 → 自动清账（final_only 记账）；未越过或
-        // 无出生索引（旧快照）→ 不动，对质与仲裁仍是唯一出口。
-        let context = SandwichContext::new("system".to_string(), "goal".to_string());
-        let mut cp = AgentCheckpoint::new("run-zombie".to_string(), &context);
-        cp.stage_review_blocker_stage = Some(2);
-        cp.stage_review_blockers_open = 1;
-
-        assert!(cp.clear_stale_stage_blockers(2).is_none(), "未越过不清");
-        assert_eq!(cp.stage_review_blockers_open, 1);
-
-        let note = cp.clear_stale_stage_blockers(3).expect("越过应清账");
-        assert_eq!(cp.stage_review_blockers_open, 0);
-        assert!(cp.stage_review_blocker_stage.is_none());
-        assert!(cp.stage_review_final_only.iter().any(|l| l.contains("僵尸 blocker")));
-        assert!(note.contains("僵尸拦截"));
-
-        cp.stage_review_blockers_open = 1;
-        cp.stage_review_blocker_stage = None;
-        assert!(cp.clear_stale_stage_blockers(9).is_none(), "无出生索引不清");
-        assert_eq!(cp.stage_review_blockers_open, 1);
+    fn legacy_stage_counts_are_disclosed_instead_of_erased() {
+        let context = SandwichContext::new("system".into(), "goal".into());
+        let cp = AgentCheckpoint::new("legacy".into(), &context);
+        let mut old = serde_json::to_value(cp).unwrap();
+        old["stage_review_blockers_open"] = serde_json::json!(1);
+        old["stage_review_blocker_stage"] = serde_json::json!(2);
+        let restored: AgentCheckpoint = serde_json::from_value(old).unwrap();
+        assert_eq!(restored.stage_review_blockers_open, 1);
+        assert!(restored.stage_handoff().join("").contains("1 项重大问题"));
     }
 
     #[test]
@@ -181,7 +168,7 @@
         assert!(proj.batch_incomplete, "尚有 rev-2 未齐套，batch_incomplete 应为 true");
         assert_eq!(proj.delivered_reviewers, 1);
         assert_eq!(proj.expected_reviewers, 2);
-        assert!(proj.budget_exhausted, "已用 2 轮重试，预算应标记耗尽");
+        assert!(!proj.budget_exhausted, "默认建议不表示用尽硬限额");
     }
 
     /// 审查员自洽性机械校验：root_cause_verdict=insufficient（审查员自己宣布
