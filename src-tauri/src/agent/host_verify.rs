@@ -257,12 +257,14 @@ struct VerificationSnapshot {
 impl VerificationSnapshot {
     fn create(script: &str, sha256: String) -> std::io::Result<Self> {
         let dir = std::env::temp_dir().join(format!("free-api-verify-{}", uuid::Uuid::new_v4()));
-        let mut builder = std::fs::DirBuilder::new();
+        let builder = std::fs::DirBuilder::new();
         #[cfg(unix)]
-        {
+        let builder = {
             use std::os::unix::fs::DirBuilderExt;
+            let mut builder = builder;
             builder.mode(0o700);
-        }
+            builder
+        };
         builder.create(&dir)?;
         let snapshot = Self { path: dir.join("verify-script"), dir, sha256 };
         std::fs::write(&snapshot.path, script)?;

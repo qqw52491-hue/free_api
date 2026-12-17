@@ -558,7 +558,7 @@ pub(crate) fn dispatch_in_run(
 }
 
 fn shell_command(script: &str, receipt: Option<&Path>) -> std::io::Result<std::process::Command> {
-    let mut command = if let Some(path) = receipt {
+    let command = if let Some(path) = receipt {
         // A rebuild can unlink the running image. On Linux current_exe() then
         // returns a stale "... (deleted)" path. Exec the live image directly.
         #[cfg(target_os = "linux")]
@@ -576,10 +576,12 @@ fn shell_command(script: &str, receipt: Option<&Path>) -> std::io::Result<std::p
         crate::platform_shell::current().command(std::ffi::OsStr::new(script))
     };
     #[cfg(unix)]
-    {
+    let command = {
         use std::os::unix::process::CommandExt;
+        let mut command = command;
         command.process_group(0);
-    }
+        command
+    };
     Ok(command)
 }
 

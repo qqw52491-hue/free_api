@@ -161,10 +161,17 @@ impl Shell {
             #[cfg(windows)]
             Dialect::Cmd => {
                 use std::os::windows::process::CommandExt;
-                cmd.args(["/D", "/V:OFF", "/S", "/C"]).raw_arg(format!(
-                    "\"chcp 65001 >nul & {}\"",
-                    script.to_string_lossy()
-                ));
+                // A single /C line can still redirect echo using the original
+                // code page even after chcp. Start the script interpreter only
+                // after the hidden console has switched to UTF-8. Delayed
+                // expansion keeps user metacharacters out of the outer parser.
+                let chcp = self.program.with_file_name("chcp.com");
+                cmd.env("FREE_API_CMD_SCRIPT", script)
+                    .args(["/D", "/V:ON", "/S", "/C"])
+                    .raw_arg(format!(
+                        r#"""{}" 65001 >nul && "{}" /D /V:OFF /S /C "set "FREE_API_CMD_SCRIPT=" & !FREE_API_CMD_SCRIPT!"""#,
+                        chcp.display(), self.program.display()
+                    ));
             }
             #[cfg(not(windows))]
             Dialect::Cmd => unreachable!("cmd is only selected on Windows"),
@@ -419,18 +426,27 @@ mod tests {
                 r"WindowsPowerShell\v1.0\powershell.exe",
                 "Write-Output '测试 ok'; cmd.exe /d /c exit 9",
             ),
-            (Dialect::Cmd, "cmd.exe", "echo 测试 ok & exit /b 9"),
+            (
+                Dialect::Cmd,
+                "cmd.exe",
+                r#"echo 测试 ok & echo "%PROBE% & !PROBE!" & exit /b 9"#,
+            ),
         ] {
             let shell = Shell {
                 dialect,
                 program: system.join(exe),
             };
-            let output = shell.command(OsStr::new(script)).output().unwrap();
+            let output = shell
+                .command(OsStr::new(script))
+                .env("PROBE", "值")
+                .output()
+                .unwrap();
             assert_eq!(output.status.code(), Some(9), "{output:?}");
-            assert!(
-                String::from_utf8_lossy(&output.stdout).contains("测试 ok"),
-                "{output:?}"
-            );
+            let stdout = std::str::from_utf8(&output.stdout).unwrap();
+            assert!(stdout.contains("测试 ok"), "{exe}: {output:?}");
+            if dialect == Dialect::Cmd {
+                assert!(stdout.contains(r#""值 & !PROBE!""#), "{output:?}");
+            }
         }
     }
 }
