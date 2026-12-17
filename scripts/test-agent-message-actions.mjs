@@ -1,38 +1,19 @@
-import { createServer } from 'vite';
 import assert from 'node:assert/strict';
-import { fileURLToPath } from 'node:url';
-import vue from '@vitejs/plugin-vue';
-import { mkdtemp, readFile, writeFile, readdir } from 'node:fs/promises';
-import { tmpdir, homedir } from 'node:os';
-import { join } from 'node:path';
-import { spawn } from 'node:child_process';
-const root=fileURLToPath(new URL('../',import.meta.url));
-// Run with Node >= 22 and Chrome; CHROME_BIN overrides the Puppeteer cache.
-let executable=process.env.CHROME_BIN;
-if(!executable){const cache=join(homedir(),'.cache/puppeteer/chrome');const versions=await readdir(cache);executable=join(cache,versions.sort().at(-1),'chrome-linux64/chrome');}
-const profile=await mkdtemp(join(tmpdir(),'free-api-chat-ui-'));
+import { withAgentBrowser } from './agent-browser-fixture.mjs';
+
 const entry=`import {createApp,h,reactive} from 'vue';import Chat from '/src/components/agent/AgentChatStream.vue';
 Object.defineProperty(navigator,'clipboard',{value:{writeText:async text=>{if(window.denyClipboard) throw Error('denied');window.copied=text}},configurable:true});
 window.forks=[];window.copied=null;
 const props=reactive({currentGoal:'',legacyMessages:[{id:'u1',role:'user',content:'长用户问题\\n'.repeat(100),created_at:'2026-11-05T05:38:32Z'},{id:'a1',role:'assistant',content:'正常正文\\n\\n---\\\\n\\n\\n## 后续章节\\n正文',created_at:'2026-11-05T05:39:00Z'}],historyTurns:[],steps:[],selectedStepId:null,selectedSubpart:null,selectedNarrative:null,thought:'',isThinking:false,humanInterventions:[],stateDescription:'',isRunning:false,completionMessage:'',finalSummary:'',finalArtifacts:[],hasError:false,onFork:p=>window.forks.push(p)});window.fixtureProps=props;createApp({render:()=>h(Chat,props)}).mount('#app');`;
-const server=await createServer({root,configFile:false,plugins:[vue(),{name:'chat-test',resolveId(id){if(id==='virtual:chat-test')return '\0chat-test';},load(id){if(id==='\0chat-test')return entry;},configureServer(s){s.middlewares.use('/__chat_test',(_,res)=>{res.setHeader('Content-Type','text/html');res.end(`<style>html,body,#app{margin:0;height:100%;display:flex;flex-direction:column;width:100%}</style><div id="app"></div><script type="module" src="/@id/__x00__chat-test"></script>`);});}}],server:{host:'127.0.0.1',port:0},logLevel:'error'});
-await server.listen();const port=server.httpServer.address().port;
-const chrome=spawn(executable,['--headless=new','--no-sandbox','--disable-gpu','--remote-debugging-port=0',`--user-data-dir=${profile}`,'about:blank'],{stdio:'ignore'});
-let launchError;
-chrome.on('error',error=>{launchError=error;});
-let ws;
-try {
- let debugPort;for(let i=0;i<150;i++){if(launchError)throw launchError;try{debugPort=(await readFile(join(profile,'DevToolsActivePort'),'utf8')).split('\n')[0];break;}catch{}await new Promise(r=>setTimeout(r,50));}
- if(!debugPort)throw Error('Chrome did not start');
- const pages=await (await fetch(`http://127.0.0.1:${debugPort}/json/list`)).json();ws=new WebSocket(pages.find(x=>x.type==='page').webSocketDebuggerUrl);await new Promise(r=>ws.addEventListener('open',r,{once:true}));
- let seq=0;const pending=new Map();ws.addEventListener('message',e=>{let m=JSON.parse(e.data);if(m.id){const p=pending.get(m.id);pending.delete(m.id);m.error?p.reject(Error(JSON.stringify(m.error))):p.resolve(m.result);}});
- const call=(method,params={})=>new Promise((resolve,reject)=>{const id=++seq;pending.set(id,{resolve,reject});ws.send(JSON.stringify({id,method,params}));});
- const evaluate=async expression=>{let r=await call('Runtime.evaluate',{expression,returnByValue:true,awaitPromise:true});if(r.exceptionDetails)throw Error(JSON.stringify(r.exceptionDetails));return r.result.value;};
- await call('Emulation.setFocusEmulationEnabled',{enabled:true});await call('Emulation.setDeviceMetricsOverride',{width:1000,height:700,deviceScaleFactor:1,mobile:false});await call('Page.navigate',{url:`http://127.0.0.1:${port}/__chat_test`});
- let ready=false;for(let i=0;i<200;i++){ready=await evaluate('!!document.querySelector(".saved-message .msg-copy-btn")');if(ready)break;await new Promise(r=>setTimeout(r,50));}if(!ready)throw Error('Chat did not mount');
+await withAgentBrowser({
+ entry,
+ style: 'html,body,#app{margin:0;height:100%;display:flex;flex-direction:column;width:100%}',
+}, async ({ call, evaluate, waitFor, screenshot }) => {
+ await call('Emulation.setFocusEmulationEnabled',{enabled:true});
+ await call('Emulation.setDeviceMetricsOverride',{width:1000,height:700,deviceScaleFactor:1,mobile:false});
+ await waitFor('!!document.querySelector(".saved-message .msg-copy-btn")', 'chat to mount');
 
  const mouse=async(type,x,y)=>call('Input.dispatchMouseEvent',{type,x,y,...(type==='mouseMoved'?{}:{button:'left',clickCount:1})});
- const waitFor=async expression=>{for(let i=0;i<100;i++){if(await evaluate(expression))return;await new Promise(r=>setTimeout(r,50));}throw Error('Timed out: '+expression);};
  const click=async selector=>{
   await evaluate(`document.querySelector(${JSON.stringify(selector)}).scrollIntoView({block:'center'})`);
   assert(await evaluate(`(()=>{let b=document.querySelector(${JSON.stringify(selector)}),m=b.closest('.from-user,.user-message'),bubble=m?.querySelector('.user-message-bubble');return !bubble||!b.closest('.msg-side-actions')||b.getBoundingClientRect().top>=bubble.getBoundingClientRect().bottom})()`),'actions stay below the painted bubble');
@@ -81,7 +62,7 @@ try {
  await click(copy);await waitFor(`document.querySelector(${JSON.stringify(copy)}).textContent.includes('已复制')`);
  assert.equal(await evaluate('window.fallbackText'),'短消息');
  assert.equal(await evaluate('document.querySelectorAll("textarea").length'),0);
- const shot=await call('Page.captureScreenshot',{format:'png'});await writeFile(join(profile,'screenshot.png'),Buffer.from(shot.data,'base64'));
+ await screenshot('agent-message-actions.png');
  // Current tasks use a second template, separate from legacy messages.
  await evaluate("window.denyClipboard=false;window.fixtureProps.currentGoal='当前任务正文'");
  await waitFor("!!document.querySelector('.user-message .msg-copy-btn')");
@@ -90,34 +71,42 @@ try {
  await click('.user-message .msg-fork-btn');
  assert.equal(await evaluate('window.forks.length'),3);
 
- const preview = '.completion-preview .markdown-segment p';
+ // Pending delivery shows status only. Exercise text selection on the committed response.
+ const response = '.final-response[data-tl="live-completion"] .summary-rich .markdown-segment p';
  await call('Emulation.setDeviceMetricsOverride',{width:1000,height:1000,deviceScaleFactor:1,mobile:false});
  await evaluate('window.fixtureProps.isRunning=true;window.copied=null');
  await waitFor('!!document.querySelector(".process-tree.is-running")');
- await evaluate(`Object.assign(window.fixtureProps, {completionPending:true,completionPreview:'alpha bravo charlie delta echo'})`);
- await waitFor(`document.querySelector(${JSON.stringify(preview)})?.textContent==='alpha bravo charlie delta echo'`);
+ await evaluate('window.fixtureProps.completionPending=true');
+ await waitFor(`document.querySelector('.completion-pending-banner[role="status"]')?.textContent.includes('正在验收')`);
+ assert.equal(await evaluate(`!!document.querySelector('.final-response')`),false,'pending delivery must not show an answer');
+ await evaluate(`Object.assign(window.fixtureProps, {
+  isRunning:false,completionPending:false,completionMessage:'任务已完成',finalSummary:'alpha bravo charlie delta echo'
+ })`);
+ await waitFor(`document.querySelector(${JSON.stringify(response)})?.textContent==='alpha bravo charlie delta echo'`);
+ assert.equal(await evaluate(`!!document.querySelector('.completion-pending-banner')`),false);
  const rangePoint = async offset => evaluate(`(()=>{
-  const p=document.querySelector(${JSON.stringify(preview)});
+  const p=document.querySelector(${JSON.stringify(response)});
   const range=document.createRange();range.setStart(p.firstChild,${offset});range.setEnd(p.firstChild,${offset}+1);
   const {left,right,top,bottom}=range.getBoundingClientRect();return {x:(left+right)/2,y:(top+bottom)/2};
  })()`);
- await evaluate(`document.querySelector(${JSON.stringify(preview)}).scrollIntoView({block:'nearest',behavior:'instant'})`);
+ await evaluate(`document.querySelector(${JSON.stringify(response)}).scrollIntoView({block:'nearest',behavior:'instant'})`);
  const start = await rangePoint(0);
- assert(await evaluate(`document.elementFromPoint(${start.x},${start.y})?.matches(${JSON.stringify(preview)})`),'drag starts over the preview text');
+ assert(await evaluate(`document.elementFromPoint(${start.x},${start.y})?.matches(${JSON.stringify(response)})`),'drag starts over the delivered text');
  await mouse('mouseMoved',start.x,start.y);
  await mouse('mousePressed',start.x,start.y);
  const dragEnd = await rangePoint(11);
  await call('Input.dispatchMouseEvent',{type:'mouseMoved',x:dragEnd.x,y:dragEnd.y,button:'left',buttons:1});
- await evaluate(`(()=>{const t=document.querySelector(${JSON.stringify(preview)}).firstChild;getSelection().setBaseAndExtent(t,0,t,11)})()`);
+ await evaluate(`(()=>{const t=document.querySelector(${JSON.stringify(response)}).firstChild;getSelection().setBaseAndExtent(t,0,t,11)})()`);
  const selected = await evaluate('getSelection().toString()');
- await evaluate(`window.fixtureProps.completionPreview+=' foxtrot golf hotel'`);
- await new Promise(r=>setTimeout(r,750));
- assert.equal(await evaluate(`document.querySelector(${JSON.stringify(preview)}).textContent`),'alpha bravo charlie delta echo','stream update keeps the selected DOM during drag');
+ assert.equal(selected,'alpha bravo');
+ await evaluate(`window.fixtureProps.finalSummary+=' foxtrot golf hotel'`);
+ await evaluate('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))');
+ assert.equal(await evaluate(`document.querySelector(${JSON.stringify(response)}).textContent`),'alpha bravo charlie delta echo','response updates preserve text nodes during a drag');
  await mouse('mouseReleased',dragEnd.x,dragEnd.y);
  assert.equal(await evaluate('getSelection().toString()'),selected,'releasing the pointer leaves the selected text intact');
  assert.equal(await evaluate('window.copied'),null,'drag selection does not write to the clipboard');
  await mouse('mousePressed',start.x,start.y);await mouse('mouseReleased',start.x,start.y);
- await waitFor(`getSelection().isCollapsed && document.querySelector(${JSON.stringify(preview)})?.textContent.endsWith('foxtrot golf hotel')`);
+ await waitFor(`getSelection().isCollapsed && document.querySelector(${JSON.stringify(response)})?.textContent.endsWith('foxtrot golf hotel')`);
  const word = await rangePoint(2);
  for (const count of [1,2]) {
   for (const type of ['mousePressed','mouseReleased']) await call('Input.dispatchMouseEvent',{type,x:word.x,y:word.y,button:'left',clickCount:count});
@@ -128,7 +117,7 @@ try {
  await call('Input.dispatchKeyEvent',{type:'keyUp',key:'Escape',code:'Escape',windowsVirtualKeyCode:27});
  assert(await evaluate('getSelection().isCollapsed'),'Escape dismisses a chat selection');
 
- await evaluate(`Object.assign(window.fixtureProps, {isRunning:false,completionPending:false,completionPreview:''});
+ await evaluate(`Object.assign(window.fixtureProps, {completionMessage:'',finalSummary:''});
  window.fixtureProps.legacyMessages[1].content='Selectable <span class="code-copy-btn" data-code="unwanted">text</span>\\n\\n| Container | Status |\\n| --- | --- |\\n| service-a | Running |\\n\\n\x60\x60\x60text\\nactual code\\n\x60\x60\x60';`);
  await waitFor('!!document.querySelector(".code-block-header > button.code-copy-btn")');
  await evaluate('document.querySelector("span.code-copy-btn").click()');
@@ -207,7 +196,5 @@ try {
  await waitFor(`!document.querySelector(${JSON.stringify(lastTick)}).hasAttribute('aria-describedby')`);
  console.log('PASS question rail: one click reveals far history, cross-message selection clears, and Escape also closes the open preview');
  console.log('PASS manual final-review card: original finding and evidence, approve/reject bound to the displayed request');
- console.log('PASS real AgentChatStream: copy/fork, keyboard and fallback, streaming selection preservation, single-click deselection, native double-click, explicit code copy');
- console.log('Screenshot: '+join(profile,'screenshot.png'));
-
-}finally{ws?.close();chrome.kill();await server.close();}
+ console.log('PASS real AgentChatStream: copy/fork, keyboard and fallback, delivery status and selection preservation, single-click deselection, native double-click, explicit code copy');
+});

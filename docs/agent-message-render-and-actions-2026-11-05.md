@@ -21,4 +21,4 @@
 - `scripts/test-agent-question-navigation.cjs` 在 `questionNavigationKey` 断言失败；用 HEAD 原始组件复现相同失败，是已有脚本与当前实现不匹配，本次未调整导航逻辑。
 - 未重启桌面应用，未验证原生 WebKit、真实系统剪贴板或真实分叉后端。本次未修改 Rust，未重跑 Rust 全量测试；此前未提交的上下文/审查修改保留。
 
-浏览器回归需要 Node >= 22 和 Chrome，可用 `CHROME_BIN` 指定可执行文件，默认查本机 Puppeteer Chrome 缓存。截图保存到脚本打印的临时目录。
+浏览器回归需要 Node >= 22 和 Chrome，可用 `CHROME_BIN` 指定可执行文件，默认查本机 Puppeteer Chrome 缓存和系统安装的浏览器。测试退出后自动清理临时目录。需要保留截图时，可运行 `AGENT_UI_SCREENSHOT_DIR=/tmp/agent-shots node scripts/test-agent-message-actions.mjs`。
