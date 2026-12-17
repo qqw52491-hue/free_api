@@ -265,13 +265,13 @@ async fn run_command_snapshot(target: &str, workspace_root: Option<&Path>) -> Re
 async fn run_command_snapshot_cancellable(
     target: &str, workspace_root: Option<&Path>, cancellation: Option<(&DbState, &str)>,
 ) -> Result<(String, String), String> {
-    let mut command = tokio::process::Command::new("sh");
+    let mut command = tokio::process::Command::from(crate::platform_shell::command(target));
     command.kill_on_drop(true);
     #[cfg(unix)]
     command.process_group(0);
-    command.arg("-c").arg(target).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null());
+    command.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null());
     if let Some(root) = workspace_root {
-        command.current_dir(root);
+        command.current_dir(crate::platform_shell::process_dir(root));
     }
     let mut changed = crate::agent::job_engine::job_watch_receiver();
     let child = command.spawn().map_err(|error| format!("watch command 启动失败: {error}"))?;
@@ -306,7 +306,7 @@ async fn run_command_snapshot_cancellable(
 }
 
 fn truncate_for_event(bytes: &[u8]) -> String {
-    let text = String::from_utf8_lossy(bytes);
+    let text = crate::platform_shell::decode(bytes);
     let mut result: String = text.chars().take(MAX_EVENT_SUMMARY_CHARS).collect();
     if text.chars().count() > MAX_EVENT_SUMMARY_CHARS {
         result.push_str("…（已截断）");
@@ -686,4 +686,20 @@ mod tests {
         stop_watch(&db, "run-cmd", &watch_id).unwrap();
         let _ = std::fs::remove_dir_all(base);
     }
+}
+
+#[tokio::test]
+async fn platform_shell_watch_observes_command_output_and_exit_status() {
+    use crate::platform_shell::{current, Dialect};
+    let dir = tempfile::tempdir().unwrap();
+    let (ok, bad) = match current().dialect {
+        Dialect::Sh => ("echo watch-ok; exit 0", "echo watch-ok; exit 7"),
+        Dialect::PowerShell => ("Write-Output watch-ok; exit 0", "Write-Output watch-ok; exit 7"),
+        Dialect::Cmd => ("echo watch-ok & exit /b 0", "echo watch-ok & exit /b 7"),
+    };
+    let (a, text) = run_command_snapshot(ok, Some(dir.path())).await.unwrap();
+    let (b, other) = run_command_snapshot(bad, Some(dir.path())).await.unwrap();
+    assert_eq!(text.trim(), "watch-ok");
+    assert_eq!(text, other);
+    assert_ne!(a, b);
 }

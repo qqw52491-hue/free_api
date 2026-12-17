@@ -10,6 +10,7 @@ mod llm;
 mod llm_breaker;
 #[doc(hidden)]
 pub mod shell_receipt;
+mod platform_shell;
 pub(crate) mod task_registry;
 
 use std::sync::atomic::{AtomicBool, Ordering};

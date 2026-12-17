@@ -1340,6 +1340,7 @@ dependencies = [
  "calamine",
  "chrono",
  "dirs-next",
+ "dunce",
  "futures",
  "futures-util",
  "httpdate",
@@ -1370,6 +1371,7 @@ dependencies = [
  "tokio",
  "ts-rs",
  "uuid",
+ "windows-sys 0.61.2",
  "zip 2.4.2",
 ]
 

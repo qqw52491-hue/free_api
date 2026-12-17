@@ -242,6 +242,17 @@ pub fn is_destructive_shell_command(raw_cmd: &str) -> bool {
     // 2. 检查文本就地替换、文件删除等破坏性操作
     let lower = trimmed.to_ascii_lowercase();
 
+    // Windows 下明确的覆盖、删除命令沿用现有写操作归类。
+    #[cfg(windows)]
+    if split_shell_segments(&lower).into_iter().flat_map(str::lines).any(|segment| {
+        matches!(segment.split_whitespace().next(), Some(
+            "remove-item" | "clear-content" | "set-content" | "add-content" | "out-file"
+            | "del" | "erase" | "rd" | "ri" | "clc"
+        ))
+    }) {
+        return true;
+    }
+
     // 2.1 文本就地替换与流编辑写盘 (sed -i, perl -i, awk -i inplace 等)
     if lower.contains("sed -i")
         || lower.contains("perl -pi")

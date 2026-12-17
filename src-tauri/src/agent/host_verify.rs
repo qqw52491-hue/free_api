@@ -79,6 +79,14 @@ fn resolve_verify_dir(workspace: &Path, cmd: &str) -> std::path::PathBuf {
     if head.starts_with("cd ") {
         return workspace.to_path_buf();
     }
+    // PowerShell users often call npm.cmd explicitly instead of npm.ps1.
+    #[cfg(windows)]
+    let normalized = head.split_once(char::is_whitespace).and_then(|(exe, rest)| {
+        exe.strip_suffix(".cmd").or_else(|| exe.strip_suffix(".exe"))
+            .map(|name| format!("{name} {rest}"))
+    });
+    #[cfg(windows)]
+    let head = normalized.as_deref().unwrap_or(head);
     let manifest: &str = if head.starts_with("cargo ") || head.starts_with("cargo-") {
         "Cargo.toml"
     } else if head.starts_with("npm ")
@@ -145,11 +153,9 @@ pub async fn run_command(
     cmd: &str,
     timeout_secs: u64,
 ) -> HostVerifyOutcome {
-    let mut command = tokio::process::Command::new("sh");
+    let mut command = tokio::process::Command::from(crate::platform_shell::command(cmd));
     command
-        .arg("-c")
-        .arg(cmd)
-        .current_dir(resolve_verify_dir(workspace, cmd))
+        .current_dir(crate::platform_shell::process_dir(&resolve_verify_dir(workspace, cmd)))
         .kill_on_drop(true);
     crate::agent::tools::local_shell::sanitize_debugger_env(&mut command);
     let result = tokio::time::timeout(Duration::from_secs(timeout_secs), command.output()).await;
@@ -166,8 +172,8 @@ pub async fn run_command(
         },
         Ok(Ok(out)) => {
             let code = out.status.code().unwrap_or(-1);
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            let stderr = String::from_utf8_lossy(&out.stderr);
+            let stdout = crate::platform_shell::decode(&out.stdout);
+            let stderr = crate::platform_shell::decode(&out.stderr);
             let mut output_tail = tail(&stdout, 1200);
             if !stderr.trim().is_empty() {
                 output_tail.push_str(" | stderr: ");
@@ -216,7 +222,7 @@ pub async fn run(workspace: &Path) -> Option<String> {
 pub struct ObligationVerifyResult {
     pub obligation_id: String,
     pub command: String,
-    /// sh 启动时的目录；命令内显式 cd 的后续目录由命令本身决定。
+    /// 当前 Shell 启动时的目录；命令内显式 cd 的后续目录由命令本身决定。
     pub working_dir: std::path::PathBuf,
     pub exit_code: String,
     pub output_tail: String,
@@ -270,18 +276,14 @@ impl Drop for VerificationSnapshot {
     }
 }
 
-pub(crate) const OBLIGATION_EXECUTOR_VERSION: u32 = 1;
+pub(crate) const OBLIGATION_EXECUTOR_VERSION: u32 = if cfg!(any(windows, target_os = "macos")) { 2 } else { 1 };
 
 const VERIFY_SCRIPT_ENV: &str = "FREE_API_VERIFY_SCRIPT";
 
 /// 只核对命令是否声明了宿主提供的变量引用，不解析 Shell 控制流，
 /// 不把引用存在等同于脚本实际被执行（例如条件分支可能不进入）。
 fn references_snapshot(command: &str) -> bool {
-    command.contains("${FREE_API_VERIFY_SCRIPT}")
-        || command.match_indices("$FREE_API_VERIFY_SCRIPT").any(|(i, name)| {
-            !command[i + name.len()..].chars().next()
-                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
-        })
+    crate::platform_shell::current().dialect.references_snapshot(command)
 }
 
 /// 【B 路径执行器】执行当前契约命令。普通命令不改写；可选快照通过环境变量
@@ -316,7 +318,7 @@ pub async fn run_obligation_verifications(
             }
             if !references_snapshot(command) {
                 results.push(not_executed(
-                    "已附 verify_script，但 verify_command 未引用宿主快照，未执行验证命令，也未运行工作区同名脚本。可用 review_contract_update 将命令改为例如 sh \"$FREE_API_VERIFY_SCRIPT\" 或 python3 \"$FREE_API_VERIFY_SCRIPT\" --mode strict（解释器与参数自行选择）；若希望按工作区文件或其他普通命令验证，请显式将 verify_script 改为空字符串（同时撤下旧摘要，或改用新的 verify_command）。这里未取得验证结果，不代表业务代码失败。".into()
+                    format!("已附 verify_script，但 verify_command 未引用宿主快照，未执行验证命令，也未运行工作区同名脚本。可用 review_contract_update 修改命令，让对应解释器读取 \"{}\"，或显式将 verify_script 改为空字符串以验证工作区文件。", crate::platform_shell::current().dialect.snapshot())
                 ));
                 continue;
             }
@@ -331,8 +333,8 @@ pub async fn run_obligation_verifications(
             results.push(not_executed("verify_command 引用了 FREE_API_VERIFY_SCRIPT，但未提供 verify_script；未执行，也不继承父进程中的同名变量。请提供快照或改用普通验证命令。".into()));
             continue;
         }
-        let mut verify_cmd = tokio::process::Command::new("sh");
-        verify_cmd.arg("-c").arg(command).current_dir(&working_dir).kill_on_drop(true);
+        let mut verify_cmd = tokio::process::Command::from(crate::platform_shell::command(command));
+        verify_cmd.current_dir(crate::platform_shell::process_dir(&working_dir)).kill_on_drop(true);
         // 无快照时也清除此保留变量，防止意外引用宿主旧值。
         verify_cmd.env_remove(VERIFY_SCRIPT_ENV);
         if let Some(ref snapshot) = snapshot {
@@ -345,8 +347,8 @@ pub async fn run_obligation_verifications(
             Ok(Err(e)) => (fail_closed(), format!("启动失败: {e}"), false),
             Ok(Ok(out)) => {
                 let code = out.status.code().unwrap_or(-1);
-                let stdout = String::from_utf8_lossy(&out.stdout);
-                let stderr = String::from_utf8_lossy(&out.stderr);
+                let stdout = crate::platform_shell::decode(&out.stdout);
+                let stderr = crate::platform_shell::decode(&out.stderr);
                 (code.to_string(), obligation_output_excerpt(&stdout, &stderr), code == 0)
             }
         };

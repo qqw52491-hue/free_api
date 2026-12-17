@@ -38,7 +38,7 @@ jobs:
         run: cargo test --verbose --manifest-path src-tauri/Cargo.toml
 
   native-directory-permissions:
-    name: Directory Permissions (${{ matrix.os }})
+    name: Native Shell and Directory Permissions (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
@@ -64,6 +64,12 @@ jobs:
         uses: swatinem/rust-cache@v2
         with:
           workspaces: src-tauri -> target
+
+      - name: Native shell, arguments, environment, verification and watch
+        run: cargo test --manifest-path src-tauri/Cargo.toml --lib platform_shell
+
+      - name: Shell supervisor exit receipt
+        run: cargo test --manifest-path src-tauri/Cargo.toml --test platform_shell_receipt
 
       # 使用宿主默认临时目录；不能通过 TMPDIR 绕过路径别名差异。
       - name: Controlled directory access

@@ -23,11 +23,14 @@ pub async fn command_output_with_timeout(
 }
 
 pub fn run_shell(cmd: &str) -> (String, String, bool) {
+    #[cfg(not(any(windows, target_os = "macos")))]
     let result = Command::new("bash").arg("-c").arg(cmd).output();
+    #[cfg(any(windows, target_os = "macos"))]
+    let result = crate::platform_shell::command(cmd).output();
     match result {
         Ok(out) => {
-            let stdout = String::from_utf8_lossy(&out.stdout).to_string();
-            let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+            let stdout = crate::platform_shell::decode(&out.stdout).to_string();
+            let stderr = crate::platform_shell::decode(&out.stderr).to_string();
             (stdout, stderr, out.status.success())
         }
         Err(e) => (String::new(), e.to_string(), false),

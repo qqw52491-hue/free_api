@@ -54,6 +54,10 @@ tauri-plugin-process = "2.4.0"
 agent-client-protocol = "=5.6.1"
 blocking = "1"
 
+[target.'cfg(windows)'.dependencies]
+dunce = "1"
+windows-sys = { version = "0.61", features = ["Win32_Globalization"] }
+
 [target.'cfg(any(target_os = "windows", target_os = "macos"))'.dependencies]
 rfd = { version = "0.16", default-features = false }
 

@@ -4,7 +4,7 @@
 //! 1. 彻底解耦外部 MCP 依赖，为主 Agent 提供原生的终端命令执行与测试运行能力；
 //! 2. 工具链 PATH 自动补齐：主动探测并补全 ~/.cargo/bin, ~/.local/bin, ~/.local/share/pnpm, /usr/local/bin 等路径，杜绝 GUI/非交互式会话中找不到编译器或包管理器的 ENOENT 错误；
 //! 3. 进程组级别隔离与双阶段优雅杀灭：开启 process_group(0)，超时先发 SIGTERM 软杀整个进程组（-pid），1.5秒未退硬发 SIGKILL，彻底防止孤儿进程/子进程树常驻泄漏；
-//! 4. 命令与参数智能归一化：无缝兼容单字符串命令 (command: "cargo test") 与结构化命令+参数数组 (command: "cargo", args: ["test", "--release"])，带标准单引号转义；
+//! 4. 命令与参数智能归一化：无缝兼容单字符串命令 (command: "cargo test") 与结构化命令+参数数组 (command: "cargo", args: ["test", "--release"])，按当前解释器转义；
 //! 5. 自定义环境变量支持：支持传入 env: { "KEY": "VAL" } 灵活注入环境变量；
 //! 6. 工作区物理边界牢笼：命令默认在当前项目工作区根目录执行，自定义 cwd 必须通过 path_guard 可写目录核验（主工作区/tmp/显式可写附加目录；不等价于脚本沙箱）；
 //! 7. 详细友好的 ENOENT 诊断：明确区分工作目录不存在与命令未在 PATH 中找到，并输出排查指引；
@@ -64,6 +64,19 @@ pub fn get_enriched_path_env() -> String {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    for dir in ["/opt/homebrew/sbin", "/usr/local/sbin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"] {
+        if Path::new(dir).is_dir() { paths_to_prepend.push(dir.into()); }
+    }
+    #[cfg(windows)]
+    for (root, dir) in [("APPDATA", "npm"), ("LOCALAPPDATA", "pnpm"), ("ProgramFiles", "nodejs"),
+                        ("ProgramFiles", r"Git\cmd"), ("SystemRoot", "System32")] {
+        if let Some(base) = std::env::var_os(root) {
+            let path = PathBuf::from(base).join(dir);
+            if path.is_dir() { paths_to_prepend.push(path); }
+        }
+    }
+
     if paths_to_prepend.is_empty() {
         return current_path;
     }
@@ -73,16 +86,16 @@ pub fn get_enriched_path_env() -> String {
     #[cfg(not(windows))]
     let separator = ":";
 
-    let existing_set: std::collections::HashSet<String> = current_path
+    let mut existing_set: std::collections::HashSet<String> = current_path
         .split(separator)
         .filter(|s| !s.is_empty())
-        .map(|s| s.to_string())
+        .map(|s| if cfg!(windows) { s.to_ascii_lowercase() } else { s.to_owned() })
         .collect();
 
     let mut new_parts = Vec::new();
     for p in paths_to_prepend {
         let s = p.to_string_lossy().to_string();
-        if !existing_set.contains(&s) {
+        if existing_set.insert(if cfg!(windows) { s.to_ascii_lowercase() } else { s.clone() }) {
             new_parts.push(s);
         }
     }
@@ -94,19 +107,15 @@ pub fn get_enriched_path_env() -> String {
     }
 }
 
-/// 标准单引号安全转义（shell 里转义单引号的标准写法 '\''）
-pub fn quote_shell_arg(arg: &str) -> String {
-    format!("'{}'", arg.replace('\'', "'\\''"))
-}
-
-/// 兼容 command + args 数组，拼装成可安全执行的完整命令行字符串
-pub fn build_full_command(command: &str, args: &[String]) -> String {
-    let trimmed = command.trim();
-    if args.is_empty() {
-        return trimmed.to_string();
+/// args 是字面参数，command 保留原生 Shell 语法。
+pub fn build_full_command(command: &str, args: &[String]) -> Result<String, &'static str> {
+    let dialect = crate::platform_shell::current().dialect;
+    let mut script = command.trim().to_owned();
+    for value in args {
+        script.push(' ');
+        script.push_str(&dialect.argument(value)?);
     }
-    let quoted_args: Vec<String> = args.iter().map(|a| quote_shell_arg(a)).collect();
-    format!("{} {}", trimmed, quoted_args.join(" "))
+    Ok(script)
 }
 
 /// 杀灭子进程树 / 进程组（防止孤儿后台进程残留）
@@ -253,12 +262,12 @@ fn push_live_chunk(tail: &Mutex<String>, pending: &mut Vec<u8>, chunk: &[u8]) {
         }
         Err(e) if e.error_len().is_none() => {
             let valid_up_to = e.valid_up_to();
-            let owned = String::from_utf8_lossy(&pending[..valid_up_to]).to_string();
+            let owned = crate::platform_shell::decode(&pending[..valid_up_to]).to_string();
             pending.drain(..valid_up_to);
             owned
         }
         Err(_) => {
-            let owned = String::from_utf8_lossy(pending).to_string();
+            let owned = crate::platform_shell::decode(pending).to_string();
             pending.clear();
             owned
         }
@@ -335,7 +344,7 @@ async fn join_drains(
 fn output_observation(bytes: &[u8], complete: bool) -> &'static str {
     if !complete { "采集不完整，无法判断完整输出" }
     else if bytes.is_empty() { "无输出" }
-    else if String::from_utf8_lossy(bytes).trim().is_empty() { "仅空白字符" }
+    else if crate::platform_shell::decode(bytes).trim().is_empty() { "仅空白字符" }
     else { "有非空内容" }
 }
 
@@ -428,7 +437,14 @@ pub(crate) fn dispatch_in_run(
         })
         .unwrap_or_default();
 
-    let final_cmd = build_full_command(raw_cmd, &args_list);
+    let final_cmd = match build_full_command(raw_cmd, &args_list) {
+        Ok(script) => script,
+        Err(reason) => return DispatchResult {
+            view: None, stdout: String::new(), success: false,
+            stderr: format!("参数无法传递，命令未执行。{reason}"),
+            route: "local_shell:invalid_args".into(),
+        },
+    };
 
     // 确定执行工作目录 (cwd)，受 path_guard 严格约束
     let execution_cwd: PathBuf = match params.get("cwd").and_then(|v| v.as_str()) {
@@ -550,15 +566,14 @@ fn shell_command(script: &str, receipt: Option<&Path>) -> std::io::Result<std::p
         #[cfg(not(target_os = "linux"))]
         let mut command = std::process::Command::new(std::env::current_exe()?);
         command.arg(crate::shell_receipt::MODE).arg(path).arg(script);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.arg(&crate::platform_shell::current().program).creation_flags(0x08000000);
+        }
         command
     } else {
-        #[cfg(windows)]
-        let (shell, flag) = ("cmd.exe", "/C");
-        #[cfg(not(windows))]
-        let (shell, flag) = ("sh", "-c");
-        let mut command = std::process::Command::new(shell);
-        command.arg(flag).arg(script);
-        command
+        crate::platform_shell::current().command(std::ffi::OsStr::new(script))
     };
     #[cfg(unix)]
     {
@@ -696,7 +711,7 @@ fn spawn_background_shell(
             return receipt_setup_error(error);
         }
     };
-    c.current_dir(cwd);
+    c.current_dir(crate::platform_shell::process_dir(cwd));
     c.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::from(log_out))
         .stderr(std::process::Stdio::from(log_err));
@@ -798,7 +813,7 @@ fn tail_of_file(path: &Path, max_bytes: usize) -> String {
     };
     let start = data.len().saturating_sub(max_bytes);
     let slice = &data[start..];
-    let s = String::from_utf8_lossy(slice);
+    let s = crate::platform_shell::decode(slice);
     // UTF-8 边界截断可能切出半个字符的乱码头——lossy 已转，去掉首字符更干净
     s.to_string()
 }
@@ -1034,8 +1049,8 @@ fn promote_timed_out_shell(
             }
             let combined = format!(
                 "{}{}",
-                String::from_utf8_lossy(&o),
-                String::from_utf8_lossy(&e)
+                crate::platform_shell::decode(&o),
+                crate::platform_shell::decode(&e)
             );
             let _ = std::fs::write(&log_path_w, &combined);
             let (status_str, exit_code, error_kind) = background_shell_exit(&status, receipt_path.as_deref());
@@ -1129,7 +1144,7 @@ fn execute_command_blocking(
             Ok(command) => tokio::process::Command::from(command),
             Err(error) => return ExecWaitOutcome::Finished(Err(format_spawn_error(error, cwd, supervised))),
         };
-        command.current_dir(cwd);
+        command.current_dir(crate::platform_shell::process_dir(cwd));
         apply_child_env(&mut command, &enriched_path, &session_tmp_str, custom_env.as_ref());
         let mut child = match command.spawn() {
             Ok(child) => child,
@@ -1316,8 +1331,8 @@ fn execute_command_blocking(
             let exit_code = status.code().unwrap_or(-1);
             let success = status.success();
 
-            let raw_stdout = String::from_utf8_lossy(&stdout_bytes).to_string();
-            let raw_stderr = String::from_utf8_lossy(&stderr_bytes).to_string();
+            let raw_stdout = crate::platform_shell::decode(&stdout_bytes).to_string();
+            let raw_stderr = crate::platform_shell::decode(&stderr_bytes).to_string();
 
             let stdout_trimmed = truncate_output(&raw_stdout, MAX_OUTPUT_BYTES);
             let stderr_trimmed = truncate_output(&raw_stderr, MAX_OUTPUT_BYTES);
@@ -1389,13 +1404,13 @@ fn execute_command_blocking(
                     formatted_stdout.push_str(&format!(
                         "\n\n💡 [落点提醒] 检测到 {}/tmp/ 下新增 {} 个条目（{}{}）。\
                          该目录是当前执行目录下的 tmp/，并非会话产物区，不随会话清理、也不会被产物登记/终审自动对账。\
-                         若这些是交付产物，请改用 \"$SESSION_TMP_DIR/文件名\"（={}）重新落点，\
+                         若这些是交付产物，请改用 \"{}/文件名\"（={}）重新落点，\
                          或在 local_file/register_file 等工具参数中使用 tmp/ 前缀路由到会话产物区。",
                         cwd.display(),
                         new_entries.len(),
                         shown.join(", "),
                         if new_entries.len() > 8 { " 等" } else { "" },
-                        session_tmp_dir.display(),
+                        crate::platform_shell::current().dialect.tmp(), session_tmp_dir.display(),
                     ));
                 }
             }
@@ -1490,8 +1505,8 @@ fn execute_command_blocking(
                     && !cwd_tmp_is_session_tmp(cwd, &session_tmp_dir)
                 {
                     msg.push_str(&format!(
-                        "\n💡 [tmp 路径提醒] shell 命令里的相对 tmp/ 指向执行目录下的 tmp/，不是会话产物区（local_file 写入的 tmp/ 文件在会话产物区）。请在命令里改用 \"$SESSION_TMP_DIR/文件名\"（={}）。",
-                        session_tmp_dir.display()
+                        "\n💡 [tmp 路径提醒] shell 命令里的相对 tmp/ 指向执行目录下的 tmp/，不是会话产物区（local_file 写入的 tmp/ 文件在会话产物区）。请在命令里改用 \"{}/文件名\"（={}）。",
+                        crate::platform_shell::current().dialect.tmp(), session_tmp_dir.display()
                     ));
                 }
                 msg
@@ -1620,6 +1635,9 @@ fn is_search_invocation(cmd: &str) -> bool {
 /// 判定 stderr 是否为 shell 解析层语法错误（命令未进入执行阶段）。
 /// sh/bash/dash 的共同指纹：unexpected EOF / looking for matching / syntax error。
 fn is_shell_parse_error(stderr: &str) -> bool {
+    if cfg!(windows) && (stderr.contains("ParserError:") || stderr.contains("CategoryInfo") && stderr.contains("ParserError")) {
+        return true;
+    }
     let l = stderr.to_ascii_lowercase();
     (l.contains("syntax error")
         || l.contains("unexpected eof")
@@ -2269,6 +2287,37 @@ mod tests {
     /// 看守线程收尸后写回 job 行终态（exit_code + 日志尾）。
     /// 实证驱动：超长渲染任务被同步 300s 上限连产物杀死——必须有一条
     /// 不随步骤超时死的执行通道。
+    #[test]
+    fn platform_shell_background_returns_the_native_exit_code_and_log() {
+        let temp = TempDirGuard::new();
+        let db = test_db();
+        let session = uuid::Uuid::new_v4().to_string();
+        let script = match crate::platform_shell::current().dialect {
+            crate::platform_shell::Dialect::Sh => "echo \"$PROBE\"; exit 7",
+            crate::platform_shell::Dialect::PowerShell => "Write-Output $env:PROBE; exit 7",
+            crate::platform_shell::Dialect::Cmd => "echo %PROBE% & exit /b 7",
+        };
+        let res = dispatch_in_run(
+            &db, &session, "exec", &json!({
+                "command": script, "env":{"PROBE":"中文 background"}, "background":true,
+            }), Some(temp.path()), Some("shell-native-bg"),
+        );
+        assert!(res.success, "{}", res.stderr);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let (status, body): (String, String) = db.0.lock().unwrap().query_row(
+                "SELECT status, COALESCE(result_json,'') FROM agent_background_jobs WHERE parent_run_id='shell-native-bg'",
+                [], |row| Ok((row.get(0)?, row.get(1)?))).unwrap();
+            if status != "running" {
+                assert_eq!(status, "failed", "{body}");
+                assert!(body.contains("\"exit_code\":7") && body.contains("中文 background"), "{body}");
+                break;
+            }
+            assert!(Instant::now() < deadline, "background shell did not finish");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
     #[test]
     fn background_mode_survives_and_reports_via_job_row() {
         let temp = TempDirGuard::new();

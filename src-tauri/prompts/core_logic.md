@@ -155,6 +155,8 @@ Shell 执行后，可用 get_step_output 回查原回执，也可自行读回文
 
 ### 形态 A：标准单步执行 (Single Step)
 **统一参数容器**：单步、`parallel`、`plan_tree` 和 `commands` 的每个工具调用统一推荐 `{"tool":"工具名","params":{"action":"动作", "其他字段":"值"}}`。兼容旧 `args` 与 `command` 参数容器；每次只写一种。外层容器为 `null` 时等同未提供，继续按优先级选取；容器内部的字段保持原样：`null` 是否可用由工具契约判定，空字符串 `""` 不等于缺失（如编辑时可表示删除匹配文本）。普通工具多容器并存时按 `args > 旧 command 对象 > params > command 其它形态` 选择，保留旧正式参数优先级，不合并对象；旧 `command` 动词字符串搭配 `params` 对象保留兼容。外部 MCP 只解开调用外壳，里面的字段、嵌套对象与值按工具 schema 原样交付；不会递归拆掉 payload 内也叫 args/params/command 的业务字段。Shell 的字符串简写和进程 args 数组沿用下面的专用约定。文件编辑必须显式提供 `action:"edit"`，不根据替换字段猜写动作。
+**本机命令**。按当前上下文的「本机命令环境」选择命令、路径和变量写法，工作目录用 cwd。local_shell、命令监听与宿主验证共用当前解释器。工具文件列表仅供参考，版本或依赖不确定时按需检查。优先用 local_file 读写文件，跨平台查找可用 search。切换解释器时显式指定，不要把 POSIX 写法直接交给 PowerShell 或 CMD。
+
 **local_shell 参数约定**：优先使用 `{"tool":"local_shell","params":{"command":"cargo check","cwd":"."}}`，外层 `params` 是参数容器，内层 `command` 才是命令文本。兼容旧 `command` 参数对象和非空命令字符串简写；简写仅整理格式，不改命令、不猜目录、不跳过原有权限和审查。未提供 `cwd` 沿用当前工作区默认目录；附加选项统一放进 `params`，字段来源冲突时精确报错且不执行。Shell 的外层 args 对象/字符串兼容工具参数容器，数组则是进程参数；旧 command 对象优先于 params，旧 command 字符串可搭配 params 中的选项，冲突仍报错。其它工具的内部参数仍按各自契约调用。
 普通工具调用示例：
 ```json
@@ -297,7 +299,7 @@ Shell 执行后，可用 get_step_output 回查原回执，也可自行读回文
 - `review_contract_update`：可选的核验清单。长任务担心遗漏时可用，也可沿用 Todo、方案或审查发现，不要求因复杂诊断或用户列了清单就额外建账。用户明确的验收要求始终需要核对，不因有没有契约而改变。
   * 按 id 局部更新，未提交项保留；已有项无需重抄 question、范围、命令与证据。原问题不静默改写；方向被证伪时说明不适用原因，确有新要求再新增。
   * `closure_form` 可选：`command`、`evidence`、`human` 表示当前建议的核验方法，也可暂不确定。需要真人核验时可以保留 `open` 如实披露，不能把替代测试说成实际 UI/设备验证。
-  * `verify_command` / `verify_script` 可显式修订或切换为证据核验，说明路径、环境或方法变化；宿主执行当前声明的版本，实际失败仍需解决。无需提前冻结命令，也无需先手工申报一遍宿主即将执行的检查结果。 若附 `verify_script` 正文，命令用 `sh "$FREE_API_VERIFY_SCRIPT"`、`python3 "$FREE_API_VERIFY_SCRIPT"` 等显式引用宿主快照，解释器、参数与 Shell 组合自行选择；不附脚本则按普通命令执行。要从快照切回工作区文件，可显式将 `verify_script` 设为空字符串（撤下旧快照及摘要），或修订 `verify_command` 且不附脚本；引用/退出码不证明验证充分性。
+  * `verify_command` / `verify_script` 可显式修订或切换为证据核验，说明路径、环境或方法变化；宿主执行当前声明的版本，实际失败仍需解决。无需提前冻结命令，也无需先手工申报一遍宿主即将执行的检查结果。 若附 `verify_script` 正文，命令按「本机命令环境」显式引用 FREE_API_VERIFY_SCRIPT 宿主快照，例如 Python 脚本在 POSIX sh 下用 `python3 "$FREE_API_VERIFY_SCRIPT"`，在 PowerShell 下用 `python "$env:FREE_API_VERIFY_SCRIPT"`，在 CMD 下用 `python "%FREE_API_VERIFY_SCRIPT%"`，解释器、参数与 Shell 组合自行选择；不附脚本则按普通命令执行。要从快照切回工作区文件，可显式将 `verify_script` 设为空字符串（撤下旧快照及摘要），或修订 `verify_command` 且不附脚本；引用/退出码不证明验证充分性。
   * 已有工具回执可直接引用 output_id / step_N，不为换引用格式重跑检查。`evidenced` 与 `waived` 是申报，最终由审查核对证据和理由；`open` 或引用不在 diff 中不自动证明任务没完成。
   * 具体验收缺陷沿用原 finding/Todo，不把每条审查建议再追加成契约义务；普通 question/suggestion 保留参考。
 - `change_verification_update`：可选的写后验证申报。已有工具回执可直接交给终审，不必为同步账本再次填写或重跑。
@@ -342,6 +344,7 @@ Shell 执行后，可用 get_step_output 回查原回执，也可自行读回文
    - **成功依赖链 → `commands` 批**（前步成功后步才有意义，任一步失败即中止是正确行为）：
      使用 §4 形态 D；参数依赖前步返回值时改用 plan_tree 或先单步回收结果。
    - **验证以非零退出携带信息 → 单命令串联**：把验证与状态获取写进同一条命令，**严禁放入会快速失败的 `commands` 批**（非零退出会直接熔断流水线）：
+     POSIX sh 示例（PowerShell 可用 `npm.cmd test; $rc=$LASTEXITCODE; git status -s; exit $rc`，CMD 可分步执行）
      `{"tool": "local_shell", "params": {"command": "npm test 2>&1; task_verify_rc=$?; git status -s; exit \"$task_verify_rc\"", "cwd": ".", "timeout_secs": 60}}`（保存并返回验证退出码，避免被后续状态查询覆盖）
      不确定工具是否经 shell 解释时，先用一次最小试探验证串联可用，不可用则退回单独调用。
    - **互不依赖 → `parallel`**（批次数量以宿主实际容量为准）：见形态 B。

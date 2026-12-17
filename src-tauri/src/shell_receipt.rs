@@ -4,7 +4,6 @@ use std::{
     fs::{File, OpenOptions},
     io::{self, Read, Seek, Write},
     path::{Path, PathBuf},
-    process::Command,
 };
 
 pub const MODE: &str = "--internal-shell-receipt";
@@ -104,6 +103,30 @@ pub(crate) fn discard(db: &Path, id: &str) {
 }
 
 pub fn supervise(path: &Path, script: &std::ffi::OsStr) -> io::Result<i32> {
+    supervise_with(path, script, crate::platform_shell::current())
+}
+
+/// A custom tool PATH may hide the executable selected by the desktop process.
+#[cfg(windows)]
+pub fn supervise_windows(
+    path: &Path,
+    script: &std::ffi::OsStr,
+    program: PathBuf,
+) -> io::Result<i32> {
+    use crate::platform_shell::{Dialect, Shell};
+    let dialect = match program.file_name().and_then(|v| v.to_str()) {
+        Some("pwsh.exe" | "powershell.exe") => Dialect::PowerShell,
+        Some("cmd.exe") => Dialect::Cmd,
+        _ => return Err(io::Error::other("unknown shell interpreter")),
+    };
+    supervise_with(path, script, &Shell { program, dialect })
+}
+
+fn supervise_with(
+    path: &Path,
+    script: &std::ffi::OsStr,
+    shell: &crate::platform_shell::Shell,
+) -> io::Result<i32> {
     let mut file = OpenOptions::new().read(true).write(true).open(path)?;
     file.lock()?;
     if file.metadata()?.len() != 0 {
@@ -115,17 +138,10 @@ pub fn supervise(path: &Path, script: &std::ffi::OsStr) -> io::Result<i32> {
     file.sync_all()?;
 
     let start = std::time::Instant::now();
-    #[cfg(windows)]
-    let mut command = {
-        let mut command = Command::new("cmd.exe");
-        command.arg("/C");
-        command
-    };
-    #[cfg(not(windows))]
-    let mut command = {
+    let mut command = shell.command(script);
+    #[cfg(unix)]
+    {
         use std::os::unix::process::CommandExt;
-        let mut command = Command::new("sh");
-        command.arg("-c");
         unsafe {
             command.pre_exec(|| {
                 if libc::signal(libc::SIGTERM, libc::SIG_DFL) == libc::SIG_ERR {
@@ -134,9 +150,8 @@ pub fn supervise(path: &Path, script: &std::ffi::OsStr) -> io::Result<i32> {
                 Ok(())
             });
         }
-        command
-    };
-    let status = command.arg(script).status()?;
+    }
+    let status = command.status()?;
     write_receipt(
         &mut file,
         &ExitReceipt {
@@ -161,7 +176,10 @@ mod tests {
     fn recovery_prevents_a_late_supervisor_from_starting() {
         let path = std::env::temp_dir().join(format!("shell-receipt-{}", uuid::Uuid::new_v4()));
         std::fs::File::create(&path).unwrap();
-        assert!(matches!(super::inspect_path(&path).unwrap(), super::ReceiptState::Unknown));
+        assert!(matches!(
+            super::inspect_path(&path).unwrap(),
+            super::ReceiptState::Unknown
+        ));
         assert!(super::supervise(&path, std::ffi::OsStr::new("exit 0")).is_err());
         std::fs::remove_file(path).unwrap();
     }

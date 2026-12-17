@@ -46,11 +46,15 @@
     /// artifact_manager 的登记入口、finish 门禁的 tmp/ 直认+禁拷规则。
     /// 上次漂移（文案漏写 tmp/ 直认）导致模型为迎合门禁把产物拷进工作区。
     #[test]
-    fn scope_card_covers_tmp_route_register_and_no_copy_rule() {
+    fn platform_shell_scope_card_covers_tmp_route_register_and_no_copy_rule() {
         let ws = PathBuf::from("/proj/ws");
         let tmp = PathBuf::from("/data/free-api-chat/tmp/sid-1");
         for has_ws in [true, false] {
             let card = build_path_scope_manifest(&ws, &tmp, has_ws);
+            let shell = crate::platform_shell::current();
+            assert_eq!(card.matches("【本机命令环境】").count(), 1);
+            assert!(card.contains(shell.dialect.tmp()) && card.contains(shell.dialect.snapshot()));
+            assert!(card.contains(shell.program.file_name().unwrap().to_str().unwrap()));
             for anchor in [
                 "tmp/filename.ext",
                 "register_file",
