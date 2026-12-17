@@ -533,10 +533,14 @@ pub(crate) fn record_plan_without_review(checkpoint: &mut AgentCheckpoint, submi
     }
     checkpoint.submitted_plan=Some(submission.clone());
     checkpoint.submitted_plan_step=Some(step_id);
+    // 自动模式也可能先由人裁决旧方案。新登记不能继承其批准留痕。
+    if checkpoint.approved_plan_summary.take().is_some() {
+        checkpoint.plan_phase = crate::agent::checkpoint::PlanPhase::Exploring;
+        checkpoint.plan_unreviewed_release = false;
+    }
     if checkpoint.plan_mode == crate::agent::checkpoint::PlanExecutionMode::PlanApproval {
         // 只保存方案，不把“无需 Agent 审查”误记为人工批准。
         checkpoint.plan_phase=crate::agent::checkpoint::PlanPhase::Reviewing;
-        checkpoint.approved_plan_summary=None;
         checkpoint.approved_target_files=None;
         checkpoint.plan_unreviewed_release=false;
         checkpoint.plan_review_batch_id=None;
@@ -586,10 +590,16 @@ mod tests {
         assert!(!cp.plan_phase.is_approved());
         assert_eq!(cp.plan_mode, PlanExecutionMode::Auto);
         assert!(cp.plan_review_batch_id.is_none());
+        cp.approved_plan_summary = Some("同意旧范围".into());
+        cp.plan_phase = crate::agent::checkpoint::PlanPhase::Approved;
+        cp.plan_unreviewed_release = true;
+        plan.revision_reason = "改为只读".into();
         plan.plan_summary = "改为只读调查".into();
         plan.target_files.clear();
         record_plan_without_review(&mut cp, &plan, 8).unwrap();
         assert_eq!(cp.submitted_plan_step, Some(8));
+        assert!(cp.approved_plan_summary.is_none() && !cp.plan_unreviewed_release);
+        assert!(!cp.plan_phase.is_approved());
         cp.stages.plan = Some(true);
         assert!(!cp.plan_gate_projection().plan_required, "仅登记完成后交回执行工位");
         assert!(cp.approved_target_files.is_none());

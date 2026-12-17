@@ -835,6 +835,7 @@ pub(super) async fn turn_main<'a, 'b>(
         let completion_generation = *interrupt_rx.borrow();
         let mut finish_challenged = false;
         let mut rejected_review = None;
+        let mut rejected_plan = None;
         let mut finish_observation = None;
         let late_messages = if finish_gate_requested && result.success {
             crate::agent::channel::set_supplements_closed(&run_id, true);
@@ -983,13 +984,18 @@ pub(super) async fn turn_main<'a, 'b>(
                 }
                 output_text = format!("交付未提交：仍有 {} 项未满足的验收条件。\n{}\n请补正上列事项后重新 prepare_finish 或 finish；确实无法完成时可如实结束为未完成。",
                     receipt.blockers.len(), receipt.blockers.iter().map(|b| format!("- {}", b)).collect::<Vec<_>>().join("\n"));
+                rejected_plan = evaluation.plan_rejection;
                 if matches!(receipt.review, crate::agent::finalization::ReceiptReview::Failed { .. }) {
                     // finish 派发成功只表示收到了草稿。只传递本次正式交付被打回的裁决。
                     rejected_review = evaluation.review_result;
                     // 宿主反馈已经带回审查意见。完整回执仍用于界面和持久化。
                     finish_observation = Some("交付未提交。审查结论及修复要求见本轮宿主反馈。");
                 }
-                context.add_host_feedback("预检/交付使用同一检查结果；重试次数不会自动核销阻塞项。修正证据或完成验证后再提交，不必重复发送已保存的全部义务。");
+                if rejected_plan.is_some() {
+                    context.add_host_feedback("本次交付未通过方案检查。按上面的具体原因处理当前方案，重复提交无法代替审查或人工批准。");
+                } else {
+                    context.add_host_feedback("预检/交付使用同一检查结果；重试次数不会自动核销阻塞项。修正证据或完成验证后再提交，不必重复发送已保存的全部义务。");
+                }
                 context.record_step_outcome(false);
             } else {
                 if let crate::agent::finalization::ReceiptVerification::Waived { ref reason } =
@@ -1305,7 +1311,9 @@ pub(super) async fn turn_main<'a, 'b>(
         } else {
             // 被质询或失败的 finish 也要推进 durable cursor，恢复后继续下一轮而不是误判终态。
             checkpoint.complete_step(step_id, &context);
-            checkpoint.record_gate_result(&result, rejected_review.as_ref(), &context);
+            checkpoint.record_gate_result(
+                rejected_plan.as_ref().unwrap_or(&result), rejected_review.as_ref(), &context,
+            );
             let mut shell_jobs = Vec::new();
             if let Some(view) = result.view.as_ref() {
                 if let Some(id) = view.get("completed_shell_job_id").and_then(serde_json::Value::as_str) {

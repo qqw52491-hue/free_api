@@ -114,3 +114,47 @@ fn approving_a_plan_preserves_open_stage_findings() {
     assert_eq!(cp.plan_phase, PlanPhase::Approved);
     assert_eq!(cp.stage_review_blockers_open, 2);
 }
+
+#[test]
+fn delayed_plan_decisions_are_bound_to_the_presented_version_after_restore() {
+    use crate::agent::plan_submit::record_plan_without_review;
+    use crate::agent::types::PlanSubmission;
+    let (data, mut context, mut cp) = fixture("同意方案 A");
+    cp.plan_mode = crate::agent::checkpoint::PlanExecutionMode::PlanApproval;
+    let mut plan = PlanSubmission {
+        plan_summary: "更新列表".into(),
+        target_files: vec!["a.rs".into()],
+        intended_verification: "检查列表".into(),
+        ..Default::default()
+    };
+    record_plan_without_review(&mut cp, &plan, 1).unwrap();
+    cp.register_human_reply("批准方案 A 吗？", "同意方案 A", true);
+    let decision = HumanReplyDecision {
+        reply_id: cp.pending_human_reply.as_ref().unwrap().reply_id.clone(),
+        git_decisions: vec![], plan_approved: Some(true), reason: "同意 A".into(),
+    };
+    let saved = serde_json::to_value(&cp).unwrap();
+    let mut original: AgentCheckpoint = serde_json::from_value(saved.clone()).unwrap();
+    original.apply_human_reply_decision(&data.db, &mut context, &decision).unwrap();
+    assert!(original.plan_phase.is_approved());
+
+    for case in ["different_target", "resubmitted", "legacy"] {
+        let mut snapshot = saved.clone();
+        if case == "legacy" {
+            snapshot["pending_human_reply"].as_object_mut().unwrap().remove("plan_version");
+        }
+        let mut restored: AgentCheckpoint = serde_json::from_value(snapshot).unwrap();
+        if case != "legacy" {
+            plan.target_files[0] = if case == "different_target" { "b.rs" } else { "a.rs" }.into();
+            record_plan_without_review(&mut restored, &plan, if case == "resubmitted" { 2 } else { 1 }).unwrap();
+        }
+        assert!(!restored.plan_gate_projection().pending_human_reply.unwrap().plan_requested);
+        for accepted in [true, false] {
+            let mut stale = decision.clone();
+            stale.plan_approved = Some(accepted);
+            assert!(restored.apply_human_reply_decision(&data.db, &mut context, &stale).unwrap_err().contains("版本"));
+            assert!(!restored.plan_phase.is_approved());
+            assert!(restored.approved_plan_summary.is_none());
+        }
+    }
+}

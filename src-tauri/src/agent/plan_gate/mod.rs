@@ -70,10 +70,11 @@ fn policy_block(reason: String) -> DispatchResult {
 pub(crate) fn submitted_review_active(checkpoint: &AgentCheckpoint) -> bool {
     // A cancelled run retires its batch handle, not the pending discussion.
     // Registration alone leaves Auto in Exploring.
-    checkpoint.submitted_plan.is_some()
-        && ((checkpoint.plan_review_batch_id.is_some() && checkpoint.plan_review_expected_count > 0)
-            || (checkpoint.plan_mode == PlanExecutionMode::Auto
-                && checkpoint.plan_phase == crate::agent::checkpoint::PlanPhase::Reviewing))
+    // 直接派发的正式批次也要收口。专项咨询不登记方案批次。
+    (checkpoint.plan_review_batch_id.is_some() && checkpoint.plan_review_expected_count > 0)
+        || (checkpoint.submitted_plan.is_some()
+            && checkpoint.plan_mode == PlanExecutionMode::Auto
+            && checkpoint.plan_phase == crate::agent::checkpoint::PlanPhase::Reviewing)
 }
 
 /// Formal plan selection is independent of whether its review is enabled.
@@ -402,6 +403,9 @@ pub(crate) fn ancestor_plan_pending(ancestor: &AgentCheckpoint, db: &DbState) ->
         } else { "已被判定需要方案，尚未提交" });
     }
     if review_active {
+        if ancestor.submitted_plan.is_none() {
+            return Some("已派发正式方案审查，尚未登记方案");
+        }
         // 上级审查通过后要等它自己下一次写入才落 Approved；这里按同一组条件只读判定。
         let mut cp = ancestor.clone();
         cp.refresh_review_sources(db);

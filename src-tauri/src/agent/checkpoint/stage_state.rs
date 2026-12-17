@@ -381,15 +381,28 @@ impl AgentCheckpoint {
         let mut lines = self.stage_review_final_only.clone();
         let mut identified = 0;
         if let Some(state) = &self.stage_review_state {
-            for (key, member) in state.members(false) {
+            // 仅替换宿主生成的摘要，保留无法定位来源的历史文字。
+            lines.retain(|line| !state.final_only_projection.contains(line));
+            for (key, member) in state.members(true) {
                 for (id, finding) in member.findings {
-                    if !is_blocking(&finding)
-                        || state.arbitrated.get(&key).and_then(|ids| ids.get(&id)) == Some(&member.latest_run)
-                    {
+                    if !finding.severity.eq_ignore_ascii_case("blocking") {
                         continue;
                     }
-                    identified += 1;
                     let run = &member.origins[&id];
+                    let arbitrated = state.arbitrated.get(&key).and_then(|ids| ids.get(&id)) == Some(&member.latest_run);
+                    let kind = if arbitrated {
+                        "人工仲裁移交终审"
+                    } else if !is_blocking(&finding) {
+                        "阶段审查移交"
+                    } else {
+                        // 旧快照清账只保留跨阶段移交，不能复活已清除的普通阻塞。
+                        if state.cleared_through.get(&key).is_some_and(|attempt|
+                            *attempt >= state.receipts[run].source.attempt_id) {
+                            continue;
+                        }
+                        identified += 1;
+                        "阶段待核验"
+                    };
                     let delivery = &state.receipts[run].delivery;
                     let mut detail = serde_json::json!({
                         "finding": finding,
@@ -401,7 +414,7 @@ impl AgentCheckpoint {
                         detail["model"] = serde_json::json!(snapshot.model);
                         detail["role"] = snapshot.params["role"].clone();
                     }
-                    lines.push(format!("[批次/任务 {key} · 回执 {run} · {id} · 最新 {}] {detail}", member.latest_run));
+                    lines.push(format!("【{kind}】[批次/任务 {key} · 回执 {run} · {id} · 最新 {}] {detail}", member.latest_run));
                 }
             }
         }

@@ -91,34 +91,20 @@ mod tests_inner {
     }
 
     #[test]
-    fn failed_reviewer_dispatch_rolls_back_review_budget() {
-        let context = context::SandwichContext::new("system".to_string(), "goal".to_string());
-        let mut checkpoint = AgentCheckpoint::new("test_run".to_string(), &context);
-        checkpoint.plan_mode = crate::agent::checkpoint::PlanExecutionMode::CrossReview;
-        checkpoint.plan_reviewer_retry_count = 0;
-        checkpoint.plan_reviewer_consumed = true;
-
-        // 模拟一次「派发前消费过结论」的派发：预扣 1 轮
-        let pre_consumed = checkpoint.plan_reviewer_consumed;
-        checkpoint.plan_reviewer_retry_count += 1;
-        checkpoint.plan_reviewer_consumed = false;
-
-        // 派发全部失败 -> 回滚预算，模型可以重新派发，不会耗尽 2 轮额度
-        checkpoint.rollback_plan_review_dispatch(pre_consumed);
-
-        assert_eq!(checkpoint.plan_reviewer_retry_count, 0);
-        assert!(checkpoint.plan_reviewer_consumed);
-    }
-
-    #[test]
-    fn rollback_never_underflows_review_budget() {
-        let context = context::SandwichContext::new("system".to_string(), "goal".to_string());
-        let mut checkpoint = AgentCheckpoint::new("test_run".to_string(), &context);
-        checkpoint.plan_reviewer_retry_count = 0;
-
-        checkpoint.rollback_plan_review_dispatch(false);
-
-        assert_eq!(checkpoint.plan_reviewer_retry_count, 0);
-        assert!(!checkpoint.plan_reviewer_consumed);
+    fn only_started_reviewers_count_toward_the_same_formal_batch() {
+        let context = context::SandwichContext::new("system".into(), "goal".into());
+        let mut cp = AgentCheckpoint::new("test_run".into(), &context);
+        cp.plan_reviewer_consumed = true;
+        cp.plan_escalation_required = Some(vec!["专家".into()]);
+        cp.record_direct_plan_member("batch");
+        assert_eq!(cp.plan_review_expected_count, 1);
+        assert!(cp.plan_escalation_required.is_some());
+        cp.record_direct_plan_member("batch");
+        assert_eq!(cp.plan_review_expected_count, 2);
+        assert_eq!(cp.plan_reviewer_retry_count, 1);
+        assert!(!cp.plan_reviewer_consumed);
+        assert!(cp.plan_escalation_required.is_none());
+        assert_eq!(cp.plan_phase, crate::agent::checkpoint::PlanPhase::Reviewing);
+        assert!(crate::agent::plan_gate::submitted_review_active(&cp));
     }
 }

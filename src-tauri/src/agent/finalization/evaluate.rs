@@ -7,7 +7,7 @@ use crate::agent::reviewer_gatekeeper::{
     evaluate_finish_diff, task_review_snapshot, FinishReviewEvaluation, GitBaseline, ReviewResult,
 };
 use crate::agent::router::ModelRoutingConfig;
-use crate::agent::types::AgentInstruction;
+use crate::agent::types::{AgentInstruction, DispatchResult};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CompletionMode {
@@ -20,6 +20,8 @@ pub(crate) struct CompletionEvaluation {
     pub stage_wait: Vec<String>,
     pub receipt: FinalizationReceipt,
     pub review_result: Option<ReviewResult>,
+    /// 本次正式交付的方案拒绝，由当前检查生成，不从旧收据或提示文案推断。
+    pub plan_rejection: Option<DispatchResult>,
 }
 
 /// 主循环和遥测共用同一终审分类，复用验收回执时也按原裁决处理。
@@ -191,7 +193,7 @@ pub(crate) async fn evaluate_completion<R: tauri::Runtime>(
                 verification:ReceiptVerification::NotRequired,review:ReceiptReview::NotRequired,
                 final_review_role_outputs: vec![],
                 material_notices:vec![],blockers,risk_flags:vec![],finish_payload:request_payload,created_at:Utc::now().to_rfc3339(),
-            },review_result:None,
+            },review_result:None, plan_rejection:None,
         };
     }
     let body = delivery_body(&request_payload);
@@ -214,9 +216,19 @@ pub(crate) async fn evaluate_completion<R: tauri::Runtime>(
         db, session_id, workspace, context, baseline, run_started_at, &delivery_paths).0.hash;
     if let Err(error)=crate::agent::execution::runtime::validate_output(db,run_id,&request_payload) {blockers.push(format!("角色交付契约未通过：{error}"));}
     let registered_evidence = crate::agent::evidence_store::review_digest(db, session_id, run_started_at);
+    let mut plan_rejection = None;
+    let mut reject_plan = |route: &str, message: String| {
+        if mode == CompletionMode::Finish && plan_rejection.is_none() {
+            plan_rejection = Some(DispatchResult {
+                success: false, route: route.into(), stderr: message.clone(),
+                stdout: String::new(), view: None,
+            });
+        }
+        blockers.push(message);
+    };
     let formal_plan_missing = crate::agent::plan_gate::configured_plan_missing(checkpoint);
     if formal_plan_missing {
-        blockers.push(if checkpoint.plan_mode == crate::agent::checkpoint::PlanExecutionMode::PlanApproval {
+        reject_plan("plan_gatekeeper:configured_plan_required", if checkpoint.plan_mode == crate::agent::checkpoint::PlanExecutionMode::PlanApproval {
             "当前配置要求正式方案，请先 submit_plan 提交；宿主自动调用 ask_human 呈报并取得人工批准。".into()
         } else {
             "当前配置要求正式方案；请先 submit_plan 保存方案。".into()
@@ -231,13 +243,13 @@ pub(crate) async fn evaluate_completion<R: tauri::Runtime>(
             checkpoint, context, db, run_id, step_id, false,
         ) {
             if !formal_plan_missing || pending.route != "plan_gatekeeper:configured_plan_required" {
-                blockers.push(pending.stderr);
+                reject_plan(&pending.route, pending.stderr);
             }
         }
     }
     if checkpoint.plan_mode == crate::agent::checkpoint::PlanExecutionMode::PlanApproval
         && (!checkpoint.plan_phase.is_approved() || checkpoint.approved_plan_summary.is_none()) {
-        blockers.push("当前方案仍需人工批准；Agent 方案审查不能替代 ask_human(kind: plan_approval) 的批准。".into());
+        reject_plan("plan_gatekeeper:need_human_approval", "当前方案仍需人工批准；Agent 方案审查不能替代 ask_human(kind: plan_approval) 的批准。".into());
     }
     let handoff=match crate::agent::execution::runtime::config(db,run_id) {
         Ok(config)=>{if let Some(blocker)=crate::agent::execution::runtime::workflow_blocker(&config,checkpoint.plan_phase.is_approved()) {blockers.push(blocker);}config.workflow.completion.as_deref()==Some("handoff")},
@@ -361,6 +373,7 @@ pub(crate) async fn evaluate_completion<R: tauri::Runtime>(
                 },
             );
             return CompletionEvaluation {
+                plan_rejection,
                 stage_wait,
                 receipt,
                 review_result: checkpoint.last_review_result.clone().filter(|_| checkpoint.manual_final_review_at.is_none()),
@@ -667,6 +680,7 @@ pub(crate) async fn evaluate_completion<R: tauri::Runtime>(
     }
     let _ = diff_context; // 机械对账使用的同一份材料已在 collect_checks 中消费。
     CompletionEvaluation {
+        plan_rejection,
         stage_wait: if blockers.len() == coordination_count { stage_wait } else { Vec::new() },
         receipt: FinalizationReceipt {
             handoff,

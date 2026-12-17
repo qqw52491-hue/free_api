@@ -1274,3 +1274,19 @@
         assert!(!plan_discussion_required(&cp));
         cp.stages.plan=Some(false);assert!(!configured_plan_missing(&cp));
     }
+
+    #[test]
+    fn auto_direct_review_is_active_before_plan_registration() {
+        let db = setup_test_db();
+        let context = SandwichContext::new("system".into(), "goal".into());
+        let mut cp = AgentCheckpoint::new("auto-direct".into(), &context);
+        let run = cp.run_id.clone();
+        assert!(!submitted_review_active(&cp));
+        seed_review(&db, "direct-review", &run, "direct", "running", false);
+        cp.record_direct_plan_member("direct");
+        assert!(submitted_review_active(&cp));
+        assert!(ancestor_plan_pending(&cp, &db).is_some());
+        let blocked = check_pre_write_gatekeeper(&mut cp, &context, &db, &run, 1, false).unwrap();
+        assert_eq!(blocked.route, "plan_gatekeeper:need_wait_reviewer_jobs");
+        assert!(!cp.plan_phase.is_approved());
+    }

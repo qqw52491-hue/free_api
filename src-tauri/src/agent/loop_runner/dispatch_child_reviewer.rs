@@ -77,46 +77,41 @@ pub(super) async fn dispatch_child_reviewer(
         let review_models = crate::agent::review_team::ReviewModels::load(
             ctx.state.inner(), ctx.final_session_id, &ctx.model_routing.disabled_role_cards,
         )?;
-        // 记录派发前的消费状态：若本次派发一个任务都没起来，需原样回滚，避免白耗一轮审查预算。
-        let pre_dispatch_consumed = ctx.checkpoint.plan_reviewer_consumed;
         // 方案审查轮数上限只约束批准前的方案审查讨论；
         // 已批准后的 child_reviewer 属于交付验证等其他用途，不消耗该预算、也不改变方案阶段。
-        if !ad_hoc && !ctx.checkpoint.plan_phase.is_approved() {
-            if ctx.checkpoint.reserve_plan_review_round().is_err() {
-                let limit_msg = crate::agent::gate_messages::reviewer_retry_limit();
-                let result = DispatchResult { view: None,
-                    stdout: String::new(),
-                    stderr: limit_msg,
-                    success: false,
-                    route: "plan_gatekeeper:reviewer_retry_limit".to_string(),
-                };
-                crate::agent::telemetry::record_gate_fire(
-                    ctx.state.inner(),
-                    &crate::agent::telemetry::GateFireRecord {
-                        run_id: ctx.parent_run_id,
-                        session_id: ctx.final_session_id,
-                        step_id: ctx.step_id as i64,
-                        gate: "pre_write",
-                        route: &result.route,
-                    },
-                );
-                emit_tool_event(
-                    ctx.app,
-                    ctx.final_session_id,
-                    ctx.parent_run_id,
-                    ctx.step_id,
-                    inst,
-                    "failed",
-                    Some(result.route.clone()),
-                    Some(false),
-                    &result.stderr,
-                    Some(ctx.tool_started_at.elapsed().as_millis()),
-                    None,
-                );
-                return Ok(ArmOutcome::Early(result));
-            }
-
-            ctx.checkpoint.plan_phase = crate::agent::checkpoint::PlanPhase::Reviewing;
+        let formal = !ad_hoc && !ctx.checkpoint.plan_phase.is_approved();
+        if formal && ctx.checkpoint.plan_review_limit_reached() {
+            let limit_msg = crate::agent::gate_messages::reviewer_retry_limit();
+            let result = DispatchResult { view: None,
+                stdout: String::new(),
+                stderr: limit_msg,
+                success: false,
+                route: "plan_gatekeeper:reviewer_retry_limit".to_string(),
+            };
+            crate::agent::telemetry::record_gate_fire(
+                ctx.state.inner(),
+                &crate::agent::telemetry::GateFireRecord {
+                    run_id: ctx.parent_run_id,
+                    session_id: ctx.final_session_id,
+                    step_id: ctx.step_id as i64,
+                    gate: "pre_write",
+                    route: &result.route,
+                },
+            );
+            emit_tool_event(
+                ctx.app,
+                ctx.final_session_id,
+                ctx.parent_run_id,
+                ctx.step_id,
+                inst,
+                "failed",
+                Some(result.route.clone()),
+                Some(false),
+                &result.stderr,
+                Some(ctx.tool_started_at.elapsed().as_millis()),
+                None,
+            );
+            return Ok(ArmOutcome::Early(result));
         }
 
         let routing = crate::agent::router::AgentRouter::route_for_role(
@@ -472,7 +467,8 @@ pub(super) async fn dispatch_child_reviewer(
                     );
                     ctx.checkpoint.reviewer_dispatches.insert(child_run_id.clone(), snapshot.clone());
                     // 派发快照：供消费端在 reviewer 故障（invalid_output/超时）时自动故障转移重派
-                    if !ad_hoc && !ctx.checkpoint.plan_phase.is_approved() {
+                    if formal {
+                        ctx.checkpoint.record_direct_plan_member(&batch_id);
                         ctx.checkpoint.set_plan_reviewer_dispatch_snapshot(&snapshot);
                     }
                     let question_str = effective_params.get("question").and_then(|v| v.as_str()).unwrap_or("");
@@ -498,14 +494,15 @@ pub(super) async fn dispatch_child_reviewer(
             }
         }
 
-        // 未实际派发时退回本轮预扣，保留原有消费状态。
-        if !ad_hoc && success_count == 0 && !ctx.checkpoint.plan_phase.is_approved() {
-            ctx.checkpoint.rollback_plan_review_dispatch(pre_dispatch_consumed);
-        }
-
-        if !ad_hoc && success_count > 0 {
-            ctx.checkpoint.set_plan_review_batch(&batch_id, spawned_ids.len());
-        }
+        let plan_notice = if !formal {
+            ""
+        } else if success_count == 0 {
+            "\n本次未启动正式审查，原方案状态保持不变。"
+        } else if ctx.checkpoint.submitted_plan.is_none() {
+            "\n已启动正式审查。回收意见后用 submit_plan 登记方案，专项咨询可单独用 review_purpose=ad_hoc。"
+        } else {
+            ""
+        };
 
         if !is_batch {
             if success_count == 1 {
@@ -518,7 +515,7 @@ pub(super) async fn dispatch_child_reviewer(
                     stdout = format!("⚠️ 检测到混合格式（同时包含 dispatches 与单发字段），系统已优先采用 dispatches。\n\n{}", stdout);
                 }
                 DispatchResult { view: None,
-                    stdout,
+                    stdout: format!("{stdout}{plan_notice}"),
                     stderr: String::new(),
                     success: true,
                     route: "child_reviewer:spawned".to_string(),
@@ -532,7 +529,7 @@ pub(super) async fn dispatch_child_reviewer(
                 };
                 DispatchResult { view: None,
                     stdout: String::new(),
-                    stderr: err_msg,
+                    stderr: format!("{err_msg}{plan_notice}"),
                     success: false,
                     route: route.to_string(),
                 }
@@ -555,7 +552,7 @@ pub(super) async fn dispatch_child_reviewer(
             let breaker_alert = ctx.context.record_batch_dispatch_outcome(success_count > 0);
             if success_count > 0 {
                 DispatchResult { view: None,
-                    stdout: summary,
+                    stdout: format!("{summary}{plan_notice}"),
                     stderr: String::new(),
                     success: true,
                     route: format!("child_reviewer:batch:{}ok{}fail", success_count, fail_count),
@@ -567,7 +564,7 @@ pub(super) async fn dispatch_child_reviewer(
                 }
                 DispatchResult { view: None,
                     stdout: String::new(),
-                    stderr: err,
+                    stderr: format!("{err}{plan_notice}"),
                     success: false,
                     route: "child_reviewer:rejected_or_failed".to_string(),
                 }
@@ -614,6 +611,50 @@ fn apply_plan_evidence_scope(params: &mut Value, ad_hoc: bool, plan_approved: bo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "uses the desktop runtime; run explicitly with a Linux display"]
+    fn failed_direct_dispatch_preserves_the_registered_plan_and_existing_review() {
+        use crate::agent::checkpoint::PlanPhase;
+        use crate::agent::context::SandwichContext;
+        use std::sync::Arc;
+        let data = crate::agent::review_team::tests::TestDb::new();
+        let app: tauri::App = tauri::Builder::default().any_thread()
+            .manage(data.db.clone())
+            .manage(Arc::new(tokio::sync::Mutex::new(PluginRegistry::new())))
+            .build(tauri::test::mock_context(tauri::test::noop_assets())).unwrap();
+        let session = uuid::Uuid::new_v4().to_string();
+        let mut context = SandwichContext::new("system".into(), "goal".into());
+        let mut cp = AgentCheckpoint::new(session.clone(), &context);
+        let plan = crate::agent::types::PlanSubmission {
+            plan_summary: "列表更新".into(), target_files: vec!["a.rs".into()],
+            intended_verification: "检查列表".into(), ..Default::default()
+        };
+        crate::agent::plan_submit::record_plan_without_review(&mut cp, &plan, 1).unwrap();
+        let (_stop, mut interrupt_rx) = watch::channel(0);
+        let (_tx, mut rx) = mpsc::channel(2);
+        for phase in [PlanPhase::Exploring, PlanPhase::Reviewing] {
+            cp.plan_phase = phase;
+            cp.plan_reviewer_consumed = true;
+            let item = json!({"role":"missing-role","question":"核对列表","evidence_excerpt":"a.rs"});
+            let inst = serde_json::from_value(json!({"tool":"child_reviewer",
+                "dispatches":[item, item]})).unwrap();
+            let outcome = tauri::async_runtime::block_on(dispatch_child_reviewer(&mut DispatchCtx {
+                app: app.handle(), state: &app.state(), registry_state: &app.state(),
+                model_routing: &Default::default(), parent_run_id: "run", workspace_dir: &data.root,
+                final_session_id: &session, step_id: 2, tool_started_at: Instant::now(),
+                context: &mut context, checkpoint: &mut cp, run_machine: &mut AgentRunMachine::new(),
+                rx: &mut rx, interrupt_rx: &mut interrupt_rx,
+            }, &inst)).unwrap();
+            let ArmOutcome::Done(result) = outcome else { panic!("未到达正式派发") };
+            assert!(!result.success && result.stderr.contains("原方案状态保持不变"), "{}", result.stderr);
+            assert_eq!(cp.plan_phase, phase);
+            assert_eq!(cp.plan_reviewer_retry_count, 0);
+            assert!(cp.plan_reviewer_consumed && cp.plan_review_batch_id.is_none());
+            assert_eq!(crate::agent::plan_gate::submitted_review_active(&cp), phase == PlanPhase::Reviewing);
+        }
+    }
 
     #[test]
     fn automatic_reviewer_respects_role_inputs_and_tool_limits() {

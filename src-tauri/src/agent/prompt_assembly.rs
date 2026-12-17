@@ -70,7 +70,7 @@ const BUILTIN_TOOL_SPECS: &[BuiltinToolSpec] = &[
         summary: "终态交付：工作完成后优先直接调用 finish，宿主会执行与 prepare_finish 相同的适用验收，复杂任务同样适用；直接交付不表示跳过验证或审查。有终审时先由宿主验收，审过后才展示该稿；未要求终审的普通问答可直接 finish，无需再跑 prepare_finish。涉及验证时，summary 写实际检查及结果，点明影响结论的未实测环节。较长说明放在 command.details；两者正文均支持 Markdown，字符串按 JSON 规则转义。代码类任务先完成适用验证并处理已有待办与审查问题；文件产物路径放进 command.artifacts（支持 tmp/ 会话产物路径）。【直接交付示例】用户问接口能否访问，但只查了服务状态时：{\"tool\":\"finish\",\"command\":{\"summary\":\"服务状态为 active，接口能否访问尚未实测。\",\"details\":\"本轮查询了服务管理器，未向接口发送请求。\"}}。示例内容应替换为本次实际结果。【可选预检】需要先查看尚未满足的验收条件时，可单独调用 prepare_finish，并在 prepare_finish 对象内提交准备交付的 summary、details 及适用的产物和角色输出字段；就绪后将相同交付内容放入 finish 参数，材料与验收状态未变时复用收据。正文补充或修改后需要重新核验；未就绪时按具体反馈补正后可直接 finish。只需要本次收尾审查独立上下文时，finish 参数或 prepare_finish 同级可填 inherit_parent_context:false；只影响材料传递，不跳过审查。",
         actions: &[
             "finish(summary: string, details?: string, artifacts?: string[])",
-            "终审分三类。阻塞缺陷修复实现或补证，事实纠正按证据改交付文字，两者可修正后重新提交。普通建议可选。批准方案不会豁免终审。",
+            "终审分三类。阻塞缺陷修复实现或补证，事实纠正按证据改交付文字，两者可修正后重新提交。普通建议可选。批准方案不会豁免终审。若缺人工批准，请处理当前版本的审批，重复 finish 不会取得批准。",
             "文件数量只用于提醒，阶段审查由执行方按需调用 request_stage_review。交付只待本批阶段审查时宿主自动等待并复核原稿，其他后台任务用 wait_jobs 回收。验证声明按最后相关改动核对，区分语法、功能断言、预览和真实环境。",
             "交付同会话已登记的文件时，取 artifact_manager.list_artifacts 返回的 canonical_path，原样填入 artifacts 即可。示例：{\"tool\":\"finish\",\"params\":{\"summary\":\"已附上原报告\",\"artifacts\":[\"/path/to/report.md\"]}}。路径换成实际回执中的 canonical_path；artifact_id 用于 read_artifact。仅重新展示时无需读取或重写正文。",
             "终审未取得结论而用户希望接管时，调用 ask_human(kind: final_review_takeover) 展示确认卡片；普通聊天答复和自行派发的子审查不改变终审状态。收到宿主接管通知后，保留验证和已有阻塞，正常收尾。",
@@ -137,7 +137,7 @@ const BUILTIN_TOOL_SPECS: &[BuiltinToolSpec] = &[
     },
     BuiltinToolSpec {
         name: "child_reviewer",
-        summary: "受限只读子调查：审查父证据包，回交带 ID/严重级别/物理行号的结构化 findings 与 routing（certain/needs_alignment/blocked）；收到结果后必须先分诊再行动：逐条判定接受/反驳(须附证据)/需澄清，不要直接照改，也不要直接忽略；可使用宿主授权的只读取证工具，不可写入文件；支持单发或 dispatches 批量并发派发多个专家会审",
+        summary: "受限只读子调查：审查父证据包，回交带 ID/严重级别/物理行号的结构化 findings 与 routing（certain/needs_alignment/blocked）；专项咨询由你按需选择 ad_hoc，无需登记方案。正式方案审查建议先登记，已启动的正式批次需收回结论，派发全部失败保持原方案状态。根据证据决定如何处理意见。可使用宿主授权的只读取证工具，不可写入文件；支持单发或 dispatches 批量并发派发多个专家会审",
         actions: &[
             "investigate(question: string, inherit_parent_context?: boolean [默认建议复用父上下文；仅当任务完全自包含或旧历史会干扰时填 false；宿主复核权限与实际模型请求], context?: string [派发方背景，作为待核对材料], review_purpose?: ad_hoc [主动专项审查，独立结果，不参与方案审批；可引用本次调查发现的证据，引用本身不代表宿主已核实；例如 params 中填 review_purpose=ad_hoc；省略沿用方案审查], model_id?: string [仅主动专项审查；先用 child_task.models 取得精确 ID；角色默认可覆盖，用户锁定优先], role?: string [挂载专精角色卡标识], evidence_refs?: string[] [去重后合计 <=16384 字符，含分隔；无固定条数或单条长度限制], evidence_excerpt?: string <=6000 chars, resource_ids?: string[] <=2 [仅当前项目会话的受管资源；不得传路径] 【⚠️证据三选一必填：refs/excerpt/resource_ids 至少供给一项（通常为你刚读过的文件路径列表），本次调用未提供三者中的任一项会被拒】, custom_inputs?: object [专项业务参数；角色卡声明必填项必须供给；verified_facts/hard_constraints/definition_of_done 分节呈现，字段名不认证来源；入口分流另以可修正的 triage_reference 附带；注意 plan_summary 不算证据], dispatches?: Array<{question, review_purpose?, inherit_parent_context?, role?, model_id?, evidence_refs|evidence_excerpt|resource_ids 三选一必填, ...}> [每项 review_purpose 必须一致；一步批量并发派发多个审查员会审，inherit_parent_context 写在所选成员自己的参数里，不影响其他成员])",
         ],

@@ -664,7 +664,7 @@ impl AgentCheckpoint {
             budget_exhausted,
             human_waived,
             unreviewed_release: self.plan_unreviewed_release,
-            pending_human_reply: self.pending_human_reply.clone(),
+            pending_human_reply: self.pending_reply_for_prompt(),
             ancestor_plan_pending: None,
         }
     }
@@ -764,12 +764,16 @@ impl AgentCheckpoint {
         }
     }
 
-    /// 回滚一次「未产生任何后台任务」的审查派发：归还审查轮次并恢复派发前的消费状态。
-    ///
-    /// 派发失败（角色卡未授权/不存在、参数非法等）不应消耗审查预算，否则额度耗尽后
-    /// 既无法重新派发、又永远等不到结论，交叉审查模式会永久阻塞写入。
-    pub fn rollback_plan_review_dispatch(&mut self, pre_dispatch_consumed: bool) {
-        self.plan_reviewer_retry_count = self.plan_reviewer_retry_count.saturating_sub(1);
-        self.plan_reviewer_consumed = pre_dispatch_consumed;
+    /// 直派按实际启动的成员入账。首个成功才开始审查并计一次预算，
+    /// 后续成员失败或提前返回都不丢失已启动的成员。
+    pub(crate) fn record_direct_plan_member(&mut self, batch: &str) {
+        if self.plan_review_batch_id.as_deref() == Some(batch) {
+            self.plan_review_expected_count = self.plan_review_expected_count.saturating_add(1);
+            self.plan_escalation_required = None;
+            return;
+        }
+        self.plan_phase = PlanPhase::Reviewing;
+        self.plan_reviewer_retry_count = self.plan_reviewer_retry_count.saturating_add(1);
+        self.set_plan_review_batch(batch, 1);
     }
 }

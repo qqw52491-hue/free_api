@@ -330,8 +330,8 @@
                 finding("F3", "suggestion", "regardless"),
             ],
             confidence: "confirmed".to_string(),
-            evidence_refs: vec![],
-            missing_evidence: vec![],
+            evidence_refs: vec!["proof-for-stage".into()],
+            missing_evidence: vec!["missing-stage-data".into()],
             duration_ms: 100,
             completion_tokens: 10,
             prompt_tokens: 20,
@@ -351,7 +351,10 @@
         assert_eq!(cp.stage_review_baseline_side_effects, 2, "消费不得覆盖派发时基线（防覆盖记账竞态）");
         assert!(!cp.stage_review_in_flight(&db), "成员已消费 → 无在途");
         assert!(note.contains("可直接修复") && !note.contains("已被拦截"));
-        assert_eq!(cp.stage_handoff().len(), 2, "两类问题均需保留给终审");
+        let handoff = cp.stage_handoff();
+        assert_eq!(handoff.len(), 2, "两类问题均需保留给终审");
+        let deferred = handoff.iter().find(|line| line.contains("F2")).unwrap();
+        assert!(deferred.contains("proof-for-stage") && deferred.contains("missing-stage-data"));
 
         // 基线推进后：同样写入不再触发
         assert!(first_reminder(&cp, &db, &context, &instruction_with_todo_done(), &default_routing()).is_none());
@@ -621,7 +624,8 @@
         let (base, db) = mk_db("stage-arbitration");
         let mut cp = approved_checkpoint();
         cp.stage_review_batch_id = Some("owned-stage".into());
-        let first = owned_stage_receipt(&db, &cp, "a", "task-a", 1, false, owned_blocking(), &[]);
+        let mut first = owned_stage_receipt(&db, &cp, "a", "task-a", 1, false, owned_blocking(), &[]);
+        first.payload.as_mut().unwrap()["evidence_refs"] = json!(["evidence-from-a"]);
         apply_stage_receipt(&mut cp, &db, &first, None);
         cp.stage_arbitration = Some(crate::agent::checkpoint::stage_state::StageArbitration {
             id: "request-a".into(),
@@ -643,6 +647,12 @@
         assert_eq!(cp.stage_review_blockers_open, 1);
         assert_eq!(cp.stage_arbitration_findings()[0].1, "b");
         assert!(cp.stage_review_final_only.iter().any(|line| line.contains("人工仲裁移交终审")));
+        cp = serde_json::from_value(serde_json::to_value(&cp).unwrap()).unwrap();
+        let handoff = cp.stage_handoff();
+        assert_eq!(handoff.len(), 2);
+        let carried = handoff.iter().find(|line| line.contains("人工仲裁移交终审")).unwrap();
+        assert!(carried.contains("evidence-from-a") && carried.contains("task-a"));
+        assert_eq!(handoff.join("").matches("evidence-from-a").count(), 1);
         assert_eq!(cp.apply_stage_arbitration_reply("<!--stage-review-approval:request-a-->"), None);
         std::fs::remove_dir_all(base).unwrap();
     }

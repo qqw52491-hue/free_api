@@ -159,3 +159,54 @@ async fn repeated_finish_rejections_pause_even_when_dispatch_succeeds_and_receip
         assert_eq!(cp.consecutive_gate_blocked, 0);
     }
 }
+
+#[tokio::test]
+async fn pending_approval_counts_once_per_finish_even_with_cached_blockers() {
+    use super::*;
+    use crate::agent::checkpoint::PlanExecutionMode;
+    use crate::agent::finalization::{evaluate_completion, CompletionMode};
+    let data = crate::agent::review_team::tests::TestDb::new();
+    let mut c = context::SandwichContext::new("system".into(), "goal".into());
+    let mut cp = AgentCheckpoint::new("session".into(), &c);
+    cp.plan_mode = PlanExecutionMode::PlanApproval;
+    cp.submitted_plan = Some(crate::agent::types::PlanSubmission {
+        plan_summary: "列表".into(), ..Default::default()
+    });
+    let app = tauri::test::mock_app();
+    let (_tx, mut rx) = watch::channel(0);
+    let start = Utc::now();
+    let mut first_receipt = None;
+    for step in 0..=8 {
+        let prepare = step == 0;
+        let inst = serde_json::from_value(if prepare {
+            json!({"prepare_finish":{"summary":"列表已更新"}})
+        } else {
+            json!({"tool":"finish","params":{"summary":"列表已更新"}})
+        }).unwrap();
+        let evaluation = evaluate_completion(
+            app.handle(), &data.db, &mut c, &mut cp, "run", "session", step, &data.root,
+            &crate::agent::reviewer_gatekeeper::GitBaseline::non_git(), start,
+            &crate::agent::router::ModelRoutingConfig::default(), &mut rx, &inst,
+            if prepare { CompletionMode::Prepare } else { CompletionMode::Finish }, false, false,
+        ).await;
+        assert!(evaluation.review_result.is_none());
+        assert!(!evaluation.receipt.is_ready());
+        if prepare {
+            assert!(evaluation.plan_rejection.is_none());
+            cp.pending_finalization = Some(evaluation.receipt);
+            continue;
+        }
+        let rejected = evaluation.plan_rejection.unwrap();
+        assert_eq!(rejected.route, "plan_gatekeeper:need_human_approval");
+        let id = evaluation.receipt.receipt_id.clone();
+        assert_eq!(first_receipt.get_or_insert(id.clone()), &id);
+        cp.pending_finalization = Some(evaluation.receipt);
+        cp.complete_step(step, &c);
+        cp.record_gate_result(&rejected, None, &c);
+        assert_eq!(cp.consecutive_gate_blocked, step as u32);
+        assert_eq!(cp.waiting_for_gate_intervention(), step == 8);
+    }
+    assert!(cp.last_error.as_ref().unwrap().contains("当前方案仍需人工批准"));
+    cp.continue_after_gate(&mut c, "继续");
+    assert!(!cp.plan_phase.is_approved());
+}

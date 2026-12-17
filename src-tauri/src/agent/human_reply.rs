@@ -14,6 +14,9 @@ pub struct PendingHumanReply {
     pub reply: String,
     pub git_scopes: BTreeMap<String, String>,
     pub plan_requested: bool,
+    // 仅用于宿主校验。旧快照缺少来源时仍可理解文本及独立的 Git 授权。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    plan_version: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -39,12 +42,29 @@ pub struct ResolvedHumanReply {
 
 impl PendingHumanReply {
     pub fn render(&self) -> String {
-        format!("【待理解的人类回复】\n{}\n请结合提问、原始回复和当前任务理解用户意图。宿主没有按文字自动放行。仅在用户授权了对应操作时判 approved=true；拒绝、解释请求及未明确授权不能当作许可。用顶层 human_reply_decision 与下一项工具操作一起提交，也可单独提交判断；不要为填字段另问用户。格式：{{\"human_reply_decision\":{{\"reply_id\":\"{}\",\"git_decisions\":[{{\"command\":\"上列命令原文\",\"approved\":false}}],\"plan_approved\":null,\"reason\":\"结合原话说明判断\"}}}}。git_decisions 只填写上列被询问命令；plan_requested=false 时 plan_approved 留 null。只解释或暂不处理时可以省略判断继续对话。\n\n",
+        format!("【待理解的人类回复】\n{}\n请结合提问、原始回复和当前任务理解用户意图。宿主没有按文字自动放行。仅在用户授权了对应操作时判 approved=true；拒绝、解释请求及未明确授权不能当作许可。用顶层 human_reply_decision 与下一项工具操作一起提交，也可单独提交判断；不要为填字段另问用户。格式：{{\"human_reply_decision\":{{\"reply_id\":\"{}\",\"git_decisions\":[{{\"command\":\"上列命令原文\",\"approved\":false}}],\"plan_approved\":null,\"reason\":\"结合原话说明判断\"}}}}。git_decisions 只填写上列被询问命令；方案决定只适用于提问时的版本。plan_requested=false 时 plan_approved 留 null。只解释或暂不处理时可以省略判断继续对话。\n\n",
             serde_json::to_string(self).unwrap_or_default(), self.reply_id)
     }
 }
 
 impl AgentCheckpoint {
+    fn plan_reply_version(&self) -> String {
+        use sha2::{Digest, Sha256};
+        let plan = serde_json::json!([self.submitted_plan_step, self.submitted_plan]);
+        let canonical = crate::agent::context::determinism::canonical_json(plan);
+        format!("{:x}", Sha256::digest(canonical.as_bytes()))
+    }
+
+    /// 留下原话供理解，已过期的审批选项不再提示给模型，内部版本不进入提示词。
+    pub(crate) fn pending_reply_for_prompt(&self) -> Option<PendingHumanReply> {
+        let mut reply = self.pending_human_reply.clone()?;
+        if reply.plan_requested && reply.plan_version.as_ref() != Some(&self.plan_reply_version()) {
+            reply.plan_requested = false;
+        }
+        reply.plan_version = None;
+        Some(reply)
+    }
+
     /// 只登记原话与来源，不解释“同意/不同意”。旧的 asked 绑定在这里消费。
     pub fn register_human_reply(&mut self, question: &str, reply: &str, plan_requested: bool) {
         let git_scopes = std::mem::take(&mut self.git_destructive_asked)
@@ -63,6 +83,7 @@ impl AgentCheckpoint {
                 reply: reply.to_string(),
                 git_scopes,
                 plan_requested,
+                plan_version: plan_requested.then(|| self.plan_reply_version()),
             });
     }
 
@@ -93,6 +114,9 @@ impl AgentCheckpoint {
         }
         if decision.plan_approved.is_some() && !source.plan_requested {
             return Err("本次提问不包含方案审批；本次判断未应用".into());
+        }
+        if decision.plan_approved.is_some() && source.plan_version.as_ref() != Some(&self.plan_reply_version()) {
+            return Err("该回复对应的方案已变化或版本无法核对，本次判断未应用。其他操作可省略 plan_approved，当前方案需审批时请呈报当前版本。".into());
         }
         let mut seen = std::collections::BTreeSet::new();
         for item in &decision.git_decisions {
