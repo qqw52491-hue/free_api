@@ -52,7 +52,7 @@
           </label>
           <label class="field">
             <span>Codex 可执行文件路径</span>
-            <input v-model.trim="draft.command" required :disabled="saving" autocomplete="off" spellcheck="false" placeholder="/opt/homebrew/bin/codex" />
+            <input v-model.trim="draft.command" required :disabled="saving" autocomplete="off" spellcheck="false" placeholder="输入本机 Codex 可执行文件的绝对路径" />
           </label>
           <label class="checkbox-field">
             <input v-model="draft.enabled" type="checkbox" :disabled="saving" />
@@ -90,15 +90,19 @@ const loadError = ref("");
 const saveError = ref("");
 const notice = ref("");
 
+const codexPath = ref("");
 function newCodexDraft(): AgentDraft {
-  return { name: "本地 Codex", command: "/opt/homebrew/bin/codex", enabled: true };
+  return { name: "本地 Codex", command: codexPath.value, enabled: true };
 }
 
 async function load() {
   loading.value = true;
   loadError.value = "";
   try {
-    agents.value = await invoke<ExternalAgent[]>("list_external_agents");
+    [agents.value, codexPath.value] = await Promise.all([
+      invoke<ExternalAgent[]>("list_external_agents"),
+      invoke<string | null>("detect_codex_path").then(path => path ?? "").catch(() => ""),
+    ]);
     loaded.value = true;
     if (!agents.value.length) draft.value = newCodexDraft();
   } catch (error) {

@@ -1,9 +1,10 @@
+import { displayPath } from "../../../utils/localPath";
 import type { AgentStepItem } from "../types";
 
 export function cleanFilePath(raw: string): string {
     if (!raw) return "";
     let p = String(raw).trim().replace(/^['"`]|['"`]$/g, "");
-    p = p.replace(/^file:\/\//, "");
+    p = displayPath(p);
     // 去除尾部的行号标注如 :L1-100, :10-20, #L1-10, :123
     p = p.replace(/[:#]L?\d+(?:-\d+)?$/i, "");
     return p.trim();

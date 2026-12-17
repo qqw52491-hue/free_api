@@ -125,7 +125,9 @@ pub async fn get_context_snapshot(
 
 pub fn resolve_safe_artifact_path(raw: &str) -> Result<std::path::PathBuf, String> {
     let trimmed = raw.trim().trim_matches('"').trim_matches('\'');
-    let clean = trimmed.strip_prefix("file://").unwrap_or(trimmed).trim();
+    let local = crate::platform_env::local_path(trimmed)?;
+    let clean = local.to_string_lossy();
+    let clean = clean.as_ref();
     // 显式作用域 URI：session-tmp://x ≡ tmp/x（与写入侧路由同一约定）
     let scheme_stripped;
     let clean = if let Some(rest) = clean.strip_prefix("session-tmp://") {

@@ -63,10 +63,10 @@ flowchart TD
 
 - **Node.js 22 或 24 LTS 与 npm**，版本状态见 [Node.js 发布表](https://nodejs.org/en/about/previous-releases)。
 - **Rust stable / Cargo**。
-- **Git、ripgrep**，并确保 `rg` 在命令搜索路径中。
+- **Git**。推荐安装 ripgrep，缺少 rg 时应用的代码检索自动使用内置搜索。
 - 按操作系统安装 [Tauri 2 平台依赖](https://v2.tauri.app/start/prerequisites/)：Linux 需要相应的 GTK/WebKit 开发包，Windows 需要 C++ 构建工具和 WebView2，macOS 需要 Xcode 命令行工具。
 
-MCP 服务或具体任务使用的 Python、Node 等运行环境按需安装，不要求为了第一次启动就配置所有插件。
+本机工具路径可以通过 mcp_manager 的 runtime_status 查询。MCP 和可选微信桥可复用应用托管的 Node.js，微信桥仍需按桥接说明准备脚本和依赖。Office 预览依赖 LibreOffice，PDF 页面渲染依赖 Poppler。缺少这些可选程序时仍可用系统应用打开文档。
 
 ### 2. 从源码启动
 

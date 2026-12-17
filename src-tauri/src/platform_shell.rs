@@ -52,7 +52,7 @@ fn windows_shell() -> Shell {
         .into_iter()
         .map(|root| PathBuf::from(root).join(r"PowerShell\7\pwsh.exe"))
         .chain(std::env::split_paths(&path).map(|p| p.join("pwsh.exe")))
-        .chain([system32.join(r"WindowsPowerShell\v1.0\powershell.exe")])
+        .chain([crate::platform_env::windows_powershell()])
         .find(|p| p.is_absolute() && p.is_file());
     match pwsh {
         Some(program) => Shell {
@@ -240,47 +240,9 @@ fn decode_code_page(bytes: &[u8], page: u32) -> Option<String> {
     (written > 0).then(|| String::from_utf16_lossy(&buf[..written as usize]))
 }
 
-fn executable(path: &Path) -> bool {
-    let Ok(meta) = path.metadata() else {
-        return false;
-    };
-    if !meta.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if meta.permissions().mode() & 0o111 == 0 {
-            return false;
-        }
-    }
-    true
-}
-
 pub(crate) fn environment_hint() -> String {
     let shell = current();
-    let path = crate::agent::tools::local_shell::get_enriched_path_env();
-    let dirs: Vec<_> = std::env::split_paths(&path)
-        .filter(|p| p.is_absolute())
-        .collect();
-    let extensions: &[&str] = if cfg!(windows) {
-        &[".exe", ".cmd", ".bat"]
-    } else {
-        &[""]
-    };
-    let tools = [
-        "git", "rg", "node", "npm", "pnpm", "python", "python3", "py", "cargo", "go", "bash", "zsh",
-    ]
-    .into_iter()
-    .filter(|name| {
-        dirs.iter().any(|dir| {
-            extensions
-                .iter()
-                .any(|ext| executable(&dir.join(format!("{name}{ext}"))))
-        })
-    })
-    .collect::<Vec<_>>()
-    .join(", ");
+    let tools = crate::platform_env::shell_tools();
     let usage = match shell.dialect {
         Dialect::Sh if cfg!(target_os="macos") =>
             "使用 POSIX sh 和 BSD 工具，例 pwd、ls -la、grep -n。避免 GNU 专用选项，zsh 语法请显式调用 zsh。",
@@ -288,7 +250,7 @@ pub(crate) fn environment_hint() -> String {
         Dialect::PowerShell => "使用 PowerShell，例 Get-Location、Get-ChildItem、Select-String、Get-Content。路径用 -LiteralPath，带空格程序用 & '完整路径'。外部程序后可用 exit $LASTEXITCODE。npm 可用 npm.cmd。兼容 5.1 时避免 && 和 ||。",
         Dialect::Cmd => "使用 CMD，例 cd、dir、type、findstr。跨盘用 cd /d，成功后继续用 &&。",
     };
-    format!("【本机命令环境】{} / {}，local_shell、宿主验证和命令监听使用 {}。{} local_shell 会话目录用 \"{}\"，verify_command 引用脚本快照用 \"{}\"。PATH 中发现的工具文件（未试运行）{}。\n",
+    format!("【本机命令环境】{} / {}，local_shell、宿主验证和命令监听使用 {}。{} local_shell 会话目录用 \"{}\"，verify_command 引用脚本快照用 \"{}\"。PATH 中发现的工具文件（未试运行）{}。可用 mcp_manager.runtime_status 查询本机工具路径和托管运行时。\n",
         std::env::consts::OS, std::env::consts::ARCH, shell.program.file_name().unwrap_or_default().to_string_lossy(),
         usage, shell.dialect.tmp(), shell.dialect.snapshot(), if tools.is_empty() {"无"} else {&tools})
 }

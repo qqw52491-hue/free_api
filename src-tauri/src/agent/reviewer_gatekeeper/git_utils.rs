@@ -17,7 +17,7 @@ use tokio::sync::watch;
 
 
 pub(crate) fn real_git_repo(workspace: &Path) -> bool {
-    Command::new("git")
+    Command::new(crate::platform_env::program("git"))
         .args(["rev-parse", "--is-inside-work-tree"])
         .current_dir(workspace)
         .output()
@@ -58,7 +58,7 @@ pub(crate) fn is_git_repo(workspace: &Path) -> bool {
 
 /// 构造 git 命令；非 git 目录且已有影子仓库时，指向影子仓库（GIT_DIR + GIT_WORK_TREE）。
 pub(crate) fn git_command(workspace: &Path) -> Command {
-    let mut cmd = Command::new("git");
+    let mut cmd = Command::new(crate::platform_env::program("git"));
     cmd.current_dir(workspace);
     if shadow_ready(workspace) && !real_git_repo(workspace) {
         cmd.env("GIT_DIR", shadow_git_dir(workspace))
@@ -135,7 +135,7 @@ pub(crate) fn ensure_shadow_snapshot(workspace: &Path) -> bool {
         if std::fs::create_dir_all(&gd).is_err() {
             return false;
         }
-        let ok = Command::new("git")
+        let ok = Command::new(crate::platform_env::program("git"))
             .args(["init", "-q"])
             .current_dir(workspace)
             .env("GIT_DIR", &gd)
@@ -155,7 +155,7 @@ pub(crate) fn ensure_shadow_snapshot(workspace: &Path) -> bool {
         let _ = std::fs::write(gd.join("info").join("exclude"), ex);
     }
     let run = |args: &[&str]| -> bool {
-        Command::new("git")
+        Command::new(crate::platform_env::program("git"))
             .args(args)
             .current_dir(workspace)
             .env("GIT_DIR", &gd)

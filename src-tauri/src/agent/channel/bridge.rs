@@ -94,6 +94,28 @@ pub(crate) async fn notify_wechat(config: &ChannelConfig, text: &str) {
     }
 }
 
+fn bridge_command() -> Result<tokio::process::Command, String> {
+    // The watchdog reuses MCP's selected Node without initiating a download.
+    let node = crate::agent::node_runtime::resolve_node()
+        .ok_or("未找到 Node.js。请在 MCP 环境管理中准备 Node.js 22+ 后重试。")?;
+    let mut cmd = tokio::process::Command::new(node);
+    cmd.env("PATH", crate::platform_env::get_enriched_path_env());
+    Ok(cmd)
+}
+
+#[cfg(test)]
+#[test]
+fn platform_env_bridge_uses_selected_node_without_starting_service() {
+    let node = crate::agent::node_runtime::resolve_node();
+    match node {
+        Some(p) => assert_eq!(
+            bridge_command().unwrap().as_std().get_program(),
+            p.as_os_str()
+        ),
+        None => assert!(bridge_command().is_err()),
+    }
+}
+
 /// 确保微信桥在运行：已就绪直接返回；否则拉起 node 子进程并等待就绪。
 /// 供页面「启动桥」按钮与应用启动时的自动拉起共用；重复调用不会起第二个进程。
 pub(crate) async fn ensure_bridge_running() -> Result<Value, String> {
@@ -140,7 +162,7 @@ pub(crate) async fn ensure_bridge_running() -> Result<Value, String> {
     let stderr_log = stdout_log
         .try_clone()
         .map_err(|e| format!("复用桥日志句柄失败: {e}"))?;
-    let child = tokio::process::Command::new("node")
+    let child = bridge_command()?
         .arg(&index_js)
         .env("CHANNEL_CONFIG_PATH", channel_config_path())
         .stdout(std::process::Stdio::from(stdout_log))
@@ -358,7 +380,7 @@ fn is_usable_lan_ip(ip: &str) -> bool {
         && !ip.starts_with("198.19.")
 }
 
-/// 探测本机局域网 IPv4（两段式：UDP 路由探测优先，VPN 劫持时 fallback 到 ifconfig 枚举）
+/// 探测本机局域网 IPv4（两段式：UDP 路由探测优先，VPN 劫持时再枚举网卡）
 fn lan_ipv4_addresses() -> Vec<String> {
     let mut out = Vec::new();
 
@@ -379,21 +401,14 @@ fn lan_ipv4_addresses() -> Vec<String> {
     }
 
     // 方案二：UDP 探测没拿到有效 IP（典型场景：Tailscale / iCloud Private Relay 全局接管路由）
-    // fallback 到解析 ifconfig 输出，直接枚举网卡上绑定的私有 IPv4
     if out.is_empty() {
-        if let Ok(output) = std::process::Command::new("ifconfig").output() {
-            let text = String::from_utf8_lossy(&output.stdout);
-            for line in text.lines() {
-                let line = line.trim();
-                // macOS/Linux: "inet 192.168.1.4 netmask ..."
-                if let Some(rest) = line.strip_prefix("inet ") {
-                    let ip = rest.split_whitespace().next().unwrap_or("").to_string();
-                    // 只保留标准私有地址段（192.168 / 10. / 172.16-31）
-                    let is_private = ip.starts_with("192.168.")
-                        || ip.starts_with("10.")
-                        || ip.starts_with("172.");
-                    if is_private && !out.contains(&ip) {
-                        out.push(ip);
+        let networks = sysinfo::Networks::new_with_refreshed_list();
+        for network in networks.values() {
+            for addr in network.ip_networks() {
+                if let std::net::IpAddr::V4(ip) = addr.addr {
+                    let text = ip.to_string();
+                    if ip.is_private() && !out.contains(&text) {
+                        out.push(text);
                     }
                 }
             }

@@ -357,7 +357,7 @@ export function useInspectorTabs(opts: UseInspectorTabsOptions) {
 
     function openDiff(payload: FileDiffPayload, owner?: string, run?: string | null, options?: OpenTabOptions) {
         const key = JSON.stringify(["diff", owner, run ?? owner ?? opts.mainRunId(), payload.stepId, payload.filePath, payload.viewAll]);
-        const label = payload.viewAll ? "全部变更" : "变更 · " + (payload.fileName || payload.filePath?.split("/").pop() || "代码");
+        const label = payload.viewAll ? "全部变更" : "变更 · " + (payload.fileName || payload.filePath?.split(/[\\/]/).pop() || "代码");
         const diff = owner && !payload.allFiles ? { ...payload, allFiles: [payload] } : payload;
         showTab({ kind: "diff", key, label, diff, owner, touchedAt: nextTouch() }, options);
     }
@@ -374,7 +374,7 @@ export function useInspectorTabs(opts: UseInspectorTabsOptions) {
         };
         if (currentTab.value?.kind === "diff") {
             currentTab.value.diff = opts.customDiffPayload.value;
-            currentTab.value.label = "变更 · " + (file.fileName || file.filePath?.split("/").pop() || "代码");
+            currentTab.value.label = "变更 · " + (file.fileName || file.filePath?.split(/[\\/]/).pop() || "代码");
             currentTab.value.top = 0;
             const el = activeScrollTarget(currentTab.value);
             if (el) el.scrollTop = 0;

@@ -431,7 +431,7 @@ export function formatCompletedStepDigest(step: AgentStepItem): {
         const path = p && typeof p === "object" ? String(p.path || p.resource_id || "") : "";
         return {
             icon: "📚",
-            text: path ? `维护了受管资源: ${path.split("/").pop() || path}` : "管理了项目受管资源",
+            text: path ? `维护了受管资源: ${path.split(/[\\/]/).pop() || path}` : "管理了项目受管资源",
             duration,
             fullThought: step.thought,
         };
@@ -590,7 +590,7 @@ export function getRunningStagePreview(
             const m = runningStep.description.match(/[\/a-zA-Z0-9_\-.]+\.[a-zA-Z0-9_]+/);
             if (m) targetFile = cleanFilePath(m[0]);
         }
-        const fileName = targetFile.split("/").pop() || targetFile;
+        const fileName = targetFile.split(/[\\/]/).pop() || targetFile;
         const liveOp = formatStepOperation(runningStep);
         const delivery = deliveryLabel(runningStep);
 
@@ -797,7 +797,7 @@ export function extractStageChronologicalCapsules(steps: AgentStepItem[]): Stage
         // 2. 收集读取文件 (带扩展名与文件图标，用于精准识别读取上下文)
         if (parsed.readFiles && parsed.readFiles.length > 0) {
             for (const rf of parsed.readFiles) {
-                const fileName = rf.split("/").pop() || rf;
+                const fileName = rf.split(/[\\/]/).pop() || rf;
                 const key = rf.toLowerCase();
                 const existing = readCapsules.find((c) => c.id === key);
                 if (!existing) {

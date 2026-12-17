@@ -110,7 +110,7 @@ export function computeParseStepFileChanges(step: AgentStepItem): ParsedStepFile
         }
     };
     const pushWriteChip = (path: string, actionKind: "modify" | "create", params?: any) => {
-        const fileName = path.split("/").pop() || path;
+        const fileName = path.split(/[\\/]/).pop() || path;
         const newContent = params && typeof params === "object"
             ? (typeof params.content === "string" ? params.content : (typeof params.CodeContent === "string" ? params.CodeContent : undefined))
             : undefined;
@@ -140,7 +140,7 @@ export function computeParseStepFileChanges(step: AgentStepItem): ParsedStepFile
             const action = String(receipt.route || "").split(":")[1] || params.action || "read";
             if ((action === "delete" || action === "remove") && params.path) {
                 const path = cleanFilePath(String(params.path));
-                const fileName = path.split("/").pop() || path;
+                const fileName = path.split(/[\\/]/).pop() || path;
                 pushChip({ path, fileName, displayLabel: truncateFileName(fileName), actionKind: "delete", additions: 0, deletions: 0, stepId: step.id });
                 continue;
             }
@@ -222,7 +222,7 @@ export function computeParseStepFileChanges(step: AgentStepItem): ParsedStepFile
                 if (!path) continue;
                 const rawDiff = typeof cf.diff === "string" ? cf.diff : "";
                 const stats = rawDiff ? statsFromUnifiedDiff(rawDiff) : { additions: 0, deletions: 0 };
-                const fileName = path.split("/").pop() || path;
+                const fileName = path.split(/[\\/]/).pop() || path;
                 pushChip({
                     path,
                     fileName,
@@ -336,7 +336,7 @@ export function computeParseStepFileChanges(step: AgentStepItem): ParsedStepFile
                     : (typeof cmd.content === "string" ? cmd.content : (typeof cmd.CodeContent === "string" ? cmd.CodeContent : undefined));
                 const oldContent = typeof cmd.target_content === "string" ? cmd.target_content : undefined;
                 const stats = computeLineDiffStats(oldContent, newContent);
-                const fileName = path.split("/").pop() || path;
+                const fileName = path.split(/[\\/]/).pop() || path;
                 pushChip({
                     path,
                     fileName,
@@ -419,7 +419,7 @@ export function computeParseStepFileChanges(step: AgentStepItem): ParsedStepFile
             const rawTitle = String(p.title || p.path || p.name || "").trim();
             if (rawTitle) {
                 const cleanPath = cleanFilePath(rawTitle);
-                const fileName = cleanPath.split("/").pop() || cleanPath;
+                const fileName = cleanPath.split(/[\\/]/).pop() || cleanPath;
                 const content = typeof p.content === "string" ? p.content : "";
                 const chip: FileChangeChip = {
                     path: cleanPath,
@@ -455,7 +455,7 @@ export function computeParseStepFileChanges(step: AgentStepItem): ParsedStepFile
     // 兜底：如果属于改写类工具且提取到文件路径，即使 Diff 内容较特殊也保底生成 Chip
     if (isStepWithDiff(step) && op.filePath) {
         const cleanPath = cleanFilePath(op.filePath);
-        const fileName = op.fileName || cleanPath.split("/").pop() || cleanPath;
+        const fileName = op.fileName || cleanPath.split(/[\\/]/).pop() || cleanPath;
         const chip: FileChangeChip = {
             path: cleanPath,
             fileName,

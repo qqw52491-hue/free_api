@@ -6,7 +6,7 @@
 ### 按文档选入口
 - `list` 查看数据库插件、启用状态、参数及 env/header 键名。不要把脱敏回执整份写回。重名先核对，不删除重建。
 - `search_registry(query)` 搜索候选。用 web_fetch 读供应商说明，核对仓库、版本、传输、必填变量、权限及可访问目录。同名 npm 与 PyPI 包可能不同，文档指定生态时用明确的启动命令。
-- `runtime_status` 只查路径和来源，不启动或下载。node/npm/npx 分开检测，uvx 经 uv tool run 调用，Python、Chrome 仅检测。ready 表示找到启动入口，不保证版本满足要求。
+- `runtime_status` 只查路径和来源，不启动或下载。node/npm/npx 分开检测，uvx 经 uv tool run 调用，还显示 os、arch、shell、Python、Chrome、git、rg、codex、soffice、pdftoppm、pdfinfo、ffmpeg 和 ffprobe。code_search 为 builtin 时仍可用 search。ready 表示发现文件，需执行时再核实版本。检测结果只描述本机，HTTP 服务不依赖本地解释器。
 - `ensure_runtime(runtime)` 支持 node/npm/npx 或 uv/uvx，优先复用已有安装，缺少 Node 或 uv 时准备应用托管版本。返回所选工具的实测版本（uvx 对应 uv），可据此核对版本要求。一般由本地握手自动准备。不要全局安装、改系统 PATH 或覆盖用户项目。
 - `add_stdio` 适合文档给出 command、args、env 的本地服务。command 是单个程序名，args 是逐项字符串数组，env 是字符串映射。按文档选择 npx、uvx、node 等，不拼 shell 命令。只传必要的目录与变量。可填 capability_card。
 - `add_http`（别名 quick_connect）适合原生 streamable-http，传 url、可选 name、headers 字符串映射或 bearer_token、capability_card、model_id。无须 Node。未提供能力卡时尝试模型生成，查看 capability_card_present。旧 SSE 不支持。

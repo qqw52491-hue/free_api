@@ -183,10 +183,6 @@ pub fn parse_file_line_ref(raw: &str) -> Option<(String, u32, u32)> {
         }
     }
 
-    if let Some(stripped) = s.strip_prefix("file://") {
-        s = stripped;
-    }
-
     let (file_part, line_part) = if let Some(hash_pos) = s.find('#') {
         (&s[..hash_pos], &s[hash_pos + 1..])
     } else if let Some(colon_pos) = s.rfind(':') {
@@ -205,7 +201,7 @@ pub fn parse_file_line_ref(raw: &str) -> Option<(String, u32, u32)> {
         return None;
     };
 
-    let file_path = file_part.trim().to_string();
+    let file_path = crate::platform_env::local_path(file_part.trim()).ok()?.to_string_lossy().into_owned();
     if file_path.is_empty() {
         return None;
     }

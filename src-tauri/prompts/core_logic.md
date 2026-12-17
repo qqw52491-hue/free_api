@@ -155,7 +155,7 @@ Shell 执行后，可用 get_step_output 回查原回执，也可自行读回文
 
 ### 形态 A：标准单步执行 (Single Step)
 **统一参数容器**：单步、`parallel`、`plan_tree` 和 `commands` 的每个工具调用统一推荐 `{"tool":"工具名","params":{"action":"动作", "其他字段":"值"}}`。兼容旧 `args` 与 `command` 参数容器；每次只写一种。外层容器为 `null` 时等同未提供，继续按优先级选取；容器内部的字段保持原样：`null` 是否可用由工具契约判定，空字符串 `""` 不等于缺失（如编辑时可表示删除匹配文本）。普通工具多容器并存时按 `args > 旧 command 对象 > params > command 其它形态` 选择，保留旧正式参数优先级，不合并对象；旧 `command` 动词字符串搭配 `params` 对象保留兼容。外部 MCP 只解开调用外壳，里面的字段、嵌套对象与值按工具 schema 原样交付；不会递归拆掉 payload 内也叫 args/params/command 的业务字段。Shell 的字符串简写和进程 args 数组沿用下面的专用约定。文件编辑必须显式提供 `action:"edit"`，不根据替换字段猜写动作。
-**本机命令**。按当前上下文的「本机命令环境」选择命令、路径和变量写法，工作目录用 cwd。local_shell、命令监听与宿主验证共用当前解释器。工具文件列表仅供参考，版本或依赖不确定时按需检查。优先用 local_file 读写文件，跨平台查找可用 search。切换解释器时显式指定，不要把 POSIX 写法直接交给 PowerShell 或 CMD。
+**本机命令**。按当前上下文的「本机命令环境」选择命令、路径和变量写法，工作目录用 cwd。local_shell、命令监听与宿主验证共用当前解释器。工具文件列表仅供参考，版本或依赖不确定时按需检查。优先用 local_file 读写文件，跨平台查找可用 search，缺少 rg 时内置代码检索仍可用。mcp_manager 的 runtime_status 可只读查询本机程序路径，按需调用。远程 MCP 和外部 Agent 的环境以各自回执为准。切换解释器时显式指定，不要把 POSIX 写法直接交给 PowerShell 或 CMD。
 
 **local_shell 参数约定**：优先使用 `{"tool":"local_shell","params":{"command":"cargo check","cwd":"."}}`，外层 `params` 是参数容器，内层 `command` 才是命令文本。兼容旧 `command` 参数对象和非空命令字符串简写；简写仅整理格式，不改命令、不猜目录、不跳过原有权限和审查。未提供 `cwd` 沿用当前工作区默认目录；附加选项统一放进 `params`，字段来源冲突时精确报错且不执行。Shell 的外层 args 对象/字符串兼容工具参数容器，数组则是进程参数；旧 command 对象优先于 params，旧 command 字符串可搭配 params 中的选项，冲突仍报错。其它工具的内部参数仍按各自契约调用。
 普通工具调用示例：

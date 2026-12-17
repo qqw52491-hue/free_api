@@ -198,8 +198,8 @@ pub async fn execute_writer_action(
             reject_shell_metachars(raw)?;
             let argv: Vec<&str> = raw.split_whitespace().collect();
             command_allowed(&argv)?;
-            let mut cmd = tokio::process::Command::new(argv[0]);
-            cmd.args(&argv[1..]).current_dir(copy_root);
+            let mut cmd = crate::platform_env::worker_command(&argv);
+            cmd.current_dir(crate::platform_shell::process_dir(copy_root));
             let timeout_dur = Duration::from_secs(COMMAND_TIMEOUT_SECS);
             let output = match tokio::time::timeout(timeout_dur, cmd.output()).await {
                 Ok(res) => res.map_err(|error| format!("命令启动失败: {}", error))?,
@@ -210,7 +210,7 @@ pub async fn execute_writer_action(
             let mut stdout = output.stdout;
             stdout.truncate(MAX_COMMAND_OUTPUT_BYTES);
             let status = if output.status.success() { "✅ exit 0" } else { "⚠️ 非零退出" };
-            let body = truncate_chars(&String::from_utf8_lossy(&stdout), MAX_ACTION_OUTPUT_CHARS);
+            let body = truncate_chars(&crate::platform_shell::decode(&stdout), MAX_ACTION_OUTPUT_CHARS);
             if is_test_command(&argv) {
                 *test_evidence = Some((test_command.to_string(), output.status.success(), body.clone()));
             }

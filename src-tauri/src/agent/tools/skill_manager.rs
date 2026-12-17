@@ -263,7 +263,7 @@ pub fn dispatch(db: &DbState, action: &str, params: &serde_json::Value) -> Dispa
             let fetch_note = if dest.exists() {
                 format!("已存在（跳过获取）：{}", dest.display())
             } else if url.starts_with("http") || url.starts_with("git@") {
-                let out = std::process::Command::new("git")
+                let out = std::process::Command::new(crate::platform_env::program("git"))
                     .args(["clone", "--depth", "1", url])
                     .arg(&dest)
                     .output();

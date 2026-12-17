@@ -303,7 +303,7 @@ impl ShellExecutionGuard {
             return false;
         };
         let path = components.join("/");
-        let Ok(output) = Command::new("git")
+        let Ok(output) = Command::new(crate::platform_env::program("git"))
             .args(["show", &format!("{base}:{path}")])
             .current_dir(repo_root)
             .output()
@@ -373,7 +373,7 @@ pub(crate) fn git_operation_scope(command: &str, cwd: &Path) -> Result<String, S
             .chain(selectors.iter().cloned())
             .collect::<Vec<_>>()
     };
-    let head = Command::new("git")
+    let head = Command::new(crate::platform_env::program("git"))
         .args(["rev-parse", "HEAD"])
         .current_dir(&root)
         .output()
@@ -389,7 +389,7 @@ pub(crate) fn git_operation_scope(command: &str, cwd: &Path) -> Result<String, S
         ]),
         with_paths(vec!["diff", "--cached", "--raw", "--relative", "-z"]),
     ] {
-        let output = Command::new("git")
+        let output = Command::new(crate::platform_env::program("git"))
             .args(args)
             .current_dir(query_root)
             .output()
@@ -523,7 +523,7 @@ fn decode_legacy_git_path(raw: &str) -> Option<String> {
 }
 
 fn git_root(cwd: &Path) -> Option<PathBuf> {
-    let output = Command::new("git")
+    let output = Command::new(crate::platform_env::program("git"))
         .args(["rev-parse", "--show-toplevel"])
         .current_dir(cwd)
         .output()
@@ -576,7 +576,7 @@ fn has_git_environment_override(segments: &[String]) -> bool {
 }
 
 fn git_paths<S: AsRef<str>>(cwd: &Path, args: &[S]) -> Result<Vec<String>, String> {
-    let output = Command::new("git")
+    let output = Command::new(crate::platform_env::program("git"))
         .args(args.iter().map(|arg| arg.as_ref()))
         .current_dir(cwd)
         .output()

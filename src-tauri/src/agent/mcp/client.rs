@@ -84,6 +84,8 @@ impl McpClient {
         let (program, args, node_env) =
             crate::agent::node_runtime::rewrite_node_invocation(&program, &args);
         let mut cmd = Command::new(&program);
+        #[cfg(any(windows, target_os = "macos"))]
+        cmd.env("PATH", crate::platform_env::get_enriched_path_env());
         cmd.kill_on_drop(true).args(&args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

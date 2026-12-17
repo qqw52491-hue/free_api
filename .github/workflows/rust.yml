@@ -16,12 +16,21 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install Linux system dependencies (Tauri v2)
         run: |
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libgtk-3-dev libsoup-3.0-dev libjavascriptcoregtk-4.1-dev ripgrep
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+
+      - name: Native path display and desktop build scripts
+        run: |
+          node --check scripts/desktop-build.mjs
+          node --test test/platform-paths.test.mjs
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -37,6 +46,11 @@ jobs:
       - name: Run Tests
         run: cargo test --verbose --manifest-path src-tauri/Cargo.toml
 
+      - name: Exercise the search entry point without system tools
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: env PATH=/nonexistent HOME=/nonexistent
+        run: cargo test --locked --manifest-path src-tauri/Cargo.toml --lib agent::retrieval::tests::test_code_search
+
   native-directory-permissions:
     name: Native Shell and Directory Permissions (${{ matrix.os }})
     strategy:
@@ -47,7 +61,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install macOS search dependency
         if: runner.os == 'macOS'
@@ -57,6 +71,15 @@ jobs:
         if: runner.os == 'Windows'
         run: choco install ripgrep --yes --no-progress
 
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+
+      - name: Native path display and desktop build scripts
+        run: |
+          node --check scripts/desktop-build.mjs
+          node --test test/platform-paths.test.mjs
+
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
@@ -64,6 +87,13 @@ jobs:
         uses: swatinem/rust-cache@v2
         with:
           workspaces: src-tauri -> target
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
+      - name: Runtime discovery, native review, file URIs and search without rg
+        run: cargo test --locked --manifest-path src-tauri/Cargo.toml --lib platform_env
 
       - name: Native shell, arguments, environment, verification and watch
         run: cargo test --manifest-path src-tauri/Cargo.toml --lib platform_shell

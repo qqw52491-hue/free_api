@@ -1131,89 +1131,6 @@ pub struct McpRuntimeStatus {
     pub chrome: RuntimeToolStatus,
 }
 
-pub(crate) fn is_exec_file(p: &std::path::Path) -> bool {
-    if !p.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        p.metadata()
-            .map(|m| m.permissions().mode() & 0o111 != 0)
-            .unwrap_or(false)
-    }
-    #[cfg(not(unix))]
-    {
-        true
-    }
-}
-
-fn detect_system_chrome() -> Option<std::path::PathBuf> {
-    #[cfg(target_os = "linux")]
-    for path in ["/opt/google/chrome/chrome", "/opt/microsoft/msedge/msedge"] {
-        if is_exec_file(std::path::Path::new(path)) {
-            return Some(path.into());
-        }
-    }
-    let bin_names: &[&str] = if cfg!(windows) {
-        &["chrome.exe", "msedge.exe"]
-    } else {
-        &[
-            "google-chrome-stable",
-            "google-chrome",
-            "chromium",
-            "chromium-browser",
-            "microsoft-edge-stable",
-            "microsoft-edge",
-        ]
-    };
-    if let Some(path_var) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path_var) {
-            for bin in bin_names {
-                let cand = dir.join(bin);
-                if is_exec_file(&cand) {
-                    return Some(cand);
-                }
-            }
-        }
-    }
-    #[cfg(target_os = "macos")]
-    {
-        for p in [
-            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-            "/Applications/Chromium.app/Contents/MacOS/Chromium",
-            "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
-        ] {
-            let cand = std::path::PathBuf::from(p);
-            if is_exec_file(&cand) {
-                return Some(cand);
-            }
-        }
-    }
-    #[cfg(windows)]
-    {
-        let mut bases = Vec::new();
-        for key in ["PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA"] {
-            if let Ok(v) = std::env::var(key) {
-                bases.push(std::path::PathBuf::from(v));
-            }
-        }
-        for base in bases {
-            for rel in [
-                "Google/Chrome/Application/chrome.exe",
-                "Chromium/Application/chrome.exe",
-                "Microsoft/Edge/Application/msedge.exe",
-            ] {
-                let cand = base.join(rel);
-                if is_exec_file(&cand) {
-                    return Some(cand);
-                }
-            }
-        }
-    }
-    None
-}
-
 pub(crate) fn classify_runtime_path(
     found: Option<std::path::PathBuf>,
     managed_root: Option<std::path::PathBuf>,
@@ -1248,7 +1165,7 @@ pub(crate) fn runtime_status(app: Option<&tauri::AppHandle>) -> McpRuntimeStatus
     let uv_managed = crate::agent::uv_runtime::app_uv_root(app);
     let node_path = crate::agent::node_runtime::resolve_node();
     let node_managed = crate::agent::node_runtime::app_node_dir();
-    let chrome_path = detect_system_chrome();
+    let chrome_path = crate::platform_env::detect_system_chrome();
     McpRuntimeStatus {
         uv: classify_runtime_path(uv_path, uv_managed),
         node: classify_runtime_path(node_path, node_managed),

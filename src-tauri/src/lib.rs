@@ -10,6 +10,7 @@ mod llm;
 mod llm_breaker;
 #[doc(hidden)]
 pub mod shell_receipt;
+mod platform_env;
 mod platform_shell;
 pub(crate) mod task_registry;
 
@@ -159,6 +160,7 @@ pub fn run() {
             commands::vacuum_database,
             // 项目、项目会话与用户明确授权的项目内资源
             commands::list_agent_projects,
+            platform_env::detect_codex_path,
             agent::external_agents::list_external_agents,
             agent::external_agents::save_external_agent,
             agent::external_agents::get_project_external_agents,

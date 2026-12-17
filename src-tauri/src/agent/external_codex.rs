@@ -40,7 +40,7 @@ pub(crate) async fn run(
     if !cwd.is_dir() || cwd.parent().is_none() {
         return Err("外部 Codex 需要一个具体的项目目录".into());
     }
-    let cwd = cwd
+    let cwd = crate::platform_shell::process_dir(&cwd)
         .to_str()
         .ok_or("外部 Codex 工作目录包含不受支持的字符")?;
 

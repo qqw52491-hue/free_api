@@ -33,7 +33,7 @@ const SUBPROCESS_TIMEOUT: Duration = Duration::from_secs(30);
 async fn git_output(workspace_root: &Path, args: &[&str]) -> Option<std::process::Output> {
     tokio::time::timeout(
         SUBPROCESS_TIMEOUT,
-        Command::new("git")
+        Command::new(crate::platform_env::program("git"))
             .args(args)
             .current_dir(workspace_root)
             .output(),

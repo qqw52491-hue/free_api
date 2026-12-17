@@ -451,7 +451,7 @@ async fn materialize_git_repo(
     std::fs::create_dir_all(repos_dir).map_err(|e| e.to_string())?;
     let target = repos_dir.join(name);
     if target.join(".git").is_dir() && git_available().await {
-        let out = tokio::process::Command::new("git")
+        let out = tokio::process::Command::new(crate::platform_env::program("git"))
             .args(["pull", "--ff-only"])
             .current_dir(&target)
             .output()
@@ -466,7 +466,7 @@ async fn materialize_git_repo(
         return Ok(target);
     }
     if git_available().await {
-        let out = tokio::process::Command::new("git")
+        let out = tokio::process::Command::new(crate::platform_env::program("git"))
             .args(["clone", "--depth", "1", url])
             .arg(&target)
             .output()
@@ -486,7 +486,7 @@ async fn materialize_git_repo(
 }
 
 async fn git_available() -> bool {
-    tokio::process::Command::new("git")
+    tokio::process::Command::new(crate::platform_env::program("git"))
         .arg("--version")
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())

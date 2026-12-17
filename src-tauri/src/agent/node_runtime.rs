@@ -29,23 +29,6 @@ pub fn is_node_invocation(command: &str) -> bool {
     )
 }
 
-fn is_executable_file(p: &Path) -> bool {
-    if !p.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        p.metadata()
-            .map(|m| m.permissions().mode() & 0o111 != 0)
-            .unwrap_or(false)
-    }
-    #[cfg(not(unix))]
-    {
-        true
-    }
-}
-
 /// node 缓存根目录：与 data_v2.db 同根的 free-api-chat/tools/node。
 /// spawn 是同步上下文——按 db/mod.rs 的真实约定推导，不走 bundle id。
 pub fn app_node_dir() -> Option<PathBuf> {
@@ -68,18 +51,12 @@ pub fn resolve_node() -> Option<PathBuf> {
         return cached.clone();
     }
     // 1. PATH 扫描（用户自装优先——brew/volta/nvm 的通常更新）
-    if let Some(path_var) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path_var) {
-            let cand = dir.join(node_exe());
-            if is_executable_file(&cand) {
-                return Some(cand);
-            }
-        }
+    if let Some(path) = crate::platform_env::find("node") {
+        return Some(path);
     }
-    // 2. app 数据目录缓存（ensure_node 曾下载的副本）
     if let Some(root) = app_node_dir() {
         let cand = bin_dir(&root).join(node_exe());
-        if is_executable_file(&cand) {
+        if crate::platform_env::is_exec_file(&cand) {
             return Some(cand);
         }
     }
@@ -158,7 +135,7 @@ pub fn rewrite_node_invocation(
 }
 
 fn prepend_path(node_bin: &Path) -> String {
-    let cur = std::env::var("PATH").unwrap_or_default();
+    let cur = crate::platform_env::get_enriched_path_env();
     let sep = if cfg!(windows) { ";" } else { ":" };
     format!("{}{sep}{cur}", node_bin.display())
 }

@@ -431,7 +431,7 @@ const totalDeletions = computed(() => {
 
 const activePathSegments = computed(() => {
     const p = (activeFile.value.filePath || '').trim().replace(/^['"]|['"]$/g, '');
-    return p.split('/').filter(Boolean);
+    return p.split(/[\\/]/).filter(Boolean);
 });
 
 function getFileDir(rawPath?: string): string {

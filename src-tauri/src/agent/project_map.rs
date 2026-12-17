@@ -239,7 +239,7 @@ fn top_level_entries(workspace: &Path) -> Vec<String> {
 }
 
 fn git_output(workspace: &Path, args: &[&str]) -> Option<String> {
-    let output = Command::new("git")
+    let output = Command::new(crate::platform_env::program("git"))
         .args(args)
         .current_dir(workspace)
         .output()

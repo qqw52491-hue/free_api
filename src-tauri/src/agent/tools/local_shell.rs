@@ -35,77 +35,7 @@ const LIVE_TAIL_MAX_BYTES: usize = 8 * 1024;
 const LIVE_TAIL_MAX_LINES: usize = 40;
 const LIVE_EMIT_INTERVAL: Duration = Duration::from_millis(150);
 
-/// 常用开发工具链路径自动补齐（避免非交互式桌面进程丢失 pnpm/cargo/node/go 等二进制）
-pub fn get_enriched_path_env() -> String {
-    let current_path = std::env::var("PATH").unwrap_or_default();
-    let mut paths_to_prepend: Vec<PathBuf> = Vec::new();
-
-    if let Some(home) = dirs_next::home_dir() {
-        let candidates = [
-            home.join(".cargo").join("bin"),
-            home.join(".local").join("bin"),
-            home.join(".local").join("share").join("pnpm"),
-            home.join(".yarn").join("bin"),
-        ];
-        for c in &candidates {
-            if c.exists() {
-                paths_to_prepend.push(c.clone());
-            }
-        }
-    }
-
-    #[cfg(unix)]
-    {
-        for p in &["/usr/local/bin", "/opt/homebrew/bin", "/usr/local/go/bin"] {
-            let pb = PathBuf::from(p);
-            if pb.exists() {
-                paths_to_prepend.push(pb);
-            }
-        }
-    }
-
-    #[cfg(target_os = "macos")]
-    for dir in ["/opt/homebrew/sbin", "/usr/local/sbin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"] {
-        if Path::new(dir).is_dir() { paths_to_prepend.push(dir.into()); }
-    }
-    #[cfg(windows)]
-    for (root, dir) in [("APPDATA", "npm"), ("LOCALAPPDATA", "pnpm"), ("ProgramFiles", "nodejs"),
-                        ("ProgramFiles", r"Git\cmd"), ("SystemRoot", "System32")] {
-        if let Some(base) = std::env::var_os(root) {
-            let path = PathBuf::from(base).join(dir);
-            if path.is_dir() { paths_to_prepend.push(path); }
-        }
-    }
-
-    if paths_to_prepend.is_empty() {
-        return current_path;
-    }
-
-    #[cfg(windows)]
-    let separator = ";";
-    #[cfg(not(windows))]
-    let separator = ":";
-
-    let mut existing_set: std::collections::HashSet<String> = current_path
-        .split(separator)
-        .filter(|s| !s.is_empty())
-        .map(|s| if cfg!(windows) { s.to_ascii_lowercase() } else { s.to_owned() })
-        .collect();
-
-    let mut new_parts = Vec::new();
-    for p in paths_to_prepend {
-        let s = p.to_string_lossy().to_string();
-        if existing_set.insert(if cfg!(windows) { s.to_ascii_lowercase() } else { s.clone() }) {
-            new_parts.push(s);
-        }
-    }
-
-    if new_parts.is_empty() {
-        current_path
-    } else {
-        format!("{}{}{}", new_parts.join(separator), separator, current_path)
-    }
-}
+pub use crate::platform_env::get_enriched_path_env;
 
 /// args 是字面参数，command 保留原生 Shell 语法。
 pub fn build_full_command(command: &str, args: &[String]) -> Result<String, &'static str> {

@@ -274,7 +274,7 @@ async fn build_changed_files(
 
     if git_available {
         let _ = crate::agent::utils::subprocess::command_output_with_timeout(
-            tokio::process::Command::new("git")
+            tokio::process::Command::new(crate::platform_env::program("git"))
                 .arg("add")
                 .arg("-A")
                 .current_dir(copy_root),
@@ -283,7 +283,7 @@ async fn build_changed_files(
         .await;
 
         if let Ok(out) = crate::agent::utils::subprocess::command_output_with_timeout(
-            tokio::process::Command::new("git")
+            tokio::process::Command::new(crate::platform_env::program("git"))
                 .args(&["diff", "--cached", "--unified=3"])
                 .current_dir(copy_root),
             60,
@@ -326,7 +326,7 @@ async fn build_changed_files(
         } else {
             // Tier 2: 超出预算，尝试 --unified=0 降级重算（砍掉上下文行）
             let u0_res = crate::agent::utils::subprocess::command_output_with_timeout(
-                tokio::process::Command::new("git")
+                tokio::process::Command::new(crate::platform_env::program("git"))
                     .args(&["diff", "--cached", "--unified=0"])
                     .current_dir(copy_root),
                 60,
@@ -438,7 +438,7 @@ pub async fn run_writer(
         };
         let initial_user_prompt = render_writer_initial_prompt(&copy_root, &focus, &request);
         vec![
-            json!({"role": "system", "content": format!("{}{}", writer_system_prompt(), persona)}),
+            json!({"role": "system", "content": format!("{}{}{}", writer_system_prompt(), crate::platform_env::worker_hint(), persona)}),
             json!({"role": "user", "content": initial_user_prompt}),
         ]
     };

@@ -31,23 +31,6 @@ pub fn is_uv_invocation(command: &str) -> bool {
     matches!(base.trim_end_matches(".exe"), "uv" | "uvx")
 }
 
-fn is_executable_file(p: &Path) -> bool {
-    if !p.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        p.metadata()
-            .map(|m| m.permissions().mode() & 0o111 != 0)
-            .unwrap_or(false)
-    }
-    #[cfg(not(unix))]
-    {
-        true
-    }
-}
-
 pub fn app_uv_root(app: Option<&AppHandle>) -> Option<PathBuf> {
     app_uv_dir(app)
 }
@@ -88,35 +71,19 @@ pub fn resolve_uv(app: Option<&AppHandle>) -> Option<PathBuf> {
                 res.join("binaries").join(exe_name()),
                 res.join("binaries").join("uv"),
             ] {
-                if is_executable_file(&cand) {
+                if crate::platform_env::is_exec_file(&cand) {
                     return Some(cand);
                 }
             }
         }
     }
-    // 2. PATH 扫描（用户自装；uvx 独立存在时也可用其同目录的 uv）
-    if let Some(path_var) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path_var) {
-            for name in [exe_name(), "uv", "uvx", "uvx.exe"] {
-                let cand = dir.join(name);
-                if is_executable_file(&cand) {
-                    // uvx 命中时尝试同目录的 uv（改写需要 uv 本体）
-                    if name.starts_with("uvx") {
-                        let sibling = dir.join(exe_name());
-                        if is_executable_file(&sibling) {
-                            return Some(sibling);
-                        }
-                        continue;
-                    }
-                    return Some(cand);
-                }
-            }
-        }
+    if let Some(path) = crate::platform_env::find("uv") {
+        return Some(path);
     }
     // 3. app_data 缓存（ensure_uv 曾下载的副本）
     if let Some(dir) = app_uv_dir(app) {
         let cand = dir.join(exe_name());
-        if is_executable_file(&cand) {
+        if crate::platform_env::is_exec_file(&cand) {
             return Some(cand);
         }
     }

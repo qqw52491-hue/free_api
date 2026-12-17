@@ -196,7 +196,7 @@ pub async fn apply_writer_result(
     apply_args.push("--whitespace=nowarn".to_string());
     apply_args.push(tmp_patch.to_string_lossy().to_string());
 
-    let check = tokio::process::Command::new("git")
+    let check = tokio::process::Command::new(crate::platform_env::program("git"))
         .arg("apply")
         .arg("--check")
         .args(&apply_args)
@@ -217,7 +217,7 @@ pub async fn apply_writer_result(
             return Err(format!("无法执行 git apply 干跑: {}", error));
         }
     }
-    let applied = tokio::process::Command::new("git")
+    let applied = tokio::process::Command::new(crate::platform_env::program("git"))
         .arg("apply")
         .args(&apply_args)
         .current_dir(&parent)

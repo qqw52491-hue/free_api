@@ -153,7 +153,7 @@ function extractDiffFromStepInner(step: AgentStepItem): FileDiffPayload | null {
         if (fileMatch) filePath = cleanFilePath(fileMatch[0]);
     }
 
-    const fileName = filePath ? (filePath.split("/").pop() || filePath) : "Modified File";
+    const fileName = filePath ? (filePath.split(/[\\/]/).pop() || filePath) : "Modified File";
 
     // 1. Tool: replace_file_content / local_file edit (精准局部替换，兼容驼峰与蛇形)
     const targetContent = params.TargetContent ?? params.target_content ?? params.targetContent;

@@ -2,26 +2,8 @@ import { onMounted, onUnmounted } from "vue";
 import { openPath as tauriOpenPath } from "@tauri-apps/plugin-opener";
 import { openWebviewWindow } from "./useBrowserPreview";
 
-/**
- * 规范化本地路径：剥离 file:// 协议头、处理 Windows 盘符、URL 解码、去除锚点行号
- */
-export function normalizeLocalFilePath(rawPath: string): string {
-  let cleaned = rawPath.trim();
-  if (cleaned.startsWith("file://")) {
-    cleaned = cleaned.replace(/^file:\/\//i, "");
-  }
-  // Windows 路径修正：如 /C:/Users/... -> C:/Users/...
-  if (/^\/[A-Za-z]:[\\/]/.test(cleaned)) {
-    cleaned = cleaned.slice(1);
-  }
-  // 剥离可能携带的行号锚点（如 #L10-L20 或 #15）
-  cleaned = cleaned.split("#")[0];
-  try {
-    return decodeURIComponent(cleaned);
-  } catch {
-    return cleaned;
-  }
-}
+import { localFileLink as normalizeLocalFilePath } from "../utils/localPath";
+export { normalizeLocalFilePath };
 
 /**
  * 查找元素所属的最近独立滚动容器（如 .canvas-scroll-content 或 overflow-y 为 auto/scroll 的容器）

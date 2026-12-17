@@ -64,8 +64,17 @@ fn allowed_roots(workspace: &Path, session_tmp: Option<&Path>, session_id: Optio
 
 pub(crate) fn scope_description(workspace: &Path, session_tmp: &Path, session_id: &str) -> String {
     let extra = crate::agent::workspace_access::permission_listing(Some(session_id), workspace);
+    let mode = if cfg!(windows) {
+        "Windows 审查 run_command 由宿主只读解析，支持 pwd、ls、cat、Get-Location、Get-ChildItem、Get-Content，单路径可加引号或 -LiteralPath。搜索用 grep_search，管道改用分步取证。"
+    } else {
+        "审查 run_command 使用只读 POSIX sh，支持 ls、cat、grep 等。"
+    };
+    let python = crate::platform_env::python().map_or_else(
+        || "未发现 Python，请用 read_file 或 grep_search".to_string(),
+        |p| format!("Python 候选路径 {}",p.display()),
+    );
     format!(
-        "【取证目录与路径口径】\n默认工作区：{}\n会话临时目录：{}\n已授权附加目录（审查工具仅只读）：\n{}\n普通相对路径基于默认工作区；read_file/list_dir/grep_search 的 tmp/ 指向会话临时目录，附加目录使用绝对路径。run_command/python 的进程启动目录固定为默认工作区，Shell 中 tmp/ 是普通相对路径，可用 $SESSION_TMP 读取会话产物。工具回执的 cwd 是进程启动目录，不代表命令内 cd 后的位置。git_diff/git_log 仅针对默认工作区，不覆盖附加仓库；其他目录可显式读取或搜索。目录授权与工作区差异不证明任务归属，也不证明验证已覆盖这些目录。",
+        "【取证目录与路径口径】\n{mode}{python}。\n默认工作区：{}\n会话临时目录：{}\n已授权附加目录（审查工具仅只读）：\n{}\n普通相对路径基于默认工作区；read_file/list_dir/grep_search 的 tmp/ 指向会话临时目录，附加目录使用绝对路径。run_command/python 的进程启动目录固定为默认工作区，Shell 中 tmp/ 是普通相对路径，可用 $SESSION_TMP 读取会话产物。工具回执的 cwd 是进程启动目录，不代表命令内 cd 后的位置。git_diff/git_log 仅针对默认工作区，不覆盖附加仓库；其他目录可显式读取或搜索。目录授权与工作区差异不证明任务归属，也不证明验证已覆盖这些目录。",
         workspace.display(), session_tmp.display(), if extra.is_empty() { "- 无" } else { &extra },
     )
 }
@@ -77,15 +86,20 @@ fn forensic_envs(roots: &[PathBuf], session_tmp: Option<&Path>) -> Vec<(String, 
     if let Some(tmp) = session_tmp {
         envs.push((
             "SESSION_TMP".to_string(),
-            tmp.to_string_lossy().to_string(),
+            crate::platform_shell::process_dir(tmp)
+                .to_string_lossy()
+                .into_owned(),
         ));
     }
-    if let Ok(joined) = std::env::join_paths(roots.iter()) {
-        envs.push((
-            "REVIEW_ALLOWED_ROOTS".to_string(),
-            joined.to_string_lossy().to_string(),
-        ));
-    }
+    // A legal directory name may itself contain a PATH separator.
+    let roots: Vec<_> = roots
+        .iter()
+        .map(|p| crate::platform_shell::process_dir(p).to_string_lossy())
+        .collect();
+    envs.push((
+        "REVIEW_ALLOWED_ROOTS".into(),
+        serde_json::json!(roots).to_string(),
+    ));
     envs
 }
 
@@ -164,7 +178,7 @@ fn command_paths_fenced(
     roots: &[PathBuf],
     session_tmp: Option<&Path>,
 ) -> Result<(), String> {
-    let home = std::env::var("HOME").unwrap_or_default();
+    let home = dirs_next::home_dir().unwrap_or_default().to_string_lossy().into_owned();
     for raw_tok in shell_tokens(cmd)? {
         // 普通词元与 --flag=value / VAR=value 的右值都检查；只切第一处分隔符，保留路径中的 '='。
         let mut pieces = vec![raw_tok.value.as_str()];
@@ -272,7 +286,7 @@ fn cap(s: String) -> String {
 /// no-op，无未提交工作可销毁（committed 内容可从 HEAD 恢复）。
 /// 返回 None = 非 git 目录/命令失败（调用方按保守方向处理）。
 pub fn git_dirty_file_paths(cwd: &Path) -> Option<Vec<String>> {
-    let out = Command::new("git")
+    let out = Command::new(crate::platform_env::program("git"))
         .args(["status", "--porcelain"])
         .current_dir(cwd)
         .output()
@@ -297,7 +311,7 @@ pub fn git_dirty_file_paths(cwd: &Path) -> Option<Vec<String>> {
 
 /// 当前 HEAD commit sha（消失分类基准：HEAD 前移 = 本步发生 commit）。
 pub fn git_head_sha(cwd: &Path) -> Option<String> {
-    let out = Command::new("git")
+    let out = Command::new(crate::platform_env::program("git"))
         .args(["rev-parse", "HEAD"])
         .current_dir(cwd)
         .output()
@@ -311,7 +325,7 @@ pub fn git_head_sha(cwd: &Path) -> Option<String> {
 /// HEAD:<rel> 的 blob sha——文件在 HEAD 不存在时返回 None。
 /// 与 git hash-object 的工作区指纹同口径，可证明「内容是否被 commit 收走」。
 pub fn git_head_blob(cwd: &Path, rel: &str) -> Option<String> {
-    let out = Command::new("git")
+    let out = Command::new(crate::platform_env::program("git"))
         .args(["rev-parse", &format!("HEAD:{rel}")])
         .current_dir(cwd)
         .output()
@@ -324,7 +338,7 @@ pub fn git_head_blob(cwd: &Path, rel: &str) -> Option<String> {
 
 /// stash 条数（消失分类基准：stash 增长 = 本步发生 stash 收纳）。
 pub fn git_stash_count(cwd: &Path) -> Option<usize> {
-    let out = Command::new("git")
+    let out = Command::new(crate::platform_env::program("git"))
         .args(["stash", "list"])
         .current_dir(cwd)
         .output()
@@ -347,7 +361,7 @@ pub fn git_worktree_blob(cwd: &Path, rel: &str) -> Option<String> {
     if !abs.exists() {
         return None;
     }
-    let out = Command::new("git")
+    let out = Command::new(crate::platform_env::program("git"))
         .args(["hash-object", rel])
         .current_dir(cwd)
         .output()
@@ -361,7 +375,7 @@ pub fn git_worktree_blob(cwd: &Path, rel: &str) -> Option<String> {
 /// git 脏文件探针：统计工作区当前变更/未跟踪文件数（shell 前后各测一次，差值即本次
 /// shell 真实改动的文件数）。非 git 目录返回 None（调用方退化为按调用次数计 1）。
 pub fn git_dirty_file_count(workspace: &Path) -> Option<u32> {
-    let out = Command::new("git")
+    let out = Command::new(crate::platform_env::program("git"))
         .args(["status", "--porcelain"])
         .current_dir(workspace)
         .output()
@@ -642,6 +656,9 @@ pub fn execute(
             if cmd.is_empty() {
                 return Err("run_command 需要 command 参数".to_string());
             }
+            if cfg!(windows) {
+                return windows_readonly_command(workspace, session_tmp, session_id, &cmd);
+            }
             // 只读白名单判定：ls/cat/grep/jq/stat 等经典只读命令放行；
             // 重定向/命令替换/写操作被 is_readonly_shell_command 天然拦截。
             let params = serde_json::json!({"command": cmd});
@@ -660,7 +677,7 @@ pub fn execute(
             let envs = forensic_envs(&roots, session_tmp);
             // 关闭 pathname expansion：路径围栏检查的是 shell 词元，不允许执行前再由 glob 展开成未检查路径。
             let safe_cmd = format!("set -f; {cmd}");
-            run_captured("sh", &["-c", &safe_cmd], workspace, &envs)
+            run_captured(Path::new(if cfg!(target_os = "macos") { "/bin/sh" } else { "sh" }), &["-c", &safe_cmd], workspace, &envs)
                 .map(|out| format!("[进程启动目录：{}]\n{}", workspace.display(), out))
         }
         "python" => {
@@ -676,7 +693,11 @@ pub fn execute(
             // 边界由审查者提示词纪律承担。
             // cwd 固定为工作区；会话产物经 $SESSION_TMP 环境变量可达。
             let envs = forensic_envs(&roots, session_tmp);
-            run_captured("python3", &["-c", PYTHON_GUARD_SRC, &code], workspace, &envs)
+            let python = crate::platform_env::python()
+                .ok_or("未找到 Python，未执行。可用 read_file、grep_search 取证。")?;
+            let mut argv = vec!["-B", "-c", PYTHON_GUARD_SRC, &code];
+            if python.file_name().is_some_and(|s| s == "py.exe") { argv.insert(0, "-3"); }
+            run_captured(&python, &argv, workspace, &envs)
                 .map(|out| format!("[进程启动目录：{}]\n{}", workspace.display(), out))
         }
         "grep_search" => {
@@ -739,22 +760,81 @@ pub fn execute(
     }
 }
 
+// Never pass a POSIX allow-list decision to PowerShell. Interpret common
+// read-only aliases as data and reuse the existing canonical path checks.
+fn windows_readonly_command(
+    workspace: &Path,
+    tmp: Option<&Path>,
+    session_id: Option<&str>,
+    cmd: &str,
+) -> Result<String, String> {
+    let cmd = cmd.trim();
+    let (verb, rest) = cmd.split_once(char::is_whitespace).unwrap_or((cmd, ""));
+    let verb = verb.to_ascii_lowercase();
+    let usage = "未执行。Windows 审查支持 pwd、ls、cat 或对应的 Get-Location、Get-ChildItem、Get-Content。搜索请用 grep_search。";
+    let action = match verb.as_str() {
+        "pwd" | "get-location" if rest.is_empty() => return Ok(workspace.display().to_string()),
+        "ls" | "dir" | "get-childitem" => "list_dir",
+        "cat" | "type" | "get-content" => "read_file",
+        _ => return Err(usage.into()),
+    };
+    let mut path = rest.trim();
+    if let Some((flag, arg)) = path.split_once(char::is_whitespace) {
+        if flag.eq_ignore_ascii_case("-LiteralPath") {
+            path = arg.trim();
+        }
+    }
+    if path.contains(['\r', '\n', '|', '>', '<', ';']) {
+        return Err(usage.into());
+    }
+    if let Some(q @ ('\'' | '"')) = path.chars().next() {
+        path = path[1..]
+            .strip_suffix(q)
+            .filter(|p| !p.contains(q))
+            .ok_or(usage)?;
+    } else if path.contains(char::is_whitespace) {
+        return Err(usage.into());
+    }
+    let target = if let Some(rel) = path
+        .strip_prefix("$SESSION_TMP/")
+        .or_else(|| path.strip_prefix("$SESSION_TMP\\"))
+    {
+        tmp.ok_or("会话临时目录不存在")?.join(rel)
+    } else {
+        workspace.join(path)
+    };
+    if action == "read_file" && !target.is_file() {
+        return Err("未读取：需要已存在的文件路径".into());
+    }
+    let result = execute(
+        workspace,
+        tmp,
+        session_id,
+        action,
+        &serde_json::json!({"path":target}),
+    )?;
+    Ok(format!(
+        "[宿主只读取证 {action}，工作区 {}]\n{result}",
+        workspace.display()
+    ))
+}
+
 /// 只读 Python 护栏源码：在 exec 用户代码前 patch 掉 open 系入口的写模式与
 /// 越界读、os/shutil/pathlib 的写类函数、进程派生函数，并预阻塞
 /// subprocess/socket/ctypes 等模块。通过 argv 传递（python3 -c GUARD CODE），
-/// 规避 shell 引号地狱。读路径围栏依据 REVIEW_ALLOWED_ROOTS（冒号分隔）。
+/// 规避 shell 引号地狱。读路径围栏依据 REVIEW_ALLOWED_ROOTS（JSON 数组）。
 const PYTHON_GUARD_SRC: &str = r#"
-import builtins, io, os, shutil, sys, pathlib
+import builtins, io, os, shutil, sys, pathlib, json
 # 读路径围栏：白名单 = REVIEW_ALLOWED_ROOTS（工作区+会话 tmp+当前附加目录）+ 解释器库目录
 # + 系统区（/etc、/usr、/opt、/System、/Library 等——解释器 import 链会读
 # mime.types/证书/源码；实测 openpyxl import 因 /etc/mime.types 被拒而整体失败）。
 # 拒绝域 = 所有用户家目录（~/.ssh、~/.aws、~/Library 凭据面）中不在白名单的部分。
-_ROOTS = [os.path.realpath(p) for p in os.environ.get('REVIEW_ALLOWED_ROOTS', '').split(os.pathsep) if p]
+_ROOTS = [os.path.realpath(p) for p in json.loads(os.environ.get('REVIEW_ALLOWED_ROOTS', '[]')) if p]
 _ROOTS += [os.path.realpath(p) for p in sys.path if p]
 _HOME = os.path.realpath(os.path.expanduser('~'))
 _HOME_PARENT = os.path.dirname(_HOME)  # /Users 或 /home：所有用户家目录一并拒绝
 _SYS_OK = []
-for _p in ('/etc', '/usr', '/opt', '/System', '/Library', '/bin', '/sbin', '/dev', '/tmp'):
+for _p in (() if os.name == 'nt' else ('/etc', '/usr', '/opt', '/System', '/Library', '/bin', '/sbin', '/dev', '/tmp')):
     if os.path.exists(_p):
         _SYS_OK.append(os.path.realpath(_p))
 def _in_roots(p):
@@ -823,7 +903,7 @@ exec(compile(sys.argv[1], '<reviewer>', 'exec'))
 /// 取证命令 cwd 固定为工作区（与 read_file 相对路径语义一致）；
 /// 会话产物经 extra_envs 注入的 SESSION_TMP 可达。
 fn run_captured(
-    program: &str,
+    program: &Path,
     args: &[&str],
     cwd: &Path,
     extra_envs: &[(String, String)],
@@ -833,14 +913,22 @@ fn run_captured(
     let mut command = Command::new(program);
     command
         .args(args)
-        .current_dir(cwd)
+        .current_dir(crate::platform_shell::process_dir(cwd))
         // 最小环境：PATH 留给解释器/动态库解析，清掉代理与凭据类变量防外泄面
         .env_clear()
-        .env("PATH", std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into()))
-        .env("HOME", std::env::var("HOME").unwrap_or_default())
+        .env("PATH", crate::platform_env::review_path())
+        .env("HOME", dirs_next::home_dir().unwrap_or_default())
+        .env("PYTHONIOENCODING", "utf-8")
+        .env("PYTHONUTF8", "1")
         .env("LANG", "C.UTF-8")
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
+    #[cfg(windows)]
+    for name in ["SystemRoot", "USERPROFILE", "LOCALAPPDATA", "APPDATA"] {
+        if let Some(value) = std::env::var_os(name) {
+            command.env(name, value);
+        }
+    }
     for (k, v) in extra_envs {
         command.env(k, v);
     }
@@ -1430,5 +1518,64 @@ mod tests {
         let out = execute(&dir, None, None, "grep_search", &json!({"pattern": "dangling_pointer"})).unwrap();
         assert!(out.contains("lib.rs:1"), "grep 结果应带 文件:行号 定位: {}", out);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod platform_env_review {
+    use super::*;
+    use serde_json::json;
+    #[test]
+    fn native_review_keeps_scope_and_never_runs_script_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("project");
+        std::fs::create_dir(&ws).unwrap();
+        std::fs::write(ws.join("中文 test.txt"), "read-ok").unwrap();
+        std::fs::write(dir.path().join("secret"), "outside").unwrap();
+        let run = |cmd| windows_readonly_command(&ws, None, None, cmd);
+        assert!(run(r#"Get-Content -LiteralPath "中文 test.txt""#)
+            .unwrap()
+            .contains("read-ok"));
+        assert!(run("ls").unwrap().contains("中文 test.txt"));
+        assert!(run("cat ../secret").is_err());
+        assert!(run("cat ../secret > out").is_err());
+        assert!(run("Remove-Item file").is_err());
+        assert!(!ws.join("out").exists());
+        let output = execute(
+            &ws,
+            None,
+            None,
+            "run_command",
+            &json!({"command":"cat \"中文 test.txt\""}),
+        )
+        .unwrap();
+        assert!(output.contains("read-ok"), "{output}");
+    }
+
+    #[test]
+    fn guarded_python_reads_unicode_without_writing() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join(if cfg!(windows) {
+            "中文; foo"
+        } else {
+            "中文: foo"
+        });
+        std::fs::create_dir(&ws).unwrap();
+        let path = ws.join("中文 ok.txt");
+        std::fs::write(&path, "已读取").unwrap();
+        let output = execute(
+            &ws,
+            None,
+            None,
+            "python",
+            &json!({"code":
+            "print(open('中文 ok.txt', encoding='utf-8').read()); open('write.txt', 'w')"}),
+        )
+        .unwrap();
+        assert!(
+            output.contains("已读取") && output.contains("PermissionError"),
+            "{output}"
+        );
+        assert!(!dir.path().join("write.txt").exists());
     }
 }

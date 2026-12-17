@@ -32,7 +32,7 @@ function parallelBranchTitle(value: unknown): string {
     const file = params.path ?? params.filePath ?? params.file_path;
     if (typeof file === "string" && file.trim()) {
         const path = cleanFilePath(file);
-        return path.split("/").pop() || path;
+        return path.split(/[\\/]/).pop() || path;
     }
     const query = params.query ?? params.pattern;
     if (typeof query === "string" && query.trim()) return `查找 ${query.trim()}`;
@@ -74,7 +74,7 @@ export function computeFormatStepOperation(step: AgentStepItem): StepOperationDi
         p.path || p.filePath || p.file_path || p.file || p.TargetFile || p.target_file || p.targetFile || p.fileName || p.filename || ""
     );
     const filePath = cleanFilePath(rawFilePath);
-    const fileName = filePath ? (filePath.split("/").pop() || filePath) : "";
+    const fileName = filePath ? (filePath.split(/[\\/]/).pop() || filePath) : "";
 
     // 提取行号（统一格式化为优雅的 IDE #L 格式，例如 #L1-80, #L1610-1645）
     let lineRange = "";
@@ -280,7 +280,7 @@ export function computeFormatStepOperation(step: AgentStepItem): StepOperationDi
         } else if (fileName) {
             action += ` in ${fileName}`;
         } else if (p.path || p.dir) {
-            const scope = String(p.path || p.dir).split("/").filter(Boolean).slice(-2).join("/");
+            const scope = String(p.path || p.dir).split(/[\\/]/).filter(Boolean).slice(-2).join("/");
             if (scope) action += ` (${scope})`;
         }
 
@@ -475,7 +475,7 @@ export function computeFormatStepOperation(step: AgentStepItem): StepOperationDi
             badgeLabel: "交付产物",
             actionText: actionDesc,
             filePath: p.path ? cleanFilePath(String(p.path)) : undefined,
-            fileName: p.path ? (cleanFilePath(String(p.path)).split("/").pop() || "") : undefined,
+            fileName: p.path ? (cleanFilePath(String(p.path)).split(/[\\/]/).pop() || "") : undefined,
             hasDiff: false,
         };
     }
@@ -591,7 +591,7 @@ export function computeFormatStepOperation(step: AgentStepItem): StepOperationDi
         const action = String(p.action || act || "").trim();
         const path = String(p.path || p.resource_id || "").trim();
         let actionDesc = "管理项目受管资源";
-        if (action.includes("register")) actionDesc = path ? `登记受管资源: ${path.split("/").pop() || path}` : "登记项目受管资源";
+        if (action.includes("register")) actionDesc = path ? `登记受管资源: ${path.split(/[\\/]/).pop() || path}` : "登记项目受管资源";
         else if (action.includes("read")) actionDesc = path ? `读取受管资源: ${path}` : "读取项目受管资源";
         else if (action.includes("list")) actionDesc = "列出项目受管资源";
         return {

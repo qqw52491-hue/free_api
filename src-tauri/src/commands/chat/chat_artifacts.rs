@@ -109,7 +109,7 @@ pub async fn render_artifact_preview(path: String) -> Result<RenderedArtifactPre
         return Err(format!("暂不支持预览 .{ext} 格式，请改用系统程序打开"));
     };
 
-    render_pdf_to_html(&pdf_path).await
+    render_pdf_to_html(crate::platform_shell::process_dir(&pdf_path)).await
 }
 
 /// 预览产物缓存目录：源文件路径+mtime 指纹，文件变了自动换目录重渲。
@@ -144,14 +144,14 @@ async fn convert_office_to_pdf(src: &std::path::Path) -> Result<std::path::PathB
     }
     std::fs::create_dir_all(&cache).map_err(|e| format!("无法创建预览缓存目录: {e}"))?;
     let profile = cache.join("lo_profile");
-    let profile_url = format!("file://{}", profile.display());
+    let profile_url = crate::platform_env::file_uri(&profile)?;
     let out = tokio::time::timeout(
         std::time::Duration::from_secs(PREVIEW_CMD_TIMEOUT_SECS),
-        tokio::process::Command::new("soffice")
+        tokio::process::Command::new(crate::platform_env::program("soffice"))
             .arg(format!("-env:UserInstallation={profile_url}"))
             .args(["--headless", "--convert-to", "pdf", "--outdir"])
             .arg(&cache)
-            .arg(src)
+            .arg(crate::platform_shell::process_dir(src))
             .output(),
     )
     .await
@@ -185,7 +185,7 @@ async fn render_pdf_to_html(pdf: &std::path::Path) -> Result<RenderedArtifactPre
     if pages.is_empty() {
         let out = tokio::time::timeout(
             std::time::Duration::from_secs(PREVIEW_CMD_TIMEOUT_SECS),
-            tokio::process::Command::new("pdftoppm")
+            tokio::process::Command::new(crate::platform_env::program("pdftoppm"))
                 .args(["-png", "-r", PREVIEW_DPI, "-f", "1", "-l"])
                 .arg(PREVIEW_MAX_PAGES.to_string())
                 .arg(pdf)
@@ -266,7 +266,7 @@ fn collect_preview_pages(cache: &std::path::Path) -> Vec<std::path::PathBuf> {
 
 /// pdfinfo 探测总页数是否超过 cap（拿不到时保守按"未截断"处理——反正页面已渲满）。
 fn pdf_has_more_pages(pdf: &std::path::Path, cap: u32) -> bool {
-    std::process::Command::new("pdfinfo")
+    std::process::Command::new(crate::platform_env::program("pdfinfo"))
         .arg(pdf)
         .output()
         .ok()

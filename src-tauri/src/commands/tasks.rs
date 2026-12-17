@@ -146,11 +146,7 @@ pub async fn export_artifact_to_file(
     content: Option<String>,
     target_path: String,
 ) -> Result<(), String> {
-    let clean_target = if let Some(target) = target_path.strip_prefix("file://") {
-        target.to_string()
-    } else {
-        target_path
-    };
+    let clean_target = crate::platform_env::local_path(&target_path)?;
 
     if let Some(text) = content {
         if !text.is_empty() {
@@ -207,11 +203,10 @@ pub fn copy_file_to_clipboard(path: String) -> Result<(), String> {
     let canonical = safe_path
         .canonicalize()
         .map_err(|e| format!("路径无效: {}", e))?;
-    let path_str = canonical.to_string_lossy().to_string();
 
     #[cfg(target_os = "linux")]
     {
-        let file_uri = format!("file://{}", path_str);
+        let file_uri = crate::platform_env::file_uri(&canonical)?;
         let gnome_data = format!("copy\n{}", file_uri);
 
         // 1. 尝试 wl-copy (Wayland 环境)
@@ -260,25 +255,36 @@ pub fn copy_file_to_clipboard(path: String) -> Result<(), String> {
         }
     }
 
-    #[cfg(target_os = "windows")]
+    #[cfg(windows)]
     {
-        let _ = std::process::Command::new("powershell")
-            .args([
-                "-NoProfile",
-                "-Command",
-                &format!("Set-Clipboard -Path '{}'", path_str),
-            ])
-            .spawn();
+        let mut cmd = clipboard_powershell();
+        cmd.env("FREE_API_COPY_PATH", crate::platform_shell::process_dir(&canonical))
+            .arg("$ErrorActionPreference = 'Stop'; Add-Type -AssemblyName System.Windows.Forms; $files = New-Object System.Collections.Specialized.StringCollection; [void]$files.Add($env:FREE_API_COPY_PATH); [System.Windows.Forms.Clipboard]::SetFileDropList($files)");
+        check_clipboard_write(&mut cmd)?;
     }
 
     #[cfg(target_os = "macos")]
-    {
-        let script = format!("set the clipboard to (POSIX file \"{}\")", path_str);
-        let _ = std::process::Command::new("osascript")
-            .args(["-e", &script])
-            .spawn();
-    }
+    check_clipboard_write(std::process::Command::new("/usr/bin/osascript")
+        .args(["-e", "on run argv\nset the clipboard to (POSIX file (item 1 of argv))\nend run"])
+        .arg(&canonical))?;
 
+    Ok(())
+}
+
+#[cfg(windows)]
+fn clipboard_powershell() -> std::process::Command {
+    use std::os::windows::process::CommandExt;
+    let mut cmd = std::process::Command::new(crate::platform_env::windows_powershell());
+    cmd.creation_flags(0x08000000).args(["-NoProfile", "-NonInteractive", "-STA", "-Command"]);
+    cmd
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+fn check_clipboard_write(cmd: &mut std::process::Command) -> Result<(), String> {
+    let out = cmd.output().map_err(|e| format!("无法启动剪贴板工具: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("复制文件失败: {}", crate::platform_shell::decode(&out.stderr)));
+    }
     Ok(())
 }
 
@@ -311,31 +317,7 @@ fn read_clipboard_image_sync() -> Result<Option<ClipboardImagePayload>, String> 
     use base64::Engine;
     let b64enc = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
 
-    /// 极简 percent-decode（file:// URI 中的 %20 等转义还原为真实路径）
-    fn pct_decode(input: &str) -> String {
-        let bytes = input.as_bytes();
-        let mut out = Vec::with_capacity(bytes.len());
-        let mut i = 0;
-        while i < bytes.len() {
-            let hex = if bytes[i] == b'%' && i + 2 < bytes.len() {
-                bytes
-                    .get(i + 1..i + 3)
-                    .and_then(|h| std::str::from_utf8(h).ok())
-                    .and_then(|s| u8::from_str_radix(s, 16).ok())
-            } else {
-                None
-            };
-            if let Some(b) = hex {
-                out.push(b);
-                i += 3;
-            } else {
-                out.push(bytes[i]);
-                i += 1;
-            }
-        }
-        String::from_utf8_lossy(&out).into_owned()
-    }
-
+    #[cfg(target_os = "linux")]
     /// 从 uri-list / gnome-copied-files 文本中提取本地文件路径
     fn parse_uri_list(text: &str) -> Vec<String> {
         let mut paths = Vec::new();
@@ -344,8 +326,8 @@ fn read_clipboard_image_sync() -> Result<Option<ClipboardImagePayload>, String> 
             if line.is_empty() || line.starts_with('#') || line == "copy" || line == "cut" {
                 continue;
             }
-            if let Some(rest) = line.strip_prefix("file://") {
-                let p = std::path::PathBuf::from(pct_decode(rest));
+            if line.starts_with("file://") {
+                let Ok(p) = crate::platform_env::local_path(line) else { continue; };
                 if p.is_file() {
                     paths.push(p.to_string_lossy().into_owned());
                 }
@@ -442,8 +424,7 @@ fn read_clipboard_image_sync() -> Result<Option<ClipboardImagePayload>, String> 
         let mut payload = ClipboardImagePayload { data_urls: vec![], file_paths: vec![] };
         // 1. 图像数据（截图/复制的图像内容）
         let script_img = "Add-Type -AssemblyName System.Windows.Forms; $img = [System.Windows.Forms.Clipboard]::GetImage(); if ($img) { $ms = New-Object System.IO.MemoryStream; $img.Save($ms, [System.Drawing.Imaging.ImageFormat]::Png); [Convert]::ToBase64String($ms.ToArray()) }";
-        if let Ok(output) = std::process::Command::new("powershell")
-            .args(["-NoProfile", "-Command", script_img])
+        if let Ok(output) = clipboard_powershell().arg(script_img)
             .output()
         {
             let b64 = String::from_utf8_lossy(&output.stdout).trim().to_string();
@@ -452,9 +433,8 @@ fn read_clipboard_image_sync() -> Result<Option<ClipboardImagePayload>, String> 
             }
         }
         // 2. 文件复制（资源管理器 Ctrl+C 的 CF_HDROP 列表）
-        let script_files = "Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.Clipboard]::GetFileDropList() | ForEach-Object { $_ }";
-        if let Ok(output) = std::process::Command::new("powershell")
-            .args(["-NoProfile", "-Command", script_files])
+        let script_files = "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.Clipboard]::GetFileDropList() | ForEach-Object { $_ }";
+        if let Ok(output) = clipboard_powershell().arg(script_files)
             .output()
         {
             for line in String::from_utf8_lossy(&output.stdout).lines() {
@@ -475,7 +455,7 @@ fn read_clipboard_image_sync() -> Result<Option<ClipboardImagePayload>, String> 
     {
         let mut payload = ClipboardImagePayload { data_urls: vec![], file_paths: vec![] };
         // 1. Finder 文件复制 → «class furl» 取 POSIX 路径
-        if let Ok(out) = std::process::Command::new("osascript")
+        if let Ok(out) = std::process::Command::new("/usr/bin/osascript")
             .args(["-e", "try\nPOSIX path of (the clipboard as «class furl»)\non error\n\"\"\nend try"])
             .output()
         {
@@ -496,7 +476,7 @@ fn read_clipboard_image_sync() -> Result<Option<ClipboardImagePayload>, String> 
             "return outPath\n",
             "on error\nreturn \"\"\nend try"
         );
-        if let Ok(out) = std::process::Command::new("osascript")
+        if let Ok(out) = std::process::Command::new("/usr/bin/osascript")
             .args(["-e", script_img])
             .output()
         {

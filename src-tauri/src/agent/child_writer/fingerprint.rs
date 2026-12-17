@@ -16,7 +16,7 @@ use tokio::sync::watch;
 /// 初始化副本内的 Git 基线快照（解决副本无 .git 仓库无法 diff 的问题）
 pub async fn init_git_baseline(copy_root: &Path) -> bool {
     let init = crate::agent::utils::subprocess::command_output_with_timeout(
-        tokio::process::Command::new("git")
+        tokio::process::Command::new(crate::platform_env::program("git"))
             .arg("init")
             .arg("-q")
             .current_dir(copy_root),
@@ -27,7 +27,7 @@ pub async fn init_git_baseline(copy_root: &Path) -> bool {
         return false;
     }
     let add = crate::agent::utils::subprocess::command_output_with_timeout(
-        tokio::process::Command::new("git")
+        tokio::process::Command::new(crate::platform_env::program("git"))
             .arg("add")
             .arg("-A")
             .current_dir(copy_root),
@@ -38,7 +38,7 @@ pub async fn init_git_baseline(copy_root: &Path) -> bool {
         return false;
     }
     let commit = crate::agent::utils::subprocess::command_output_with_timeout(
-        tokio::process::Command::new("git")
+        tokio::process::Command::new(crate::platform_env::program("git"))
             .args(&[
                 "-c", "user.email=agent@local",
                 "-c", "user.name=writer",
@@ -54,7 +54,7 @@ pub async fn init_git_baseline(copy_root: &Path) -> bool {
 /// 检查指定路径下 git 命令是否可用且可执行
 pub async fn is_git_available(cwd: &Path) -> bool {
     crate::agent::utils::subprocess::command_output_with_timeout(
-        tokio::process::Command::new("git")
+        tokio::process::Command::new(crate::platform_env::program("git"))
             .arg("--version")
             .current_dir(cwd),
         15,
@@ -71,7 +71,7 @@ pub async fn compute_bytes_hash(bytes: &[u8], git_available: bool, cwd: &Path) -
     }
     if git_available {
         use tokio::io::AsyncWriteExt;
-        if let Ok(mut child) = tokio::process::Command::new("git")
+        if let Ok(mut child) = tokio::process::Command::new(crate::platform_env::program("git"))
             .args(&["hash-object", "--stdin"])
             .current_dir(cwd)
             .stdin(std::process::Stdio::piped())

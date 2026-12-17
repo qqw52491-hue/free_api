@@ -247,7 +247,7 @@ const BUILTIN_TOOL_SPECS: &[BuiltinToolSpec] = &[
         name: "mcp_manager",
         summary: "按供应商文档安装、诊断和增量配置 MCP。先查已有配置。除 list/runtime_status/search_registry 外传 confirm:true，用户已委托的安装和验证不逐步追问。普通工具调用无需重连。",
         actions: &[
-            "list() / runtime_status() / search_registry(query: string)",
+            "list() / runtime_status()（只读查系统、Shell、代码检索后端、Node/uv、Python、Chrome、git、rg、codex、soffice、pdftoppm、pdfinfo、ffmpeg、ffprobe 的路径，发现文件不代表已运行） / search_registry(query: string)",
             "ensure_runtime(runtime: node|npm|npx|uv|uvx)",
             "install_ref(reference: 包名|GitHub URL|本地目录|.mcpb, env?|append_args?；裸包传参用 add_stdio)",
             "add_http(url: string, name?|headers?|bearer_token?|model_id?|capability_card?)",

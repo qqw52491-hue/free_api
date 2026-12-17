@@ -20,23 +20,6 @@ fn cf_exe() -> &'static str {
     if cfg!(windows) { "cloudflared.exe" } else { "cloudflared" }
 }
 
-fn is_executable_file(p: &Path) -> bool {
-    if !p.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        p.metadata()
-            .map(|m| m.permissions().mode() & 0o111 != 0)
-            .unwrap_or(false)
-    }
-    #[cfg(not(unix))]
-    {
-        true
-    }
-}
-
 /// cloudflared 缓存目录：与 data_v2.db 同根的 free-api-chat/tools/cloudflared。
 pub fn app_cloudflared_dir() -> Option<PathBuf> {
     let base = dirs_next::data_dir().or_else(dirs_next::data_local_dir)?;
@@ -48,17 +31,12 @@ pub fn resolve_cloudflared() -> Option<PathBuf> {
     if let Some(cached) = RESOLVED_CF.get() {
         return cached.clone();
     }
-    if let Some(path_var) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path_var) {
-            let cand = dir.join(cf_exe());
-            if is_executable_file(&cand) {
-                return Some(cand);
-            }
-        }
+    if let Some(path) = crate::platform_env::find("cloudflared") {
+        return Some(path);
     }
     if let Some(root) = app_cloudflared_dir() {
         let cand = root.join(cf_exe());
-        if is_executable_file(&cand) {
+        if crate::platform_env::is_exec_file(&cand) {
             return Some(cand);
         }
     }

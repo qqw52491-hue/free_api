@@ -183,7 +183,7 @@ const stepData = computed(() => {
         if (s.view.kind === "read") {
             actionKind = "read";
             tagLabel = "📖 读取";
-            fileName = s.view.path?.split("/").pop();
+            fileName = s.view.path?.split(/[\\/]/).pop();
             filePath = s.view.path;
             if (s.view.start_line) {
                 capsuleBadge = `#L${s.view.start_line}-${s.view.end_line || s.view.start_line + 50}`;
@@ -198,7 +198,7 @@ const stepData = computed(() => {
         } else if (s.view.kind === "diff") {
             actionKind = "edit";
             tagLabel = "✏️ 修改";
-            fileName = s.view.path?.split("/").pop();
+            fileName = s.view.path?.split(/[\\/]/).pop();
             filePath = s.view.path;
             additions = s.view.added_lines?.length || additions;
             deletions = s.view.removed_lines?.length || deletions;
@@ -209,7 +209,7 @@ const stepData = computed(() => {
     if (isWorker && s.params) {
         const p = s.params;
         if (p.path) {
-            fileName = p.path.split("/").pop();
+            fileName = p.path.split(/[\\/]/).pop();
             filePath = p.path;
         }
         if (p.command) {

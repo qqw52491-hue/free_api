@@ -24,18 +24,18 @@ export function inferStepIntent(tool: string, rawTarget: string, explicitIntent?
     // 0. 原生本地文件分流 (local_file)
     if (t === "local_file" || t.endsWith("/local_file")) {
         if (clean.includes('"action":"edit"') || clean.includes("'action':'edit'") || clean.includes("edit") || clean.includes("target_content")) {
-            const name = clean.split("/").pop() || clean;
+            const name = clean.split(/[\\/]/).pop() || clean;
             return { title: `精准局部替换源码文件 [${name}]`, cleanTarget: clean };
         }
         if (clean.includes('"action":"write"') || clean.includes("'action':'write'") || clean.includes("write")) {
-            const name = clean.split("/").pop() || clean;
+            const name = clean.split(/[\\/]/).pop() || clean;
             return { title: `全量写入源码文件 [${name}]`, cleanTarget: clean };
         }
         if (clean.includes('"action":"list"') || clean.includes("'action':'list'") || clean.includes("list")) {
             return { title: `探测目录 [${clean}] 拓扑结构`, cleanTarget: clean };
         }
         // 默认按读取处理
-        const name = clean.split("/").pop() || clean;
+        const name = clean.split(/[\\/]/).pop() || clean;
         return { title: `读取源码文件 [${name}]`, cleanTarget: clean };
     }
 
@@ -55,14 +55,14 @@ export function inferStepIntent(tool: string, rawTarget: string, explicitIntent?
             return { title: "审查 Agent 调度引擎与循环状态机", cleanTarget: clean };
         }
         if (clean.endsWith(".vue")) {
-            const name = clean.split("/").pop() || clean;
+            const name = clean.split(/[\\/]/).pop() || clean;
             return { title: `审查 [${name}] 视图组件结构与交互`, cleanTarget: clean };
         }
         if (clean.endsWith(".rs")) {
-            const name = clean.split("/").pop() || clean;
+            const name = clean.split(/[\\/]/).pop() || clean;
             return { title: `分析后端模块 [${name}] 业务逻辑`, cleanTarget: clean };
         }
-        return { title: `读取源码文件 [${clean.split("/").pop() || clean}]`, cleanTarget: clean };
+        return { title: `读取源码文件 [${clean.split(/[\\/]/).pop() || clean}]`, cleanTarget: clean };
     }
 
     // 2. 目录结构勘察意图推导 (list_dir / list_directory / tree)
@@ -90,7 +90,7 @@ export function inferStepIntent(tool: string, rawTarget: string, explicitIntent?
         }
         if (clean.startsWith("sed ") || clean.startsWith("head ") || clean.startsWith("tail ")) {
             const target = clean.split(/\s+/).pop() || "";
-            return { title: `截取 [${target.split("/").pop() || target}] 核心片段深入分析`, cleanTarget: clean };
+            return { title: `截取 [${target.split(/[\\/]/).pop() || target}] 核心片段深入分析`, cleanTarget: clean };
         }
         if (clean.startsWith("git ")) {
             if (clean.includes("diff")) return { title: "核验工作区未提交的代码差异", cleanTarget: clean };
@@ -116,7 +116,7 @@ export function inferStepIntent(tool: string, rawTarget: string, explicitIntent?
 
     // 6. 代码修改与写入 (edit_file / write_file / replace_file_content)
     if (t.includes("write") || t.includes("edit") || t.includes("replace") || t.includes("patch")) {
-        const name = clean.split("/").pop() || clean;
+        const name = clean.split(/[\\/]/).pop() || clean;
         return { title: `修改/写入源码文件 [${name}]`, cleanTarget: clean };
     }
 

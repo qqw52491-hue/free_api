@@ -1493,7 +1493,7 @@ async function attachFilePaths(paths: string[]): Promise<number> {
             }
         } catch (err) {
             console.warn("解析文件失败，使用路径降级:", err);
-            const fileName = p.split("/").pop() || p;
+            const fileName = p.split(/[\\/]/).pop() || p;
             attachments.value.push({
                 file_name: fileName,
                 file_path: p,

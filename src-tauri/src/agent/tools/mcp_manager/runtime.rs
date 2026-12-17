@@ -1,25 +1,8 @@
 use crate::agent::{node_runtime, uv_runtime};
-use crate::commands::mcp::{classify_runtime_path, is_exec_file, runtime_status};
+use crate::commands::mcp::{classify_runtime_path, runtime_status};
+use crate::platform_env::{find, is_exec_file, python};
 use serde_json::{json, Value};
 use std::path::PathBuf;
-
-fn find_python() -> Option<PathBuf> {
-    let path = std::env::var_os("PATH")?;
-    let names = if cfg!(windows) {
-        ["python.exe", "python3.exe"]
-    } else {
-        ["python3", "python"]
-    };
-    for name in names {
-        if let Some(path) = std::env::split_paths(&path)
-            .map(|dir| dir.join(name))
-            .find(|p| is_exec_file(p))
-        {
-            return Some(path);
-        }
-    }
-    None
-}
 
 // 复用实际启动命令的解析逻辑；仅找到 node 并不保证 npx 可用。
 fn node_tool(name: &str) -> Option<PathBuf> {
@@ -34,14 +17,22 @@ fn node_tool(name: &str) -> Option<PathBuf> {
 
 pub(super) fn status() -> Value {
     let base = runtime_status(None);
-    json!({
+    let mut report = json!({
         "os": std::env::consts::OS, "arch": std::env::consts::ARCH,
         "node": base.node,
         "npm": classify_runtime_path(node_tool("npm"),node_runtime::app_node_dir()),
         "npx": classify_runtime_path(node_tool("npx"),node_runtime::app_node_dir()),
         "uv": base.uv, "uvx": base.uv,
-        "python": classify_runtime_path(find_python(),None), "chrome":base.chrome
-    })
+        "python": classify_runtime_path(python(),None), "chrome":base.chrome,
+        "shell":crate::platform_shell::current().program,
+        "code_search": if find("rg").is_some() { "ripgrep" } else { "builtin" }
+    });
+    for tool in [
+        "git", "rg", "codex", "soffice", "pdftoppm", "pdfinfo", "ffmpeg", "ffprobe",
+    ] {
+        report[tool] = json!(classify_runtime_path(find(tool), None));
+    }
+    report
 }
 
 pub(super) async fn ensure(runtime: &str) -> Result<Value, String> {
@@ -101,4 +92,20 @@ pub(super) async fn ensure(runtime: &str) -> Result<Value, String> {
         .ok_or_else(|| format!("{runtime} 未返回可识别版本"))?;
     report[runtime]["version"] = json!(version);
     Ok(report)
+}
+
+#[test]
+fn platform_env_runtime_status_matches_resolvers() {
+    let report = status();
+    for name in [
+        "git", "rg", "codex", "soffice", "pdftoppm", "pdfinfo", "ffmpeg", "ffprobe",
+    ] {
+        assert_eq!(report[name]["ready"], find(name).is_some());
+    }
+    assert_eq!(report["python"]["path"], json!(python()));
+    assert_eq!(report["node"]["path"], json!(node_runtime::resolve_node()));
+    assert_eq!(
+        report["shell"],
+        json!(crate::platform_shell::current().program)
+    );
 }

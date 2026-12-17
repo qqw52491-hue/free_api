@@ -51,9 +51,9 @@ defineEmits<{ select: [] }>();
 const { expanded, toggle } = useExpandable(true);
 const effectiveExpanded = computed(() => props.detail || expanded.value);
 
-const fileName = computed(() => props.view.path.split("/").pop() || props.view.path);
+const fileName = computed(() => props.view.path.split(/[\\/]/).pop() || props.view.path);
 const dirName = computed(() => {
-    const p = props.view.path;
+    const p = props.view.path.replace(/\\/g, "/");
     const idx = p.lastIndexOf("/");
     return idx > 0 ? p.slice(0, idx + 1) : "";
 });

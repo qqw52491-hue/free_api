@@ -27,23 +27,36 @@ pub fn search_code(
     // Rust 层连第 max_hits+1 条都看不到、无法察觉截断——故按文件上限
     // 传 max_hits+1 做探测哨兵，全局截断位由下方 match_count 计数判定。
     let probe_hits = max_hits + 1;
-    let mut output = run_ripgrep(clean_query, search_root, probe_hits, false, context_lines).map_err(|e| {
-        format!(
-            "无法启动 ripgrep (rg)：{}。代码检索依赖系统安装的 rg，历史检索不受影响",
-            e
-        )
-    })?;
-
+    let Some(rg) = crate::platform_env::find("rg") else {
+        return builtin_search(search_root, clean_query, max_hits, context_lines);
+    };
+    let mut output = match run_ripgrep(
+        &rg,
+        clean_query,
+        search_root,
+        probe_hits,
+        false,
+        context_lines,
+    ) {
+        Ok(out) => out,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return builtin_search(search_root, clean_query, max_hits, context_lines);
+        }
+        Err(e) => return Err(format!("无法启动 ripgrep (rg): {e}")),
+    };
     let mut literal_fallback = false;
     // exit=2 是 rg 的用法/正则解析错误：模型常把 fn foo() 这类含元字符的串当查询词。
     // 降级为 -F 字面量匹配重试一次，而不是把原始正则错误原样抛回引发重复失败。
     if !output.status.success() && output.status.code() == Some(2) {
-        output = run_ripgrep(clean_query, search_root, probe_hits, true, context_lines).map_err(|e| {
-            format!(
-                "无法启动 ripgrep (rg)：{}。代码检索依赖系统安装的 rg，历史检索不受影响",
-                e
-            )
-        })?;
+        output = run_ripgrep(
+            &rg,
+            clean_query,
+            search_root,
+            probe_hits,
+            true,
+            context_lines,
+        )
+        .map_err(|e| format!("ripgrep 字面量重试未能启动 (rg): {}", e))?;
         literal_fallback = true;
     }
 
@@ -59,12 +72,6 @@ pub fn search_code(
 
     // 顺序收集 match + context 条目；第 max_hits+1 条 match 出现即停
     // （其前的 context 仍属于最后一条保留命中的尾部窗口）。
-    struct RawEntry {
-        path: String,
-        line_no: u64,
-        text: String,
-        is_match: bool,
-    }
     let mut entries: Vec<RawEntry> = Vec::new();
     let mut match_count = 0usize;
     for line in stdout_str.lines() {
@@ -107,6 +114,21 @@ pub fn search_code(
         }
     }
 
+    Ok((
+        build_hits(search_root, &entries, context_lines),
+        literal_fallback,
+        match_count > max_hits,
+    ))
+}
+
+struct RawEntry {
+    path: String,
+    line_no: u64,
+    text: String,
+    is_match: bool,
+}
+
+fn build_hits(search_root: &Path, entries: &[RawEntry], context_lines: usize) -> Vec<SearchHit> {
     let mut hits = Vec::new();
     for (idx, entry) in entries.iter().enumerate() {
         if !entry.is_match {
@@ -127,14 +149,13 @@ pub fn search_code(
         // ±context_lines 行窗口：窗口内行号必须连续（跨 run 的断档行不属于本命中），
         // 窗口内可能包含相邻命中行——那是真实上下文，照收不误。
         let snippet = if context_lines > 0 {
-            let lo = idx
-                .saturating_sub(context_lines)
-                .max(0);
+            let lo = idx.saturating_sub(context_lines).max(0);
             let hi = (idx + context_lines).min(entries.len().saturating_sub(1));
             let mut window = String::new();
             for (j, e) in entries.iter().enumerate().take(hi + 1).skip(lo) {
                 // 同文件且行号与目标相邻才算上下文；跑到别的文件/断档段即截断
-                if e.path != entry.path || e.line_no.abs_diff(entry.line_no) > context_lines as u64 {
+                if e.path != entry.path || e.line_no.abs_diff(entry.line_no) > context_lines as u64
+                {
                     continue;
                 }
                 let marker = if j == idx { '>' } else { ' ' };
@@ -159,17 +180,18 @@ pub fn search_code(
         });
     }
 
-    Ok((hits, literal_fallback, match_count > max_hits))
+    hits
 }
 
 fn run_ripgrep(
+    rg: &Path,
     query: &str,
     search_root: &Path,
     max_hits: usize,
     fixed_strings: bool,
     context_lines: usize,
 ) -> Result<std::process::Output, std::io::Error> {
-    let mut command = std::process::Command::new("rg");
+    let mut command = std::process::Command::new(rg);
     command
         .arg("--json")
         .arg("--max-count")
@@ -191,5 +213,111 @@ fn run_ripgrep(
     if fixed_strings {
         command.arg("--fixed-strings");
     }
-    command.arg(query).arg(search_root).output()
+    command.arg("--").arg(query).arg(search_root).output()
+}
+
+/// No installer or shell required. Mirror rg's ignore files, per-file size
+/// limit, regex/literal fallback, extra hit probe and single-file context.
+fn builtin_search(
+    root: &Path,
+    query: &str,
+    limit: usize,
+    radius: usize,
+) -> Result<(Vec<SearchHit>, bool, bool), String> {
+    use std::io::Read;
+    let compile = |pattern: &str| {
+        regex::RegexBuilder::new(pattern)
+            .case_insensitive(true)
+            .build()
+    };
+    let (re, literal) = match compile(query) {
+        Ok(r) => (r, false),
+        Err(_) => (
+            compile(&regex::escape(query)).map_err(|e| e.to_string())?,
+            true,
+        ),
+    };
+    const MAX: u64 = 2 * 1024 * 1024;
+    let walker = ignore::WalkBuilder::new(root)
+        .max_filesize(Some(MAX))
+        .follow_links(false)
+        .filter_entry(|e| {
+            e.depth() == 0
+                || !matches!(
+                    e.file_name().to_str(),
+                    Some("target" | "node_modules" | "dist" | ".git")
+                )
+        })
+        .build();
+    let mut entries = Vec::new();
+    let mut remaining = limit;
+    for result in walker {
+        let entry = result.map_err(|e| format!("内置检索无法遍历目录: {e}"))?;
+        if !entry.file_type().is_some_and(|t| t.is_file()) {
+            continue;
+        }
+        let path = entry.path();
+        let mut buf = Vec::new();
+        std::fs::File::open(path)
+            .and_then(|f| f.take(MAX + 1).read_to_end(&mut buf))
+            .map_err(|e| format!("内置检索无法读取 {}: {e}", path.display()))?;
+        if buf.len() as u64 > MAX || buf.contains(&0) {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&buf);
+        let lines: Vec<_> = text.lines().collect();
+        let matched: Vec<_> = lines
+            .iter()
+            .enumerate()
+            .filter_map(|(i, line)| re.is_match(line).then_some(i))
+            .take(remaining + 1)
+            .collect();
+        let mut first_unseen = 0;
+        for &hit in matched.iter().take(remaining) {
+            let end = (hit + radius + 1).min(lines.len());
+            let start = hit.saturating_sub(radius).max(first_unseen);
+            for i in start..end {
+                entries.push(RawEntry {
+                    path: path.to_string_lossy().into_owned(),
+                    line_no: (i + 1) as u64,
+                    text: lines[i].into(),
+                    is_match: matched[..remaining.min(matched.len())]
+                        .binary_search(&i)
+                        .is_ok(),
+                });
+            }
+            first_unseen = end;
+        }
+        if matched.len() > remaining {
+            return Ok((build_hits(root, &entries, radius), literal, true));
+        }
+        remaining -= matched.len();
+    }
+    Ok((build_hits(root, &entries, radius), literal, false))
+}
+
+#[test]
+fn platform_env_builtin_search_without_ripgrep() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let path = root.join("含 空格.txt");
+    std::fs::write(&path, "one\nTwo\n[Hello\n[HELLO\nlast\n").unwrap();
+    std::fs::create_dir(root.join("target")).unwrap();
+    std::fs::write(root.join("target/out"), "hello").unwrap();
+    std::fs::write(root.join("ignored"), "hello").unwrap();
+    std::fs::write(root.join(".ignore"), "ignored\n").unwrap();
+    std::fs::write(root.join("binary"), b"\0hello").unwrap();
+    let (hits, fallback, more) = builtin_search(root, "h.llo", 2, 0).unwrap();
+    assert_eq!(hits.len(), 2);
+    assert_eq!(hits[0].id_or_path, "含 空格.txt:3");
+    assert!(!fallback && !more);
+    let (hits, fallback, more) = builtin_search(&path, "[hello", 1, 3).unwrap();
+    assert!(fallback && more);
+    assert_eq!(hits.len(), 1);
+    assert!(hits[0].snippet.contains(">    3| [Hello"));
+    assert!(hits[0].snippet.contains("4| [HELLO"));
+    assert!(hits[0].snippet.contains("5| last"));
+    let (normal, _, _) = search_code(&path, "hello", 2).unwrap();
+    let (both, _, _) = builtin_search(&path, "hello", 2, 3).unwrap();
+    assert_eq!(normal[1].snippet, both[1].snippet);
 }
