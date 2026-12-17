@@ -522,7 +522,7 @@
                                             <div class="section-head">
                                                 <div class="section-title-wrap">
                                                     <span class="section-title">🛡️ 审查人数</span>
-                                                    <span class="section-desc">方案与终审共用人数选择；阶段审查另按触发条件</span>
+                                                    <span class="section-desc">方案、终审和按需发起的阶段审查共用人数选择</span>
                                                 </div>
                                                 <div
                                                     class="gate-current-status-tag"
@@ -570,10 +570,10 @@
                                                     中途阶段审查已关闭；下面的人数选择仍适用于正式方案审查和终审。
                                                 </div>
                                                 <div v-else-if="modelRouting.stages?.stage_review === true" class="gate-policy-banner adaptive">
-                                                    中途阶段审查已开启，满足写入或阶段推进等条件时执行；不要求每一步都派审。
+                                                    阶段审查已开启。变更提醒会列出近期文件，模型自行选择复核时机。
                                                 </div>
                                                 <div v-if="isCommitteeMode" class="gate-policy-banner committee">
-                                                    <strong>多人审查已选择</strong>：正式方案审查与终审最多 3 位；阶段审查仅在原条件触发时使用多人。
+                                                    <strong>多人审查已选择</strong>：正式方案审查与终审最多 3 位；模型主动发起的阶段审查也可使用多人。
                                                     当前专家库有 {{ activeReviewerCards.length }} 位候选，并非已派发人数；不足 2 位或派发受限时会说明实际人数。同一模型可承担多个独立审查角色，不保证模型不同。
                                                 </div>
                                                 <div v-else class="gate-policy-banner adaptive">
@@ -2013,7 +2013,7 @@ const stageReviewerBadgeText = computed(() => isCommitteeMode.value ? "多审" :
 
 const modelChipTooltip = computed(() => {
     const people = isCommitteeMode.value ? "多人审查，最多3位" : "自适应单审，1位";
-    const stage = isStageReviewerDisabled.value ? "阶段审查关闭" : "阶段审查按触发条件执行";
+    const stage = isStageReviewerDisabled.value ? "阶段审查关闭" : "阶段审查由模型按需发起";
     return `当前规划: ${currentModelName.value} | ${people}，候选${activeReviewerCards.value.length}位 | ${stage}。人数选择适用于正式方案审查和终审；实际派发以运行回执为准。`;
 });
 
@@ -2509,16 +2509,20 @@ const contextLevelClass = computed(() => {
 const contextSnapshot = ref<any>(null);
 const contextDetailOpen = ref(false);
 
-const ringPercent = computed<number | null>(() => {
-    const live = props.telemetry?.contextUsagePercent;
-    if (live !== undefined && live !== null && (props.telemetry?.contextWindow ?? 0) > 0) return live;
+// Never combine live counts with a previous request's persisted percentage.
+const ringUsage = computed(() => {
+    const live = props.telemetry;
+    if (live && live.contextWindow > 0) {
+        return { tokens: live.totalTokens, percent: live.contextUsagePercent };
+    }
+    if (props.isRunning || live?.totalTokens) return null;
     const snap = contextSnapshot.value?.latest;
-    if (snap && snap.context_window > 0) return snap.usage_percent;
-    return null;
+    return snap?.context_window > 0
+        ? { tokens: snap.total_tokens ?? snap.prompt_tokens, percent: snap.usage_percent }
+        : null;
 });
-const ringTokens = computed(() =>
-    props.telemetry?.totalTokens || contextSnapshot.value?.latest?.prompt_tokens || 0
-);
+const ringPercent = computed<number | null>(() => ringUsage.value?.percent ?? null);
+const ringTokens = computed(() => ringUsage.value?.tokens ?? 0);
 const ringBreakdown = computed(() => {
     const sections = contextSnapshot.value?.breakdown?.sections;
     const total = contextSnapshot.value?.breakdown?.total_bytes;
@@ -2528,15 +2532,20 @@ const ringBreakdown = computed(() => {
         .sort((a, b) => b.pct - a.pct);
 });
 
-const loadContextSnapshot = async () => {
-    if (!props.sessionId) return;
-    try {
-        contextSnapshot.value = await invoke("get_context_snapshot", { sessionId: props.sessionId });
-    } catch { /* 快照失败仅影响展示，静默降级 */ }
-};
-watch(() => props.sessionId, () => loadContextSnapshot(), { immediate: true });
-// 运行期 telemetry 是权威值；静默时缓慢刷新快照保证"上次值"不落伍
-watch(() => props.telemetry?.totalTokens, (v) => { if (v) loadContextSnapshot(); });
+watch([() => props.sessionId, () => props.isRunning, () => props.telemetry?.totalTokens],
+    async ([sessionId, running, tokens], previous, onCleanup) => {
+        if (sessionId !== previous[0] || (running && !previous[1])) {
+            contextSnapshot.value = null;
+            contextDetailOpen.value = false;
+        }
+        if (!sessionId || (!tokens && (running || previous[1]))) return;
+        let stale = false;
+        onCleanup(() => { stale = true; });
+        try {
+            const snapshot = await invoke("get_context_snapshot", { sessionId });
+            if (!stale) contextSnapshot.value = snapshot;
+        } catch { /* 快照失败仅影响展示，静默降级 */ }
+    }, { immediate: true });
 
 defineExpose({
     attachFilePaths,

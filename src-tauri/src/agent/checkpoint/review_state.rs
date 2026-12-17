@@ -142,7 +142,7 @@ impl AgentCheckpoint {
 
     /// 保留各等级的当前发现：同任务明确更新或撤回才改变旧发现，漏写不等于撤回。
     /// 新尝试失败不会进入合法交付缓存；TODO 与阻塞聚合共用这一完整视图。
-    fn current_review_finding_states(&self) -> Vec<(ReviewDeliverySource, ReviewFinding)> {
+    pub(super) fn current_review_finding_states(&self) -> Vec<(ReviewDeliverySource, ReviewFinding)> {
         let mut findings = BTreeMap::new();
         for (run, source, delivery) in self.review_history(None) {
             for id in &delivery.withdrawn_findings {

@@ -16,7 +16,7 @@ fn individually_cancelled_member_neither_approves_nor_erases_other_members_block
     assert!(merged.summary.contains("通道失败 0 位"));
     assert!(merged.summary.contains("人工停止或本任务排除 1 位"));
     approved.verdict = "rejected".into();
-    approved.blocking_issues.push(BlockingIssue { file:"src/a.rs".into(), issue:"真实权限缺口".into(), requirement:"修复".into() });
+    approved.blocking_issues.push(BlockingIssue { correction: false, file:"src/a.rs".into(), issue:"真实权限缺口".into(), requirement:"修复".into() });
     let rejected = aggregate_committee_results(vec![("slow".into(),cancelled.clone()),("fast".into(),approved)]);
     assert!(!rejected.is_passed());
     assert_eq!(rejected.blocking_issues.len(), 1);
@@ -345,6 +345,7 @@ fn unit_committee_aggregation_preserves_blocker_and_service_failure() {
     let mut block = pass.clone();
     block.verdict = "rejected".into();
     block.blocking_issues.push(BlockingIssue {
+        correction: false,
         file: "a.rs".into(),
         issue: "真实阻塞".into(),
         requirement: "修复".into(),

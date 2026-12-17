@@ -205,7 +205,12 @@ pub async fn run_tool_phase(
             if let Some(result) = request_metadata_result(&instruction_tool, context) {
                 return Ok(result);
             }
-            return Ok(crate::agent::child_reviewer::main_executor::tool(state.inner(),parent_run_id,&program,inst,registry_state.inner(),interrupt_rx).await);
+            let pending = crate::agent::tools::view_image::PendingImageQueue::default();
+            let result = crate::agent::child_reviewer::main_executor::tool(
+                &pending, state.inner(), parent_run_id, &program, inst, registry_state.inner(), interrupt_rx,
+            ).await;
+            crate::agent::tools::view_image::transfer_pending_images(&pending, &mut context.pending_view_images)?;
+            return Ok(result);
         }
     }
     if let Some(result) = crate::agent::tools::input_validation::instruction_rejection_for_run(
@@ -275,15 +280,20 @@ pub async fn run_tool_phase(
         None,
     );
 
-    if let Some(submission) = submit_plan_request {
-        let result = if inst.has_executable_entry() {
+    let request_review = instruction_tool.eq_ignore_ascii_case("request_plan_review")
+        && submit_plan_request.is_none();
+    if request_review || submit_plan_request.is_some() {
+        let params = inst.get_params();
+        let question = request_review.then(|| params.get("question").and_then(|q| q.as_str()).unwrap_or(""));
+        let submission = submit_plan_request.or_else(|| checkpoint.submitted_plan.clone());
+        let result = if !request_review && inst.has_executable_entry() {
             DispatchResult { view: None,
                 success: false,
                 stdout: String::new(),
                 stderr: "【⚠️ submit_plan 协议误用】方案提交是独立的状态转换动作，必须与工具调用分步提交。\n请单独输出 {\"submit_plan\": {...}}，不要附带 tool/action/params。".to_string(),
                 route: "plan_liveness:submit_plan_mixed".to_string(),
             }
-        } else {
+        } else if let Some(submission) = submission {
             handle_submit_plan(
                 app,
                 state.inner(),
@@ -293,11 +303,16 @@ pub async fn run_tool_phase(
                 final_session_id,
                 step_id,
                 &submission,
+                question,
                 context,
                 checkpoint,
                 interrupt_rx.clone(),
             )
             .await
+        } else {
+            DispatchResult { view: None, success: false, stdout: String::new(),
+                stderr: "尚未登记方案，本次未派审。请先用 submit_plan 保存方案；只需核实具体问题可用 child_reviewer 的 ad_hoc。".into(),
+                route: "plan:no_saved_plan".into() }
         };
         let mut result = result;
         // 只有本步确实落账了方案才启动自动审批；参数拒绝不触发。
@@ -509,23 +524,18 @@ pub async fn run_tool_phase(
                 }
             }
         }
-        // 🧭 任务入口分流驱动的方案门判定（TriageVerdict 已在 main_loop 落 checkpoint）：
-        // 有效判决 → route 决定是否需要方案门；失败兜底仅豁免 auto 模式下的本会话 tmp 写入。
-        // 机械安全地板（删改名动作、多文件扩散、
-        // 用户显式选择的方案审批模式）不被判决推翻；
-        // 无判决（分流未执行的旧 checkpoint 恢复）→ 退回机械兜底辅助：
-        // 零爆炸半径小活（tmp/ 产物、全新文件、小编辑）仍放行，其余维持方案门。
+        // 入口复杂度是建议。显式流程、已派审查、破坏性动作与旧任务兜底单独处理。
         let floor_reason =
             crate::agent::triage::write_floor_violation(inst, context, final_session_id);
         let plan_needed = crate::agent::plan_gate::pre_write_plan_required(
             checkpoint, context, inst, final_session_id, workspace_dir,
         );
-        // 判决被机械地板推翻 = 升级信号，记遥测供观测误分流率（每次命中都记）
-        if let Some(reason) = floor_reason {
+        // 记录机械信号；多文件只作提醒，不派审。
+        if let Some(reason) = floor_reason.filter(|_| plan_needed) {
             if checkpoint
                 .triage_verdict
                 .as_ref()
-                .is_some_and(|v| !v.requires_plan_gate())
+                .is_some_and(|v| !v.is_complex_route())
             {
                 crate::agent::telemetry::record_gate_fire(
                     state.inner(),
@@ -558,6 +568,9 @@ pub async fn run_tool_phase(
         } else {
             // 分流放行 ≠ 放行一切：已判出的阶段 blocker（中间态错误）仍须拦住写入
             crate::agent::plan_gate::stage_blocker_interception(checkpoint, state.inner())
+                .or_else(|| crate::agent::plan_gate::command_policy_without_discussion(
+                    checkpoint, context, inst, floor_reason == Some("multi_file_spread"),
+                ))
         };
         if let Some(rejection) = rejection {
             crate::agent::telemetry::record_gate_fire(
@@ -618,6 +631,8 @@ pub async fn run_tool_phase(
 
     let dispatch_result = if let Some(result) = request_metadata_result(&instruction_tool, ctx.context) {
         result
+    } else if instruction_tool.eq_ignore_ascii_case("request_stage_review") {
+        Box::pin(crate::agent::stage_review::request(&mut ctx, inst)).await?
     } else if inst.get_tool().eq_ignore_ascii_case("child_task")
         || inst.get_action().eq_ignore_ascii_case("child_task")
     {

@@ -19,12 +19,22 @@ use tokio::sync::watch;
 /// 审查阻塞性缺陷结构
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct BlockingIssue {
+    /// A factual correction returns to the executor through the same durable
+    /// channel as a defect. Older snapshots only contained defects.
+    #[serde(default)]
+    pub correction: bool,
     #[serde(default)]
     pub file: String,
     #[serde(default)]
     pub issue: String,
     #[serde(default)]
     pub requirement: String,
+}
+
+impl BlockingIssue {
+    pub(crate) fn label(&self) -> &'static str {
+        if self.correction { "事实纠正" } else { "阻塞缺陷" }
+    }
 }
 
 /// 次要改进建议结构（不阻碍交付）
@@ -105,6 +115,7 @@ impl ReviewResult {
             verdict: "rejected".to_string(),
             score: 0,
             blocking_issues: vec![BlockingIssue {
+                correction: false,
                 file: "global".to_string(),
                 issue: reason.to_string(),
                 requirement: "结合本轮工具记录核实计划外差异的来源、任务关联和内容风险；归属未确认时不得要求撤销共享工作区修改，已确认的本轮扩围应说明原因并更新方案范围".to_string(),

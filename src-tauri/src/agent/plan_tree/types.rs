@@ -60,6 +60,17 @@ pub struct PlanNodeObj {
 impl PlanNodeObj {
     pub fn get_tool(&self) -> String {
         if let Some(ref t) = self.tool {
+            // The tree invoker receives only tool + args, not the sibling action.
+            if t.eq_ignore_ascii_case("core") {
+                if let Some(action) = self.action.as_deref().or_else(|| {
+                    self.params.as_ref().or(self.args.as_ref())?.get("action")?.as_str()
+                }) {
+                    let name = action.to_ascii_lowercase();
+                    if name == "job_cancel" || crate::agent::plan_tree_dispatch::standalone_tool(&name) {
+                        return name;
+                    }
+                }
+            }
             return t.clone();
         }
         if let Some(ref a) = self.action {

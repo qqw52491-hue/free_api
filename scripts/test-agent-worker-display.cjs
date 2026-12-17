@@ -163,7 +163,10 @@ async function main() {
  assert.equal(count,0,'35 ordinary steps produce no repeated child rows');
  // Generic shell waits must not create fake scouts through either live event channel.
  const teamIdsBeforeShellWait = s.teamWorkers.value.map(w=>w.id);
+ progress({type:'agent_waiting_jobs',job_ids:[a],message:'交付前正在等待阶段审查，收到结果后自动复核原交付。'});
+ assert.match(s.actionPhaseText.value,/等待阶段审查/);
  progress({type:'agent_waiting_jobs',job_ids:[shellId]});
+ assert.match(s.actionPhaseText.value,/等待后台任务/);
  tool({type:'started',step_id:200,tool:'wait_jobs',action:'wait_jobs',params:{job_ids:[shellId]}});
  tool({type:'succeeded',step_id:200,tool:'wait_jobs',action:'wait_jobs',params:{job_ids:[shellId]},result:shellWait.rawResult});
  assert.deepEqual(s.teamWorkers.value.map(w=>w.id),teamIdsBeforeShellWait,'ordinary background job is never a child Agent card');

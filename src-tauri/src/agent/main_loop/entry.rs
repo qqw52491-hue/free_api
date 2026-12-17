@@ -219,6 +219,7 @@ pub(crate) async fn run_agent_main_loop_in_workspace(
         task_start_mode,
         None,
         None,
+        None,
     ))
     .await;
 

@@ -3,7 +3,6 @@
 
 use crate::agent::checkpoint::AgentCheckpoint;
 use crate::agent::context::types::SandwichContext;
-use crate::agent::reviewer_gatekeeper::ReviewResult;
 use crate::db::DbState;
 use serde_json::json;
 
@@ -21,7 +20,6 @@ pub(crate) fn commit_completed_run(
     run_trace_steps: &[serde_json::Value],
     output_text: &str,
     conversation_model_id: &str,
-    reviewer_warnings_delivered: Option<&ReviewResult>,
 ) -> Result<serde_json::Value, String> {
     let receipt = checkpoint
         .pending_finalization
@@ -63,24 +61,6 @@ pub(crate) fn commit_completed_run(
 
     let mut persisted_summary = crate::agent::finalization::delivery_body(&finish_payload)
         .unwrap_or_else(|| output_text.to_string());
-    // 审查警告必须落在用户可见的持久化摘要里——只塞进 completion_json 结构字段
-    // 而聊天消息不展示，等于把"带病交付"静默伪装成"完全成功"。
-    if let Some(warnings) = reviewer_warnings_delivered {
-        let issue_lines = warnings
-            .blocking_issues
-            .iter()
-            .enumerate()
-            .map(|(i, b)| format!("{}. [{}] {}", i + 1, b.file, b.issue))
-            .collect::<Vec<_>>()
-            .join("\n");
-        persisted_summary.push_str(&format!(
-            "\n\n---\n\n> ⚠️ **审查警告：经人工仲裁放行，{} 项缺陷未完全收敛**（终审评分 {}/100）：{}\n{}",
-            warnings.blocking_issues.len(),
-            warnings.score,
-            warnings.summary,
-            issue_lines
-        ));
-    }
     if let Some(disclosure) = &verification_disclosure {
         persisted_summary.push_str(&format!("\n\n{}", disclosure));
     }
@@ -100,19 +80,6 @@ pub(crate) fn commit_completed_run(
             } else {
                 map.insert("summary".into(), json!(persisted_summary));
             }
-        }
-    }
-    if let Some(warnings) = reviewer_warnings_delivered {
-        if let serde_json::Value::Object(ref mut map) = emitted_finish {
-            map.insert(
-                "reviewer_warnings".to_string(),
-                json!({
-                    "score": warnings.score,
-                    "summary": warnings.summary,
-                    "blocking_issues": warnings.blocking_issues,
-                    "nit_issues": warnings.nit_issues,
-                }),
-            );
         }
     }
     if let Some(ref receipt) = checkpoint.pending_finalization {

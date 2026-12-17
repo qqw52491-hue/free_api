@@ -103,6 +103,7 @@ fn context() -> SandwichContext {
     let mut triage = crate::agent::triage::TriageVerdict::fallback("fixture");
     triage.route = "technical_plan".into();
     cp.triage_verdict = Some(triage);
+    cp.stages.plan = Some(true); // 独立验证附件观察后恢复显式规划工位。
     context.plan_gate = Some(cp.plan_gate_projection());
     context
 }

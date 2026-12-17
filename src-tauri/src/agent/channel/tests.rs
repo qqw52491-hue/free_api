@@ -333,7 +333,7 @@ fn gate_profile_parsing_and_tier_mapping() {
     // 配置显式关可覆盖（L2/L3 下仍尊重配置）
     assert!(!profile_stage_review_enabled(GateProfile::L2, Some(false)));
 
-    // L3：每次写入必审
+    // L3：变更提醒间隔为 1，不自动派审
     assert_eq!(profile_stage_review_max_files(GateProfile::L3, None), 1);
     assert_eq!(profile_stage_review_max_files(GateProfile::L3, Some(6)), 1);
     // L1/L2：按配置或缺省 6

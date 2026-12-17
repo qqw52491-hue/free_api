@@ -134,7 +134,7 @@ pub enum ReceiptReview {
         model_id: String,
         blocking_count: usize,
     },
-    /// 修复多次仍未收敛，经人工明确仲裁后带警告交付。
+    /// 旧版带警告交付，仅为读取历史保留，不能用于新的成功提交。
     DeliveredWithWarnings {
         score: u32,
         model_id: String,
@@ -150,7 +150,6 @@ impl ReceiptReview {
         matches!(
             self,
             ReceiptReview::Passed { .. }
-                | ReceiptReview::DeliveredWithWarnings { .. }
                 | ReceiptReview::NotRequired
                 | ReceiptReview::TakenOverByUser
         )
@@ -777,7 +776,7 @@ mod tests {
             model_id: "m".to_string(),
             blocking_count: 1,
         };
-        assert!(r.is_ready());
+        assert!(!r.is_ready(), "旧版警告收据不能作为新的终审授权");
     }
 
     #[test]

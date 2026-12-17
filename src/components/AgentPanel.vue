@@ -11,7 +11,7 @@
                 :aria-expanded="headerMenu === 'stats'" @click="toggleHeaderMenu('stats', $event)">
                 <svg width="16" height="16" viewBox="0 0 20 20" stroke="currentColor" fill="none" stroke-width="1.6" aria-hidden="true"><path d="M2 10h4l3-7 3 14 3-7h3"/></svg>
                 <span>{{ telemetry?.elapsedLabel || '00:00' }}</span>
-                <span class="quick-cache" v-if="telemetry?.cacheHitRate != null && telemetry.cacheHitRate > 0">缓存 {{ telemetry.cacheHitRate.toFixed(0) }}%</span>
+                <span class="quick-cache" v-if="telemetry?.cacheHitRate != null">缓存 {{ telemetry.cacheHitRate.toFixed(0) }}%</span>
                 <svg width="12" height="12" viewBox="0 0 12 12" stroke="currentColor" fill="none" aria-hidden="true"><path d="m2 4 4 4 4-4"/></svg>
             </button>
             <div class="header-actions" @click="headerMenu = null">
@@ -129,13 +129,13 @@
                 <span class="telemetry-node" title="前缀缓存命中率">
                     <svg class="t-svg" viewBox="0 0 24 24"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M21 12c0 1.66-4 3-9 3s-9-1.34-9-3"/><path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"/></svg>
                     <span class="t-label">缓存</span>
-                    <span class="t-val">{{ (telemetry?.cacheHitRate !== undefined && telemetry.cacheHitRate > 0) ? `${telemetry.cacheHitRate.toFixed(1)}%` : '--%' }}</span>
+                    <span class="t-val">{{ (telemetry?.cacheHitRate !== undefined) ? `${telemetry.cacheHitRate.toFixed(1)}%` : '--%' }}</span>
                 </span>
                 <span class="telemetry-node" title="当前上下文占用 / 窗口上限">
                     <svg class="t-svg" viewBox="0 0 24 24"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>
                     <span class="t-label">上下文</span>
                     <span class="t-val">{{ (telemetry?.totalTokens && telemetry.totalTokens > 0) ? `${formatTokens(telemetry.totalTokens)}/${(telemetry?.contextWindow && telemetry.contextWindow > 0) ? formatTokens(telemetry.contextWindow) : '-'}` : '-/-' }}</span>
-                    <span v-if="telemetry?.totalTokens && telemetry.totalTokens > 0" class="t-tag" :class="headerContextLevelClass">({{ (telemetry?.contextUsagePercent ?? 0).toFixed(0) }}%)</span>
+                    <span v-if="telemetry?.totalTokens && telemetry.contextWindow > 0" class="t-tag" :class="headerContextLevelClass">({{ (telemetry?.contextUsagePercent ?? 0).toFixed(0) }}%)</span>
                 </span>
                 <span class="telemetry-node" title="工具执行耗时">
                     <svg class="t-svg" viewBox="0 0 24 24"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/></svg>
@@ -425,7 +425,7 @@ async function confirmSavedReviewChange(action: "take_over_saved_final_review" |
     try {
         const accepted = await ask(takeOver
             ? "本任务改由你最终验收。已有审查发现和验证要求仍然有效，交付会注明 AI 终审未完成。"
-            : "续跑原任务后不再自动派发阶段审查。已有审查发现仍然有效，方案审查、终审和验证按原设置执行。", {
+            : "续跑原任务后不再派发新的阶段审查。已有审查发现仍然有效，方案审查、终审和验证按原设置执行。", {
             title: takeOver ? "转人工验收" : "关闭本任务阶段审查",
             kind: "warning",
             okLabel: takeOver ? "确认接管" : "确认关闭",

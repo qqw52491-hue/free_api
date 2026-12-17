@@ -640,25 +640,22 @@ impl AgentCheckpoint {
             && !self.plan_reviewer_consumed;
         let delivered_reviewers = self.current_review_deliveries(None).len();
         let expected_reviewers = self.plan_review_expected_count as usize;
-        let budget_exhausted = self.plan_reviewer_retry_count >= MAX_PLAN_REVIEWER_RETRIES;
+        let budget_exhausted = self.plan_reviewer_retry_count >= max_plan_reviewer_rounds();
         let human_waived = self.human_waiver_text().is_some();
 
         crate::agent::context::types::PlanGateProjection {
             mode: self.plan_mode.as_str().to_string(),
             phase: self.plan_phase.as_str().to_string(),
-            plan_required: crate::agent::plan_gate::submitted_review_active(self) || self.plan_mode == PlanExecutionMode::PlanApproval || self.stages.plan.unwrap_or(self.stages.plan_review == Some(true) || self
-                .triage_verdict
-                .as_ref()
-                .map_or(false, |v| v.requires_plan_gate())
-                || matches!(
-                    self.plan_mode,
-                    PlanExecutionMode::CrossReview | PlanExecutionMode::PlanApproval
-                )),
+            plan_required: crate::agent::plan_gate::submitted_review_active(self)
+                || crate::agent::plan_gate::configured_plan_missing(self)
+                || crate::agent::plan_gate::plan_discussion_required(self)
+                || self.plan_mode == PlanExecutionMode::PlanApproval,
             formal_plan_missing: crate::agent::plan_gate::configured_plan_missing(self),
+            plan_review_off: self.stages.plan == Some(false) || self.stages.plan_review == Some(false),
             reviewer_dispatched: self.plan_reviewer_retry_count > 0,
             reviewer_consumed: self.plan_reviewer_consumed,
             reviewer_budget_used: self.plan_reviewer_retry_count,
-            reviewer_budget_max: MAX_PLAN_REVIEWER_RETRIES,
+            reviewer_budget_max: max_plan_reviewer_rounds(),
             blocking_count,
             blocking_summary,
             batch_incomplete,

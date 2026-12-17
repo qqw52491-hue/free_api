@@ -152,6 +152,10 @@ impl SandwichContext {
             }
         }
 
+        if card_minimal {
+            bottom_state_card.push_str(&super::sampling::locations::render(self));
+        }
+
         if card_full {
             // (3) 避坑指南（失败教训）
             bottom_state_card.push_str(&ContextRenderer::render_failed_attempts(
@@ -207,6 +211,7 @@ impl SandwichContext {
             self.inferred_verification_command().as_deref(),
             self.verification_rules_emitted,
         ));
+        bottom_state_card.push_str(&self.recent_change_anchors());
         // (11) 方案门禁状态投影：决策前可见当前模式与放行条件，避免靠写入被拒学习规则。
         bottom_state_card.push_str(&ContextRenderer::render_plan_gate(
             self.plan_gate.as_ref(),
@@ -858,6 +863,21 @@ mod tests {
         assert!(rendered.contains("申报不等于验收通过"));
         assert!(rendered.contains("按义务 id 合并"));
     }
+    #[test]
+    fn recent_changes_track_the_latest_record_per_path_without_inherited_steps() {
+        let mut ctx = SandwichContext::new("SYS".into(), "改时间过滤".into());
+        ctx.record_side_effect_with_paths(109, "local_shell".into(), "".into(), vec!["old.html".into()]);
+        ctx.inherited_side_effects_count = 1;
+        ctx.record_side_effect_with_paths(80, "local_file".into(), "".into(), vec!["express.html".into(), "travel.html".into()]);
+        ctx.record_side_effect_with_paths(109, "local_shell".into(), "".into(), vec!["express.html".into()]);
+        let anchors = ctx.recent_change_anchors();
+        assert!(!anchors.contains("old.html"));
+        assert_eq!(anchors.matches("express.html").count(), 1);
+        assert!(anchors.contains(&format!("step_109 {} ",ctx.side_effects[2].timestamp)));
+        assert!(anchors.contains("step_80") && anchors.contains("travel.html"));
+        assert!(serde_json::to_string(&ctx.assemble_messages()).unwrap().contains("本轮最近副作用记录"));
+    }
+
     #[test]
     fn change_verification_card_only_tracks_real_writes_and_their_closure() {
         let mut ctx = SandwichContext::new("SYS".to_string(), "修改上下文".to_string());

@@ -70,6 +70,8 @@ const BUILTIN_TOOL_SPECS: &[BuiltinToolSpec] = &[
         summary: "终态交付：工作完成后优先直接调用 finish，宿主会执行与 prepare_finish 相同的适用验收，复杂任务同样适用；直接交付不表示跳过验证或审查。有终审时先由宿主验收，审过后才展示该稿；未要求终审的普通问答可直接 finish，无需再跑 prepare_finish。涉及验证时，summary 写实际检查及结果，点明影响结论的未实测环节。较长说明放在 command.details；两者正文均支持 Markdown，字符串按 JSON 规则转义。代码类任务先完成适用验证并处理已有待办与审查问题；文件产物路径放进 command.artifacts（支持 tmp/ 会话产物路径）。【直接交付示例】用户问接口能否访问，但只查了服务状态时：{\"tool\":\"finish\",\"command\":{\"summary\":\"服务状态为 active，接口能否访问尚未实测。\",\"details\":\"本轮查询了服务管理器，未向接口发送请求。\"}}。示例内容应替换为本次实际结果。【可选预检】需要先查看尚未满足的验收条件时，可单独调用 prepare_finish，并在 prepare_finish 对象内提交准备交付的 summary、details 及适用的产物和角色输出字段；就绪后将相同交付内容放入 finish 参数，材料与验收状态未变时复用收据。正文补充或修改后需要重新核验；未就绪时按具体反馈补正后可直接 finish。只需要本次收尾审查独立上下文时，finish 参数或 prepare_finish 同级可填 inherit_parent_context:false；只影响材料传递，不跳过审查。",
         actions: &[
             "finish(summary: string, details?: string, artifacts?: string[])",
+            "终审分三类。阻塞缺陷修复实现或补证，事实纠正按证据改交付文字，两者可修正后重新提交。普通建议可选。批准方案不会豁免终审。",
+            "文件数量只用于提醒，阶段审查由执行方按需调用 request_stage_review。交付只待本批阶段审查时宿主自动等待并复核原稿，其他后台任务用 wait_jobs 回收。验证声明按最后相关改动核对，区分语法、功能断言、预览和真实环境。",
             "交付同会话已登记的文件时，取 artifact_manager.list_artifacts 返回的 canonical_path，原样填入 artifacts 即可。示例：{\"tool\":\"finish\",\"params\":{\"summary\":\"已附上原报告\",\"artifacts\":[\"/path/to/report.md\"]}}。路径换成实际回执中的 canonical_path；artifact_id 用于 read_artifact。仅重新展示时无需读取或重写正文。",
             "终审未取得结论而用户希望接管时，调用 ask_human(kind: final_review_takeover) 展示确认卡片；普通聊天答复和自行派发的子审查不改变终审状态。收到宿主接管通知后，保留验证和已有阻塞，正常收尾。",
         ],
@@ -78,7 +80,7 @@ const BUILTIN_TOOL_SPECS: &[BuiltinToolSpec] = &[
         name: "ask_human",
         summary: "请求人类输入、选择或确认；form支持 single_select|multi_select|confirm|text|file_picker|custom_html",
         actions: &[
-            "ask_human(message: string, kind?: plan_approval|stage_review_arbitration, form?: {kind, title, options?: [{id, label}]}) — 阶段仲裁用于修复写入被阶段审查拦截，message 说明拟修改内容和验证方法",
+            "ask_human(message: string, kind?: plan_approval|stage_review_arbitration|final_review_takeover|manual_final_review_finding, form?: {kind, title, options?: [{id, label}]}) — 阶段仲裁用于修复写入被阶段审查拦截，message 说明拟修改内容和验证方法",
             "终审接管：{\"tool\":\"ask_human\",\"params\":{\"kind\":\"final_review_takeover\"}}。终审未取得结论时由宿主提供确认卡，用户可接管本任务并直接继续。",
             "人工接管终审后，按宿主列出的 FR 编号逐条复核。示例：{\"tool\":\"ask_human\",\"params\":{\"kind\":\"manual_final_review_finding\",\"finding_id\":1,\"evidence\":\"已修复空值处理；src/parser.rs:20，测试回执 output_id=实际ID\"}}。证据写实际修复、出处与结果。用户点确认只关闭这条，验证照常执行。",
         ],
@@ -97,7 +99,7 @@ const BUILTIN_TOOL_SPECS: &[BuiltinToolSpec] = &[
     },
     BuiltinToolSpec {
         name: "search",
-        summary: "代码与历史定位工具：search 用于定位；需要理解完整代码结构时，建议按 file:line 使用 local_file.read 读取目标区块，仍在定位其他符号时可继续搜索",
+        summary: "代码与历史定位工具。可先看定位线索，用 output_id 和对应 branch_id 回查原文。需要理解完整代码结构时，建议按 file:line 使用 local_file.read 读取目标区块，仍在定位其他符号时可继续搜索",
         actions: &["search(query: string, kinds?: history|code|all, path?: string [kinds 含 code 时必填，缺省会被拒], ...) — 单文件命中带 ±3 行；同文件自上次成功读取后第 6 次非缓存检索起附读取建议，不暂停或拒绝搜索"],
     },
     BuiltinToolSpec {
@@ -117,6 +119,21 @@ const BUILTIN_TOOL_SPECS: &[BuiltinToolSpec] = &[
             "evidence_inspect(evidence_id: string) — 读取完整结构化记录，原始回执用 get_step_output",
             "evidence_compare(evidence_id: string) — 对原登记文件重新采样对比；非文件返回 not_applicable，由 Agent 自行结合历史判断",
         ],
+    },
+    BuiltinToolSpec {
+        name: "submit_plan",
+        summary: "单独提交的顶层动作。普通自动模式保存或更新方案；固定方案审查、交叉审查或已送审的修订会派审。人工批准模式自动呈报",
+        actions: &[r#"{"submit_plan":{"plan_summary":"拟采用的方案","target_files":[],"evidence_refs":[]}}。可附 intended_verification、assumptions、open_questions；固定审查按证据策略提供引用，获批后修订填 revision_reason。"#],
+    },
+    BuiltinToolSpec {
+        name: "request_plan_review",
+        summary: "主动送审最近一次 submit_plan 登记的方案，复用原方案及其证据，可补充关注点。单独调用，已派发时用 wait_jobs 收取结论。仅有局部疑问可用 child_reviewer 的 ad_hoc",
+        actions: &["request_plan_review(question?: string [希望核实的问题], inherit_parent_context?: boolean)"],
+    },
+    BuiltinToolSpec {
+        name: "request_stage_review",
+        summary: "按需发起本任务的正式阶段审查，单独调用。可在关键接口定稿、后续修改依赖当前决定时发起，无需等文件数量提醒。已关闭时不派发。自动带上近期变更、可用证据和复核线索，派发后可继续独立工作或 wait_jobs 等待。方案审查、终审仍按原配置执行",
+        actions: &["request_stage_review(question?: string [希望核实的具体问题], inherit_parent_context?: boolean [默认允许按条件复用父上下文])"],
     },
     BuiltinToolSpec {
         name: "child_reviewer",
@@ -161,12 +178,12 @@ const BUILTIN_TOOL_SPECS: &[BuiltinToolSpec] = &[
     },
     BuiltinToolSpec {
         name: "wait_jobs",
-        summary: "挂起等待已登记的后台命令或子任务；等待本身不调用模型，完成或中断即唤醒。默认窗口 180s，同批连续等待最多扩到 600s；窗口结束不等于任务失败，继续等待复用 job_id，不要重启任务",
+        summary: "顶层单独调用，挂起等待已登记的后台命令或子任务。finish / prepare_finish 只待本批阶段审查时宿主自动等待并复核原稿，超时可续等；等待本身不调用模型，完成或中断即唤醒。默认窗口 180s，同批连续等待最多扩到 600s；窗口结束不等于任务失败，继续等待复用 job_id，不要重启任务",
         actions: &["wait_jobs(job_ids?: string[], timeout_secs?: number)"],
     },
     BuiltinToolSpec {
         name: "job_cancel",
-        summary: "主动中止仍在运行的后台 shell 任务（local_shell background:true 派发的）：按 pid 发 TERM→KILL 双阶段杀进程组；判定任务卡死（日志长期无进展）、跑偏或不再需要时使用",
+        summary: "中止本任务的后台 Shell（含同步超时转后台）。可单独或与独立分支并行调用。信号已发送不等于已退出，终态由 wait_jobs 或自动回收确认",
         actions: &["job_cancel(job_id: string)"],
     },
     BuiltinToolSpec {
@@ -308,30 +325,31 @@ const BUILTIN_TOOL_SPECS: &[BuiltinToolSpec] = &[
     },
     BuiltinToolSpec {
         name: "local_file",
-        summary: "本地文件读写与精准局部替换（受双白名单保护与SHA256乐观并发锁防覆盖保护）：修改已有文件优先使用 edit 局部替换。注：tmp/ 相对路径自动路由到会话专属临时草稿目录",
+        summary: "本地文件读写与精准局部替换（受双白名单保护与SHA256乐观并发锁防覆盖保护）：单处替换用 edit，同文件多处可用 multi_edit。注：tmp/ 相对路径自动路由到会话专属临时草稿目录",
         actions: &[
-            "read(path: string, start_line?: number, end_line?: number) — 读取文件并建立并发哈希基线。≤300 行可整读；大文件先 search 定位一次，再按 file:line 锚点 ±15 行读取完整目标区块。成功读取会重置该文件的检索建议计数；省略 action 默认 read",
+            "read(path: string, start_line?: number, end_line?: number) — 读取文件并建立并发哈希基线。长回执标注实际展示行号，按需续读或按 search 的 file:line 定位。成功读取会重置该文件的检索建议计数；省略 action 默认 read",
             "write(path: string, content: string, force?: boolean) — 全量写入文件。受当前执行模式、路径白名单与写入门禁约束（详见执行模式契约与当前开关），需要前置审查或人工审批时由宿主门禁判定",
             "edit(path: string, target_content: string, replacement_content: string, force?: boolean) — 精准局部替换。受当前执行模式、并发基线、路径白名单与写入门禁约束（详见执行模式契约与当前开关），需要前置审查或人工审批时由宿主门禁判定",
+            "multi_edit(path: string, edits: [{target_content: string, replacement_content: string}], force?: boolean) — 同一文件按同一份原文匹配，每项唯一且互不重叠，空替换表示删除。全部通过后一次写入，失败整批不改。沿用 edit 权限与基线，返回原文行号",
             "list(path?: string, depth?: number)",
         ],
     },
     BuiltinToolSpec {
         name: "local_shell",
-        summary: "本地工作区终端命令执行工具：执行构建、测试、代码检查与环境探针（受工作区物理边界与超时保护，工具链PATH自动补齐）。⚠️【工具排他约束】严禁挪用为文件阅读器：读取文件必须用 local_file(action: \"read\")，代码检索必须用 search",
+        summary: "本地工作区终端命令执行工具：执行构建、测试、代码检查与环境探针（受工作区物理边界与超时保护，工具链PATH自动补齐）。检索优先用 search，从项目范围和已知文件开始，必要时再扩大范围。读取编辑基线用 local_file.read",
         actions: &[
             "调用格式优先 {\"tool\":\"local_shell\",\"params\":{\"command\":\"cargo check\",\"cwd\":\".\"}}。兼容旧 command 参数对象及非空命令字符串简写；简写只整理参数形状，仍走同一权限/目录/审查检查，不自动添加 cwd；附加选项放 params，两个来源冲突时不执行并报具体字段",
             "exec(command: string, args?: string[], cwd?: string, timeout_secs?: number [默认 60s，同步等待窗口上限 300s——到点不杀，自动转后台 job 交你裁决], env?: object, background?: boolean) — 在项目工作区执行 shell 命令行（支持参数数组与自定义环境变量；已注入 $SESSION_TMP_DIR/$TMPDIR=会话产物物理根）。预估超过 5 分钟的任务（视频渲染/大构建/批处理）传 background:true 或 timeout_secs>300 直接后台执行——立即返回 job_id，输出实时写日志文件，wait_jobs 挂起回收 / job_cancel 中止；同步命令跑满 300s 未结束也会自动转为后台任务（不杀进程），由你决定续等还是中止",
             "副作用补报：命令执行后可用 get_step_output 回查原回执，也可自行执行只读核对。随后随下一步在 JSON 顶层附 side_effect_report:{output_id, description, verification_output_id?}。output_id 指原 Shell 回执；verification_output_id 指可选的核对回执。宿主已观察到的写入自动记录，只读或证据不足可省略补报。",
-            "退出码仅代表外层进程。包装脚本需保留关键检查退出码，例如 sh check.sh >check.log 2>&1; rc=$?; tail -n 40 check.log; exit \"$rc\"。管道、分号、|| true、后台启动或最后的 echo/tail 可能掩盖内部失败；构建与重启建议拆成独立调用，先确认构建结果再重启。set -e 对 &&/|| 条件列表并非全覆盖。success 仅指进程退出，verification_status=not_assessed 不表示编译或业务通过；远端脚本也应传回退出码",
+            "退出码仅代表外层进程。Python 执行测试可用 subprocess.run(..., check=True) 或汇总失败后非零退出，打印 returncode 不会传递退出码。包装脚本需保留关键检查退出码，例如 sh check.sh >check.log 2>&1; rc=$?; tail -n 40 check.log; exit \"$rc\"。管道、分号、|| true、后台启动或最后的 echo/tail 可能掩盖内部失败；构建与重启建议拆成独立调用，先确认构建结果再重启。set -e 对 &&/|| 条件列表并非全覆盖。success 仅指进程退出，verification_status=not_assessed 不表示编译或业务通过；远端脚本也应传回退出码",
             "⚠️【产物落点】shell 内写交付产物一律用 \"$SESSION_TMP_DIR/文件名\" 落点——裸相对路径 tmp/x 会落在当前执行目录下的 tmp/，既不是会话产物区也不随会话清理（系统会检测并提醒）；tmp/ 前缀路由只在 local_file/register_file 等工具参数中有效",
-            "⚠️【基线提示】读取文件建议用 local_file(action: \"read\")——shell 读文件不建立乐观并发哈希基线，后续 write/edit 该既有文件会因缺基线被硬拦截",
+            "⚠️【基线提示】读取文件建议用 local_file(action: \"read\")——shell 读文件不建立乐观并发哈希基线，长命令回显可节选，优先展示 stdout/stderr，完整回执按 output_id 回查。Shell 改过文件后，先 local_file.read 重读目标区块，再按最新内容 edit/write",
         ],
     },
     BuiltinToolSpec {
         name: "view_image",
         summary: "把图片文件拉进你的下一次调用（视觉信道）：截图/渲染帧/图表/原型图生成后想看内容时用；是否查看、看哪张由你判断，非强制。图片仅当轮可见、不落历史——看到的关键信息写进步骤文本，需再看就重新调用。支持 png/jpg/jpeg/webp/gif/bmp，≤8MB；视频不能直看——自行 ffmpeg 抽帧（contact sheet 最省）后看图",
-        actions: &["view_image(path: string) — 图片仅注入下一次 LLM 调用；本地白名单（工作区 ∪ 会话 tmp）内路径"],
+        actions: &["view_image(path: string) — 图片仅注入下一次 LLM 调用；本地白名单（工作区 ∪ 会话 tmp）内路径。MCP 成功返回的内嵌位图自动进入下一轮，无需重复 view_image。阶段审查和终审可收到最近一批工具图片。页面改动后优先查看更新后的画面，结合实际点击核对控件可见性。看图时按规格优先请求内嵌位图，可省略仅用于另存的可选参数，只有路径或链接时不会自动读取。保存成功不代表已看图"],
     },
 ];
 
@@ -417,6 +435,8 @@ mod tests {
             finalization::{acceptance_fingerprint, delivery_body}, types::AgentInstruction};
         let spec = BUILTIN_TOOL_SPECS.iter().find(|s| s.name == "finish").unwrap();
         assert!(build_local_tools_menu().contains("ask_human(kind: final_review_takeover)"));
+        assert!(build_local_tools_menu().contains("request_plan_review(question?"));
+        assert!(build_local_tools_menu().contains("事实纠正"));
         let start = spec.summary.find('{').expect("交付示例缺失");
         let value = serde_json::Deserializer::from_str(&spec.summary[start..])
             .into_iter::<serde_json::Value>().next().unwrap().unwrap();
@@ -502,6 +522,8 @@ mod shell_params_prompt_tests {
         assert!(menu.contains(r#"{"tool":"local_shell","params":{"command":"cargo check","cwd":"."}}"#));
         assert!(menu.contains("非空命令字符串简写") && menu.contains("不自动添加 cwd"));
         assert!(menu.contains("verification_status=not_assessed"));
+        assert!(menu.contains("check=True") && menu.contains("同步超时转后台"));
+        assert!(menu.contains("Shell 改过文件后") && menu.contains("保存成功不代表已看图"));
         assert!(menu.contains("构建与重启建议拆成独立调用"));
         let core=include_str!("../../prompts/core_logic.md");
         assert!(core.contains(r#"{"tool":"local_shell","params":{"command":"cargo check","cwd":"."}}"#));
@@ -511,6 +533,11 @@ mod shell_params_prompt_tests {
     fn local_file_menu_defers_write_gate_to_execution_mode_contract() {
         let menu = super::build_local_tools_menu();
         assert!(menu.contains("详见执行模式契约与当前开关"));
+        for prompt in [menu.as_str(), include_str!("../../prompts/core_logic.md")] {
+            for term in ["multi_edit", "edits", "target_content", "replacement_content", "MCP", "内嵌位图", "output_id", "定位线索", "自动等待并复核原稿", "仅用于另存"] {
+                assert!(prompt.contains(term), "missing {term}");
+            }
+        }
         assert!(!menu.contains("无条件拦截丢弃"));
         assert!(!menu.contains("必须已完成 child_reviewer"));
     }

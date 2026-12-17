@@ -23,16 +23,18 @@
         </div>
         <!-- hunk 头 + 逐行差异（详情态若 params 里有完整 target/replacement 则不受 30 行截断） -->
         <div v-show="effectiveExpanded">
-            <div class="diff-hunk-head">@@ L{{ view.start_line }}–{{ view.end_line }} @@</div>
-            <div class="diff-lines">
-                <div v-for="(line, i) in shownRemoved" :key="'r' + i" class="diff-line del">
-                    <span class="diff-sign">−</span><span class="diff-text">{{ line }}</span>
+            <template v-for="hunk in hunks" :key="hunk.index">
+                <div class="diff-hunk-head">@@ L{{ hunk.start_line }}–{{ hunk.end_line }} @@</div>
+                <div class="diff-lines">
+                    <div v-for="(line, i) in hunk.removed" :key="'r' + i" class="diff-line del">
+                        <span class="diff-sign">−</span><span class="diff-text">{{ line }}</span>
+                    </div>
+                    <div v-for="(line, i) in hunk.added" :key="'a' + i" class="diff-line add">
+                        <span class="diff-sign">+</span><span class="diff-text">{{ line }}</span>
+                    </div>
                 </div>
-                <div v-for="(line, i) in shownAdded" :key="'a' + i" class="diff-line add">
-                    <span class="diff-sign">+</span><span class="diff-text">{{ line }}</span>
-                </div>
-            </div>
-            <div v-if="view.truncated && !hasFullFromParams" class="hit-more">…点开看完整改动</div>
+            </template>
+            <div v-if="!detail && (batch ? batch.length > 3 || batch.some(h => h.removed.length > 12 || h.added.length > 12) : view.truncated && !hasFullFromParams)" class="hit-more">…点开看完整改动</div>
         </div>
     </div>
 </template>
@@ -82,6 +84,26 @@ const fullFromParams = computed<{ removed: string[]; added: string[] } | null>((
 const hasFullFromParams = computed(() => fullFromParams.value != null);
 const shownRemoved = computed(() => fullFromParams.value?.removed ?? props.view.removed_lines.slice(0, props.detail ? 30 : 12));
 const shownAdded = computed(() => fullFromParams.value?.added ?? props.view.added_lines.slice(0, props.detail ? 30 : 12));
+
+const batch = computed(() => {
+    const edits = (props.params as { edits?: Array<{ target_content: string; replacement_content: string }> } | undefined)?.edits;
+    const ranges = props.view.ranges;
+    if (!Array.isArray(edits) || !ranges?.length || !ranges.every(({ index }) =>
+        typeof edits[index]?.target_content === "string" && typeof edits[index]?.replacement_content === "string"
+    )) return null;
+    const lines = (text: string) => text ? text.replace(/\r?\n$/, "").split(/\r?\n/) : [];
+    return ranges.map(range => ({
+        ...range,
+        removed: lines(edits[range.index].target_content),
+        added: lines(edits[range.index].replacement_content),
+    }));
+});
+const hunks = computed(() => {
+    if (!batch.value) return [{ ...props.view, index: 0, removed: shownRemoved.value, added: shownAdded.value }];
+    return props.detail ? batch.value : batch.value.slice(0, 3).map(hunk => ({
+        ...hunk, removed: hunk.removed.slice(0, 12), added: hunk.added.slice(0, 12),
+    }));
+});
 </script>
 
 <style scoped src="./tool-views.css"></style>

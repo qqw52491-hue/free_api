@@ -123,7 +123,7 @@ fn index_step(idx: &mut SessionSearchIndex, seq: i64, step: &Value) {
         }
         // edit/write 步（不论成败）使此前的缓存命中失效——与原全量扫描的
         // INVALIDATING_ACTIONS 语义一致：cached 在写步之后清零。
-        Some("edit") | Some("write") => {
+        Some("edit" | "multi_edit") | Some("write") => {
             idx.last_write_seq = Some(idx.last_write_seq.map_or(seq, |w| w.max(seq)));
             idx.unread_file_search_counts.clear();
         }
@@ -292,7 +292,7 @@ fn find_cached_search(
     steps: &[Value],
     fp: &str,
 ) -> Option<(i64, String, Option<String>)> {
-    const INVALIDATING_ACTIONS: &[&str] = &["edit", "write"];
+    const INVALIDATING_ACTIONS: &[&str] = &["edit", "multi_edit", "write"];
     let mut cached: Option<(i64, String, Option<String>)> = None;
     for s in steps {
         match s.get("action").and_then(Value::as_str) {
@@ -367,7 +367,7 @@ fn cached_search_dispatch_result(
             .get("total_hits")
             .and_then(Value::as_u64)
             .unwrap_or(0);
-        anchor.push_str(&format!(" 共 {} 条命中，完整结果已在上文呈现。", total_hits));
+        anchor.push_str(&format!(" 原回执共 {} 条命中。", total_hits));
         top_paths = payload
             .get("hits")
             .and_then(|h| h.as_array())
@@ -383,15 +383,15 @@ fn cached_search_dispatch_result(
             anchor.push_str(&format!(" 核心命中: {}。", top_paths.join(", ")));
         }
     } else {
-        anchor.push_str(" 完整结果已在上文呈现。");
+        anchor.push_str(" 此处只展示检索记录。");
     }
     match &output_id {
         Some(id) => anchor.push_str(&format!(
-            " 如需复核请用 task_store.search_step_output(output_id=\"{}\", pattern=...) 定向检索或 get_step_output 分页回查，切勿重复发起同参检索；建议直接基于上述命中推进分析，或对命中文件做定向行范围读取。",
+            " 如需复核请用 task_store.search_step_output(output_id=\"{}\", pattern=...) 定向检索或 get_step_output 分页回查，也可按命中行读取文件。",
             id
         )),
         None => anchor.push_str(
-            " 请勿以改换关键词/路径约束的方式变相重搜；建议直接基于上文已呈现的结果推进分析，或对命中文件做定向行范围读取。"
+            " 未关联原回执句柄，可按命中行读取文件或调整检索范围。"
         ),
     }
 
@@ -515,7 +515,7 @@ fn count_unread_file_searches(steps: &[Value], gate_key: &str) -> usize {
             break;
         }
         match step.get("action").and_then(Value::as_str) {
-            Some("edit") | Some("write") => break,
+            Some("edit" | "multi_edit") | Some("write") => break,
             Some("search") => {
                 if step.get("status").and_then(Value::as_str) == Some("succeeded")
                     && !is_cached_search_step(step)

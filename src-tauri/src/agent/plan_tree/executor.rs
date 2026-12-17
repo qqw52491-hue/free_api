@@ -81,7 +81,7 @@ pub async fn execute_plan_tree(
             },
             results: results_val,
         },
-        Err(err) => PlanExecutionReport {
+        Err((err, _)) => PlanExecutionReport {
             success: false,
             total_steps: total,
             successful_steps: succ,
@@ -105,7 +105,7 @@ fn run_node_recursive<'a>(
     succ_steps: Arc<AtomicUsize>,
     fail_steps: Arc<AtomicUsize>,
     timeout_steps: Arc<AtomicUsize>,
-) -> Pin<Box<dyn Future<Output = Result<Value, String>> + Send + 'a>> {
+) -> Pin<Box<dyn Future<Output = Result<Value, (String, Value)>> + Send + 'a>> {
     Box::pin(async move {
         match node {
             // ── 规则 1：串行节点组 (Seq) -> Fail-Fast ──
@@ -138,13 +138,15 @@ fn run_node_recursive<'a>(
                     // 超限并行组在此直接报错，一个子分支都不 spawn。
                     let cap = crate::agent::plan_tree_dispatch::MAX_CONTROLLED_PARALLEL_BRANCHES;
                     if parallel_children.len() > cap {
-                        return Err(format!(
+                        let message = format!(
                             "并行组 [{}] 超过受控上限：本批最多允许 {} 个独立分支，当前为 {}。已拒绝执行，未 spawn 任何子分支。请收缩到至多 {} 个互不依赖、参数已确定的分支，或改为串行执行。",
                             assigned_id,
                             cap,
                             parallel_children.len(),
                             cap
-                        ));
+                        );
+                        fail_steps.fetch_add(1, Ordering::SeqCst);
+                        return Err((message.clone(), json!({"ok":false,"id":assigned_id,"tool":"parallel","error":message})));
                     }
 
                     let mut handles = Vec::with_capacity(parallel_children.len());
@@ -181,19 +183,16 @@ fn run_node_recursive<'a>(
 
                     // 全部等待完毕
                     let mut parallel_results = Vec::with_capacity(handles.len());
-                    for h in handles {
+                    for (index, h) in handles.into_iter().enumerate() {
                         match h.await {
                             Ok(Ok(val)) => parallel_results.push(val),
-                            Ok(Err(err)) => {
-                                parallel_results.push(json!({
-                                    "ok": false,
-                                    "error": err
-                                }));
-                            }
+                            // Keep the actual failed leaf, even inside a nested sequence.
+                            Ok(Err((_, leaf))) => parallel_results.push(leaf),
                             Err(join_err) => {
+                                fail_steps.fetch_add(1, Ordering::SeqCst);
                                 parallel_results.push(json!({
-                                    "ok": false,
-                                    "error": format!("Task join panic: {}", join_err)
+                                    "ok": false, "tool": "parallel", "id": format!("{assigned_id}[{index}]"),
+                                    "error": format!("Task join panic: {join_err}")
                                 }));
                             }
                         }
@@ -276,7 +275,7 @@ fn run_node_recursive<'a>(
                             .await;
 
                         // 叶子调用失败返回带有失败详情的 Err 供上层判断 (如果是串行则中断，如果是并行由 tokio::spawn 捕获)
-                        Err(format!("工具 [{}] 执行失败: {}", tool_name, tool_err))
+                        Err((format!("工具 [{}] 执行失败: {}", tool_name, tool_err), res_json))
                     }
                     Err(_timeout_err) => {
                         timeout_steps.fetch_add(1, Ordering::SeqCst);
@@ -300,7 +299,7 @@ fn run_node_recursive<'a>(
                             )
                             .await;
 
-                        Err(err_msg)
+                        Err((err_msg, res_json))
                     }
                 }
             }

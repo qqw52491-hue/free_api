@@ -297,10 +297,11 @@ fn action_contract_fallback_tmp_write_succeeds_without_approving_the_project() {
     let mut verdict = TriageVerdict::fallback("test");
     verdict.fallback = None;
     checkpoint.triage_verdict = Some(verdict);
-    assert!(
-        required(&checkpoint, &instruction),
-        "有效的技术方案判决仍须遵守"
-    );
+    assert!(!required(&checkpoint, &instruction), "复杂度建议不强制送审");
+    assert!(!required(&checkpoint, &source));
+    checkpoint.stages.plan = Some(true);
+    assert!(required(&checkpoint, &source), "显式登记要求仍生效");
+    checkpoint.stages.plan = None;
     checkpoint.triage_verdict = Some(TriageVerdict::fallback("test"));
     checkpoint.stage_review_blockers_open = 1;
     assert!(crate::agent::plan_gate::stage_blocker_interception(&checkpoint, &f.db).is_some());

@@ -26,9 +26,11 @@ pub(crate) fn pre_write_plan_required(
     {
         return true;
     }
-    if let Some(required) = checkpoint.stages.plan { return required; }
-    if checkpoint.stages.plan_review == Some(true) { return true; }
-    if checkpoint.triage_verdict.is_some() && crate::agent::triage::write_floor_violation(inst, context, session_id).is_some() { return true; }
+    if checkpoint.stages.plan == Some(false) { return false; }
+    if configured_plan_missing(checkpoint) || plan_discussion_required(checkpoint) { return true; }
+    if checkpoint.triage_verdict.is_some()
+        && crate::agent::triage::write_floor_violation(inst, context, session_id) == Some("destructive_action")
+    { return true; }
     match checkpoint.triage_verdict.as_ref() {
         Some(v) if v.fallback.is_some() => {
             checkpoint.plan_mode != PlanExecutionMode::Auto
@@ -36,7 +38,7 @@ pub(crate) fn pre_write_plan_required(
                     inst, session_id, workspace,
                 )
         }
-        Some(v) => v.requires_plan_gate(),
+        Some(_) => false,
         None => !crate::agent::path_guard::is_plan_gate_exempt_write(
             inst,
             Some(session_id),
@@ -46,28 +48,57 @@ pub(crate) fn pre_write_plan_required(
     }
 }
 
+/// Preserve the existing Auto command policy when a route or file count no
+/// longer requires a plan. A review recommendation is not a command denial.
+pub(crate) fn command_policy_without_discussion(
+    cp: &AgentCheckpoint,
+    context: &crate::agent::context::SandwichContext,
+    inst: &crate::agent::types::AgentInstruction,
+    spread: bool,
+) -> Option<DispatchResult> {
+    if cp.plan_mode != PlanExecutionMode::Auto || cp.stages.plan == Some(false)
+        || !cp.triage_verdict.as_ref().is_some_and(|v| v.is_complex_route() || spread)
+    {
+        return None;
+    }
+    let command = crate::agent::dispatcher::extract_shell_command_string(inst)?;
+    let workspace = context.resource_scope.primary_filesystem()
+        .map(|binding| std::path::Path::new(&binding.locator));
+    let policy = crate::agent::agent_policy::PolicyConfig::load_from_workspace_or_default(workspace);
+    match crate::agent::agent_policy::evaluate_plan_policy(&policy, &[], &[command], "") {
+        crate::agent::agent_policy::PolicyDecision::Block { reason } => Some(policy_block(reason)),
+        _ => None,
+    }
+}
+
+fn policy_block(reason: String) -> DispatchResult {
+    DispatchResult {
+        view: None, success: false, stdout: String::new(),
+        stderr: format!("【安全策略强力阻断】\n{}", reason),
+        route: "plan_gatekeeper:policy_blocked".to_string(),
+    }
+}
+
 pub(crate) fn submitted_review_active(checkpoint: &AgentCheckpoint) -> bool {
-    checkpoint.submitted_plan.is_some() && checkpoint.plan_review_batch_id.is_some()
-        && checkpoint.plan_review_expected_count > 0
+    // A cancelled run retires its batch handle, not the pending discussion.
+    // Registration alone leaves Auto in Exploring.
+    checkpoint.submitted_plan.is_some()
+        && ((checkpoint.plan_review_batch_id.is_some() && checkpoint.plan_review_expected_count > 0)
+            || (checkpoint.plan_mode == PlanExecutionMode::Auto
+                && checkpoint.plan_phase == crate::agent::checkpoint::PlanPhase::Reviewing))
 }
 
 /// Formal plan selection is independent of whether its review is enabled.
 pub(crate) fn formal_plan_required(cp: &AgentCheckpoint) -> bool {
-    cp.plan_mode == PlanExecutionMode::PlanApproval || cp.stages.plan.unwrap_or(
-        cp.stages.plan_review == Some(true) || cp.triage_verdict.as_ref()
-            .is_some_and(|v| v.fallback.is_none() && v.requires_plan_gate()))
+    cp.plan_mode == PlanExecutionMode::PlanApproval || cp.stages.plan == Some(true)
+        || (cp.stages.plan != Some(false)
+            && (cp.plan_mode == PlanExecutionMode::CrossReview || cp.stages.plan_review == Some(true)))
 }
 
-/// Effective discussion selection: explicit switches win; a successful complex
-/// triage selects discussion even for read-only work. A fallback is not a verdict.
-pub(crate) fn plan_discussion_required(checkpoint: &AgentCheckpoint) -> bool {
-    if checkpoint.stages.plan == Some(false) || checkpoint.stages.plan_review == Some(false) {
-        return false;
-    }
-    checkpoint.stages.plan_review == Some(true)
-        || checkpoint.triage_verdict.as_ref().is_some_and(|v| {
-            v.fallback.is_none() && v.requires_plan_gate()
-        })
+/// Triage informs the executor. Only a selected workflow schedules discussion on save.
+pub(crate) fn plan_discussion_required(cp: &AgentCheckpoint) -> bool {
+    cp.stages.plan != Some(false) && cp.stages.plan_review != Some(false)
+        && (cp.stages.plan_review == Some(true) || cp.plan_mode == PlanExecutionMode::CrossReview)
 }
 
 /// 正式方案可经 submit_plan 保存，也可经原人工审批通道获批。
@@ -189,7 +220,9 @@ pub(crate) fn submit_plan_rejection(
     checkpoint: &AgentCheckpoint,
     submission: &crate::agent::types::PlanSubmission,
 ) -> Option<String> {
-    if checkpoint.plan_phase.is_approved() && submission.revision_reason.trim().is_empty() {
+    if checkpoint.plan_phase.is_approved() && submission.revision_reason.trim().is_empty()
+        && (checkpoint.approved_plan_summary.is_some() || submitted_review_active(checkpoint)
+            || checkpoint.plan_mode != PlanExecutionMode::Auto) {
         return Some(
             "【ℹ️ submit_plan 不适用】方案已获放行，无需再次提交。请按已批准方案执行写入与验证。\n\
              若执行中新发现的证据与已批准方案冲突（如取证引用过的文件在新语义下不再成立），\
@@ -227,7 +260,7 @@ pub(crate) fn submit_plan_rejection(
     None
 }
 
-/// submit_plan 结构校验：方案必须带来源证据，防止空想方案进入审查。
+/// 正式流程按证据策略校验，普通登记和自选讨论允许证据尚不完整。
 /// `evidence_required` 由任务入口分流判决驱动（evidence_policy=code_refs/operational_probes
 /// 或无判决时为 true；none/source_refs 时允许空引用。引用共用子审查的总字符预算。
 /// 成功返回 (规范化 target_files, 去重 evidence_refs)。
@@ -414,11 +447,7 @@ pub(crate) fn ancestor_plan_pending(ancestor: &AgentCheckpoint, db: &DbState) ->
             && !cp.plan_revisions_required(db);
         return (!passed).then_some("方案审查尚未通过");
     }
-    let triage_requires = ancestor
-        .triage_verdict
-        .as_ref()
-        .is_some_and(|v| v.fallback.is_none() && v.requires_plan_gate());
-    (triage_requires && ancestor.submitted_plan.is_none()).then_some("已被判定需要方案，尚未提交")
+    None
 }
 
 /// 沿普通任务委派链逐级核对上级任务的已保存 checkpoint；任一上级方案未通过时返回原因。
@@ -520,9 +549,13 @@ pub(crate) fn check_pre_write_gatekeeper(
     }
     if !submitted_review_active(checkpoint) && checkpoint.plan_mode != PlanExecutionMode::PlanApproval {
         if checkpoint.stages.plan == Some(false) { return None; }
-        if configured_plan_missing(checkpoint) {
+        // CrossReview already reports the specific batch state (in flight,
+        // failed, rebuttal or missing plan) below.
+        let cross = checkpoint.plan_mode == PlanExecutionMode::CrossReview;
+        if (!cross || !plan_discussion_required(checkpoint)) && configured_plan_missing(checkpoint) {
             return Some(DispatchResult { view:None, success:false, stdout:String::new(), stderr:"当前配置要求正式方案；请先 submit_plan 保存方案。".into(), route:"plan_gatekeeper:configured_plan_required".into() });
         }
+        if cross && !plan_discussion_required(checkpoint) { return None; }
     }
 
     if reviewed_human_plan(checkpoint) && checkpoint.approved_plan_summary.is_none() {
@@ -824,29 +857,6 @@ fn gate_interception(
                 checkpoint.policy_decision_summary = Some(decision.summary());
 
                 match decision {
-                    crate::agent::agent_policy::PolicyDecision::FastPass { .. }
-                        if checkpoint
-                            .triage_verdict
-                            .as_ref()
-                            .map(|v| v.requires_plan_gate())
-                            .unwrap_or(false)
-                            && checkpoint.submitted_plan.is_none() =>
-                    {
-                        // 分流要求走方案闸（technical_plan/expert_panel）且尚未 submit_plan：
-                        // 极速放行不得把规划阶段直接收尾为“已批准”——否则 Pro 跑一条良性试跑命令
-                        // 就会被踢出规划、无方案无审查地交给执行模型。
-                        if target_files.is_empty() {
-                            // 纯探测/良性命令：放行这一步，但保持规划阶段不变
-                            None
-                        } else {
-                            Some(DispatchResult { view: None,
-                                success: false,
-                                stdout: String::new(),
-                                stderr: crate::agent::gate_messages::plan_submission_required_before_write(),
-                                route: "plan_gatekeeper:no_submitted_plan".to_string(),
-                            })
-                        }
-                    }
                     crate::agent::agent_policy::PolicyDecision::FastPass { .. } => {
                         if !target_files.is_empty() && checkpoint.approved_target_files.is_none() {
                             checkpoint.approved_target_files = Some(target_files);
@@ -854,6 +864,8 @@ fn gate_interception(
                         checkpoint.plan_phase = crate::agent::checkpoint::PlanPhase::Approved;
                         None
                     }
+                    crate::agent::agent_policy::PolicyDecision::EscalateToReview { .. }
+                        if checkpoint.stages.plan_review == Some(false) => None,
                     crate::agent::agent_policy::PolicyDecision::EscalateToReview {
                         reason,
                         matched_pattern,
@@ -876,14 +888,7 @@ fn gate_interception(
                             route: "plan_gatekeeper:escalated_to_cross_review".to_string(),
                         })
                     }
-                    crate::agent::agent_policy::PolicyDecision::Block { reason } => {
-                        Some(DispatchResult { view: None,
-                            success: false,
-                            stdout: String::new(),
-                            stderr: format!("【安全策略强力阻断】\n{}", reason),
-                            route: "plan_gatekeeper:policy_blocked".to_string(),
-                        })
-                    }
+                    crate::agent::agent_policy::PolicyDecision::Block { reason } => Some(policy_block(reason)),
                 }
             }
         }

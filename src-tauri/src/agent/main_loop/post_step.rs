@@ -217,7 +217,7 @@ fn composite_file_write_paths(result: &DispatchResult, workspace_dir: &Path) -> 
             || view["is_tmp"] != false
             || !matches!(
                 (receipt["route"].as_str(), view["kind"].as_str()),
-                (Some("local_file:write:success"), Some("write")) | (Some("local_file:edit:success"), Some("diff"))
+                (Some("local_file:write:success"), Some("write")) | (Some("local_file:edit:success" | "local_file:multi_edit:success"), Some("diff"))
             )
         {
             return None;

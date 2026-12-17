@@ -2435,7 +2435,8 @@ function describeStepPreview(id: string, node: HTMLElement): AgentPreviewDetails
     const time = Number.isFinite(step.timestamp) && step.timestamp > 0 ? formatClock(step.timestamp) : "";
     const badges: NonNullable<AgentPreviewDetails["badges"]> = [];
     if (terminal && typeof view.exit_code === "number" && Number.isFinite(view.exit_code)) {
-        badges.push({ label: `退出码 ${view.exit_code}`, tone: view.exit_code === 0 ? "succeeded" : "failed" });
+        badges.push({ label: `进程退出码 ${view.exit_code}`, tone: view.exit_code === 0 ? undefined : "failed" });
+        if (view.verification_status === "not_assessed") badges.push({ label: "未判定验证结果" });
     }
     if (view?.kind === "search" && typeof view.total_hits === "number" && Number.isFinite(view.total_hits)) {
         badges.push({ label: `命中 ${view.total_hits} 项` });

@@ -60,7 +60,6 @@ fn commit(
         &[],
         "done",
         "m",
-        None,
     )
 }
 fn context() -> SandwichContext {
@@ -92,6 +91,7 @@ fn manual_final_review_is_disclosed_in_live_and_saved_delivery() {
     let mut cp = AgentCheckpoint::new("s".into(), &c);
     cp.manual_final_review_at = Some("2026-12-01T07:15:00Z".into());
     cp.last_final_review_blockers.push(crate::agent::reviewer_gatekeeper::BlockingIssue {
+        correction: false,
         file: "src/parser.rs".into(), issue: "空值处理失败".into(), requirement: "补覆盖测试".into(),
     });
     let form = cp.request_manual_final_review_finding(1, "回归输出 output-1").unwrap();
@@ -154,7 +154,7 @@ fn commit_registers_workspace_relative_file_and_discloses_missing_file() {
     receipt.finish_payload = json!({"summary":"完成","artifacts":["report.md", "missing.md"]});
     receipt.acceptance_fingerprint = crate::agent::finalization::acceptance_fingerprint(&c, &cp, &receipt.finish_payload);
     cp.pending_finalization = Some(receipt);
-    let result = commit_completed_run(&db, &mut cp, &mut c, "run", "s", &root, "goal", &[], "done", "m", None).unwrap();
+    let result = commit_completed_run(&db, &mut cp, &mut c, "run", "s", &root, "goal", &[], "done", "m").unwrap();
     assert_eq!(result["artifacts"][0]["canonical_path"], root.join("report.md").canonicalize().unwrap().to_string_lossy().as_ref());
     assert_eq!(result["artifacts"][1], "missing.md");
     assert!(result["summary"].as_str().unwrap().contains("missing.md 未能登记"));
@@ -198,7 +198,7 @@ async fn finish_parameter_aliases_reach_evaluation_receipt_event_and_chat() {
         cp.pending_finalization = Some(evaluation.receipt);
         let mut cp: AgentCheckpoint = serde_json::from_value(serde_json::to_value(&cp).unwrap()).unwrap();
         let emitted = commit_completed_run(&db, &mut cp, &mut c, "run", "s", &root, "goal",
-            &[], &dispatched.stdout, "m", None).unwrap();
+            &[], &dispatched.stdout, "m").unwrap();
         assert_eq!(crate::agent::finalization::delivery_body(&emitted).as_deref(), Some(expected));
         let conn = db.0.lock().unwrap();
         let completion: String = conn.query_row("SELECT completion_json FROM agent_run_traces WHERE id='run'", [], |r| r.get(0)).unwrap();
@@ -360,7 +360,6 @@ fn production_commit_uses_the_reviewed_body_in_event_trace_and_message() {
             &[],
             raw,
             "m",
-            None,
         )
         .unwrap();
         assert_eq!(emitted["summary"], expected, "{}", fixture["name"]);

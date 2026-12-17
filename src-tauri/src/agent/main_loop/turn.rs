@@ -74,6 +74,8 @@ pub(super) async fn turn_main<'a, 'b>(
         mut spent_prompt_tokens,
         mut budget_stop_reason,
     } = *state;
+    // Include writes imported from completed children as well as this step's own tool.
+    let stage_before = (context.side_effects.len(), checkpoint.uncovered_shell_mutations);
     let flow = 'turn: {
         crate::agent::agent_mailbox::deliver_main(
             state.inner(),
@@ -615,7 +617,7 @@ pub(super) async fn turn_main<'a, 'b>(
             action_history.clear(); // 阻断后清空历史，重新积累
         }
 
-        // --- 阶段级写入审查（双触发：todo 阶段推进 / 累计写入文件数兜底）---
+        // --- 阶段审查提醒（实际文件变更与 Shell 探针）---
         // 首次评估先建立覆盖基线（存量副作用不计入"未覆盖写入"）
         if checkpoint.stage_review_baseline_side_effects == 0
             && checkpoint.stage_review_budget_used == 0
@@ -709,18 +711,7 @@ pub(super) async fn turn_main<'a, 'b>(
                         }
                     }
                 }
-                // 非 git 环境：按本步骤是否为写类指令保守计 1（但排除 session_tmp 草稿写入）
-                (None, _)
-                    if crate::agent::dispatcher::is_write_or_side_effect_tool(&instruction)
-                        && !post_step::is_shell_instruction(&instruction) =>
-                {
-                    let is_tmp_write = instruction.get_tool().eq_ignore_ascii_case("local_file")
-                        && crate::agent::tools::local_file::is_dispatch_result_tmp(&result);
-                    if !is_tmp_write {
-                        checkpoint.uncovered_shell_mutations =
-                            checkpoint.uncovered_shell_mutations.saturating_add(1);
-                    }
-                }
+                // 没有 Git 差集时沿用成功写入台账，不再把调用次数累加为文件数。
                 _ => {}
             }
             context.shell_probe_pre_dirty = None;
@@ -736,6 +727,7 @@ pub(super) async fn turn_main<'a, 'b>(
             &final_session_id,
             &workspace_dir,
         );
+        context.remember_review_images(step_id);
         if context.side_effects.len() != side_effects_before {
             checkpoint.finish_reviewed = false;
             checkpoint.finish_challenge_count = 0;
@@ -753,7 +745,6 @@ pub(super) async fn turn_main<'a, 'b>(
             session_id: &final_session_id,
             run_id: &run_id,
         };
-        let stage_review_instruction = crate::agent::stage_review::milestone_instruction(&context, &instruction);
         let review_contract_started_this_turn =
             crate::agent::finish_guard::apply_instruction_state_updates_with_source(
                 &mut context,
@@ -787,16 +778,6 @@ pub(super) async fn turn_main<'a, 'b>(
             );
         }
 
-        println!(
-            "【阶段审查诊断】step {} | phase={:?} | mode={:?} | uncovered={} | shell_baseline={} | budget={} | side_effects={}",
-            step_id,
-            checkpoint.plan_phase,
-            checkpoint.plan_mode,
-            checkpoint.uncovered_shell_mutations,
-            checkpoint.stage_review_shell_baseline,
-            checkpoint.stage_review_budget_used,
-            context.side_effects.len()
-        );
         // Reconcile only committed receipt statuses, including contract downgrades.
         let milestones_settled=crate::agent::stage_review::settle_milestones(&mut checkpoint, state.inner());
         if milestones_settled {
@@ -807,59 +788,6 @@ pub(super) async fn turn_main<'a, 'b>(
                 &run_id,
                 &mut context,
             )?;
-        }
-        if let Some(reason) = crate::agent::stage_review::should_fire(
-            &checkpoint,
-            state.inner(),
-            &context,
-            &stage_review_instruction,
-            &model_routing,
-        ) {
-            match crate::agent::stage_review::dispatch(
-                &app,
-                state.inner(),
-                &run_id,
-                &final_session_id,
-                &workspace_dir,
-                &mut checkpoint,
-                &context,
-                &model_routing,
-                step_id,
-                crate::agent::task_context::prefer_parent_context(
-                    instruction.stage_review_inherit_parent_context.as_ref(),
-                ),
-                interrupt_rx.clone(),
-            )
-            .await
-            {
-                Ok(()) => {
-                    crate::agent::checkpoint::save_checkpoint_and_claim_chats(
-                        state.inner(),
-                        &mut checkpoint,
-                        &run_id,
-                        &mut context,
-                    ).map_err(|error| {
-                        format!("阶段审查已派发但父状态保存失败；正在停止本轮：{error}")
-                    })?;
-                    let _ = app.emit_agent_log(
-                        &final_session_id,
-                        format!("📋 阶段审查已派发（{}）", reason),
-                    );
-                }
-                Err(err) => {
-                    if err == crate::agent::review_team::NO_REVIEW_MODEL {
-                        let notice = format!("{err} 当前阶段未取得审查结论。请通过 ask_human 请用户决定如何处理阶段审查，并保留已有验证和审查意见。");
-                        let previous = format!("【宿主反馈】\n{notice}");
-                        if !context.turns_history.iter().any(|message| message.content.as_str() == Some(previous.as_str())) {
-                            context.add_host_feedback(&notice);
-                        }
-                    }
-                    let _ = app.emit_agent_log(
-                        &final_session_id,
-                        format!("⚠️ 阶段审查派发失败: {}", err),
-                    );
-                }
-            }
         }
         if !instruction.memories_update.is_empty() {
             let rejections = context.update_memories(instruction.memories_update.clone());
@@ -884,6 +812,12 @@ pub(super) async fn turn_main<'a, 'b>(
             println!("🧹 AI 主动触发了历史清理 (clear_history: true)!");
             context.turns_history.clear();
             context.dehydration_rearm_tokens = 0;
+        }
+        if let Some(note) = crate::agent::stage_review::reminder(
+            &checkpoint, state.inner(), &context, &instruction, &model_routing,
+            stage_before,
+        ) {
+            context.add_host_feedback(&note);
         }
 
         // --- 核心增强：Token 优化与冷存储检索 ---
@@ -930,7 +864,6 @@ pub(super) async fn turn_main<'a, 'b>(
         let completion_generation = *interrupt_rx.borrow();
         let mut finish_challenged = false;
         let mut finish_observation = None;
-        let mut reviewer_warnings_delivered = None;
         let late_messages = if finish_gate_requested && result.success {
             crate::agent::channel::set_supplements_closed(&run_id, true);
             crate::agent::conversation::import_live_messages(
@@ -952,6 +885,7 @@ pub(super) async fn turn_main<'a, 'b>(
         if finish_gate_requested && result.success && late_messages == 0 {
             let generation = *interrupt_rx.borrow();
             let mut rechecked_mechanical = false;
+            let mut waited_for_stage = false;
             let (evaluation, stop_reason) = loop {
                 let mut evaluation = crate::agent::finalization::evaluate_completion(
                     &app,
@@ -982,6 +916,35 @@ pub(super) async fn turn_main<'a, 'b>(
                         .then(|| "已收到停止或替换任务信号，交付未提交".to_string())
                 }) {
                     break (evaluation, Some(reason));
+                }
+                if !waited_for_stage && !evaluation.stage_wait.is_empty() {
+                    waited_for_stage = true;
+                    let env = crate::agent::child_receipt::ReceiptEnv {
+                        app: Some(&app), db: state.inner(), parent_run_id: &run_id,
+                        session_id: &final_session_id, workspace_dir: &workspace_dir,
+                        interrupt_rx: interrupt_rx.clone(),
+                        reviewer_backup_model: &model_routing.reviewer_backup_model,
+                    };
+                    Box::pin(crate::agent::stage_review::wait::collect(
+                        &env, &mut checkpoint, &mut context, std::mem::take(&mut evaluation.stage_wait),
+                    )).await?;
+                    if let Some(reason) = take_pending_interrupt(&mut rx).or_else(|| {
+                        crate::agent::finalization::interrupted_since(&interrupt_rx, generation)
+                            .then(|| "等待阶段审查时已收到停止或替换任务信号，交付未提交".to_string())
+                    }) {
+                        break (evaluation, Some(reason));
+                    }
+                    if checkpoint.pending_task_failure.is_some() {
+                        break (evaluation, None);
+                    }
+                    if crate::agent::conversation::import_live_messages(
+                        state.inner(), &final_session_id, &mut context,
+                    )? > 0 {
+                        evaluation.receipt.blockers = vec!["等待阶段审查期间收到用户补充，请处理后再交付。".into()];
+                        break (evaluation, None);
+                    }
+                    // Recompute all gates, evidence fingerprints and final review from the same draft.
+                    continue;
                 }
                 let receipt = &mut evaluation.receipt;
                 if receipt.is_ready() {
@@ -1055,12 +1018,6 @@ pub(super) async fn turn_main<'a, 'b>(
                 context.add_host_feedback("预检/交付使用同一检查结果；重试次数不会自动核销阻塞项。修正证据或完成验证后再提交，不必重复发送已保存的全部义务。");
                 context.record_step_outcome(false);
             } else {
-                if matches!(
-                    receipt.review,
-                    crate::agent::finalization::ReceiptReview::DeliveredWithWarnings { .. }
-                ) {
-                    reviewer_warnings_delivered = evaluation.review_result;
-                }
                 if let crate::agent::finalization::ReceiptVerification::Waived { ref reason } =
                     receipt.verification
                 {
@@ -1350,7 +1307,6 @@ pub(super) async fn turn_main<'a, 'b>(
                     &run_trace_steps,
                     &output_text,
                     &conversation_model_id,
-                    reviewer_warnings_delivered.as_ref(),
                 ) {
                     Ok(finish) => finish,
                     Err(error) if error == crate::agent::agent_mailbox::replies::PENDING_REPLY => {
@@ -1424,11 +1380,7 @@ pub(super) async fn turn_main<'a, 'b>(
                 .take()
                 .unwrap_or_else(|| json!({ "summary": output_text }));
 
-            let complete_msg = if reviewer_warnings_delivered.is_some() {
-                "任务已交付（经人工仲裁放行，附带未收敛警告）"
-            } else {
-                "任务已通过验收并提交"
-            };
+            let complete_msg = "任务已通过验收并提交";
 
             app.emit_agent_progress(
                 &final_session_id,

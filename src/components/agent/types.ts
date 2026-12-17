@@ -75,7 +75,7 @@ export interface AgentSessionTelemetry {
     completionTokens: number;
     totalTokens: number;
     cachedTokens: number;
-    cacheHitRate: number;
+    cacheHitRate?: number;
     contextWindow: number;
     contextUsagePercent: number;
 }
@@ -191,6 +191,7 @@ export interface ReadToolView {
 }
 
 export interface DiffToolView {
+    ranges?: Array<{ index: number; start_line: number; end_line: number }>;
     kind: "diff";
     path: string;
     start_line: number;

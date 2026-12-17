@@ -849,6 +849,8 @@
         let mut parent = AgentCheckpoint::new("parent".into(), &context);
         parent.set_execution_mode(PlanExecutionMode::Auto);
         parent.triage_verdict = Some(technical_plan_verdict());
+        assert!(ancestor_plan_pending(&parent, &db).is_none(), "入口建议不暂停委派写入");
+        parent.stages.plan = Some(true);
         assert!(ancestor_plan_pending(&parent, &db).is_some(), "需要方案但未提交时暂停委派写入");
 
         // 按配置无需审查而直接保存方案：与上级自身写入一致，之后不再限制。
@@ -936,6 +938,7 @@
         let mut cp = AgentCheckpoint::new(root.clone(), &context);
         cp.set_execution_mode(PlanExecutionMode::Auto);
         cp.triage_verdict = Some(technical_plan_verdict());
+        cp.stages.plan = Some(true);
         crate::agent::checkpoint::save_checkpoint(&db, &mut cp).unwrap();
 
         let child = format!("task-{}", uuid::Uuid::new_v4());
@@ -1007,6 +1010,7 @@
 
         // 2. 根任务需要方案但尚未提交：子任务与孙任务均看到动态提示，根任务自身不显示子任务提示
         root_cp.triage_verdict = Some(technical_plan_verdict());
+        root_cp.stages.plan = Some(true);
         crate::agent::checkpoint::save_checkpoint(&db, &mut root_cp).unwrap();
         crate::agent::checkpoint::save_checkpoint(&db, &mut child_cp).unwrap();
 
@@ -1019,7 +1023,7 @@
         ] {
             let rendered = render_assembled(cp, ctx, session);
             assert!(rendered.contains("【上级方案状态】"), "{session} 应看到上级方案未通过提示");
-            assert!(rendered.contains("已被判定需要方案，尚未提交"));
+            assert!(rendered.contains("按配置需要正式方案，尚未提交"));
             assert!(rendered.contains("继续读取、搜索和分析"));
             assert!(rendered.contains("【方案门禁状态】"), "{session} 自身方案状态不应被遮住");
             assert!(rendered.contains("实际写入受上级方案门禁限制"));
@@ -1029,12 +1033,14 @@
         }
 
         // 2.1 若子任务自身也开启了方案审查（cross_review），应同时看到【上级方案状态】与自身的 submit_plan 指引
+        grand_cp.stages.plan = Some(true);
         grand_cp.set_execution_mode(PlanExecutionMode::CrossReview);
         let grand_cross_review = render_assembled(&grand_cp, &mut grand_ctx, &grandchild);
         assert!(grand_cross_review.contains("【上级方案状态】"));
         assert!(grand_cross_review.contains("【方案门禁状态】🔍 交叉审查 (cross_review)"));
         assert!(grand_cross_review.contains("submit_plan"), "子任务自身的方案审查指引不得被上级提示遮住");
         grand_cp.set_execution_mode(PlanExecutionMode::Auto);
+        grand_cp.stages.plan = Some(false);
 
         // 3. 根任务方案通过并保存后：下一次组装立即移除【上级方案状态】，且历史中无残留旧提示
         root_cp.submitted_plan = Some(valid_submission());
@@ -1125,6 +1131,7 @@
         let mut cp = AgentCheckpoint::new(root.clone(), &context);
         cp.set_execution_mode(PlanExecutionMode::Auto);
         cp.triage_verdict = Some(technical_plan_verdict());
+        cp.stages.plan = Some(true);
         crate::agent::checkpoint::save_checkpoint(&db, &mut cp).unwrap();
         let guard = crate::agent::child_task::TaskGuard::enter(crate::agent::child_task::TaskBinding {
             parent_session: root.clone(), parent_run: format!("run-{root}"),
@@ -1190,6 +1197,10 @@
         assert!(!guidance(&cp).contains("正式方案待提交"));
         verdict.fallback = None;
         cp.triage_verdict = Some(verdict.clone());
+        assert!(!plan_discussion_required(&cp));
+        assert!(!configured_plan_missing(&cp));
+        assert!(!guidance(&cp).contains("正式方案待提交"));
+        cp.stages.plan_review = Some(true);
         assert!(plan_discussion_required(&cp));
         assert!(configured_plan_missing(&cp));
         let entry = guidance(&cp);
@@ -1223,10 +1234,43 @@
     }
 
     #[test]
+    fn explicit_review_off_keeps_cross_mode_registration_only() {
+        let db = setup_test_db();
+        let context = SandwichContext::new("system".into(), "goal".into());
+        let mut cp = AgentCheckpoint::new("owner".into(), &context);
+        cp.set_execution_mode(PlanExecutionMode::CrossReview);
+        cp.stages.plan_review = Some(false);
+        assert!(configured_plan_missing(&cp));
+        assert!(!plan_discussion_required(&cp));
+        assert!(check_pre_write_gatekeeper(&mut cp, &context, &db, "owner", 1, false).is_some());
+        crate::agent::plan_submit::record_plan_without_review(&mut cp, &valid_submission(), 2).unwrap();
+        assert!(!configured_plan_missing(&cp));
+        assert!(check_pre_write_gatekeeper(&mut cp, &context, &db, "owner", 3, false).is_none());
+        assert!(cp.plan_review_batch_id.is_none());
+    }
+
+    #[test]
+    fn optional_discussion_keeps_command_policy_separate() {
+        let context = SandwichContext::new("system".into(), "goal".into());
+        let mut cp = AgentCheckpoint::new("owner".into(), &context);
+        cp.triage_verdict = Some(technical_plan_verdict());
+        let check = |cmd: &str| {
+            let inst = serde_json::from_value(serde_json::json!({
+                "tool":"local_shell","params":{"command":cmd}
+            })).unwrap();
+            command_policy_without_discussion(&cp, &context, &inst, false)
+        };
+        assert!(check("python3 check.py").is_none());
+        assert_eq!(check("sudo example").unwrap().route, "plan_gatekeeper:policy_blocked");
+    }
+
+    #[test]
     fn audit_turning_off_review_does_not_turn_off_required_plan() {
         let c=SandwichContext::new("sys".into(),"复杂测试".into());let mut cp=AgentCheckpoint::new("owner".into(),&c);
         let mut v=crate::agent::triage::TriageVerdict::fallback("fixture");v.fallback=None;cp.triage_verdict=Some(v);
         cp.stages.plan_review=Some(false);
+        assert!(!cp.plan_gate_projection().plan_required);
+        cp.stages.plan = Some(true);
         assert!(cp.plan_gate_projection().plan_required);
         assert!(configured_plan_missing(&cp));
         assert!(!plan_discussion_required(&cp));

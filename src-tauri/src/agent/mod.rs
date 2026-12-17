@@ -19,6 +19,7 @@ pub mod context_collector;
 pub(crate) mod task_context;
 pub mod control;
 pub(crate) mod review_control;
+pub(crate) mod review_visual;
 pub mod conversation;
 pub mod dispatcher;
 pub mod evaluation;

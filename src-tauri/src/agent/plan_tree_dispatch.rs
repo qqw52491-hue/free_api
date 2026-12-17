@@ -152,6 +152,11 @@ pub(crate) const MAX_CONTROLLED_PARALLEL_BRANCHES: usize = 5;
 
 const ASYNC_CHILD_TOOLS: &[&str] = &["child_task", "child_worker", "child_writer", "child_reviewer"];
 
+pub(super) fn standalone_tool(tool: &str) -> bool {
+    ASYNC_CHILD_TOOLS.contains(&tool)
+        || matches!(tool, "request_plan_review" | "request_stage_review" | "wait_job" | "wait_jobs" | "resume_child" | "ask_human" | "submit_plan" | "prepare_finish" | "finish" | "fail_task")
+}
+
 pub(crate) fn check_no_async_child_tools<I>(tools: I) -> Result<(), String>
 where
     I: IntoIterator,
@@ -159,6 +164,9 @@ where
 {
     for tool in tools {
         let t = tool.as_ref().to_ascii_lowercase();
+        if standalone_tool(&t) && !ASYNC_CHILD_TOOLS.contains(&t.as_str()) {
+            return Err(format!("本批未执行：{t} 需在顶层单独调用，请从执行树中移出并保留原参数。"));
+        }
         if ASYNC_CHILD_TOOLS
             .iter()
             .any(|&c| t == c || t.ends_with(&format!(":{}", c)) || t.ends_with(&format!("/{}", c)))
@@ -213,10 +221,6 @@ pub(crate) fn validate_plan_tree_parallel_fanout(node: &PlanNode) -> Result<(), 
         }
         PlanNode::Obj(obj) => {
             if let Some(ref parallel_children) = obj.parallel {
-                check_no_async_child_tools(parallel_children.iter().map(|child| match child {
-                    PlanNode::Obj(child_obj) => child_obj.get_tool(),
-                    PlanNode::Seq(_) => "seq_nested".to_string(),
-                }))?;
                 let cap = MAX_CONTROLLED_PARALLEL_BRANCHES;
                 match parallel_children.len() {
                     0 => {
@@ -239,6 +243,9 @@ pub(crate) fn validate_plan_tree_parallel_fanout(node: &PlanNode) -> Result<(), 
                 for child in parallel_children {
                     validate_plan_tree_parallel_fanout(child)?;
                 }
+            } else {
+                // Include leaves inside a serial sub-tree in the same preflight.
+                check_no_async_child_tools([obj.get_tool()])?;
             }
             Ok(())
         }
@@ -274,6 +281,18 @@ mod tests {
         let without_ws = run_plan_tree_sync(&db, "s1", &node, &registry, None);
         assert!(!without_ws.success);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn failed_nested_leaf_keeps_branch_handle_and_cancel_requires_owner() {
+        let db = DbState(Arc::new(Mutex::new(rusqlite::Connection::open_in_memory().unwrap())));
+        let tree: PlanNode = serde_json::from_value(json!({"parallel":[[
+            {"id":"stop","tool":"core","action":"job_cancel","params":{"job_id":"j"}}
+        ]]})).unwrap();
+        let result = run_plan_tree_sync(&db, "s1", &tree, &PluginRegistry::new(), None);
+        assert!(!result.success);
+        assert!(result.stderr.contains("分支 [stop] (job_cancel)") && result.stderr.contains("未发送信号"), "{}",result.stderr);
+        assert!(result.stderr.contains(r#""branch_id":"stop""#));
     }
 
     #[test]
@@ -365,6 +384,11 @@ mod tests {
     fn parallel_rejects_async_child_subagents_with_helpful_hint() {
         let parse = |v: serde_json::Value| -> PlanNode { serde_json::from_value(v).unwrap() };
 
+        for name in ["request_plan_review","request_stage_review","wait_jobs","resume_child","child_task","ask_human"] {
+            let tree = parse(json!({"parallel":[[{"tool":"core","action":name}]]}));
+            let error = validate_plan_tree_parallel_fanout(&tree).unwrap_err();
+            assert!(error.contains(name) && error.contains("本批未执行"));
+        }
         // 1. validate_controlled_parallel_batch 直接拒绝 child_worker
         let steps = vec![
             json!({ "tool": "child_worker", "task": "调研" }),

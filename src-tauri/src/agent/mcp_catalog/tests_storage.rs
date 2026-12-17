@@ -337,3 +337,75 @@ async fn late_refresh_cannot_overwrite_manual_save() {
     restore_catalog(&state, &c);
     assert_eq!(cached_tools(&c).unwrap()[0].name, "old");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn custom_http_tool_returns_image_in_one_call_without_argument_changes() {
+    use crate::agent::context::SandwichContext;
+    use crate::agent::dispatcher::run_agent_step_with_images;
+    use crate::agent::mcp::PluginRegistry;
+    use crate::agent::tools::view_image::{transfer_pending_images, PendingImageQueue};
+
+    let (url, mut rx) = server().await;
+    let cfg = config(url);
+    let name = cfg.name.clone();
+    let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aX1sAAAAASUVORK5CYII=";
+    let mut registry = PluginRegistry::new();
+    registry
+        .clients
+        .insert(name.clone(), Arc::new(McpClient::spawn(cfg).unwrap()));
+    let params = json!({"dataset":"demo","style":{"scale":2}});
+    let expected = params.clone();
+    let worker = tokio::spawn(async move {
+        next(&mut rx, "initialize", None)
+            .await
+            .respond(200, Some("charts"), json!({}));
+        let call = next(&mut rx, "tools/call", Some("charts")).await;
+        assert_eq!(
+            call.body["params"],
+            json!({"name":"plot_custom","arguments":expected})
+        );
+        call.respond(
+            200,
+            None,
+            json!({"content":[{"type":"text","text":"chart summary"},
+            {"type":"image","mimeType":"image/png","data":png}]}),
+        );
+    });
+    let instruction =
+        serde_json::from_value(json!({"tool":format!("{name}/plot_custom"),"params":params}))
+            .unwrap();
+    let (result, queue) = tokio::task::spawn_blocking(move || {
+        let queue = PendingImageQueue::default();
+        let result = run_agent_step_with_images(
+            &db(":memory:"),
+            "http-chat",
+            &instruction,
+            &registry,
+            None,
+            &queue,
+            None,
+            None,
+        );
+        (result, queue)
+    })
+    .await
+    .unwrap();
+    worker.await.unwrap();
+    assert!(result.success, "{}", result.stderr);
+    assert!(result.stdout.contains("chart summary") && !result.stdout.contains(png));
+    let mut ctx = SandwichContext::new("system".into(), "goal".into());
+    transfer_pending_images(&queue, &mut ctx.pending_view_images).unwrap();
+    let messages = ctx.assemble_messages();
+    let parts = messages
+        .iter()
+        .filter_map(|m| m.content.as_array())
+        .flatten()
+        .filter(|part| part["type"] == "image_url")
+        .collect::<Vec<_>>();
+    assert_eq!(parts.len(), 1);
+    assert_eq!(
+        parts[0]["image_url"]["url"],
+        format!("data:image/png;base64,{png}")
+    );
+    assert!(!serde_json::to_string(&ctx).unwrap().contains(png));
+}

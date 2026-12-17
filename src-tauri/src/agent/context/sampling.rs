@@ -3,10 +3,12 @@ use crate::agent::context::types::{ChatMessage, SandwichContext};
 use crate::agent::types::AgentInstruction;
 use serde_json::json;
 
+pub(super) mod locations;
+mod native;
 mod receipts;
 pub(super) use receipts::PARALLEL_LABEL;
 
-pub const SAMPLER_VERSION: u32 = 4;
+pub const SAMPLER_VERSION: u32 = 5;
 
 fn targeted_verification_guidance(
     output_id: &str,
@@ -167,6 +169,7 @@ impl SandwichContext {
                         self.history_estimated_tokens().min(budget.high_watermark_tokens)
                     );
                     let cap = room.min(budget.max_allowed_history_tokens / 3);
+                    locations::parallel(self, nodes, step_id, output_id);
                     let notices = receipts::record_file_reads(self, nodes, step_id, output_id);
                     let lookup_scope = output_summary.rsplit_once("\n```\n")
                         .map(|(_, suffix)| suffix)
@@ -175,7 +178,13 @@ impl SandwichContext {
                     receipts::parallel(nodes, cap, output_id, &notices, lookup_scope)
                 })
         } else {
-            receipts::single_page(&instruction.get_tool(), output_summary, ingress_cap, output_id)
+            let tool = instruction.get_tool();
+            let header = format!("【执行输出 · 节选】\noutput_id: {output_id}（完整原文可回查）\n");
+            let cap = ingress_cap.saturating_sub(conservative_token_estimate(&header) + 8);
+            locations::record(self, &tool, output_summary, None, step_id, output_id);
+            native::project(&tool, output_summary, cap)
+                .map(|body| format!("{header}{body}"))
+                .or_else(|| receipts::single_page(&tool, output_summary, ingress_cap, output_id))
         };
 
         let feedback_str = if let Some(projected) = projected {

@@ -1,4 +1,4 @@
-import type { AgentStepItem, FileChangeChip, FileDiffPayload } from "../types";
+import type { DiffToolView, AgentStepItem, FileChangeChip, FileDiffPayload } from "../types";
 import { cleanFilePath } from "./diffTypes";
 
 /**
@@ -94,6 +94,7 @@ export function isStepWithDiff(step: AgentStepItem | null | undefined): boolean 
                 p.targetContent !== undefined ||
                 p.replacementContent !== undefined ||
                 p.ReplacementChunks ||
+                (tool === "local_file" && Array.isArray(p.edits)) ||
                 p.CodeContent ||
                 p.content !== undefined ||
                 p.rawDiff
@@ -206,20 +207,23 @@ function extractDiffFromStepInner(step: AgentStepItem): FileDiffPayload | null {
         };
     }
 
-    // 3. Tool: edit_file (MCP edits 数组)
+    // 3. Tool: edit_file / local_file.multi_edit
     if (Array.isArray(params.edits) && params.edits.length > 0) {
         const oldChunks: string[] = [];
         const newChunks: string[] = [];
         let additions = 0;
         let deletions = 0;
-        let firstStartLine = Number(params.startLine || params.line_start || 1);
+        const view = step.view?.kind === "diff" ? step.view as DiffToolView : undefined;
+        let firstStartLine = Number(view?.start_line || params.start_line || params.startLine || params.line_start || 1);
 
-        params.edits.forEach((e: any, idx: number) => {
+        const edits = Array.isArray(view?.ranges) ? view.ranges.map(range => params.edits[range.index]) : params.edits;
+        edits.forEach((e: any, idx: number) => {
+            if (!e || typeof e !== "object") return;
             if (idx === 0 && (e.startLine || e.line_start)) {
                 firstStartLine = Number(e.startLine || e.line_start);
             }
-            const o = String(e.oldText ?? e.old_text ?? e.old_str ?? "");
-            const n = String(e.newText ?? e.new_text ?? e.new_str ?? "");
+            const o = String(e.oldText ?? e.old_text ?? e.old_str ?? e.target_content ?? "");
+            const n = String(e.newText ?? e.new_text ?? e.new_str ?? e.replacement_content ?? "");
             const stats = computeLineDiffStats(o, n);
             oldChunks.push(o);
             newChunks.push(n);

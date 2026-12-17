@@ -228,7 +228,7 @@ pub async fn spawn_child_reviewer(
 ) -> Result<String, String> {
     spawn_child_reviewer_with_plan_reuse(app, db, parent_run_id, parent_session_id, workspace_root,
         model_id, model_tier, reasoning_effort, params, persona, custom_schema, interrupt_rx,
-        identity, None).await
+        identity, None, None).await
 }
 
 pub(crate) async fn spawn_child_reviewer_with_plan_reuse(
@@ -246,6 +246,7 @@ pub(crate) async fn spawn_child_reviewer_with_plan_reuse(
     mut interrupt_rx: watch::Receiver<u64>,
     identity: &ChildRunIdentity,
     plan_reuse: Option<&crate::agent::task_context::PlanReviewReuse>,
+    visual: Option<crate::agent::review_visual::Delivery>,
 ) -> Result<String, String> {
     crate::agent::review_control::ensure_allowed(db, parent_session_id, model_id)?;
     // 旧 checkpoint/failover 快照仍可携带已退出的 refs 和材料，只清理本次调用副本。
@@ -567,8 +568,17 @@ pub(crate) async fn spawn_child_reviewer_with_plan_reuse(
             evidence_scope_refs: evidence_scope_refs.clone(), final_fingerprint: None, execution_config: None, verify_obligations: vec![],
             evidence_since: None, parent_step_id: None, parent_step_occurrence: None,
         };
-        if let Err(error)=main_executor::start(handle.clone(), db, &child_run_id, parent_run_id, &config.model_id, reasoning_effort.clone(), program, interrupt_rx, None, None) {
-            crate::agent::execution::runtime::fail_checkpoint(db,&child_run_id,error.clone());return Err(error);
+        let visual = visual.filter(|_| {
+            purpose == Some("stage_review")
+                && execution.workspace.is_none()
+                && execution.allowed_tools.is_none()
+        });
+        if let Err(error) = main_executor::start(
+            handle.clone(), db, &child_run_id, parent_run_id, &config.model_id,
+            reasoning_effort.clone(), program, interrupt_rx, None, None, visual,
+        ) {
+            crate::agent::execution::runtime::fail_checkpoint(db, &child_run_id, error.clone());
+            return Err(error);
         }
         return Ok(child_run_id);
     }

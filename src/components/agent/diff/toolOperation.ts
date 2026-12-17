@@ -105,8 +105,9 @@ export function computeFormatStepOperation(step: AgentStepItem): StepOperationDi
     if (Array.isArray(p.edits) && p.edits.length > 0) {
         hasDiff = true;
         for (const e of p.edits) {
-            const o = String(e.oldText ?? e.old_text ?? e.old_str ?? "");
-            const n = String(e.newText ?? e.new_text ?? e.new_str ?? "");
+            if (!e || typeof e !== "object") continue;
+            const o = String(e.oldText ?? e.old_text ?? e.old_str ?? e.target_content ?? "");
+            const n = String(e.newText ?? e.new_text ?? e.new_str ?? e.replacement_content ?? "");
             const stats = computeLineDiffStats(o, n);
             deletions += stats.deletions;
             additions += stats.additions;
@@ -200,7 +201,7 @@ export function computeFormatStepOperation(step: AgentStepItem): StepOperationDi
 
     // 2. 改代码 / 编辑文件 (包含原生 local_file edit)
     if (
-        (isLocalFile && (act.startsWith("edit") || act.startsWith("modify") || targetContent !== undefined)) ||
+        (isLocalFile && (act.startsWith("edit") || act === "multi_edit" || act.startsWith("modify") || targetContent !== undefined)) ||
         t.includes("edit_file") ||
         t.includes("replace") ||
         t.includes("patch") ||

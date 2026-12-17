@@ -1,4 +1,4 @@
-//! submit_plan 编排：结构化方案提交 → Tech Lead 审查派发的一次性状态转换。
+//! 方案登记与按需送审。固定审查或修订沿用原批次提交与回收流程。
 //!
 //! 从 loop_runner 拆出：该处理器自成一条完整编排链（适用性预检 → 结构校验 →
 //! 角色卡解析 → 证据包组装 → spawn → checkpoint 一致提交），与工具派发主链解耦。
@@ -43,7 +43,7 @@ fn review_policy_inputs(
             "coordination_scope": v.coordination_scope,
             "evidence_policy": v.evidence_policy,
         })),
-        "guidance": "请审查审查方式是否覆盖任务目标、实际验证与未覆盖项。模型提出的免终审/免阶段审查不自动生效；降低独立审查强度须由人类通过固定环节配置或已有仲裁入口决定，方案批准不代替该授权。",
+        "guidance": "请审查审查方式是否覆盖任务目标、实际验证与未覆盖项。milestone 只建议中途复核，执行方选择派审时机，未派阶段审查本身不构成缺陷。模型提出的免终审不自动生效；降低独立审查强度须由人类通过固定环节配置或已有仲裁入口决定，方案批准不代替该授权。",
     })
 }
 
@@ -60,6 +60,7 @@ pub async fn handle_submit_plan(
     final_session_id: &String,
     step_id: usize,
     submission: &crate::agent::types::PlanSubmission,
+    review_question: Option<&str>,
     context: &mut crate::agent::context::SandwichContext,
     checkpoint: &mut AgentCheckpoint,
     interrupt_rx: watch::Receiver<u64>,
@@ -72,7 +73,9 @@ pub async fn handle_submit_plan(
     };
 
     // ---- 适用性门禁（纯 checkpoint 判定）----
-    let is_revision = checkpoint.plan_phase.is_approved();
+    let is_revision = checkpoint.plan_phase.is_approved()
+        && (crate::agent::plan_gate::submitted_review_active(checkpoint)
+            || checkpoint.approved_plan_summary.is_some());
     if let Some(reason) =
         crate::agent::plan_gate::submit_plan_rejection(checkpoint, submission)
     {
@@ -85,11 +88,10 @@ pub async fn handle_submit_plan(
         };
         return reject(reason, route);
     }
-    if checkpoint.stages.plan == Some(false) || checkpoint.stages.plan_review == Some(false)
-        || (checkpoint.plan_mode == crate::agent::checkpoint::PlanExecutionMode::PlanApproval
-            && checkpoint.stages.plan_review != Some(true)) {
-        return record_plan_without_review(checkpoint, submission, step_id).unwrap_or_else(|error|reject(error,"plan_liveness:submit_plan_invalid"));
-    }
+    let send = match should_review(checkpoint, review_question.is_some()) {
+        Ok(send) => send,
+        Err(reason) => return reject(reason.into(), "plan:review_disabled"),
+    };
     // DB 在途守卫：崩溃孤儿行（spawn 成功但批次未注册）也要挡住重复提交
     if crate::agent::child_reviewer::has_running_plan_children(db, parent_run_id) {
         // 披露可并行路径而非只指 wait_jobs：子任务结论产出后主循环自动注入，
@@ -106,36 +108,22 @@ pub async fn handle_submit_plan(
         };
         return reject(
             format!(
-                "【⚠️ submit_plan 已拒绝】仍有子任务在后台运行。{}子任务结论产出后会自动注入上下文——可先推进独立工作，或调用 wait_jobs 挂起等待收取结论。",
+                "【⚠️ submit_plan 已拒绝】本任务已有方案审查在后台运行。{}审查结论产出后会自动注入上下文——可先推进独立工作，或调用 wait_jobs 挂起等待收取结论。",
                 parallel_hint
             ),
             "plan_liveness:submit_plan_in_flight",
         );
     }
 
-    let review_policy = review_policy_inputs(checkpoint, submission);
-
-    // ---- Auto 模式策略预检：submit_plan 兼任「报方案拿判定」通道 ----
-    // 判定前置为正常工具结果：FastPass 直接落账放行（不派审查——白名单文件
-    // 烧一轮 tech_lead 是纯浪费）；Escalate 切换为交叉审查模式并落入下方既有
-    // 派发链（自动开启审查）；Block 直接拒绝。写入处门禁仍兜底——此处只是把
-    // 「撞上才知道要审查」换成「报方案时拿到判定回执」。
-    if checkpoint.plan_mode == crate::agent::checkpoint::PlanExecutionMode::Auto {
-        if let Some(verdict) = auto_policy_for_review_mode(checkpoint, submission, workspace_dir,
-            step_id, model_routing.stage_review_committee) {
-            return verdict;
-        }
-        // Escalate：auto_policy_verdict 已把模式切换为 CrossReview，
-        // 落入下方既有校验与 Tech Lead 派发链。
+    if !send {
+        return record_plan_without_review(checkpoint, submission, step_id)
+            .unwrap_or_else(|error| reject(error, "plan_liveness:submit_plan_invalid"));
     }
-
-    // ---- 结构校验：方案必须带来源证据，防止空想方案进入审查 ----
-    // 证据强度由任务入口分流判决驱动（evidence_policy=none/source_refs 时允许空证据），
-    // 无判决默认要求证据（旧行为）。
-    let evidence_required = checkpoint
-        .triage_verdict
-        .as_ref()
-        .map_or(true, |v| v.evidence_required());
+    let review_policy = review_policy_inputs(checkpoint, submission);
+    // An elective discussion can start with incomplete evidence. Fixed workflows
+    // retain their configured evidence policy.
+    let evidence_required = crate::agent::plan_gate::plan_discussion_required(checkpoint)
+        && checkpoint.triage_verdict.as_ref().map_or(true, |v| v.evidence_required());
     let (target_files, evidence_refs) =
         match crate::agent::plan_gate::validate_plan_submission(submission, evidence_required) {
             Ok(validated) => validated,
@@ -184,6 +172,10 @@ pub async fn handle_submit_plan(
     let focus = format!("【审查重点（方案提出，可质疑或补充）】未决问题：{}；预期验证：{}；{}",
         if questions.is_empty() { "未提供" } else { &questions },
         if verification.is_empty() { "未提供" } else { &verification }, question);
+    let focus = match review_question.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(q) => format!("【本次请重点核实】{}。{}", flatten(q), focus),
+        None => focus,
+    };
     let question: String = focus.chars().take(1900).collect();
 
     let mut evidence_excerpt = format!("【宿主审查配置（完整）】{}\n", review_policy);
@@ -521,14 +513,15 @@ pub(super) fn record_human_review_dispatch_failure(
     true
 }
 
-/// Auto 模式下 submit_plan 的策略预检：把「写入时才跑的判定」前置为正常工具结果。
-/// - FastPass → 方案落账（审计母本）+ 核准范围登记（scope drift 对账基准），
-///   返回就绪文案；不设 plan_phase=Approved——后续写入仍逐次过策略判定，
-///   申报范围内放行、未申报的高危文件照常触发升级（比"一次直通永久放行"诚实）。
-/// - Escalate → 模式切换为 CrossReview 并返回 None，由调用方落入既有校验与
-///   Tech Lead 派发链（自动开启审查，复用整套批次台账/裁决/放行仪式）。
-/// - Block   → 返回拒绝结果（危险命令黑名单级）。
-/// 返回 Some = 终态答复；None = 继续走正常审查派发。
+fn should_review(cp: &AgentCheckpoint, requested: bool) -> Result<bool, &'static str> {
+    if cp.stages.plan == Some(false) || cp.stages.plan_review == Some(false) {
+        if requested { return Err("本任务已关闭正式方案或方案审查，本次未派审。"); }
+        return Ok(false);
+    }
+    Ok(requested || crate::agent::plan_gate::plan_discussion_required(cp)
+        || crate::agent::plan_gate::submitted_review_active(cp))
+}
+
 pub(crate) fn record_plan_without_review(checkpoint: &mut AgentCheckpoint, submission: &crate::agent::types::PlanSubmission, step_id: usize) -> Result<DispatchResult,String> {
     if checkpoint.plan_gate_projection().blocking_count > 0 {
         return Err("已有方案审查阻塞尚未核销；关闭后续自动审查不撤销该结论。".into());
@@ -536,7 +529,7 @@ pub(crate) fn record_plan_without_review(checkpoint: &mut AgentCheckpoint, submi
     let (targets, _) = crate::agent::plan_gate::validate_plan_submission(submission, false)?;
     if let Some(verdict) = checkpoint.triage_verdict.as_mut() {
         // Saving a plan without a plan reviewer can still enable stage review.
-        verdict.apply_plan_review_overrides("", &submission.stage_review_mode);
+        verdict.apply_plan_review_overrides(&submission.final_review_mode, &submission.stage_review_mode);
     }
     checkpoint.submitted_plan=Some(submission.clone());
     checkpoint.submitted_plan_step=Some(step_id);
@@ -551,92 +544,15 @@ pub(crate) fn record_plan_without_review(checkpoint: &mut AgentCheckpoint, submi
         checkpoint.plan_review_dispatch_failures.clear();
         checkpoint.plan_reviewer_consumed=true;
     } else {
-        checkpoint.plan_phase=crate::agent::checkpoint::PlanPhase::Approved;
-        if !targets.is_empty() { checkpoint.approved_target_files=Some(targets); }
+        // A plan is a declaration of scope, not a reviewer decision or a write permit.
+        checkpoint.approved_target_files = (!targets.is_empty()).then_some(targets);
     }
-    Ok(DispatchResult {view:None,success:true,stdout:"方案已保存；按配置不自动派发方案审查，未产生审查通过结论。".into(),stderr:String::new(),route:"plan:recorded_without_review".into()})
-}
-
-fn auto_policy_for_review_mode(
-    checkpoint: &mut AgentCheckpoint, submission: &crate::agent::types::PlanSubmission,
-    workspace: &Path, step: usize, committee: bool,
-) -> Option<DispatchResult> {
-    if crate::agent::plan_gate::plan_discussion_required(checkpoint) { return None; }
-    let mut probe = checkpoint.clone();
-    let verdict = auto_policy_verdict(&mut probe, submission, workspace, step);
-    if committee && verdict.as_ref().is_some_and(|v|v.route == "plan_gatekeeper:auto_preflight_fast_pass") {
-        return None;
-    }
-    *checkpoint = probe;
-    verdict
-}
-
-fn auto_policy_verdict(
-    checkpoint: &mut AgentCheckpoint,
-    submission: &crate::agent::types::PlanSubmission,
-    workspace_dir: &Path,
-    step_id: usize,
-) -> Option<DispatchResult> {
-    let target_files: Vec<String> = submission
-        .target_files
-        .iter()
-        .map(|f| f.trim().to_string())
-        .filter(|f| !f.is_empty())
-        .collect();
-    let policy = crate::agent::agent_policy::PolicyConfig::load_from_workspace_or_default(
-        Some(workspace_dir),
-    );
-    // 方案级判定只评文件——具体 shell 命令到写入那一步才出现，由写入门禁逐条评估。
-    let decision = crate::agent::agent_policy::evaluate_plan_policy(
-        &policy,
-        &target_files,
-        &[],
-        &submission.plan_summary,
-    );
-    checkpoint.policy_decision_summary = Some(decision.summary());
-    match decision {
-        crate::agent::agent_policy::PolicyDecision::FastPass { reason } => {
-            checkpoint.submitted_plan = Some(submission.clone());
-            checkpoint.submitted_plan_step = Some(step_id);
-            if !target_files.is_empty() && checkpoint.approved_target_files.is_none() {
-                checkpoint.approved_target_files = Some(target_files);
-            }
-            Some(DispatchResult { view: None,
-                success: true,
-                stdout: format!(
-                    "【✅ 方案预检通过：无需审查】\n判定: {}\n\
-                     已申报文件可直接写入；写入超出申报范围的文件时门禁仍会重新判定。",
-                    reason
-                ),
-                stderr: String::new(),
-                route: "plan_gatekeeper:auto_preflight_fast_pass".to_string(),
-            })
-        }
-        crate::agent::agent_policy::PolicyDecision::EscalateToReview {
-            reason,
-            matched_pattern,
-            suggested_roles,
-        } => {
-            println!(
-                "[plan_gate] auto submit_plan 升级审查: {} (规则 {}, 建议角色: {})",
-                reason,
-                matched_pattern,
-                suggested_roles.join(", ")
-            );
-            checkpoint.set_execution_mode(
-                crate::agent::checkpoint::PlanExecutionMode::CrossReview,
-            );
-            None
-        }
-        crate::agent::agent_policy::PolicyDecision::Block { reason } => {
-            Some(DispatchResult { view: None,
-                success: false,
-                stdout: String::new(),
-                stderr: format!("【安全策略强力阻断】\n{}", reason),
-                route: "plan_gatekeeper:policy_blocked".to_string(),
-            })
-        }
-    }
+    let hint = if checkpoint.plan_mode == crate::agent::checkpoint::PlanExecutionMode::PlanApproval {
+        "待人工批准。"
+    } else if should_review(checkpoint, true).is_ok() {
+        "可直接推进，有疑问时用 request_plan_review 送审当前方案。"
+    } else { "本任务未启用方案审查。" };
+    Ok(DispatchResult {view:None,success:true,stdout:format!("方案已保存，未派发方案审查。{hint}"),stderr:String::new(),route:"plan:recorded_without_review".into()})
 }
 
 #[cfg(test)]
@@ -653,79 +569,56 @@ mod tests {
         cp
     }
 
-    /// FastPass：白名单文件方案 → 返回"无需审查"就绪回执，方案与核准范围落账，
-    /// 但不预支 plan_phase=Approved——后续写入仍逐次过策略判定。
     #[test]
-    fn auto_submit_plan_fast_pass_returns_ready_verdict_without_review() {
+    fn complex_plan_can_be_recorded_revised_and_reviewed_later() {
         let mut cp = auto_checkpoint();
-        let submission = PlanSubmission {
-            plan_summary: "补充 README 的构建说明段落".to_string(),
-            target_files: vec!["docs/README.md".to_string()],
+        let mut v = crate::agent::triage::TriageVerdict::fallback("offline");
+        v.fallback = None;
+        v.route = "expert_panel".into();
+        cp.triage_verdict = Some(v);
+        let mut plan = PlanSubmission {
+            plan_summary: "评估范围".into(),
+            target_files: vec!["src-tauri/src/agent/plan_submit.rs".into()],
             ..Default::default()
         };
-        let res = auto_policy_verdict(&mut cp, &submission, Path::new("/tmp"), 7)
-            .expect("whitelisted files must fast-pass");
-        assert!(res.success, "{}", res.stderr);
-        assert!(res.stdout.contains("无需审查"));
-        assert!(cp.submitted_plan.is_some());
-        assert_eq!(cp.submitted_plan_step, Some(7));
-        assert_eq!(
-            cp.approved_target_files.as_deref(),
-            Some(&["docs/README.md".to_string()][..])
-        );
-        assert!(!cp.plan_phase.is_approved(), "直通判定不提前放行整轮写入");
-    }
-
-    /// Escalate：高危文件 → 返回 None 落入既有 Tech Lead 派发链，模式切换为审查。
-    #[test]
-    fn auto_submit_plan_escalate_flips_mode_to_cross_review() {
-        let mut cp = auto_checkpoint();
-        let submission = PlanSubmission {
-            plan_summary: "重构 submit_plan 的提交判定流程".to_string(),
-            target_files: vec!["src-tauri/src/agent/plan_submit.rs".to_string()],
-            ..Default::default()
-        };
-        let res = auto_policy_verdict(&mut cp, &submission, Path::new("/tmp"), 7);
-        assert!(res.is_none(), "src-tauri/** 高危文件必须落入审查派发链");
-        assert_eq!(cp.plan_mode, PlanExecutionMode::CrossReview);
-    }
-
-    /// 空 target_files（只读交付方案）→ FastPass，但不登记核准范围。
-    #[test]
-    fn auto_submit_plan_empty_targets_fast_pass_without_scope() {
-        let mut cp = auto_checkpoint();
-        let submission = PlanSubmission {
-            plan_summary: "纯只读分析报告，不改动任何文件".to_string(),
-            target_files: vec![],
-            ..Default::default()
-        };
-        let res = auto_policy_verdict(&mut cp, &submission, Path::new("/tmp"), 7)
-            .expect("empty targets must fast-pass");
-        assert!(res.success);
+        assert!(!should_review(&cp, false).unwrap());
+        record_plan_without_review(&mut cp, &plan, 7).unwrap();
+        assert!(!cp.plan_phase.is_approved());
+        assert_eq!(cp.plan_mode, PlanExecutionMode::Auto);
+        assert!(cp.plan_review_batch_id.is_none());
+        plan.plan_summary = "改为只读调查".into();
+        plan.target_files.clear();
+        record_plan_without_review(&mut cp, &plan, 8).unwrap();
+        assert_eq!(cp.submitted_plan_step, Some(8));
+        cp.stages.plan = Some(true);
+        assert!(!cp.plan_gate_projection().plan_required, "仅登记完成后交回执行工位");
         assert!(cp.approved_target_files.is_none());
+        assert!(should_review(&cp, true).unwrap());
+        let mut restored: AgentCheckpoint = serde_json::from_value(serde_json::to_value(&cp).unwrap()).unwrap();
+        let mut context = crate::agent::context::SandwichContext::new("system".into(), "goal".into());
+        restored.resume_failed_task(&mut context, "继续");
+        assert!(!should_review(&restored, false).unwrap());
+        assert!(context.turns_history.iter().any(|msg| msg.content.as_str()
+            .is_some_and(|t| t.contains("【已登记方案】"))));
+        cp.plan_review_batch_id = Some("batch".into());
+        cp.plan_review_expected_count = 1;
+        assert!(should_review(&cp, false).unwrap(), "修订不得绕过已派出的审查");
     }
 
     #[test]
-    fn explicit_committee_cannot_fast_pass_a_formally_submitted_plan() {
+    fn registration_review_and_human_approval_are_independent() {
         let mut cp = auto_checkpoint();
-        let submission = PlanSubmission { plan_summary:"只读评估方案但用户明确要求多人审查".into(), ..Default::default() };
-        assert!(auto_policy_for_review_mode(&mut cp,&submission,Path::new("/tmp"),3,true).is_none());
-        assert!(cp.submitted_plan.is_none(),"进入派发前不能提前落免审状态");
-        assert_eq!(cp.plan_mode,PlanExecutionMode::Auto,"人数选择不顺带改变阶段审查模式");
-        assert!(auto_policy_for_review_mode(&mut cp,&submission,Path::new("/tmp"),3,false).is_some());
+        cp.stages.plan = Some(true);
+        assert!(!should_review(&cp, false).unwrap());
+        cp.stages.plan_review = Some(true);
+        assert!(should_review(&cp, false).unwrap());
+        cp.stages.plan_review = Some(false);
+        assert!(should_review(&cp, true).is_err());
+        cp.stages.plan_review = None;
+        cp.plan_mode = PlanExecutionMode::CrossReview;
+        assert!(should_review(&cp, false).unwrap());
+        cp.plan_mode = PlanExecutionMode::PlanApproval;
+        assert!(!should_review(&cp, false).unwrap());
+        assert!(crate::agent::plan_gate::formal_plan_required(&cp));
     }
-    #[test]
-    fn complex_readonly_submission_does_not_fast_pass_selected_discussion() {
-        let mut cp = auto_checkpoint();
-        let submission = PlanSubmission { plan_summary:"跨模块测试范围、步骤和验收标准".into(), ..Default::default() };
-        let mut verdict = crate::agent::triage::TriageVerdict::fallback("offline");
-        verdict.fallback=None;
-        cp.triage_verdict=Some(verdict.clone());
-        assert!(auto_policy_for_review_mode(&mut cp,&submission,Path::new("/tmp"),3,false).is_none());
-        assert!(cp.submitted_plan.is_none(), "review dispatch owns the plan commit");
-        assert_eq!(cp.plan_mode,PlanExecutionMode::Auto);
-        verdict.route="direct".into();cp.triage_verdict=Some(verdict);
-        assert!(auto_policy_for_review_mode(&mut cp,&submission,Path::new("/tmp"),3,false).is_some());
-    }
-
 }

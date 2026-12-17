@@ -574,6 +574,7 @@ fn review(blocking: bool) -> ReviewResult {
     r.diff_hash = "same-material".into();
     if blocking {
         r.blocking_issues.push(BlockingIssue {
+            correction: false,
             file: "src/a.rs".into(),
             issue: "真实缺陷".into(),
             requirement: "修复后重新验证".into(),
@@ -597,20 +598,14 @@ fn reviewed_flag_and_retry_count_never_erase_remaining_facts() {
         verification_receipt(true, c.change_verification.as_ref(), &[]),
         ReceiptVerification::Pending
     );
-    for retries in [0, 1, 2, 3, 100] {
-        assert!(!review_acceptance(&review(true), retries, false).is_accepted());
-    }
+    assert!(!review_acceptance(&review(true)).is_accepted());
 }
 #[test]
-fn human_arbitration_is_explicit_and_never_converts_service_failure_to_pass() {
-    assert!(!review_acceptance(&review(true), 2, true).is_accepted());
-    assert!(matches!(
-        review_acceptance(&review(true), 3, true),
-        ReceiptReview::DeliveredWithWarnings { .. }
-    ));
-    assert!(review_acceptance(&review(false), 0, false).is_accepted());
+fn acceptance_depends_on_the_verdict_alone() {
+    assert!(!review_acceptance(&review(true)).is_accepted());
+    assert!(review_acceptance(&review(false)).is_accepted());
     let failed = ReviewResult::failed_open("401 / timeout", "model", "hash");
-    assert!(!review_acceptance(&failed, 100, true).is_accepted());
+    assert!(!review_acceptance(&failed).is_accepted());
 }
 #[test]
 fn verifier_failure_is_not_overridden_by_an_older_verified_claim() {
@@ -682,7 +677,7 @@ fn successful_review_does_not_consume_a_stop_signal_as_completion() {
     let (tx, rx) = watch::channel(0);
     let generation = *rx.borrow();
     assert!(!interrupted_since(&rx, generation));
-    let accepted = review_acceptance(&review(false), 0, false);
+    let accepted = review_acceptance(&review(false));
     assert!(accepted.is_accepted());
     tx.send(1).unwrap();
     assert!(interrupted_since(&rx, generation));
@@ -1120,7 +1115,7 @@ async fn user_takes_over_unavailable_final_review_on_resume_without_waiving_chec
         cp.stages.stage_review = Some(true);
         cp.last_review_result = Some(ReviewResult::failed_open("所有配置的审查模型均不可用", "mock", "diff"));
         if preserve_blocker {
-            cp.last_final_review_blockers.push(BlockingIssue { file: "report.txt".into(), issue: "缺少已知验证证据".into(), requirement: "补充证据".into() });
+            cp.last_final_review_blockers.push(BlockingIssue { correction: false, file: "report.txt".into(), issue: "缺少已知验证证据".into(), requirement: "补充证据".into() });
         }
         cp.mark_failed("任务已停止".into(), &c);
         save_checkpoint(&mock.db, &mut cp).unwrap();
@@ -1172,16 +1167,62 @@ async fn complex_readonly_finish_cannot_skip_selected_discussion() {
     let app=tauri::test::mock_app();let (_tx,mut rx)=watch::channel(0);
     let inst=serde_json::from_value(json!({"tool":"finish","params":{"summary":"测试报告"}})).unwrap();
     let routing=ModelRoutingConfig::default();let baseline=GitBaseline::non_git();
+    let ordinary=evaluate_completion(app.handle(),&db,&mut c,&mut cp,"run","session",1,&workspace,&baseline,Utc::now(),&routing,&mut rx,&inst,CompletionMode::Finish,true,false).await;
+    assert!(ordinary.receipt.is_ready(), "入口建议不强制只读任务讨论");
+    cp.stages.plan_review = Some(true);
     for state in 0..3 {
         if state>0 {cp.submitted_plan=Some(serde_json::from_value(json!({"plan_summary":"范围、方法和验证标准","target_files":[]})).unwrap());}
         if state==2 {cp.plan_phase=PlanPhase::Approved;}
         let evaluation=evaluate_completion(app.handle(),&db,&mut c,&mut cp,"run","session",2,&workspace,&baseline,Utc::now(),&routing,&mut rx,&inst,CompletionMode::Finish,true,false).await;
         assert_eq!(evaluation.receipt.is_ready(),state==2,"state {state}: {:?}",evaluation.receipt);
     }
-    cp.submitted_plan=None;cp.plan_phase=PlanPhase::Exploring;cp.stages.plan=Some(false);
+    cp.submitted_plan=None;cp.plan_phase=PlanPhase::Exploring;cp.stages.plan=Some(false);cp.stages.plan_review=None;
     let evaluation=evaluate_completion(app.handle(),&db,&mut c,&mut cp,"run","session",3,&workspace,&baseline,Utc::now(),&routing,&mut rx,&inst,CompletionMode::Finish,true,false).await;
     assert!(evaluation.receipt.is_ready(),"explicit off remains effective: {:?}",evaluation.receipt);
     std::fs::remove_dir_all(workspace).unwrap();
+}
+
+#[tokio::test]
+async fn approved_plan_does_not_waive_later_corrections_or_defects() {
+    use crate::agent::child_reviewer::retirement_tests::MockReviewer;
+    let mock = MockReviewer::new(vec![
+        json!({"verdict":"passed","score":90,"blocking_issues":[],"summary":"范围夸大",
+            "correction_issues":[{"file":"摘要","issue":"只支持身份证却声称支持姓名","requirement":"纠正摘要"}]}),
+        json!({"verdict":"rejected","score":40,"summary":"另有逻辑缺陷",
+            "blocking_issues":[{"file":"过滤","issue":"空值时出错","requirement":"修复空值处理"}]}),
+        json!({"verdict":"passed","score":92,"blocking_issues":[],"summary":"已核对",
+            "nit_issues":[{"file":"摘要","suggestion":"可更简短"}]}),
+    ]).await;
+    let w = mock.root.join("workspace");
+    std::fs::create_dir_all(&w).unwrap();
+    let baseline = GitBaseline::capture(&w);
+    std::fs::write(w.join("report.md"), "按身份证过滤").unwrap();
+    let mut c = context();
+    c.record_side_effect(1, "local_file".into(), "report.md".into());
+    c.change_verification = Some(ChangeVerification {
+        status: "waived".into(), evidence_refs: vec![], waived_reason: Some("终审核对报告".into()),
+    });
+    let mut cp = checkpoint(&c);
+    cp.apply_explicit_plan_decision(&mock.db, &mut c, true, "只按身份证过滤", "批准方案");
+    cp.reviewer_retry_count = 3;
+    let mut routing = ModelRoutingConfig::default();
+    routing.role_models.insert("reviewer".into(), "mock".into());
+    let app = tauri::test::mock_app();
+    let (_tx, mut rx) = watch::channel(0);
+    let start = Utc::now() - chrono::Duration::seconds(1);
+    for (i, summary) in ["按姓名和身份证过滤", "按身份证过滤", "按身份证过滤，空值已核对"].iter().enumerate() {
+        let inst = serde_json::from_value(json!({"tool":"finish","params":{"summary":summary}})).unwrap();
+        let evaluation = evaluate_completion(app.handle(), &mock.db, &mut c, &mut cp,
+            "run", "session", 10+i, &w, &baseline, start, &routing, &mut rx, &inst,
+            CompletionMode::Finish, true, false).await;
+        assert_eq!(evaluation.receipt.is_ready(), i == 2, "{:?}", evaluation.receipt);
+        if i < 2 {
+            let finding = &cp.last_final_review_blockers[0];
+            assert_eq!(finding.correction, i == 0);
+            assert!(evaluation.receipt.blockers.join(" ").contains(finding.label()));
+        }
+    }
+    assert_eq!(mock.requests.lock().unwrap().len(), 3);
 }
 
 #[tokio::test]

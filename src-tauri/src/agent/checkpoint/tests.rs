@@ -830,7 +830,7 @@
         cp.approved_plan_summary = Some("用户批准了案件导出方案".to_string());
         let full_text = cp.human_waiver_text().unwrap();
         assert!(full_text.contains("方案裁决: 用户批准了案件导出方案"));
-        assert!(full_text.contains("人工特赦: 保留本地 if(true) 调试放行，直接交付"));
+        assert!(full_text.contains("过程裁决: 保留本地 if(true) 调试放行，直接交付"));
     }
 
     #[test]

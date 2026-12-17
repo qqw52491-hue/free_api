@@ -364,8 +364,8 @@ function normalizeUsage(payload: Record<string, unknown>): AgentTokenUsage | nul
     const contextWindow = numberOrUndefined(usage.context_window ?? usage.contextWindow ?? usage.max_tokens);
     if (total === undefined) return null;
     const prompt = numberOrUndefined(usage.prompt_tokens ?? usage.prompt) ?? 0;
-    const cached = numberOrUndefined(usage.cached_tokens ?? usage.cached) ?? 0;
-    const cacheHitRate = numberOrUndefined(usage.cache_hit_rate ?? usage.cacheHitRate) ?? (prompt > 0 ? (cached / prompt) * 100 : 0);
+    const cached = numberOrUndefined(usage.cached_tokens ?? usage.cached);
+    const cacheHitRate = numberOrUndefined(usage.cache_hit_rate ?? usage.cacheHitRate) ?? (prompt > 0 && cached !== undefined ? (cached / prompt) * 100 : undefined);
     return {
         prompt_tokens: prompt,
         completion_tokens: numberOrUndefined(usage.completion_tokens ?? usage.completion) ?? 0,
@@ -767,64 +767,28 @@ export function useAgentSession(sessionId: string, options?: UseAgentSessionOpti
     const failedToolCount = computed(() => steps.value.filter((item) => item.status === "failed").length);
 
     const sessionTelemetry = computed<AgentSessionTelemetry>(() => {
+        if (runTerminal.value && lastRunTelemetry.value) return lastRunTelemetry.value;
         const currentSteps = steps.value;
-        const lastStepWithDuration = [...currentSteps].reverse().find(s => s.durationMs !== undefined && s.durationMs >= 0);
-        const totalToolMs = currentSteps.reduce((acc, s) => acc + (s.durationMs ?? 0), 0);
+        const lastTool = [...currentSteps].reverse().find(s => s.durationMs !== undefined && s.durationMs >= 0);
         const usage = tokenUsage.value;
-
-        const promptTokens = usage?.prompt_tokens ?? 0;
-        const completionTokens = usage?.completion_tokens ?? 0;
-        const totalTokens = usage?.total_tokens ?? 0;
-        const cachedTokens = usage?.cached_tokens ?? 0;
-        const cacheHitRate = usage?.cache_hit_rate ?? (promptTokens > 0 ? (cachedTokens / promptTokens) * 100 : 0);
-        const contextWindow = usage?.context_window ?? 0;
-        const contextUsagePercent = usage?.usage_percent ?? (contextWindow > 0 ? (totalTokens / contextWindow) * 100 : 0);
-
-        const currentStepCount = Math.max(
-            activeStepNumber.value,
-            currentSteps.length,
-            (lastRunTelemetry.value?.stepCount ?? 1)
-        );
-
-        if (isRunning.value || currentSteps.length > 0 || totalTokens > 0) {
-            return {
-                stepCount: currentStepCount,
-                completedToolCount: completedToolCount.value,
-                failedToolCount: failedToolCount.value,
-                elapsedLabel: elapsedLabel.value || (lastRunTelemetry.value?.elapsedLabel ?? "00:00"),
-                actionPhase: actionPhaseText.value,
-                lastTtftMs: isRunning.value ? (liveTtft.value ?? usage?.ttft_ms ?? lastRunTelemetry.value?.lastTtftMs) : (usage?.ttft_ms ?? lastRunTelemetry.value?.lastTtftMs),
-                lastToolDurationMs: lastStepWithDuration?.durationMs ?? lastRunTelemetry.value?.lastToolDurationMs,
-                totalToolDurationMs: totalToolMs || (lastRunTelemetry.value?.totalToolDurationMs ?? 0),
-                tokensPerSecond: isRunning.value ? (liveSpeed.value ?? usage?.tokens_per_second ?? lastRunTelemetry.value?.tokensPerSecond) : (usage?.tokens_per_second ?? lastRunTelemetry.value?.tokensPerSecond),
-                promptTokens: promptTokens || (lastRunTelemetry.value?.promptTokens ?? 0),
-                completionTokens: completionTokens || (lastRunTelemetry.value?.completionTokens ?? 0),
-                totalTokens: totalTokens || (lastRunTelemetry.value?.totalTokens ?? 0),
-                cachedTokens: cachedTokens || (lastRunTelemetry.value?.cachedTokens ?? 0),
-                cacheHitRate: cacheHitRate || (lastRunTelemetry.value?.cacheHitRate ?? 0),
-                contextWindow: contextWindow || (lastRunTelemetry.value?.contextWindow ?? 0),
-                contextUsagePercent: contextUsagePercent || (lastRunTelemetry.value?.contextUsagePercent ?? 0),
-            };
-        }
-
-        if (lastRunTelemetry.value) {
-            return lastRunTelemetry.value;
-        }
-
+        const streaming = isRunning.value && !runTerminal.value;
         return {
-            stepCount: 0,
-            completedToolCount: 0,
-            failedToolCount: 0,
-            elapsedLabel: "00:00",
+            stepCount: Math.max(isRunning.value ? activeStepNumber.value : 0, currentSteps.length),
+            completedToolCount: completedToolCount.value,
+            failedToolCount: failedToolCount.value,
+            elapsedLabel: elapsedLabel.value,
             actionPhase: actionPhaseText.value,
-            totalToolDurationMs: 0,
-            promptTokens: 0,
-            completionTokens: 0,
-            totalTokens: 0,
-            cachedTokens: 0,
-            cacheHitRate: 0,
-            contextWindow: 0,
-            contextUsagePercent: 0,
+            lastTtftMs: (streaming ? liveTtft.value : null) ?? usage?.ttft_ms,
+            lastToolDurationMs: lastTool?.durationMs,
+            totalToolDurationMs: currentSteps.reduce((acc, s) => acc + (s.durationMs ?? 0), 0),
+            tokensPerSecond: (streaming ? liveSpeed.value : null) ?? usage?.tokens_per_second,
+            promptTokens: usage?.prompt_tokens ?? 0,
+            completionTokens: usage?.completion_tokens ?? 0,
+            totalTokens: usage?.total_tokens ?? 0,
+            cachedTokens: usage?.cached_tokens ?? 0,
+            cacheHitRate: usage?.cache_hit_rate,
+            contextWindow: usage?.context_window ?? 0,
+            contextUsagePercent: usage?.usage_percent ?? 0,
         };
     });
 
@@ -1165,7 +1129,8 @@ export function useAgentSession(sessionId: string, options?: UseAgentSessionOpti
 
     function belongsToActiveRun(payload: Record<string, unknown>): boolean {
         const eventRunId = toText(payload.run_id || payload.runId);
-        return !eventRunId || !activeRunId.value || eventRunId === activeRunId.value;
+        const expectedRunId = activeRunId.value ?? (awaitingRunStart ? startingDesktopRunId : null);
+        return !eventRunId || !expectedRunId || eventRunId === expectedRunId;
     }
 
     function handleRunState(payload: Record<string, unknown>) {
@@ -1524,35 +1489,8 @@ export function useAgentSession(sessionId: string, options?: UseAgentSessionOpti
 
         // 终态前归档本轮全量遥测数据
         const currentSteps = steps.value;
-        const lastStepWithDuration = [...currentSteps].reverse().find(s => s.durationMs !== undefined && s.durationMs > 0);
-        const totalToolMs = currentSteps.reduce((acc, s) => acc + (s.durationMs ?? 0), 0);
-        const usage = tokenUsage.value;
-        const promptTokens = usage?.prompt_tokens ?? 0;
-        const completionTokens = usage?.completion_tokens ?? 0;
-        const totalTokens = usage?.total_tokens ?? 0;
-        const cachedTokens = usage?.cached_tokens ?? 0;
-        const cacheHitRate = usage?.cache_hit_rate ?? (promptTokens > 0 ? (cachedTokens / promptTokens) * 100 : 0);
-        const contextWindow = usage?.context_window ?? 0;
-        const contextUsagePercent = usage?.usage_percent ?? (contextWindow > 0 ? (totalTokens / contextWindow) * 100 : 0);
-
-        lastRunTelemetry.value = {
-            stepCount: currentSteps.length || (historyRuns.value.length ? historyRuns.value[historyRuns.value.length - 1].steps.length : 0),
-            completedToolCount: completedToolCount.value,
-            failedToolCount: failedToolCount.value,
-            elapsedLabel: elapsedLabel.value,
-            actionPhase: succeeded ? "已完成" : "异常结束",
-            lastTtftMs: usage?.ttft_ms,
-            lastToolDurationMs: lastStepWithDuration?.durationMs,
-            totalToolDurationMs: totalToolMs,
-            tokensPerSecond: usage?.tokens_per_second,
-            promptTokens,
-            completionTokens,
-            totalTokens,
-            cachedTokens,
-            cacheHitRate,
-            contextWindow,
-            contextUsagePercent,
-        };
+        liveSpeed.value = null;
+        liveTtft.value = null;
 
         // 失败事件中的 finish/output 可能仍是未验收的尝试，不冒充已交付正文。
         finishOutput.value = null;
@@ -1581,6 +1519,10 @@ export function useAgentSession(sessionId: string, options?: UseAgentSessionOpti
             markCommittedDelivery(finalStep);
         }
 
+        lastRunTelemetry.value = {
+            ...sessionTelemetry.value,
+            actionPhase: succeeded ? "已完成" : "异常结束",
+        };
         scheduleResourceRefresh();
         setRunState(succeeded ? "succeeded" : "failed", message);
         appendLog(`[任务结束] ${succeeded ? "✅ 成功" : "❌ 失败"}: ${message}`);
@@ -1596,7 +1538,16 @@ export function useAgentSession(sessionId: string, options?: UseAgentSessionOpti
         if (runTerminal.value && (!reviewEvent || !reviewProgress.value.some(item => item.id === payload.review_id))) return;
         const usage = runTerminal.value ? undefined : normalizeUsage(payload);
         if (usage) {
-            tokenUsage.value = usage;
+            // Older step events repeat the request totals without its window.
+            // Keep the full request snapshot for the header and inspector.
+            const stepResult = displayEvent === "step_done" || displayEvent === "step_error";
+            if (!stepResult || usage.context_window > 0 || !tokenUsage.value?.context_window) {
+                tokenUsage.value = usage;
+            }
+            if (!stepResult) {
+                liveSpeed.value = null;
+                liveTtft.value = null;
+            }
             if (payload.step_id !== undefined && payload.step_id !== null) {
                 const stepId = Number(payload.step_id);
                 const step = getLatestStep(stepId);
@@ -1877,7 +1828,7 @@ export function useAgentSession(sessionId: string, options?: UseAgentSessionOpti
         // 等待事件不携带任务角色；未知 ID 可能是普通 shell job，不能据此虚构侦察子 Agent。
         // 已派发子 Agent 的卡片由其真实生命周期事件维护。
         if (eventType === "agent_waiting_jobs") {
-            actionPhaseText.value = "⏳ 等待后台任务完成中...";
+            actionPhaseText.value = `⏳ ${toText(payload.message).trim() || "等待后台任务完成中..."}`;
             return;
         }
 
@@ -2261,7 +2212,19 @@ export function useAgentSession(sessionId: string, options?: UseAgentSessionOpti
         }
     }
 
+    function resetRunTelemetry(keepCompleted = false) {
+        if (!keepCompleted) {
+            tokenUsage.value = null;
+            lastRunTelemetry.value = null;
+        }
+        liveSpeed.value = null;
+        liveTtft.value = null;
+        activeStepNumber.value = 1;
+        elapsedSeconds.value = 0;
+    }
+
     function clearSession(preserveReview = false) {
+        resetRunTelemetry(preserveReview);
         clearStreamDisplay();
         runTerminal.value = true;
         clearLiveShellOutput();
@@ -2278,9 +2241,6 @@ export function useAgentSession(sessionId: string, options?: UseAgentSessionOpti
         teamWorkers.value = [];
         workerPreviewStreams.clear();
         clearResources();
-        liveSpeed.value = null;
-        liveTtft.value = null;
-        activeStepNumber.value = 1;
         actionPhaseText.value = "";
         if (!preserveReview) {
             stoppedReviewIds.clear();
@@ -2299,7 +2259,6 @@ export function useAgentSession(sessionId: string, options?: UseAgentSessionOpti
         activeRunId.value = null;
         liveStepsRunId.value = null;
         stoppingRunId = null;
-        elapsedSeconds.value = 0;
         runStartedAt.value = null;
         setRunState("idle");
     }
@@ -2330,6 +2289,7 @@ export function useAgentSession(sessionId: string, options?: UseAgentSessionOpti
         const ownStart = awaitingRunStart && startingDesktopRunId === runId;
         const deferredStop = deferredStopRunId === runId;
         if (!ownStart) {
+            resetRunTelemetry();
             runGeneration++;
             stopRequested.value = false;
             stoppingRunId = null;

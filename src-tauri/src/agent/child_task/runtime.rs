@@ -82,6 +82,7 @@ fn execute(
     workspace: PathBuf,
     auto: bool,
     mode: String,
+    visual: Option<crate::agent::review_visual::Delivery>,
     delegated_context: Option<crate::agent::task_context::DelegatedContext>,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send>> {
     Box::pin(async move {
@@ -114,6 +115,7 @@ fn execute(
                 None,
                 Some(binding),
                 delegated_context,
+                visual,
             ),
         )
         .await
@@ -131,6 +133,7 @@ impl Drop for Relay {
 
 #[derive(Clone)]
 pub(crate) struct ReviewRelay {
+    pub visual: Option<crate::agent::review_visual::Delivery>,
     pub member_id: Option<String>,
     pub label: Option<String>,
     pub model: String,
@@ -276,7 +279,7 @@ pub(crate) fn spawn(
     auto: bool,
     mode: String,
     workspace_guard: Option<WorkspaceRunGuard>,
-    review: Option<ReviewRelay>,
+    mut review: Option<ReviewRelay>,
     delegated_context: Option<crate::agent::task_context::DelegatedContext>,
 ) -> Result<(), String> {
     let guard = TaskGuard::enter(binding.clone());
@@ -298,6 +301,7 @@ pub(crate) fn spawn(
     let child_id = binding.child_run.clone();
     let child_session = binding.child_session.clone();
     let parent_run = binding.parent_run.clone();
+    let visual = review.as_mut().and_then(|relay| relay.visual.take());
     let review_events = review.clone();
     let progress_db = db.clone();
     let tool_budget = crate::agent::review_tools::forensic_budget();
@@ -378,6 +382,7 @@ pub(crate) fn spawn(
                 workspace,
                 auto,
                 mode,
+                visual,
                 delegated_context,
             ),
             &binding.child_session,

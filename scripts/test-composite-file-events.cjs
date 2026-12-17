@@ -77,7 +77,31 @@ async function checkArtifactCards() {
     console.log('PASS: artifact receipts reach live and saved cards in the correct run, including legacy pipelines');
 }
 
+function checkMultiEdit() {
+    const { computeFormatStepOperation: describe } = load(path.resolve(__dirname, '../src/components/agent/diff/toolOperation.ts'));
+    const params = {action:'multi_edit',path:'batch.txt',edits:[
+        {target_content:'third',replacement_content:''},
+        {target_content:'first',replacement_content:'new'},
+    ]};
+    const view = {kind:'diff',path:params.path,start_line:2,end_line:9,ranges:[
+        {index:1,start_line:2,end_line:2}, {index:0,start_line:9,end_line:9},
+    ]};
+    const step = {id:1, tool:'local_file',action:params.action,params,view,status:'succeeded'};
+    const receipt = {tool:'local_file',params,success:true,route:'local_file:multi_edit:success',view};
+    const composite = {id:2,tool:'pipeline',status:'failed',view:{kind:'tool_results',tool_views:[receipt]}};
+    for (const item of [step,composite]) {
+        const [chip] = files(item).chips;
+        assert.equal(chip.path,params.path);
+        assert.equal(chip.oldContent,'first\n...\nthird');
+        assert.equal(chip.additions,1);
+        assert.equal(chip.deletions,2);
+    }
+    assert.equal(describe(step).badgeLabel,'修改');
+    assert.deepEqual(describe(step).diffStat,{additions:1,deletions:2});
+}
+
 async function main() {
+    checkMultiEdit();
     const s = await session('failed');
     await emit('channel-run-started', {session_id:'existing-session',run_id:'current',goal:'edit files'});
     await emit('agent-progress-existing-session', {type:'step_new',step:{id:0,tool:'pipeline',command:{commands:[]}}});

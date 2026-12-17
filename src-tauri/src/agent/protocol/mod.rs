@@ -707,7 +707,7 @@ impl DispatchEnvelope {
         workspace_root: &std::path::Path,
         interrupt_rx: tokio::sync::watch::Receiver<u64>,
     ) -> Result<String, String> {
-        self.dispatch_with_plan_reuse(app, db, workspace_root, interrupt_rx, None).await
+        self.dispatch_with_plan_reuse(app, db, workspace_root, interrupt_rx, None, None).await
     }
 
     pub(crate) async fn dispatch_with_plan_reuse(
@@ -717,6 +717,7 @@ impl DispatchEnvelope {
         workspace_root: &std::path::Path,
         interrupt_rx: tokio::sync::watch::Receiver<u64>,
         plan_reuse: Option<&crate::agent::task_context::PlanReviewReuse>,
+        visual: Option<crate::agent::review_visual::Delivery>,
     ) -> Result<String, String> {
         let final_persona = if !self.custom_schema.is_empty() {
             let instructions = self.custom_schema.render_prompt_instructions();
@@ -770,6 +771,7 @@ impl DispatchEnvelope {
                     interrupt_rx,
                     &identity,
                     plan_reuse,
+                    visual,
                 )
                 .await
             }

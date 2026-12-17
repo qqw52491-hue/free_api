@@ -83,6 +83,7 @@ pub(crate) async fn run_agent_main_loop_in_workspace_inner(
     task_start_mode: Option<crate::agent::conversation::TaskStartMode>,
     delegation: Option<crate::agent::child_task::TaskBinding>,
     delegated_context: Option<crate::agent::task_context::DelegatedContext>,
+    visual: Option<crate::agent::review_visual::Delivery>,
 ) -> Result<(), String> {
     if delegation.is_some() {
         // Children select their own execution models and personas.
@@ -735,6 +736,9 @@ pub(crate) async fn run_agent_main_loop_in_workspace_inner(
         checkpoint.stages.validate_for_new_task(Some(mode.as_str()))?;
     }
     let review_program = crate::agent::child_reviewer::main_executor::load(state.inner(), &run_id)?;
+    if let Some(delivery) = visual.filter(|_| review_program.is_some() && delegation.is_some()) {
+        delivery.inject(&mut context);
+    }
     let ordinary_child = delegation.is_some() && review_program.is_none();
     context.add_host_feedback(&if review_program.is_some() {
         "【当前审查职责】只读取证并交回审查结果；不能实施修改或再次委派。父任务流程配置见审查材料，内部防递归配置不改变父任务设置。".to_string()
@@ -978,17 +982,17 @@ pub(crate) async fn run_agent_main_loop_in_workspace_inner(
             });
         }
         // 入口调查参考：供执行模型定位，后续证据可修正；非方案路由不注入。
-        if verdict.requires_plan_gate() && checkpoint.stages.plan != Some(false) {
+        if verdict.is_complex_route() && checkpoint.stages.plan != Some(false) {
             if let Some(brief) = verdict.investigation_brief_text() {
                 let investigation_hint = if delegation.is_some() {
                     "本轮由当前子任务调查并定稿；可按任务需要在宿主层级与权限范围内派发普通子任务。正式审查与同树消息通信仍可使用。"
                 } else {
-                    "先按任务需要调查环境和材料。范围明确、可独立交回证据的问题可派给 worker，主任务核对证据并定稿；无需为分工而派发。普通角色可在共享工作区并行，相关任务由主 Agent 协调；逐项核对实际受理回执，结果通过 wait_jobs 或信箱回收。创意类可返工的歧义可在方案中写明假设；证据成熟后 submit_plan，沿用现有方案审查流程。"
+                    "先按任务需要调查环境和材料。范围明确、可独立交回证据的问题可派给 worker，主任务核对证据并定稿；无需为分工而派发。普通角色可在共享工作区并行，相关任务由主 Agent 协调；逐项核对实际受理回执，结果通过 wait_jobs 或信箱回收。创意类可返工的歧义可在方案中写明假设；自动模式可直接推进，按需用 submit_plan 登记方案，需讨论时再 request_plan_review。"
                 };
                 context.turns_history.push(crate::agent::context::ChatMessage {
                     role: "user".to_string(),
                     content: json!(format!(
-                        "【🧭 入口调查参考（入口分流给出）】\n{}\n{}\n【审查方式随方案选择】submit_plan 可填写 final_review_mode（mechanical_only|artifact_quality|code_review|operational_verification|panel）。视频/动画/PPT/页面/报表等成品用 artifact_quality（终审员可对视频抽帧、对页面/PPT 截图核对内容）。跨模块测试和运行验证可选 operational_verification，核对实际命令、回执和未覆盖项。入口已选择机械校验的简单任务可沿用 mechanical_only。自动阶段审查沿用入口选择；stage_review_mode=milestone 启用按实际写入阈值触发的自动阶段审查。需要立即复核某个具体问题时，调用 child_reviewer，在 params 填 \"review_purpose\": \"ad_hoc\" 并提供问题和证据。用户固定设置优先，放宽已选的独立终审、多人终审或 milestone 由人工决定。\n【非代码产物（视频/PPT/表格/报告等）的方案要求】产出文件时 target_files 填真实产出路径；仅对话报告、只读调查或测试任务可填 []；方案须写明产物规格、分步清单、每步可核对的验证方式与关键假设；验证以真实打开/渲染/检查产物内容为准，不要只确认文件存在。",
+                        "【🧭 入口调查参考（入口分流给出）】\n{}\n{}\n【审查方式随方案选择】submit_plan 可填写 final_review_mode（mechanical_only|artifact_quality|code_review|operational_verification|panel）。视频/动画/PPT/页面/报表等成品用 artifact_quality（终审员可对视频抽帧、对页面/PPT 截图核对内容）。跨模块测试和运行验证可选 operational_verification，核对实际命令、回执和未覆盖项。入口已选择机械校验的简单任务可沿用 mechanical_only。stage_review_mode=milestone 表示建议中途复核。文件数只作提醒，是否以及何时调用 request_stage_review 由你决定。需要立即复核某个具体问题时，调用 child_reviewer，在 params 填 \"review_purpose\": \"ad_hoc\" 并提供问题和证据。用户固定设置优先，放宽已选的独立终审、多人终审或 milestone 由人工决定。\n【如需登记非代码产物方案】产出文件时 target_files 填真实产出路径；仅对话报告、只读调查或测试任务可填 []；方案须写明产物规格、分步清单、每步可核对的验证方式与关键假设；验证以真实打开/渲染/检查产物内容为准，不要只确认文件存在。",
                         brief, investigation_hint
                     )),
                 });
@@ -1021,7 +1025,7 @@ pub(crate) async fn run_agent_main_loop_in_workspace_inner(
                         session_id: &final_session_id,
                         step_id: 0,
                         gate: "triage",
-                        route: "triage:stage_review_disabled",
+                        route: "triage:stage_review_not_recommended",
                     },
                 );
             }
@@ -1291,7 +1295,7 @@ pub(crate) async fn run_agent_main_loop_in_workspace_inner(
             }
             // 方案已落账且自动审批已登记：不要重放已执行的提交；交给自动等待/审批接续。
             if checkpoint.auto_plan_approval_pending
-                && recovered_instruction.as_ref().is_some_and(|i| i.submit_plan.is_some()) {
+                && recovered_instruction.as_ref().is_some_and(|i| i.submit_plan.is_some() || i.get_tool().eq_ignore_ascii_case("request_plan_review")) {
                 recovered_instruction = None;
             }
         }

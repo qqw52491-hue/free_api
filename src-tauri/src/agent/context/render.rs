@@ -8,7 +8,7 @@ use crate::agent::types::TodoItem;
 /// 写入后验证的完整规则文案（静态）：首次有待闭合写入时作为一次性
 /// 历史事件注入（见 SandwichContext::ensure_rule_events）；此后尾部
 /// 只投影一行待闭合状态，不再每轮重发这段规则。
-pub(crate) const VERIFICATION_RULES_TEXT: &str = "- 写后验证建议：按任务风险选择测试或实际观测；主动验证授权已具备，无需向用户申请许可。已有有效回执可直接供终审使用，无需重复填报或重跑。\n- change_verification_update 为可选申报；如使用 verified，引用真实已完成的 step_N / output_id，宿主核对本会话、本运行及晚于最近副作用的时序。系统识别到成功验证时会自动标记为 verified；状态仍不代替证据充分性判断。\n- 缺少申报不单独阻断交付，也不自动猜命令重跑；真实验证失败仍需处理，未测范围如实披露并交终审判断。";
+pub(crate) const VERIFICATION_RULES_TEXT: &str = "- 写后验证建议：按任务风险选择测试或实际观测；主动验证授权已具备，无需向用户申请许可。已有有效回执可直接供终审使用，无需重复填报或重跑。修改影响已测行为时，针对受影响部分复测或披露未复测范围。\n- change_verification_update 为可选申报；如使用 verified，引用真实已完成的 step_N / output_id，宿主核对本会话、本运行及晚于最近副作用的时序。系统识别到成功验证时会自动标记为 verified；状态仍不代替证据充分性判断。\n- 缺少申报不单独阻断交付，也不自动猜命令重跑；真实验证失败仍需处理，未测范围如实披露并交终审判断。";
 
 /// 审查契约的闭合规则文案（静态）：契约存在时作为一次性历史事件注入；
 /// 尾部契约卡此后只渲染范围+义务清单动态值。
@@ -173,14 +173,25 @@ impl ContextRenderer {
     }
 
     fn render_plan_gate_status(gate: Option<&PlanGateProjection>) -> String {
-        const SUBMIT_PLAN_HINT: &str = r#"单独输出 {"submit_plan":{"plan_summary":"实际方案","evidence_refs":["实际读取的路径或回执"]}}。派发方案审查时，证据策略为 code_refs、operational_probes 或无分流判决，须填写实际证据引用。通常复用兼容父上下文；仅当材料完全自包含或旧历史会干扰时，可在 submit_plan 同级写 "inherit_parent_context":false，不改变审查门槛。"#;
+        const SUBMIT_PLAN_HINT: &str = r#"单独输出 {"submit_plan":{"plan_summary":"实际方案","evidence_refs":["实际读取的路径或回执"]}}。固定流程派发方案审查时，证据策略为 code_refs、operational_probes 或无分流判决，须填写实际证据引用。通常复用兼容父上下文；仅当材料完全自包含或旧历史会干扰时，可在 submit_plan 同级写 "inherit_parent_context":false，不改变审查门槛。"#;
         let Some(gate) = gate else {
             return String::new();
         };
         let ancestor_pending = gate.ancestor_plan_pending.is_some();
 
-        if gate.formal_plan_missing && gate.mode != "plan_approval" {
+        if gate.plan_review_off && gate.mode != "plan_approval" && !gate.reviewer_dispatched {
+            let hint = if gate.formal_plan_missing {
+                "【正式方案待提交】用 submit_plan 登记方案即可。"
+            } else { "按当前任务继续。" };
+            let parent = if ancestor_pending { "实际写入受上级方案门禁限制。" } else { "" };
+            return format!("【方案门禁状态】{hint}本任务已关闭方案审查。{parent}\n\n");
+        }
+        if gate.formal_plan_missing && gate.mode == "auto" {
             return format!("【正式方案待提交】可以先按需做只读取证。证据够形成方案时就提交，别等到准备交付（prepare_finish / finish）；只读任务也适用，target_files 可为 []，写清范围、做法、验收标准和未覆盖项。{SUBMIT_PLAN_HINT} 如已派发方案审查，用 wait_jobs 收回意见再推进。\n\n");
+        }
+
+        if gate.mode == "auto" && !gate.reviewer_dispatched && !gate.human_waived && !ancestor_pending {
+            return "【方案门禁状态】🚀 全自动 (auto) 按任务需要直接推进或登记方案。是否送审遵循固定设置；需要讨论已登记方案时可用 request_plan_review。\n\n".into();
         }
 
         // 1. 已批准放行分支 (Approved)
@@ -242,7 +253,7 @@ impl ContextRenderer {
             if ancestor_pending {
                 return "【方案门禁状态】🚀 全自动 (auto)（实际写入受上级方案门禁限制）\n指引: 本任务自身为全自动模式，但当前上级任务方案尚未通过，真实写入需等待上级方案通过后放行；期间可正常完成只读排查与方案阐述。\n\n".to_string();
             }
-            return "【方案门禁状态】🚀 全自动 (auto)\n指引: 完成只读排查与方案阐述后写入将自动放行；未经排查直接写入会被首轮门禁拦截。\n\n".to_string();
+            return "【方案门禁状态】🚀 全自动 (auto)\n指引: 按当前配置决定是否登记方案和送审。\n\n".to_string();
         }
 
         // 4. 交叉审查模式分支 (cross_review) —— 细分且互斥的单一活跃状态
@@ -293,6 +304,7 @@ impl ContextRenderer {
             BTreeMap::new();
         let mut others: Vec<(&String, &EvidenceReceiptEntry)> = Vec::new();
         for (key, e) in ledger.iter() {
+            if key.starts_with("location|") { continue; }
             let mut parts = key.splitn(3, '|');
             let kind = parts.next().unwrap_or("");
             let target = parts.next().unwrap_or("");
@@ -373,6 +385,7 @@ impl ContextRenderer {
 
         const MAX_LINES: usize = 20;
         let total = all_rows.len();
+        if total == 0 { return String::new(); }
         for (_, line) in all_rows.into_iter().take(MAX_LINES) {
             lines.push(line);
         }
@@ -620,7 +633,8 @@ mod tests {
     fn auto_mode_renders_compact_single_guidance() {
         let out = ContextRenderer::render_plan_gate(Some(&gate("auto", "exploring", false, false)));
         assert!(out.contains("全自动"));
-        assert!(out.contains("自动放行"));
+        assert!(out.contains("request_plan_review"));
+        assert!(!out.contains("必须先完成方案审查"));
     }
 
     #[test]

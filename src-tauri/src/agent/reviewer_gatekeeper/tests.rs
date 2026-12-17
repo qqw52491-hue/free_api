@@ -127,6 +127,7 @@ index 789..abc 100644
             verdict: "rejected".to_string(),
             score: 50,
             blocking_issues: vec![BlockingIssue {
+                correction: false,
                 file: "LicenseInterceptor.java".to_string(),
                 issue: "后门".to_string(),
                 requirement: "还原".to_string(),

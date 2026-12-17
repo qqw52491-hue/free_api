@@ -273,12 +273,15 @@ pub fn has_running_child_runs(db: &DbState, parent_run_id: &str) -> bool {
     count > 0
 }
 
-/// Formal plan admission still tracks the same children as before, excluding
-/// only explicitly registered independent reviews.
+/// Only an actual plan review can occupy plan admission. Include legacy
+/// unlabelled review rows; ordinary workers and stage reviews are independent.
 pub(crate) fn has_running_plan_children(db: &DbState, parent_run_id: &str) -> bool {
     let Ok(conn) = db.0.lock() else { return false; };
     conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM agent_child_runs WHERE parent_run_id=?1 AND status IN ('queued','running') AND COALESCE(purpose,'')!='ad_hoc')",
+        "SELECT EXISTS(SELECT 1 FROM agent_child_runs
+            WHERE parent_run_id=?1 AND status IN ('queued','running')
+              AND COALESCE(kind,'') IN ('','review','reviewer','child_reviewer')
+              AND COALESCE(purpose,'') IN ('','review','plan_review'))",
         [parent_run_id], |row| row.get(0),
     ).unwrap_or(false)
 }
@@ -296,8 +299,8 @@ pub fn has_pending_review_results(db: &DbState, parent_run_id: &str) -> bool {
                AND status IN ('succeeded', 'failed', 'cancelled', 'timed_out', 'interrupted', 'invalid_output')
                AND result_json IS NOT NULL
                AND (applied_at IS NULL OR applied_at = '')
-               AND (kind IS NULL OR kind = '' OR kind = 'review')
-               AND COALESCE(purpose,'') != 'ad_hoc'",
+               AND COALESCE(kind,'') IN ('','review','reviewer','child_reviewer')
+               AND COALESCE(purpose,'') IN ('','review','plan_review')",
             params![parent_run_id],
             |row| row.get(0),
         )

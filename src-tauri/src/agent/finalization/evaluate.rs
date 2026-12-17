@@ -16,27 +16,19 @@ pub(crate) enum CompletionMode {
 }
 
 pub(crate) struct CompletionEvaluation {
+    /// Advisory only. A wait must always be followed by fresh evaluation.
+    pub stage_wait: Vec<String>,
     pub receipt: FinalizationReceipt,
     pub review_result: Option<ReviewResult>,
 }
 
 /// “检查过”与重试次数不是验收结果。重试预算只影响修复/仲裁指引。
-pub(crate) fn review_acceptance(
-    review: &ReviewResult,
-    retries: u32,
-    human_waived: bool,
-) -> ReceiptReview {
+pub(crate) fn review_acceptance(review: &ReviewResult) -> ReceiptReview {
     if review.is_passed() {
         ReceiptReview::Passed {
             score: review.score,
             model_id: review.model_id.clone(),
             summary: review.summary.clone(),
-        }
-    } else if !review.is_service_failure() && retries >= 3 && human_waived {
-        ReceiptReview::DeliveredWithWarnings {
-            score: review.score,
-            model_id: review.model_id.clone(),
-            blocking_count: review.blocking_issues.len(),
         }
     } else {
         ReceiptReview::Failed {
@@ -56,8 +48,9 @@ pub(crate) fn acceptance_fingerprint(
 ) -> String {
     use sha2::{Digest, Sha256};
     let mut raw = json!({
-        "version": 8,
+        "version": 9,
         "current_goal": context.effective_goal(),
+        "review_images": context.review_image_key(),
         "effects": context.side_effects,
         "inherited": context.inherited_side_effects_count,
         "verification": context.change_verification,
@@ -171,6 +164,7 @@ pub(crate) async fn evaluate_completion<R: tauri::Runtime>(
         }
         if interrupted_since(interrupt_rx,generation) {blockers.push("审查已收到停止信号，未提交有效结论。".into());}
         return CompletionEvaluation {
+            stage_wait: Vec::new(),
             receipt:FinalizationReceipt {
                 handoff:true,receipt_id:uuid::Uuid::new_v4().to_string(),diff_hash:String::new(),
                 scope_revision:context.resource_scope.revision,contract_fingerprint:contract_fingerprint(context.review_contract.as_ref()),
@@ -223,7 +217,7 @@ pub(crate) async fn evaluate_completion<R: tauri::Runtime>(
             }
         }
     }
-    if crate::agent::plan_gate::reviewed_human_plan(checkpoint)
+    if checkpoint.plan_mode == crate::agent::checkpoint::PlanExecutionMode::PlanApproval
         && (!checkpoint.plan_phase.is_approved() || checkpoint.approved_plan_summary.is_none()) {
         blockers.push("当前方案仍需人工批准；Agent 方案审查不能替代 ask_human(kind: plan_approval) 的批准。".into());
     }
@@ -231,6 +225,30 @@ pub(crate) async fn evaluate_completion<R: tauri::Runtime>(
         Ok(config)=>{if let Some(blocker)=crate::agent::execution::runtime::workflow_blocker(&config,checkpoint.plan_phase.is_approved()) {blockers.push(blocker);}config.workflow.completion.as_deref()==Some("handoff")},
         Err(error)=>{blockers.push(error);false}
     };
+    let clear_before_coordination = blockers.is_empty();
+    {
+        crate::agent::agent_mailbox::coordination::kick(db);
+        let conn=db.0.lock().map_err(|e|e.to_string());
+        match conn.and_then(|conn|crate::agent::agent_mailbox::replies::pending_on(&conn,run_id)) {
+            Ok(true)=>blockers.push("已有协作执行尚未结束、消息尚未接收或结果尚未回收；请等待并回收后再交付。".into()),
+            Err(error)=>blockers.push(format!("协作状态读取失败：{error}")),
+            Ok(false)=>{}
+        }
+    }
+    match crate::agent::job_engine::running_job_finish_blockers(db, run_id) {
+        Ok(running) => blockers.extend(running),
+        Err(error) => blockers.push(format!(
+            "无法读取后台任务状态，尚未确认任务已结束：{}。请恢复任务状态读取后再提交 finish。",
+            error
+        )),
+    }
+    let coordination_count = blockers.len();
+    let stage_wait = if clear_before_coordination && !blockers.is_empty() {
+        checkpoint.stage_review_batch_id.as_deref().and_then(|batch| {
+            let conn = db.0.lock().ok()?;
+            crate::agent::agent_mailbox::replies::only_stage_reviews(&conn, run_id, batch).ok()
+        }).unwrap_or_default()
+    } else { Vec::new() };
     let manual_review = checkpoint.manual_final_review_at.is_some();
     let review_enabled = !manual_review && checkpoint.stages.final_review.unwrap_or(!handoff);
     let review_focus = crate::agent::retriage::final_review_revision(checkpoint).map(|revision| {
@@ -325,6 +343,7 @@ pub(crate) async fn evaluate_completion<R: tauri::Runtime>(
                 },
             );
             return CompletionEvaluation {
+                stage_wait,
                 receipt,
                 review_result: checkpoint.last_review_result.clone().filter(|_| checkpoint.manual_final_review_at.is_none()),
             };
@@ -458,7 +477,7 @@ pub(crate) async fn evaluate_completion<R: tauri::Runtime>(
             review = ReceiptReview::NotRequired;
             material_notices.push("按本轮配置未新增独立终审；实际验证及已有阻塞继续保留。".into());
             blockers.extend(previous_blockers.iter().map(|issue| {
-                format!("已有审查阻塞未核销：[{}] {}", issue.file, issue.issue)
+                format!("已有审查阻塞未核销：{} [{}] {}", issue.label(), issue.file, issue.issue)
             }));
         }
         if !checkpoint.stage_review_final_only.is_empty() {
@@ -472,13 +491,16 @@ pub(crate) async fn evaluate_completion<R: tauri::Runtime>(
         }
     }
     if review_enabled && blockers.is_empty() && !interrupted_since(interrupt_rx, generation) {
+        if let Some(previous) = checkpoint.review_followup(context) {
+            notices.push(previous);
+        }
         let evidence = (!host_evidence.is_empty()).then(|| host_evidence.join("\n\n"));
         let human_waivers = checkpoint.human_waiver_text();
         if !previous_blockers.is_empty() {
             let findings = previous_blockers.iter().map(|issue| {
-                format!("- [{}] {}。修复要求：{}", issue.file, issue.issue, issue.requirement)
+                format!("- {} [{}] {}。处理要求：{}", issue.label(), issue.file, issue.issue, issue.requirement)
             }).collect::<Vec<_>>().join("\n");
-            notices.push(format!("【上次有效终审的阻塞意见】\n{findings}\n请结合当前材料核对这些问题是否已解决；仍成立的缺陷继续写入 blocking_issues。"));
+            notices.push(format!("【上次有效终审的阻塞意见】\n{findings}\n请结合当前材料核对这些问题是否已解决；仍成立的缺陷写入 blocking_issues，仅需更正说法的写入 correction_issues。"));
         }
         // 指纹也可能来自技术失败。延续独立审查须有有效裁决或此前保留的阻塞。
         let mut independent_required = !previous_blockers.is_empty()
@@ -588,13 +610,7 @@ pub(crate) async fn evaluate_completion<R: tauri::Runtime>(
         }
         // 审查服务不可用只表示本次尚未取得结论：保留未就绪收据与人工处理出口，
         // 不把通道故障升级成父任务失败。多人部分不可用已由委员会按有效结论汇总。
-        review = review_acceptance(
-            &result,
-            checkpoint.reviewer_retry_count,
-            human_waivers
-                .as_deref()
-                .is_some_and(|w| !w.trim().is_empty()),
-        );
+        review = review_acceptance(&result);
         if !review.is_accepted() {
             blockers.push(review_failure_report(&result, checkpoint.reviewer_retry_count));
             if mode == CompletionMode::Finish && !result.is_service_failure() {
@@ -616,8 +632,8 @@ pub(crate) async fn evaluate_completion<R: tauri::Runtime>(
                 gate: "finish_review",
                 route: if result.is_service_failure() {
                     "finish_review:service_failure"
-                } else if matches!(review, ReceiptReview::DeliveredWithWarnings { .. }) {
-                    "finish_review:human_arbitrated"
+                } else if !result.blocking_issues.is_empty() && result.blocking_issues.iter().all(|i| i.correction) {
+                    "finish_review:correction"
                 } else if result.is_passed() {
                     "finish_review:passed"
                 } else {
@@ -638,6 +654,7 @@ pub(crate) async fn evaluate_completion<R: tauri::Runtime>(
     }
     let _ = diff_context; // 机械对账使用的同一份材料已在 collect_checks 中消费。
     CompletionEvaluation {
+        stage_wait: if blockers.len() == coordination_count { stage_wait } else { Vec::new() },
         receipt: FinalizationReceipt {
             handoff,
             receipt_id: format!("fr_{}_s{}", &run_id[..run_id.len().min(8)], step_id),
@@ -722,8 +739,8 @@ fn review_failure_report(result: &ReviewResult, retries: u32) -> String {
         .enumerate()
         .map(|(i, b)| {
             format!(
-                "{}. [{}] {}\n修复要求：{}",
-                i + 1,
+                "{}. 【{}】[{}] {}\n处理要求：{}",
+                i + 1, b.label(),
                 b.file,
                 b.issue,
                 b.requirement
@@ -736,8 +753,10 @@ fn review_failure_report(result: &ReviewResult, retries: u32) -> String {
         result.score,
         result.summary,
         issues,
-        if retries >= 3 {
-            "修复后仍可重新核验；认为意见有误或接受遗留风险时，请 ask_human 呈报上述缺陷申请仲裁。重试次数不会自动把失败变成通过。"
+        if result.blocking_issues.iter().all(|issue| issue.correction) {
+            "请按证据纠正交付文字、报告或验证范围后重新提交。无需为原说法扩展功能。有反证可随稿提交。"
+        } else if retries >= 3 {
+            "修复或补充反证后仍可重新核验。涉及需求取舍时可请用户澄清；方案批准和重试次数均不代替终审。"
         } else {
             "请补正上述缺陷或证据后重新预检/交付。"
         }
@@ -923,22 +942,6 @@ async fn collect_checks(
             ));
             }
         }
-    }
-    {
-        crate::agent::agent_mailbox::coordination::kick(db);
-        let conn=db.0.lock().map_err(|e|e.to_string());
-        match conn.and_then(|conn|crate::agent::agent_mailbox::replies::pending_on(&conn,run_id)) {
-            Ok(true)=>open_todos.push("已有协作执行尚未结束、消息尚未接收或结果尚未回收；请等待并回收后再交付。".into()),
-            Err(error)=>open_todos.push(format!("协作状态读取失败：{error}")),
-            Ok(false)=>{}
-        }
-    }
-    match crate::agent::job_engine::running_job_finish_blockers(db, run_id) {
-        Ok(blockers) => open_todos.extend(blockers),
-        Err(error) => open_todos.push(format!(
-            "无法读取后台任务状态，尚未确认任务已结束：{}。请恢复任务状态读取后再提交 finish。",
-            error
-        )),
     }
     if checkpoint.stage_review_blockers_open > 0 {
         open_todos.push(format!(

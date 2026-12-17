@@ -57,6 +57,14 @@ pub(super) async fn dispatch_child_reviewer(
                 route: "child_reviewer:invalid_model_override".into(),
             }));
         }
+        if !ad_hoc && (ctx.checkpoint.stages.plan == Some(false)
+            || ctx.checkpoint.stages.plan_review == Some(false)) {
+            return Ok(ArmOutcome::Early(DispatchResult {
+                view: None, stdout: String::new(), success: false,
+                stderr: "本任务已关闭正式方案或方案审查。仅核实具体疑问可用 review_purpose=ad_hoc。本次未派发。".into(),
+                route: "plan:review_disabled".into(),
+            }));
+        }
         let review_models = crate::agent::review_team::ReviewModels::load(
             ctx.state.inner(), ctx.final_session_id, &ctx.model_routing.disabled_role_cards,
         )?;

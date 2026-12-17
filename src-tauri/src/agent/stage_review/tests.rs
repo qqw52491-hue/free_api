@@ -3,6 +3,11 @@
     use crate::agent::child_reviewer::{ChildReviewResult, ReviewFinding};
     use crate::agent::types::TodoItem;
 
+    fn first_reminder(cp: &AgentCheckpoint, db: &DbState, context: &SandwichContext,
+        inst: &AgentInstruction, routing: &ModelRoutingConfig) -> Option<String> {
+        reminder(cp, db, context, inst, routing, (0, 0))
+    }
+
     fn approved_checkpoint() -> AgentCheckpoint {
         let context = SandwichContext::new("system".to_string(), "goal".to_string());
         let mut cp = AgentCheckpoint::new("test_run".to_string(), &context);
@@ -43,24 +48,24 @@
     }
 
     #[test]
-    fn committee_choice_does_not_add_stage_review_triggers() {
+    fn committee_choice_does_not_add_stage_review_reminders() {
         let mut context=SandwichContext::new("sys".into(),"goal".into());
         for i in 0..stage_review_max_files() { context.record_side_effect(i as usize,"edit_file".into(),format!("src/{i}.rs")); }
         let mut cp=approved_checkpoint();
         let (root,db)=mk_db("people-trigger");
         let instruction=instruction_with_todo_done();
         let one=default_routing();let mut many=one.clone();many.stage_review_committee=true;
-        assert_eq!(should_fire(&cp,&db,&context,&instruction,&one),should_fire(&cp,&db,&context,&instruction,&many));
+        assert_eq!(first_reminder(&cp,&db,&context,&instruction,&one),first_reminder(&cp,&db,&context,&instruction,&many));
         cp.set_execution_mode(PlanExecutionMode::Auto);
-        assert!(should_fire(&cp,&db,&context,&instruction,&many).is_none());
+        assert!(first_reminder(&cp,&db,&context,&instruction,&many).is_none());
         cp.set_execution_mode(PlanExecutionMode::CrossReview);
         let mut triage=crate::agent::triage::TriageVerdict::fallback("fixture");
         triage.stage_review_mode="none".into();cp.triage_verdict=Some(triage);
-        assert!(should_fire(&cp,&db,&context,&instruction,&many).is_none());
+        assert!(first_reminder(&cp,&db,&context,&instruction,&many).is_none());
         cp.stages.stage_review=Some(true);
-        assert!(should_fire(&cp,&db,&context,&instruction,&many).is_some());
+        assert!(first_reminder(&cp,&db,&context,&instruction,&many).is_some());
         cp.stages.stage_review=Some(false);
-        assert!(should_fire(&cp,&db,&context,&instruction,&many).is_none());
+        assert!(first_reminder(&cp,&db,&context,&instruction,&many).is_none());
         let _=std::fs::remove_dir_all(root);
     }
 
@@ -96,54 +101,42 @@
     }
 
     #[test]
-    fn should_fire_requires_approved_non_auto_mode_and_real_writes() {
-        let context = SandwichContext::new("system".to_string(), "goal".to_string());
-        let instruction = instruction_with_todo_done();
-        let routing = default_routing();
-        let (_db_base, _db) = mk_db("t");
-
-        // 未批准：不触发（方案审查负责批准前）
+    fn todo_and_reads_alone_never_remind() {
+        let c = SandwichContext::new("system".into(), "goal".into());
         let mut cp = approved_checkpoint();
-        let (_db_base, db) = mk_db("t");
-        cp.plan_phase = crate::agent::checkpoint::PlanPhase::Reviewing;
-        assert!(should_fire(&cp, &db, &context, &instruction, &routing).is_none());
-
-        // 全自动模式：不触发（保持原有行为）
-        let mut cp = approved_checkpoint();
-        let (_db_base, db) = mk_db("t");
-        cp.set_execution_mode(PlanExecutionMode::Auto);
-        assert!(should_fire(&cp, &db, &context, &instruction, &routing).is_none());
-
-        // 批准 + 交叉审查，但无写入：不触发
-        let cp = approved_checkpoint();
-        let (_db_base, db) = mk_db("t");
-        assert!(should_fire(&cp, &db, &context, &instruction, &routing).is_none());
-
-        // 一个写入 + todo 完成不足以触发审查
-        let mut context2 = SandwichContext::new("system".to_string(), "goal".to_string());
-        context2.record_side_effect(1, "write_file".to_string(), "a.rs".to_string());
-        let cp = approved_checkpoint();
-        let (_db_base, db) = mk_db("t");
-        assert!(should_fire(&cp, &db, &context2, &instruction, &routing).is_none());
+        let (root, db) = mk_db("todo");
+        cp.stages.stage_review = Some(true);
+        assert!(first_reminder(
+            &cp,
+            &db,
+            &c,
+            &instruction_with_todo_done(),
+            &default_routing()
+        )
+        .is_none());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
-    fn write_count_threshold_is_the_behavioral_backstop() {
-        let mut context = SandwichContext::new("system".to_string(), "goal".to_string());
-        let routing = default_routing();
-        let (_db_base, _db) = mk_db("t");
-        // 无 todo 更新的普通指令
-        let instruction = AgentInstruction::default();
-        // 阈值默认 6：写 5 个不触发
-        for i in 0..5 {
-            context.record_side_effect(i, "write_file".to_string(), format!("f{}.rs", i));
+    fn threshold_only_produces_optional_advice() {
+        let mut context = SandwichContext::new("system".into(), "goal".into());
+        let mut cp = approved_checkpoint();
+        let (root, db) = mk_db("threshold");
+        cp.stages.stage_review = Some(true);
+        let check = |context: &SandwichContext| {
+            first_reminder(&cp, &db, context, &Default::default(), &default_routing())
+        };
+        let limit = stage_review_max_files() as usize;
+        for i in 1..limit {
+            context.record_side_effect(i, "write_file".into(), format!("f{i}.rs"));
         }
-        let cp = approved_checkpoint();
-        let (_db_base, db) = mk_db("t");
-        assert!(should_fire(&cp, &db, &context, &instruction, &routing).is_none(), "5 个文件不应触发");
-        // 第 6 个触发（记账博弈兜底：模型不更新 todo 也逃不掉）
-        context.record_side_effect(6, "write_file".to_string(), "f6.rs".to_string());
-        assert!(should_fire(&cp, &db, &context, &instruction, &routing).is_some(), "达到阈值必须触发");
+        assert!(check(&context).is_none());
+        context.record_side_effect(limit, "write_file".into(), "final.rs".into());
+        let note = check(&context).unwrap();
+        assert!(note.contains("本次未派审") && note.contains("request_stage_review"));
+        assert_eq!(cp.stage_review_budget_used, 0);
+        assert!(cp.stage_review_batch_id.is_none());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -202,118 +195,124 @@
     }
 
     #[test]
-    fn shell_batch_mutations_trigger_stage_review_independently() {
-        let context = SandwichContext::new("system".to_string(), "goal".to_string());
-        let instruction = AgentInstruction::default();
-        let routing = default_routing();
-        let (_db_base, _db) = mk_db("t");
-        let cp = approved_checkpoint();
-        let (_db_base, _db) = mk_db("t");
-
-        // shell 未覆盖变更 5 个：不触发（同 todo/文件数阈值）
-        let mut cp5 = approved_checkpoint();
-        let (_db_base, db) = mk_db("t");
-        cp5.uncovered_shell_mutations = 5;
-        assert!(should_fire(&cp5, &db, &context, &instruction, &routing).is_none(), "5 个 shell 变更不应触发");
-
-        // 达到阈值 6：无 todo 推进也必须触发（防旁路的核心断言）
-        let mut cp6 = approved_checkpoint();
-        let (_db_base, db) = mk_db("t");
-        cp6.uncovered_shell_mutations = 6;
-        let reason = should_fire(&cp6, &db, &context, &instruction, &routing).unwrap();
-        assert!(reason.contains("shell"), "触发原因应标明 shell 旁路: {}", reason);
-
-        // 基线语义：派发时快照后，新增变更才计入未覆盖
-        let mut cp_baselined = approved_checkpoint();
-        let (_db_base, db) = mk_db("t");
-        cp_baselined.uncovered_shell_mutations = 10;
-        cp_baselined.stage_review_shell_baseline = 8;
-        assert!(should_fire(&cp_baselined, &db, &context, &instruction, &routing).is_none(), "基线之上的增量 2 < 6 不触发");
-        cp_baselined.uncovered_shell_mutations = 14;
-        assert!(should_fire(&cp_baselined, &db, &context, &instruction, &routing).is_some(), "基线上增量 6 触发");
-
-        let _ = cp; let _ = cp5;
+    fn shell_batch_mutations_remind_without_dispatching() {
+        let c = SandwichContext::new("system".into(), "goal".into());
+        let (root, db) = mk_db("shell");
+        let mut cp = approved_checkpoint();
+        cp.stages.stage_review = Some(true);
+        cp.stage_review_shell_baseline = 8;
+        cp.uncovered_shell_mutations = 8 + stage_review_max_files() - 1;
+        let check =
+            |cp: &AgentCheckpoint| first_reminder(cp, &db, &c, &Default::default(), &default_routing());
+        assert!(check(&cp).is_none());
+        cp.uncovered_shell_mutations += 1;
+        assert!(check(&cp).unwrap().contains("Git 探针"));
+        assert!(cp.stage_review_batch_id.is_none());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
-    fn should_fire_short_circuits_when_triage_disables_stage_review() {
+    fn auto_reminder_follows_triage_recommendation() {
         let mut context = SandwichContext::new("system".to_string(), "goal".to_string());
-        for i in 0..stage_review_max_files() { context.record_side_effect(i as usize, "write_file".into(), format!("f{i}.rs")); }
+        for i in 0..stage_review_max_files() {
+            context.record_side_effect(i as usize, "write_file".into(), format!("f{i}.rs"));
+        }
         let instruction = instruction_with_todo_done();
         let routing = default_routing();
-        let (_db_base, _db) = mk_db("t");
 
         // 判决 stage_review_mode="none"：即便写入+todo 完成也不触发
         let mut cp = approved_checkpoint();
-        let (_db_base, db) = mk_db("t");
+        let (root, db) = mk_db("auto");
         let mut verdict = crate::agent::triage::TriageVerdict::fallback("test");
+        verdict.fallback = None;
         verdict.stage_review_mode = "none".to_string();
         verdict.route = "direct".to_string();
         cp.triage_verdict = Some(verdict);
-        assert!(should_fire(&cp, &db, &context, &instruction, &routing).is_none());
+        assert!(first_reminder(&cp, &db, &context, &instruction, &routing).is_none());
 
-        // 判决 milestone：正常触发
+        // 入口建议中途复核时提示一次。
         let mut cp2 = approved_checkpoint();
-        let (_db_base, db) = mk_db("t");
+
         let mut v2 = crate::agent::triage::TriageVerdict::fallback("test");
+        v2.fallback = None;
         v2.stage_review_mode = "milestone".to_string();
         cp2.triage_verdict = Some(v2);
-        assert!(should_fire(&cp2, &db, &context, &instruction, &routing).is_some());
+        assert!(first_reminder(&cp2, &db, &context, &instruction, &routing).is_some());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
-    fn should_fire_respects_budget_inflight_and_blockers() {
-        let mut context = SandwichContext::new("system".to_string(), "goal".to_string());
-        context.record_side_effect(1, "write_file".to_string(), "a.rs".to_string());
-        let instruction = instruction_with_todo_done();
+    fn request_respects_budget_inflight_and_blockers() {
+        let (root, db) = mk_db("request-limits");
+        let mut cp = approved_checkpoint();
         let routing = default_routing();
-        let (_db_base, _db) = mk_db("t");
-
-        // 预算耗尽
-        let mut cp = approved_checkpoint();
-        let (_db_base, db) = mk_db("t");
-        cp.stage_review_budget_used = crate::agent::checkpoint::MAX_STAGE_REVIEWS;
-        assert!(should_fire(&cp, &db, &context, &instruction, &routing).is_none());
-
-        // 在途审查：台账批次成员未消费 = 在途
-        let mut cp = approved_checkpoint();
-        let (_db_base, db) = mk_db("t");
-        seed_stage_run(&db, &cp.run_id, "sb", "child-1", "stage_review", "running", false);
-        cp.stage_review_batch_id = Some("sb".to_string());
-        assert!(should_fire(&cp, &db, &context, &instruction, &routing).is_none());
-
-        // 有未解决拦截时不重复派发（等对质收敛）
-        let mut cp = approved_checkpoint();
-        let (_db_base, db) = mk_db("t");
+        assert!(request::unavailable(&cp, &db, &routing).is_none());
+        cp.stage_review_budget_used = stage_review_budget_max();
+        assert!(request::unavailable(&cp, &db, &routing)
+            .unwrap()
+            .contains("预算"));
+        cp.stage_review_budget_used = 0;
         cp.stage_review_blockers_open = 1;
-        assert!(should_fire(&cp, &db, &context, &instruction, &routing).is_none());
+        assert!(request::unavailable(&cp, &db, &routing)
+            .unwrap()
+            .contains("阻塞"));
+        cp.stage_review_blockers_open = 0;
+        seed_stage_run(
+            &db,
+            &cp.run_id,
+            "sb",
+            "child-1",
+            "stage_review",
+            "running",
+            false,
+        );
+        cp.stage_review_batch_id = Some("sb".into());
+        assert!(request::unavailable(&cp, &db, &routing)
+            .unwrap()
+            .contains("回收"));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
-    fn should_fire_respects_stage_reviewer_override_disabled_and_roles() {
+    fn reminder_respects_stage_reviewer_override_disabled_and_roles() {
         let mut context = SandwichContext::new("system".to_string(), "goal".to_string());
-        for i in 0..stage_review_max_files() { context.record_side_effect(i as usize, "write_file".into(), format!("f{i}.rs")); }
+        for i in 0..stage_review_max_files() {
+            context.record_side_effect(i as usize, "write_file".into(), format!("f{i}.rs"));
+        }
         let instruction = instruction_with_todo_done();
         let cp = approved_checkpoint();
         let (_db_base, db) = mk_db("t");
 
-        // 默认配置下：达到条件触发
+        let mut cp = cp;
+        let mut verdict = crate::agent::triage::TriageVerdict::fallback("test");
+        verdict.fallback = None;
+        cp.triage_verdict = Some(verdict);
+        // 自动模式下，入口建议复核且首次跨阈值时提醒
         let default_cfg = default_routing();
-        assert!(should_fire(&cp, &db, &context, &instruction, &default_cfg).is_some());
+        assert!(first_reminder(&cp, &db, &context, &instruction, &default_cfg).is_some());
 
         // 显式免审（"disabled" 或 "none"）：直通免审，完全不触发
         let mut disabled_cfg = default_routing();
         disabled_cfg.stage_reviewer_override = Some("disabled".to_string());
-        assert!(should_fire(&cp, &db, &context, &instruction, &disabled_cfg).is_none(), "disabled 必须直通免审");
+        assert!(
+            first_reminder(&cp, &db, &context, &instruction, &disabled_cfg).is_none(),
+            "disabled 必须直通免审"
+        );
 
         let mut none_cfg = default_routing();
         none_cfg.stage_reviewer_override = Some("None".to_string());
-        assert!(should_fire(&cp, &db, &context, &instruction, &none_cfg).is_none(), "None 必须直通免审");
+        assert!(
+            first_reminder(&cp, &db, &context, &instruction, &none_cfg).is_none(),
+            "None 必须直通免审"
+        );
 
         // 指定角色卡：依然正常触发阶段审查
         let mut custom_role_cfg = default_routing();
         custom_role_cfg.stage_reviewer_override = Some("frontend_gatekeeper".to_string());
-        assert!(should_fire(&cp, &db, &context, &instruction, &custom_role_cfg).is_some(), "指定角色卡仍应正常触发");
+        assert!(
+            first_reminder(&cp, &db, &context, &instruction, &custom_role_cfg).is_some(),
+            "指定角色卡仍应正常触发"
+        );
     }
 
     #[test]
@@ -361,7 +360,7 @@
         assert!(note.contains("拦截"), "有 regardless 拦截时必须给出解套提示");
 
         // 基线推进后：同样写入不再触发
-        assert!(should_fire(&cp, &db, &context, &instruction_with_todo_done(), &default_routing()).is_none());
+        assert!(first_reminder(&cp, &db, &context, &instruction_with_todo_done(), &default_routing()).is_none());
     }
 
     #[test]
@@ -400,7 +399,7 @@
         assert!(out.refund_pending, "infra 失败应标记待结算退款");
         assert_eq!(cp.stage_review_budget_used, 1, "回执层不再内联退款");
         assert!(cp.settle_stage_review_refund(&db), "批后统一结算完成退款");
-        // 预算退还 + 基线不动（视为未审，会重新触发）+ 不产生拦截
+        // 预算退还 + 基线不动（视为未审，可重新申请）+ 不产生拦截
         assert_eq!(cp.stage_review_budget_used, 0);
         assert_eq!(cp.stage_review_baseline_side_effects, 0);
         assert_eq!(cp.stage_review_blockers_open, 0);
@@ -987,24 +986,24 @@
         verdict.apply_plan_route_final_review_default();
         cp.triage_verdict=Some(verdict);
         let instruction = instruction_with_todo_done();
-        assert!(crate::agent::plan_gate::plan_discussion_required(&cp));
+        assert!(!crate::agent::plan_gate::plan_discussion_required(&cp));
         assert!(!record_milestones(&mut cp, 1, &instruction));
-        assert!(should_fire(&cp,&db,&c,&instruction,&default_routing()).is_none());
+        assert!(first_reminder(&cp,&db,&c,&instruction,&default_routing()).is_none());
         cp.stages.stage_review = Some(true);
-        assert!(should_fire(&cp,&db,&c,&instruction,&default_routing()).is_none());
+        assert!(first_reminder(&cp,&db,&c,&instruction,&default_routing()).is_none());
         cp.stages.stage_review = None;
         cp.triage_verdict.as_mut().unwrap().apply_plan_review_overrides("", "milestone");
         assert!(record_milestones(&mut cp, 1, &instruction));
-        assert!(should_fire(&cp,&db,&c,&instruction_with_todo_done(),&default_routing()).is_none());
+        assert!(first_reminder(&cp,&db,&c,&instruction_with_todo_done(),&default_routing()).is_none());
         cp.stage_review_pending_milestones.clear();
         // No milestone transition, no periodic review just for reading.
-        assert!(should_fire(&cp,&db,&c,&AgentInstruction::default(),&default_routing()).is_none());
+        assert!(first_reminder(&cp,&db,&c,&AgentInstruction::default(),&default_routing()).is_none());
         let mut completed = c.clone();
         completed.todo_list = instruction_with_todo_done().todo_update;
         let repeated = milestone_instruction(&completed, &instruction_with_todo_done());
-        assert!(should_fire(&cp,&db,&completed,&repeated,&default_routing()).is_none());
+        assert!(first_reminder(&cp,&db,&completed,&repeated,&default_routing()).is_none());
         cp.stages.stage_review=Some(false);
-        assert!(should_fire(&cp,&db,&c,&instruction_with_todo_done(),&default_routing()).is_none());
+        assert!(first_reminder(&cp,&db,&c,&instruction_with_todo_done(),&default_routing()).is_none());
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -1020,25 +1019,25 @@
         let transition=milestone_instruction(&c,&update);
         assert!(record_milestones(&mut cp,5,&transition));
         c.todo_list=update.todo_update.clone();
-        assert!(should_fire(&cp,&db,&c,&transition,&default_routing()).is_none());
+        assert!(first_reminder(&cp,&db,&c,&transition,&default_routing()).is_none());
         cp.refresh_context(&c);crate::agent::checkpoint::save_checkpoint(&db,&mut cp).unwrap();
         cp=crate::agent::checkpoint::load_checkpoint(&db,&cp.run_id).unwrap().unwrap();
         mark_consumed(&db,"previous","succeeded");
         let next=milestone_instruction(&c,&update);
         assert!(next.todo_update.is_empty());
-        assert!(should_fire(&cp,&db,&c,&next,&default_routing()).is_none());
+        assert!(first_reminder(&cp,&db,&c,&next,&default_routing()).is_none());
         // Failed dispatch/receipt leaves the event pending for an ordinary next step.
         cp.stage_review_milestone_cutoff=Some(5);
         mark_consumed(&db,"previous","failed");settle_milestones(&mut cp,&db);
         assert_eq!(cp.stage_review_pending_milestones.len(),1);
-        assert!(should_fire(&cp,&db,&c,&AgentInstruction::default(),&default_routing()).is_none());
+        assert!(first_reminder(&cp,&db,&c,&AgentInstruction::default(),&default_routing()).is_none());
         // A later milestone during review must not be consumed with the old one.
         assert!(record_milestones(&mut cp,6,&transition));
         mark_consumed(&db,"previous","succeeded");settle_milestones(&mut cp,&db);
         assert_eq!(cp.stage_review_pending_milestones.iter().map(|(step,_)|*step).collect::<Vec<_>>(),vec![6]);
         cp.stage_review_milestone_cutoff=Some(6);settle_milestones(&mut cp,&db);
         assert!(cp.stage_review_pending_milestones.is_empty());
-        assert!(should_fire(&cp,&db,&c,&next,&default_routing()).is_none());
+        assert!(first_reminder(&cp,&db,&c,&next,&default_routing()).is_none());
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -1048,13 +1047,13 @@
         let (root,db)=mk_db("audit-explicit");let mut cp=approved_checkpoint();
         cp.stages.plan_review=Some(false);cp.stages.stage_review=Some(true);
         assert!(cp.triage_verdict.is_none());
-        assert!(should_fire(&cp,&db,&c,&instruction_with_todo_done(),&default_routing()).is_none());
+        assert!(first_reminder(&cp,&db,&c,&instruction_with_todo_done(),&default_routing()).is_none());
         for i in 0..stage_review_max_files() {
             c.record_side_effect(i as usize, "edit_file".into(), format!("report-{i}.md"));
         }
-        assert!(should_fire(&cp,&db,&c,&instruction_with_todo_done(),&default_routing()).is_some());
+        assert!(first_reminder(&cp,&db,&c,&instruction_with_todo_done(),&default_routing()).is_some());
         cp.stages.stage_review=Some(false);
-        assert!(should_fire(&cp,&db,&c,&instruction_with_todo_done(),&default_routing()).is_none());
+        assert!(first_reminder(&cp,&db,&c,&instruction_with_todo_done(),&default_routing()).is_none());
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -1076,7 +1075,7 @@
         assert!(!cp.stage_review_in_flight(&db));
         assert!(settle_milestones(&mut cp,&db),"备用同一逻辑任务的新尝试成功后，应核销里程碑，不能要求重写原失败记录");
         assert!(cp.stage_review_pending_milestones.is_empty());
-        assert!(should_fire(&cp,&db,&c,&AgentInstruction::default(),&default_routing()).is_none());
+        assert!(first_reminder(&cp,&db,&c,&AgentInstruction::default(),&default_routing()).is_none());
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -1249,4 +1248,453 @@ fn stage_review_does_not_dispatch_roles_without_required_inputs() {
     assert_eq!(available[0].name, "general");
     assert!(notices[0].contains("scope"));
     assert!(super::stage_cards_with_available_inputs(vec![required], Some("expert")).unwrap_err().contains("scope"));
+}
+
+#[tokio::test]
+async fn finish_wait_collects_only_current_stage_and_rechecks_the_same_draft() {
+    use crate::agent::{
+        checkpoint,
+        child_receipt::ReceiptEnv,
+        finalization::{evaluate_completion, CompletionMode},
+        reviewer_gatekeeper::GitBaseline,
+    };
+    for blocking in [false, true] {
+        let (root, db) = mk_db("finish-wait");
+        let app = tauri::test::mock_app();
+        let baseline = GitBaseline::capture(&root);
+        let mut ctx = SandwichContext::new("sys".into(), "goal".into());
+        let mut cp = AgentCheckpoint::new("sess".into(), &ctx);
+        cp.stage_review_batch_id = Some("batch".into());
+        cp.stages.final_review = Some(false);
+        let run = cp.run_id.clone();
+        let routing = default_routing();
+        let (tx, mut rx) = tokio::sync::watch::channel(0);
+        let draft: AgentInstruction =
+            serde_json::from_value(json!({"tool":"finish","params":{"summary":"原交付正文"}}))
+                .unwrap();
+        let start = chrono::Utc::now();
+        macro_rules! check {
+            () => {
+                evaluate_completion(
+                    app.handle(),
+                    &db,
+                    &mut ctx,
+                    &mut cp,
+                    &run,
+                    "sess",
+                    3,
+                    &root,
+                    &baseline,
+                    start,
+                    &routing,
+                    &mut rx,
+                    &draft,
+                    CompletionMode::Finish,
+                    false,
+                    false,
+                )
+                .await
+            };
+        }
+        checkpoint::save_checkpoint(&db, &mut cp).unwrap();
+        for id in ["a", "b"] {
+            seed_stage_run(&db, &run, "batch", id, "stage_review", "running", false);
+        }
+        seed_stage_run(&db, &run, "other", "other", "plan_review", "running", false);
+        assert!(check!().stage_wait.is_empty());
+        mark_consumed(&db, "other", "succeeded");
+        cp.stage_review_blockers_open = 1;
+        assert!(check!().stage_wait.is_empty());
+        cp.stage_review_blockers_open = 0;
+        let pending = check!();
+        assert_eq!(
+            pending.stage_wait,
+            ["a", "b"],
+            "{:?}",
+            pending.receipt.blockers
+        );
+        let finish = |id: &str, findings: serde_json::Value| {
+            let result = json!({"child_run_id":id,"status":"succeeded","findings":findings,"confidence":"confirmed","evidence_refs":[],"missing_evidence":[],"duration_ms":10,"completion_tokens":2});
+            db.0.lock()
+                .unwrap()
+                .execute(
+                    "UPDATE agent_child_runs SET result_json=?1,status='succeeded' WHERE id=?2",
+                    rusqlite::params![result.to_string(), id],
+                )
+                .unwrap();
+            crate::agent::job_engine::notify_job_state_changed();
+        };
+        let env = ReceiptEnv {
+            app: None,
+            db: &db,
+            parent_run_id: &run,
+            session_id: "sess",
+            workspace_dir: &root,
+            interrupt_rx: rx.clone(),
+            reviewer_backup_model: "",
+        };
+        let delayed = async {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            finish("a", json!([]));
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            finish(
+                "b",
+                if blocking {
+                    owned_blocking()
+                } else {
+                    json!([])
+                },
+            );
+        };
+        let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(
+                wait::collect(&env, &mut cp, &mut ctx, pending.stage_wait),
+                delayed
+            )
+        })
+        .await
+        .unwrap();
+        result.unwrap();
+        let after = check!();
+        assert!(after.stage_wait.is_empty());
+        assert_eq!(
+            after.receipt.is_ready(),
+            !blocking,
+            "{:?}",
+            after.receipt.blockers
+        );
+        assert_eq!(after.receipt.finish_payload, pending.receipt.finish_payload);
+        assert_eq!(cp.stage_review_blockers_open, u32::from(blocking));
+        assert_eq!(db.0.lock().unwrap().query_row("SELECT COUNT(*) FROM agent_child_runs WHERE applied_at IS NOT NULL AND batch_id='batch'",[],|r|r.get::<_,u32>(0)).unwrap(),2);
+        drop(tx);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[test]
+fn followup_keeps_distinct_reviewers_withdrawal_and_change_boundary() {
+    let (root, db) = mk_db("followup");
+    let mut cp = approved_checkpoint();
+    cp.stage_review_batch_id = Some("owned-stage".into());
+    let mut ctx = SandwichContext::new("sys".into(), "goal".into());
+    ctx.record_side_effect(1, "edit".into(), "before.txt".into());
+    cp.stage_review_baseline_side_effects = 1;
+    ctx.record_side_effect_with_paths(9, "edit".into(), "".into(), vec!["after.txt".into()]);
+    for (run, task, attempt, withdrawn) in [
+        ("one", "A", 1, false),
+        ("two", "B", 1, false),
+        ("again", "A", 2, true),
+    ] {
+        let receipt = owned_stage_receipt(
+            &db,
+            &cp,
+            run,
+            task,
+            attempt,
+            withdrawn,
+            if withdrawn {
+                json!([])
+            } else {
+                json!([{"id":"F1","severity":"suggestion","current":format!("issue-{task}")}])
+            },
+            if withdrawn { &["F1"] } else { &[] },
+        );
+        apply_stage_receipt(&mut cp, &db, &receipt, None);
+    }
+    cp.clear_stage_review_blockers();
+    let saved: AgentCheckpoint =
+        serde_json::from_value(serde_json::to_value(&cp).unwrap()).unwrap();
+    let note = saved.review_followup(&ctx).unwrap();
+    assert!(
+        note.contains("已撤回") && note.contains("issue-B") && !note.contains("issue-A"),
+        "{note}"
+    );
+    assert!(!note.contains("before.txt") && note.contains("after.txt"));
+    let text = build_stage_evidence(&ctx, &root, None, &[note]);
+    assert!(text.contains("issue-B") && text.contains("step_9"));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn stage_wait_interrupt_leaves_reviews_and_other_job_receipts_pending() {
+    use crate::agent::{agent_mailbox::replies::only_stage_reviews, child_receipt::ReceiptEnv, job_engine};
+    let (root, db) = mk_db("stage-interrupt");
+    let mut cp = approved_checkpoint();
+    cp.stage_review_batch_id = Some("batch".into());
+    let mut ctx = SandwichContext::new("sys".into(), "goal".into());
+    let run = cp.run_id.clone();
+    seed_stage_run(&db, &run, "batch", "r", "stage_review", "running", false);
+    let targets = |batch| only_stage_reviews(&db.0.lock().unwrap(), &run, batch).unwrap();
+    assert!(targets("old").is_empty());
+    let (tx, rx) = tokio::sync::watch::channel(0);
+    let env = ReceiptEnv {
+        app: None, db: &db, parent_run_id: &run, session_id: "sess",
+        workspace_dir: &root, interrupt_rx: rx, reviewer_backup_model: "",
+    };
+    let stop = async {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        tx.send(1).unwrap();
+    };
+    let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        tokio::join!(wait::collect(&env, &mut cp, &mut ctx, targets("batch")), stop)
+    }).await.unwrap();
+    result.unwrap();
+    assert!(env.interrupt_rx.has_changed().unwrap());
+    assert_eq!(targets("batch"), ["r"]);
+    assert!(ctx.turns_history.is_empty());
+    let shell = job_engine::begin_job(&db, &run, "sess", "shell", "test", "{}").unwrap();
+    assert!(targets("batch").is_empty());
+    job_engine::finish_job(&db, &shell, "succeeded", 1, Some("result"), None).unwrap();
+    assert!(targets("batch").is_empty());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn first_stage_sees_plan_suggestions_as_reference_only() {
+    let mut cp = approved_checkpoint();
+    let ctx = SandwichContext::new("sys".into(), "goal".into());
+    cp.plan_review_deliveries.insert("reviewer".into(), serde_json::from_value(json!({
+        "confidence":"confirmed",
+        "findings":[{"id":"F1","severity":"suggestion","current":"check mobile header"}]
+    })).unwrap());
+    assert!(cp.review_followup(&ctx).unwrap().contains("check mobile header"));
+    assert!(cp.current_review_findings().is_empty());
+    cp.plan_review_deliveries.get_mut("reviewer").unwrap().withdrawn_findings.push("F1".into());
+    assert!(cp.review_followup(&ctx).is_none());
+}
+
+#[test]
+fn one_file_and_eleven_pathless_external_actions_do_not_schedule_two_file_reviews() {
+    let (root, db) = mk_db("visual-frequency");
+    let mut ctx = SandwichContext::new("sys".into(), "layout".into());
+    let mut cp = approved_checkpoint();
+    for step in 0..12 {
+        ctx.record_side_effect(step, "local_file".into(), "prior".into());
+    }
+    ctx.inherited_side_effects_count = 12;
+    for step in 12..25 {
+        if matches!(step, 12 | 18) {
+            ctx.record_side_effect_with_paths(
+                step,
+                "local_file".into(),
+                "edit".into(),
+                vec!["panel.css".into()],
+            );
+        } else {
+            ctx.record_side_effect(step, "custom/session_action".into(), "observe".into());
+        }
+    }
+    let check = |ctx: &SandwichContext, cp: &AgentCheckpoint| {
+        first_reminder(cp, &db, ctx, &Default::default(), &default_routing())
+    };
+    assert_eq!(ctx.side_effects.len(), 25);
+    cp.stages.stage_review = Some(true);
+    assert!(request::summary(&cp,&ctx).contains("1 个不同路径"));
+    assert!(check(&ctx, &cp).is_none());
+    ctx.record_side_effect_with_paths(
+        25,
+        "local_file".into(),
+        "batch".into(),
+        (1..stage_review_max_files())
+            .map(|n| format!("{n}.rs"))
+            .collect(),
+    );
+    assert!(check(&ctx, &cp).is_some());
+    let prepare: AgentInstruction =
+        serde_json::from_value(json!({"prepare_finish":{"summary":"draft"}})).unwrap();
+    assert!(first_reminder(
+        &cp,
+        &db,
+        &ctx,
+        &milestone_instruction(&ctx, &prepare),
+        &default_routing()
+    )
+    .is_none());
+    cp.stage_review_baseline_side_effects = ctx.side_effects.len() as u32;
+    assert!(check(&ctx, &cp).is_none());
+    cp.uncovered_shell_mutations = stage_review_max_files();
+    assert!(check(&ctx, &cp).is_some());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn enabled_reminds_on_new_bands_and_auto_only_on_first_recommended_crossing() {
+    let (dir, db) = mk_db("advice");
+    let mut cp = approved_checkpoint();
+    let mut c = SandwichContext::new("sys".into(), "调整页面".into());
+    let mut verdict = crate::agent::triage::TriageVerdict::fallback("test");
+    verdict.fallback = None;
+    verdict.stage_review_mode = "milestone".into();
+    cp.triage_verdict = Some(verdict);
+    let routing = default_routing();
+    let inst = instruction_with_todo_done();
+    let limit = stage_review_max_files() as usize;
+    let edit = |c: &mut SandwichContext, i: usize| {
+        c.record_side_effect_with_paths(
+            i,
+            "local_file".into(),
+            "edit".into(),
+            vec![format!("page-{i}.css")],
+        );
+    };
+    let mut enabled = Vec::new();
+    let mut auto = Vec::new();
+    for i in 1..=limit * 3 {
+        let before = (c.side_effects.len(), 0);
+        edit(&mut c, i);
+        cp.stages.stage_review = Some(true);
+        if let Some(note) = reminder(&cp, &db, &c, &inst, &routing, before) {
+            assert!(note.contains(&format!("step {i}")) && note.contains(&format!("page-{i}.css")));
+            enabled.push(i);
+        }
+        cp.stages.stage_review = None;
+        if reminder(&cp, &db, &c, &inst, &routing, before).is_some() {
+            auto.push(i);
+        }
+        let previous = (c.side_effects.len(), 0);
+        edit(&mut c, i);
+        assert!(reminder(&cp, &db, &c, &inst, &routing, previous).is_none());
+    }
+    assert_eq!(enabled, [limit, limit * 2, limit * 3]);
+    assert_eq!(auto, [limit]);
+    assert_eq!(cp.stage_review_budget_used, 0);
+    assert!(cp.stage_review_batch_id.is_none());
+    assert_eq!(
+        db.0.lock()
+            .unwrap()
+            .query_row("SELECT count(*) FROM agent_child_runs", [], |r| r
+                .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    cp.stages.stage_review = Some(true);
+    let before = (c.side_effects.len(), 0);
+    c.record_side_effect_with_paths(
+        50,
+        "local_file".into(),
+        "edit".into(),
+        (1..=limit * 4).map(|n| format!("file-{n}")).collect(),
+    );
+    assert!(reminder(&cp, &db, &c, &inst, &routing, before).is_some());
+    assert!(reminder(&cp, &db, &c, &inst, &routing, (c.side_effects.len(), 0)).is_none());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn requested_review_uses_prompt_example_and_actual_stage_batch_below_threshold() {
+    use crate::agent::{child_reviewer::retirement_tests::MockReviewer, tools::input_validation};
+    let mock = MockReviewer::new(vec![json!({"findings":[],"confidence":"confirmed",
+        "evidence_refs":[],"missing_evidence":[],"cve_refs":[],
+        "scorecard":{"correctness":90,"risk":90,"style":90,"test_coverage":null,"null_reason":"未运行"}})]).await;
+    let prompt = include_str!("../../../prompts/core_logic.md");
+    let inst = prompt
+        .split('`')
+        .filter_map(|s| serde_json::from_str::<AgentInstruction>(s).ok())
+        .find(|i| i.get_tool() == "request_stage_review")
+        .unwrap();
+    assert!(input_validation::instruction_rejection(&mock.db, &inst).is_none());
+    let question = inst.get_params()["question"].as_str().unwrap().to_owned();
+    assert!(crate::agent::prompt_assembly::build_local_tools_menu()
+        .contains("request_stage_review(question?"));
+    assert!(input_validation::validate_native(
+        "request_stage_review",
+        "",
+        &json!({"question":123})
+    )
+    .is_err());
+    let mut c = SandwichContext::new("sys".into(), "接口改动".into());
+    c.record_side_effect_with_paths(
+        1,
+        "local_file".into(),
+        "edit".into(),
+        vec!["api/special-case.ts".into()],
+    );
+    let mut cp = approved_checkpoint();
+    let mut triage = crate::agent::triage::TriageVerdict::fallback("none");
+    triage.stage_review_mode = "none".into();
+    cp.triage_verdict = Some(triage);
+    cp.stages.stage_review = Some(false);
+    cp.stages.final_review = Some(true);
+    cp.stage_review_final_only = vec!["old-finding".into()];
+    let mut routing = default_routing();
+    crate::agent::execution::runtime::bind_primary_model(&mut routing, "mock");
+    let (_tx, rx) = watch::channel(0);
+    let run = cp.run_id.clone();
+    let workspace = mock.root.join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+
+    assert!(dispatch(
+        None,
+        &mock.db,
+        &run,
+        "sid",
+        &workspace,
+        &mut cp,
+        &c,
+        &routing,
+        2,
+        &inst,
+        rx.clone()
+    )
+    .await
+    .unwrap_err()
+    .contains("关闭"));
+    assert!(mock.requests.lock().unwrap().is_empty());
+    cp.stages.stage_review = None;
+    let ids = dispatch(
+        None,
+        &mock.db,
+        &run,
+        "sid",
+        &workspace,
+        &mut cp,
+        &c,
+        &routing,
+        2,
+        &inst,
+        rx.clone(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ids.len(), 1);
+    assert_eq!(cp.stage_review_budget_used, 1);
+    assert_eq!(cp.stage_review_baseline_side_effects, 1);
+    assert_eq!(cp.stages.final_review, Some(true));
+    assert_eq!(cp.stage_review_final_only, ["old-finding"]);
+    assert!(dispatch(
+        None,
+        &mock.db,
+        &run,
+        "sid",
+        &workspace,
+        &mut cp,
+        &c,
+        &routing,
+        2,
+        &inst,
+        rx.clone()
+    )
+    .await
+    .unwrap_err()
+    .contains("回收"));
+    let (status, result) = mock.wait_terminal(&ids[0]).await;
+    assert_eq!(status, "succeeded", "{result}");
+    let requests = mock.requests.lock().unwrap();
+    let body = requests[0]["messages"].to_string();
+    assert!(body.contains(&question) && body.contains("api/special-case.ts"));
+    let row: (String, String) = mock
+        .db
+        .0
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT purpose,batch_id FROM agent_child_runs WHERE id=?1",
+            [&ids[0]],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        row,
+        ("stage_review".to_owned(), cp.stage_review_batch_id.unwrap())
+    );
 }

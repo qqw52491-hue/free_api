@@ -105,6 +105,7 @@ fn bare_review_payload_hint(value: &serde_json::Value) -> Option<&'static str> {
     let obj = value.as_object()?;
     let is_final_verdict = obj.contains_key("verdict")
         && (obj.contains_key("blocking_issues")
+            || obj.contains_key("correction_issues")
             || obj.contains_key("nit_issues")
             || obj.contains_key("summary")
             || obj.contains_key("score"));
@@ -225,7 +226,9 @@ pub fn print_debug_messages(api_messages: &[ChatMessage]) {
     for (i, msg) in api_messages.iter().enumerate() {
         let content_str = match &msg.content {
             serde_json::Value::String(s) => s.clone(),
-            other => other.to_string(),
+            other => crate::agent::review_visual::forwarded_label(other)
+                .map(str::to_owned)
+                .unwrap_or_else(|| other.to_string()),
         };
         let char_count = content_str.len();
         let preview: String = content_str.chars().take(120).collect();
@@ -279,7 +282,7 @@ pub fn log_llm_exchange_to_file(
         })
     });
 
-    let log_data = serde_json::json!({
+    let mut log_data = serde_json::json!({
         "step_id": step_id,
         "try_index": try_index,
         "model": &model_config.model_name,
@@ -298,6 +301,14 @@ pub fn log_llm_exchange_to_file(
         "messages_sent_to_model": api_messages,
     });
 
+    // Do not duplicate the executor's image data in each reviewer's debug archive.
+    if let Some(messages) = log_data["messages_sent_to_model"].as_array_mut() {
+        for message in messages {
+            if let Some(label) = crate::agent::review_visual::forwarded_label(&message["content"]) {
+                message["content"] = serde_json::Value::String(format!("{label}（审查附图已省略）"));
+            }
+        }
+    }
     logs_array.push(log_data);
 
     if let Ok(s) = serde_json::to_string_pretty(&logs_array) {
@@ -714,7 +725,8 @@ pub(crate) async fn call_llm(
                 let normalized = inst.unwrap_standalone_tool_alias();
                 let dispatch_inst = normalized.as_ref().unwrap_or(&inst);
                 let plan_submission = dispatch_inst.submit_plan.is_some();
-                let direct_reviewer = inst.get_tool().eq_ignore_ascii_case("child_reviewer");
+                let direct_reviewer = matches!(dispatch_inst.get_tool().to_ascii_lowercase().as_str(),
+                    "child_reviewer" | "request_plan_review" | "request_stage_review");
                 let preference = |value: Option<&serde_json::Value>| {
                     if crate::agent::task_context::prefer_parent_context(value) { Ok(()) }
                     else if value == Some(&serde_json::Value::Bool(false)) { Err("explicit_opt_out") }

@@ -11,6 +11,7 @@ use std::time::Instant;
 use tokio::sync::watch;
 
 pub(super) async fn run(
+    media: &super::mcp_tools::Media,
     db: &DbState,
     id: &str,
     program: &ReviewProgram,
@@ -46,6 +47,7 @@ pub(super) async fn run(
                 }
                 let params = node.get_args()?;
                 invoke_read_tool(
+                    media,
                     db,
                     id,
                     program,

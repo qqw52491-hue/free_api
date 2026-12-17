@@ -84,15 +84,15 @@ pub struct PlanGateProjection {
     /// 是否已获人工审批/豁免特批放行
     #[serde(default)]
     pub human_waived: bool,
-    /// 本 run 是否挂了重方案门（triage 判 technical_plan/expert_panel，
-    /// 或模式为 cross_review/plan_approval）。供路由把「批准前」识别为
-    /// planner 相位：强模型取证定案，批准后回落 executor 档执行。
-    /// Auto+direct 为 false——轻任务的探索期不算规划相位。
+    /// 当前是否仍需规划工位。仅登记的任务保存方案后即可切回执行工位。
     #[serde(default)]
     pub plan_required: bool,
     /// 正式方案尚未保存或经人工批准，复用交付层的判定。
     #[serde(default)]
     pub formal_plan_missing: bool,
+    /// 显式关闭后不再提示主动送审。
+    #[serde(default)]
+    pub plan_review_off: bool,
     /// 方案在无任何成功审查结论时被放行（人工批准/仲裁兜底）。
     /// 交付层据此强制披露「未经独立审查」，不许静默交付。
     #[serde(default)]
@@ -343,6 +343,8 @@ pub struct SandwichContext {
     /// serde skip：base64 载荷永不进 checkpoint。
     #[serde(skip, default)]
     pub pending_view_images: Vec<(String, String)>,
+    #[serde(skip)]
+    pub(crate) review_images: Option<std::sync::Arc<crate::agent::review_visual::Batch>>,
     /// 当前任务待办清单 (Todo items)
     pub todo_list: Vec<TodoItem>,
     /// 复杂审查、诊断或研究任务的可审计完成契约；普通任务保持 None。
@@ -520,6 +522,7 @@ impl SandwichContext {
             git_dirty_lost: Vec::new(),
             inherited_side_effects_count: 0,
             pending_view_images: Vec::new(),
+            review_images: None,
             todo_list: Vec::new(),
             review_contract: None,
             block_manager: crate::agent::target_block::BlockManager::new(),

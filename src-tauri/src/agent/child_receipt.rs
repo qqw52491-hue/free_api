@@ -792,6 +792,27 @@ mod tests {
         ).unwrap();
     }
 
+    #[test]
+    fn only_formal_review_rows_occupy_plan_admission() {
+        let (_base, db) = test_db("plan-admission");
+        for (kind, purpose, expected) in [
+            ("task", "worker", false), ("task", "", false),
+            ("review", "ad_hoc", false), ("review", "stage_review", false),
+            ("review", "rebuttal", false), ("review", "plan_review", true),
+            ("review", "review", true), ("review", "", true),
+        ] {
+            let id = format!("{kind}-{purpose}");
+            seed_run(&db, &id, &id, "batch", purpose, "running", false);
+            db.0.lock().unwrap().execute("UPDATE agent_child_runs SET kind=?1 WHERE id=?2",
+                [kind, id.as_str()]).unwrap();
+            assert_eq!(crate::agent::child_reviewer::has_running_plan_children(&db, &id), expected);
+            db.0.lock().unwrap().execute(
+                "UPDATE agent_child_runs SET status='succeeded', result_json='{}' WHERE id=?1",
+                [&id]).unwrap();
+            assert_eq!(crate::agent::child_reviewer::has_pending_review_results(&db, &id), expected);
+        }
+    }
+
     #[tokio::test]
     async fn ad_hoc_receipts_do_not_replace_formal_batch_or_approve_plan() {
         let (base, db) = test_db("ad-hoc-separate");

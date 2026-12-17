@@ -41,6 +41,19 @@ pub(crate) fn pending_on(conn: &Connection, run: &str) -> Result<bool, String> {
     if !exists {
         return Ok(false);
     }
+    if pending_messages_or_jobs(conn, run)? { return Ok(true); }
+    let outstanding_child: bool = conn.query_row(concat!(
+        "SELECT EXISTS(SELECT 1 FROM agent_child_runs
+         WHERE parent_run_id IN (", crate::agent::run_trace::task_run_ids!("?1"), ")
+           AND COALESCE(purpose,'')!='final_review'
+           AND (status IN ('queued','running') OR (result_json IS NOT NULL AND (applied_at IS NULL OR applied_at=''))))",
+    ), [run], |r| r.get(0)).map_err(|e| e.to_string())?;
+    if outstanding_child { return Ok(true); }
+    conn.query_row("SELECT EXISTS(SELECT 1 FROM agent_child_runs WHERE parent_run_id=?1 AND purpose IN (?2,'readonly_inbox') AND (status IN ('queued','running') OR applied_at IS NULL OR applied_at=''))",
+        params![run, PURPOSE], |r| r.get(0)).map_err(|e| e.to_string())
+}
+
+fn pending_messages_or_jobs(conn: &Connection, run: &str) -> Result<bool, String> {
     if super::coordination::pending_on(conn, run)? {
         return Ok(true);
     }
@@ -59,15 +72,29 @@ pub(crate) fn pending_on(conn: &Connection, run: &str) -> Result<bool, String> {
         ), [run], |r| r.get(0)).map_err(|e| e.to_string())?;
         if pending { return Ok(true); }
     }
-    let outstanding_child: bool = conn.query_row(concat!(
-        "SELECT EXISTS(SELECT 1 FROM agent_child_runs
-         WHERE parent_run_id IN (", crate::agent::run_trace::task_run_ids!("?1"), ")
-           AND COALESCE(purpose,'')!='final_review'
-           AND (status IN ('queued','running') OR (result_json IS NOT NULL AND (applied_at IS NULL OR applied_at=''))))",
-    ), [run], |r| r.get(0)).map_err(|e| e.to_string())?;
-    if outstanding_child { return Ok(true); }
-    conn.query_row("SELECT EXISTS(SELECT 1 FROM agent_child_runs WHERE parent_run_id=?1 AND purpose IN (?2,'readonly_inbox') AND (status IN ('queued','running') OR applied_at IS NULL OR applied_at=''))",
-        params![run, PURPOSE], |r| r.get(0)).map_err(|e| e.to_string())
+    Ok(false)
+}
+
+/// Scheduling hint only. Never substitutes for pending_on at completion or commit.
+pub(crate) fn only_stage_reviews(conn: &Connection, run: &str, batch: &str) -> Result<Vec<String>, String> {
+    if batch.is_empty() || pending_messages_or_jobs(conn, run)? { return Ok(vec![]); }
+    let mut stmt = conn.prepare(concat!(
+        "SELECT id, COALESCE(kind='review' AND purpose='stage_review' AND batch_id=?2,0)
+         FROM agent_child_runs WHERE parent_run_id IN (", crate::agent::run_trace::task_run_ids!("?1"), ")
+         AND (status IN ('queued','running')
+             OR (COALESCE(purpose,'')!='final_review' AND result_json IS NOT NULL AND COALESCE(applied_at,'')='')
+             OR (purpose IN (?3,'readonly_inbox') AND COALESCE(applied_at,'')=''))
+         ORDER BY id"
+    )).map_err(|e| e.to_string())?;
+    let rows = stmt.query_map(params![run, batch, PURPOSE], |r| Ok((r.get::<_,String>(0)?,r.get::<_,bool>(1)?)))
+        .map_err(|e| e.to_string())?;
+    let mut ids = Vec::new();
+    for row in rows {
+        let (id, stage) = row.map_err(|e| e.to_string())?;
+        if !stage { return Ok(vec![]); }
+        ids.push(id);
+    }
+    Ok(ids)
 }
 
 pub(crate) fn read_result(db: &DbState, actor: &Actor, params: &Value) -> Result<Value, String> {

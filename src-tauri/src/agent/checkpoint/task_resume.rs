@@ -28,6 +28,7 @@ impl AgentCheckpoint {
         let Some(batch) = self.plan_review_batch_id.as_ref() else { return Ok(false); };
         if self.plan_phase.is_approved()
             || (self.plan_mode == PlanExecutionMode::Auto
+                && !crate::agent::plan_gate::submitted_review_active(self)
                 && !crate::agent::plan_gate::plan_discussion_required(self))
         {
             return Ok(false);
@@ -212,9 +213,15 @@ impl AgentCheckpoint {
             }
         }
         if self.stages.stage_review == Some(false) {
-            context.add_host_feedback("本任务后续不自动派阶段审查。已有阶段审查发现仍保留；方案审查、终审及验证各按本任务设置执行。");
+            context.add_host_feedback("本任务已关闭后续阶段审查。已有阶段审查发现仍保留；方案审查、终审及验证各按本任务设置执行。");
         }
-        if !self.plan_phase.is_approved() {
+        if self.plan_mode == PlanExecutionMode::Auto && self.submitted_plan.is_some()
+            && !crate::agent::plan_gate::submitted_review_active(self)
+            && !crate::agent::plan_gate::plan_discussion_required(self)
+        {
+            context.add_host_feedback(&format!("【已登记方案】{}。登记本身不要求送审，按当前配置继续。",
+                serde_json::to_string(&self.submitted_plan).unwrap_or_default()));
+        } else if !self.plan_phase.is_approved() {
             if let Some(plan) = &self.submitted_plan {
                 context.add_error_feedback(&format!(
                     "【已保存的待审方案】此前尚未获得放行，不能等待已取消的旧审查。可沿用现有证据与以下方案重新提交审查；真实驳回意见仍在任务状态中。\n{}",

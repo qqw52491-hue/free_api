@@ -85,22 +85,31 @@ pub(crate) fn validate_native(tool: &str, action: &str, params: &Value) -> Resul
         }
         "local_file" => {
             let act = super::local_file::resolve_act(act, params);
-            let write_shaped = ["content", "target_content", "replacement_content"]
+            let write_shaped = ["content", "target_content", "replacement_content", "edits"]
                 .iter()
                 .any(|k| params.get(*k).is_some());
             if act == "read" && write_shaped {
-                return Err("❌ local_file 的有效 action 为 'read'（省略动作时默认 read），但参数含 content/target_content/replacement_content 写入字段。本次参数预检拒绝，文件未修改；请显式指定 action='write' 或 action='edit' 及对应参数。".to_string());
+                return Err("❌ local_file 的有效 action 为 'read'（省略动作时默认 read），但参数含 content/target_content/replacement_content/edits 写入字段。本次参数预检拒绝，文件未修改；请显式指定 action='write'、action='edit' 或 action='multi_edit' 及对应参数。".to_string());
             }
             match act {
-                "read" | "write" | "edit" => text(&tool, params, &["path"], false)?,
+                "read" | "write" | "edit" | "multi_edit" => text(&tool, params, &["path"], false)?,
                 "list" => optional(&tool, params, "path", "string")?,
-                _ => return Err(format!("❌ [非法动作] local_file 收到 action='{act}'；允许 read、write、edit、list。本次参数预检拒绝，文件未修改；若需读取用 action='read'，写入用 action='write'+content，替换用 action='edit'+target_content+replacement_content。")),
+                _ => return Err(format!("❌ [非法动作] local_file 收到 action='{act}'；允许 read、write、edit、multi_edit、list。本次参数预检拒绝，文件未修改；若需读取用 action='read'，写入用 action='write'+content，替换用 action='edit'+target_content+replacement_content。")),
             }
             if act == "read" {
                 super::local_file::validate_read_range(params)?;
             }
             if act == "write" {
                 text(&tool, params, &["content"], true)?;
+            }
+            if act == "multi_edit" {
+                let edits = params["edits"].as_array().filter(|v| !v.is_empty())
+                    .ok_or("local_file.multi_edit 需要非空 edits 数组，本次未写入。")?;
+                for (index, edit) in edits.iter().enumerate() {
+                    let label = format!("local_file.multi_edit 第 {} 项", index + 1);
+                    text(&label, edit, &["target_content"], false)?;
+                    text(&label, edit, &["replacement_content"], true)?;
+                }
             }
             if act == "edit" {
                 text(&tool, params, &["target_content"], false)?;
@@ -197,6 +206,10 @@ pub(crate) fn validate_native(tool: &str, action: &str, params: &Value) -> Resul
                 }
                 _=>return Err(format!("未知 child_task action='{effective}'；允许 dispatch/result/resume/status/list/models/send/ask/read_agent_result/inbox/receipt/wait/cancel；本次未执行。")),
             }
+        }
+        "request_plan_review" | "request_stage_review" => {
+            optional(&tool, params, "question", "string")?;
+            optional(&tool, params, "inherit_parent_context", "boolean")?;
         }
         "wait_jobs" => {
             optional(&tool, params, "job_ids", "string[]")?;
@@ -317,6 +330,11 @@ fn instruction_rejection_inner(
         raw_tool.as_str()
     };
     let params = inst.get_params();
+    if matches!(tool, "request_plan_review" | "request_stage_review")
+        && (inst.parallel.is_some() || inst.plan_tree.is_some() || !inst.commands.is_empty()
+            || inst.dispatches.is_some() || params.get("dispatches").is_some()) {
+        return Some(rejection(format!("{tool} 请作为单个工具调用，使用 params.question 指明关注点。本次未派审。")));
+    }
     if tool == "child_task" && (inst.dispatches.is_some() || params.get("dispatches").is_some()) {
         return Some(rejection("child_task 暂不支持 dispatches，请逐次派发；已派发的任务可并行运行。".into()));
     }
@@ -377,6 +395,21 @@ mod tests {
         assert!(instruction_rejection(&empty_db(), &partial).is_none());
         let general: AgentInstruction = serde_json::from_value(json!({"tool":"child_task", "params":{"action":"dispatch","dispatches":[{"task":"A"}]}})).unwrap();
         assert!(instruction_rejection(&empty_db(), &general).unwrap().stderr.contains("逐次派发"));
+    }
+
+    #[test]
+    fn voluntary_review_tools_validate_focus_and_standalone_shape() {
+        for tool in ["request_plan_review", "request_stage_review"] {
+            for params in [json!({}), json!({"question":"空值行为是否一致？","inherit_parent_context":false})] {
+                let inst = serde_json::from_value(json!({"tool":tool,"params":params})).unwrap();
+                assert!(instruction_rejection(&empty_db(), &inst).is_none());
+            }
+            for params in [json!({"question":false}), json!({"dispatches":[{}]})] {
+                let inst = serde_json::from_value(json!({"tool":tool,"params":params})).unwrap();
+                let result = instruction_rejection(&empty_db(), &inst).unwrap();
+                assert_eq!(result.route, INVALID_INPUT_ROUTE);
+            }
+        }
     }
 
     #[test]

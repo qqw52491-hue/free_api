@@ -44,7 +44,7 @@ pub enum GateProfile {
     L1,
     /// 标准：方案 + 阶段 + 收尾全开（生产默认，今日 24/24 收敛验证档）
     L2,
-    /// 全量：L2 + 每次写入必审（高危变更；双审查员会签为未建增强项）
+    /// 全量：L2 + 阶段审查提醒间隔为 1（高危变更；双审查员会签为未建增强项）
     L3,
 }
 
@@ -77,7 +77,7 @@ pub fn profile_stage_review_enabled(
     profile != GateProfile::L1 && config_enabled.unwrap_or(true)
 }
 
-/// 档位 → 阶段审查触发阈值：L3 每次写入必审（1），其余按配置（默认 6）。
+/// 档位 → 阶段审查提醒间隔：L3 为 1，其余按配置（默认 6）。
 pub fn profile_stage_review_max_files(profile: GateProfile, config_max: Option<u32>) -> u32 {
     match profile {
         GateProfile::L3 => 1,

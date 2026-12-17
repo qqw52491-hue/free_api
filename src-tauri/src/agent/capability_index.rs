@@ -501,6 +501,11 @@ pub(crate) fn search_with_scope(
             "命中项按相关性排序，不保证语义适用。含 input_schema 的 MCP 项已返回完整参数，可直接调用，无需重复查询；其余项可按 load_request 精确加载。has_more=true 可用 next_request 翻页，不必反复换描述词。Skill 沿用 load_hint；内置工具与角色已可直接使用。"
         };
 
+        let note = if matches.iter().any(|entry| entry["kind"] == "mcp_tool") {
+            format!("{note}{}", crate::agent::tools::view_image::INLINE_IMAGE_HINT)
+        } else {
+            note.to_owned()
+        };
         let text = serde_json::to_string_pretty(&json!({
             "query": query,
             "total_scanned": total_scanned,

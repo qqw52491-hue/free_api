@@ -1,3 +1,6 @@
+mod cancel;
+pub(crate) use cancel::cancel_shell;
+
 use crate::db::DbState;
 use chrono::Utc;
 use rusqlite::params;

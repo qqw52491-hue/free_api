@@ -232,7 +232,7 @@ impl PlanReviewerDispatchSnapshot {
         envelope.focus_domains = self.focus_domains.clone();
         envelope.specialized_context = self.specialized_context.clone();
         let reuse = retry_of.is_none().then(|| self.plan_reuse.as_deref()).flatten();
-        envelope.dispatch_with_plan_reuse(app, db, workspace_root, interrupt_rx, reuse).await
+        envelope.dispatch_with_plan_reuse(app, db, workspace_root, interrupt_rx, reuse, None).await
     }
 }
 

@@ -123,7 +123,7 @@ pub(crate) fn menu(
     (
         index,
         format!(
-            "\n【已授权的 MCP 取证工具】按工具参数直接调用，也可组合到 parallel。\n{definitions}"
+            "\n【已授权的 MCP 取证工具】按工具参数直接调用，也可组合到 parallel。需要看图时优先请求内嵌位图，可省略仅用于另存的可选路径。图片随下一轮请求发送，路径或链接本身不代表看过图片。\n{definitions}"
         ),
     )
 }
@@ -158,18 +158,67 @@ pub(super) async fn resolve(
     Ok((client, tool.into()))
 }
 
+// Each review dispatch owns its own queue and evidence, including successful
+// branches of a partially failed parallel call.
+pub(super) struct Media {
+    pending: crate::agent::tools::view_image::PendingImageQueue,
+    raw: std::sync::Mutex<Vec<Value>>,
+}
+
+impl Media {
+    pub(super) fn new(pending: &crate::agent::tools::view_image::PendingImageQueue) -> Self {
+        Self {
+            pending: pending.clone(),
+            raw: Default::default(),
+        }
+    }
+
+    pub(super) fn into_view(self) -> Option<Value> {
+        crate::agent::dispatcher::mcp_raw_results_view(
+            self.raw.into_inner().unwrap_or_else(|e| e.into_inner()),
+        )
+    }
+}
+
 pub(super) async fn call(
+    media: &Media,
     client: &McpClient,
     session: &str,
     tool: &str,
     params: Value,
 ) -> Result<String, String> {
     let value = client
-        .call_tool_for_session(Some(session), tool, params)
+        .call_tool_for_session(Some(session), tool, params.clone())
         .await?;
     if value["isError"] == true {
         return Err(crate::agent::dispatcher::format_mcp_model_output(&value));
     }
-    // Preserve structured and binary evidence in the ordinary review receipt.
+    if value["content"].as_array().is_some_and(|blocks| {
+        blocks.iter().any(|block| {
+            crate::agent::tools::view_image::image_reference(block)
+                || block["type"] == "image"
+                || (block["type"] == "resource" && block["resource"]["blob"].is_string())
+        })
+    }) {
+        use crate::agent::dispatcher::{
+            append_mcp_raw_results, format_mcp_model_output, mcp_raw_result_view,
+        };
+        let mut output = format_mcp_model_output(&value);
+        let plugin = &client.config.name;
+        crate::agent::tools::view_image::enqueue_mcp_images(
+            &value,
+            plugin,
+            tool,
+            &media.pending,
+            &mut output,
+        );
+        let view = mcp_raw_result_view(plugin, tool, &params, &value);
+        append_mcp_raw_results(
+            &mut media.raw.lock().unwrap_or_else(|e| e.into_inner()),
+            Some(&view),
+        );
+        return Ok(output);
+    }
+    // Keep the existing JSON shape for ordinary structured review evidence.
     serde_json::to_string(&value).map_err(|error| error.to_string())
 }

@@ -1,9 +1,9 @@
 //! 任务入口 LLM 分流（Triage）：新 turn 起步时由 Pro 模型做一次结构化复杂度判决，
-//! 判决落 checkpoint 后各门禁按 route 分流——轻任务不再被「检测到写工具」焊死进方案门。
+//! 判决落 checkpoint，用于调查提示和终审选择；执行方按需登记方案与送审。
 //!
 //! 纪律：
 //! - 判决是建议层不是物理层：机械安全地板（path_guard 白名单、删改名动作、
-//!   多文件扩散升级、显式人工审批模式）不被判决推翻；
+//!   显式人工审批模式）不被判决推翻；
 //! - 失败一律保守降级（fallback = technical_plan，等价维持旧行为），绝不 panic；
 //! - tmp/ 下的复杂产物（PPT/HTML/报告）质量复杂度照样可以是 high——路径不代表复杂度。
 
@@ -158,8 +158,8 @@ impl TriageVerdict {
         self.skill_recommendations.truncate(3);
     }
 
-    /// 是否需要 submit_plan 技术方案门（technical_plan / expert_panel 才需要）
-    pub fn requires_plan_gate(&self) -> bool {
+    /// 复杂路线用于调查建议与独立终审，不决定是否登记或送审
+    pub fn is_complex_route(&self) -> bool {
         matches!(
             self.route.trim().to_ascii_lowercase().as_str(),
             "technical_plan" | "expert_panel"
@@ -169,7 +169,7 @@ impl TriageVerdict {
     /// Complex plan routes require independent final review. Stage review is
     /// selected separately by triage or by an explicit stage setting.
     pub fn apply_plan_route_final_review_default(&mut self) {
-        if self.requires_plan_gate() && self.final_review_mode.eq_ignore_ascii_case("mechanical_only") {
+        if self.is_complex_route() && self.final_review_mode.eq_ignore_ascii_case("mechanical_only") {
             self.final_review_mode = "code_review".into();
         }
     }
@@ -347,7 +347,7 @@ pub fn merge_brief_into_inputs(
 }
 
 /// 机械安全地板：判决不可推翻的硬升级信号。返回 Some(触发原因) 表示命中地板，
-/// 调用方据此强制回到方案门。与判决的 escalation_triggers 互为冗余（模型自报不可全信）。
+/// 破坏性动作保留原操作检查，多文件扩散仅用于观测。
 pub fn write_floor_violation(
     inst: &crate::agent::types::AgentInstruction,
     context: &crate::agent::context::SandwichContext,
@@ -416,7 +416,7 @@ const DELEGATION_TRIAGE_SYSTEM: &str = r#"你是普通子任务的入口分流�
   "skill_recommendations":[{"name":"目录中的名称","reason":"当前子目标为何需要它"}]
 }
 明确的小范围执行或只读核对选 direct；需要先定规格的长文或创意稿选 outline_review；跨模块改动、复杂调查或运行验证选 technical_plan；跨域高风险选 expert_panel。仅在缺失必须由用户提供的条件且无法安全推进时选 user_clarification。可返工的假设交执行器处理。按影响面和不可逆风险判断。
-方案、阶段和终审按各自配置执行。仅当中途核对有价值时建议 milestone。终审建议按实际交付选择；mechanical_only 仅核对可机械验证的条件，内容质量、代码和运行证据分别选择对应模式。只推荐候选列表里适用的角色。仅复杂方案路线可建议少量调查问题和证据类型，供定位使用。仅推荐目录中适用的 0–2 个 Skill，无则留空。"#;
+路线仅建议规划方向，自动模式下由执行方按需登记方案、自主选择送审时机。终审按独立配置执行。仅当中途核对有价值时建议 milestone。终审建议按实际交付选择；mechanical_only 仅核对可机械验证的条件，内容质量、代码和运行证据分别选择对应模式。只推荐候选列表里适用的角色。仅复杂方案路线可建议少量调查问题和证据类型，供定位使用。仅推荐目录中适用的 0–2 个 Skill，无则留空。"#;
 
 /// 入口分流失败沿用保守默认，由正常执行流程处理任务。
 pub(crate) async fn run_triage<R: tauri::Runtime>(
@@ -481,17 +481,17 @@ pub(crate) async fn run_triage<R: tauri::Runtime>(
 - asset_risk：对已有资产的破坏风险。none=纯新增/只读；reversible=可逆修改；destructive=删除/改名/移动/不可逆变更。
 - coordination_scope：isolated=单点孤立改动；multi_component=跨多文件/组件；systemic=影响系统级架构。
 - requirement_ambiguity：low=需求明确可直接执行；high=关键需求缺失或歧义，瞎猜会做错方向。
-- route（分流路由，决定前置讨论强度）：
+- route（规划建议，自动模式下由执行方决定是否登记方案及何时讨论）：
   - direct：无需任何前置讨论直接执行（简单明确的小活、单文件产物）；
-  - outline_review：需要先产出大纲/结构并经审查再动手（长文、多章节复杂产物）；
-  - technical_plan：需要先取证再出详细方案（含代码修改与创意/生成类产物如视频、PPT、报告、表格——需求有模糊但可返工时，由方案阶段写明假设，不要先问用户）；需要 submit_plan 方案讨论审查（复杂调查、跨模块测试、长链路验证同样适用，与是否写文件无关；方案说明范围、做法、验证标准及未覆盖项）；
-  - expert_panel：跨域高风险，需多专家联合会审；
+  - outline_review：建议先确定大纲或结构（长文、多章节复杂产物）；
+  - technical_plan：复杂调查、跨模块测试、长链路验证或需先定规格的产物，建议说明范围、做法、假设和验证标准；
+  - expert_panel：跨域高风险，可建议多专家讨论具体分歧；
   - user_clarification：需求歧义必须先问用户，澄清前不得写入。
 - pre_review_roles / stage_review_roles / final_review_roles：按优先顺序推荐候选，不是必派人员名单；宿主在显式角色设置和权限范围内优先选可用候选，人数由单人/会审配置另定。
-- stage_review_mode：独立于方案路由选择。若中途复核能在后续操作前发现具体风险或避免返工，选 milestone，宿主按写入阈值派审。若中途复核只会重复交付时的核对，选 none。用户明确的阶段审查设置优先。
+- stage_review_mode：独立于方案路由选择。若中途复核能在后续操作前发现具体风险或避免返工，选 milestone，提示执行方考虑中途复核。文件变更只作提醒，由执行方决定是否以及何时调用 request_stage_review。若中途复核只会重复交付时的核对，选 none。用户明确的阶段审查设置优先。
 - final_review_mode：mechanical_only=机械校验即可交付（简单产物）；artifact_quality=非代码产物按产物质量标准终审（需求覆盖/结构完整/可用性）；code_review=代码级终审；operational_verification=须运行验证证据的终审；panel=多专家终审。route 为 technical_plan/expert_panel 时保留独立终审。规划阶段可按实际产物选择独立终审类型，或加强阶段审查。放宽已选的独立终审、milestone 或 panel 由人类通过固定环节配置或既有仲裁决定。
 - evidence_policy：none=方案不需证据引用；source_refs=资料/需求来源即可；code_refs=须引用已读代码证据；operational_probes=须命令输出/探针证据。
-- investigation_questions / required_evidence：仅当 route 为 technical_plan/expert_panel 时填写，其他路由留空数组——你负责定调查方向，规划阶段的主 Agent 会先摸底，按需要把互相独立的问题派给只读探针并行取证，再依据实际发现提交方案；此清单是调查先验，不是必须逐条核销的验收清单。
+- investigation_questions / required_evidence：仅当 route 为 technical_plan/expert_panel 时填写，其他路由留空数组——你负责定调查方向，规划阶段的主 Agent 会先摸底，按需要把互相独立的问题派给只读探针并行取证，再依据实际发现决定是否登记和送审；此清单是调查先验，不是必须逐条核销的验收清单。
   问题须对任务类型通用，围绕“要做出什么、拿什么当素材/数据、环境里有什么能力、怎样算做对”：例如视频/PPT/表格类产物应覆盖产出规格（时长/页数/列含义/格式）、可用素材与数据来源、本机可用的工具与依赖、逐条可核对的验收标准；代码类则覆盖相关调用链与影响面。
 - skill_recommendations（Skill 路由，0~2 个）：
   - 只能从下方【可选 Skill 目录】中按名称选择；name 必须与目录条目完全一致；
@@ -778,7 +778,7 @@ mod tests {
     #[test]
     fn fallback_verdict_is_conservative() {
         let v = TriageVerdict::fallback("测试降级");
-        assert!(v.requires_plan_gate(), "fallback 必须维持方案门（旧行为）");
+        assert!(v.is_complex_route(), "fallback 保留复杂路线的终审默认值");
         assert!(v.needs_stage_review());
         assert!(v.evidence_required());
         assert_eq!(v.route, "technical_plan");
@@ -787,7 +787,7 @@ mod tests {
     }
 
     #[test]
-    fn route_table_drives_plan_gate() {
+    fn route_table_identifies_complex_tasks() {
         for (route, expected) in [
             ("direct", false),
             ("outline_review", false),
@@ -796,7 +796,7 @@ mod tests {
             ("expert_panel", true),
         ] {
             let v = parse(&format!(r#"{{"route": "{}"}}"#, route));
-            assert_eq!(v.requires_plan_gate(), expected, "route={}", route);
+            assert_eq!(v.is_complex_route(), expected, "route={}", route);
         }
     }
 

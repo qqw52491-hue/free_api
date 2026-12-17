@@ -310,6 +310,7 @@ fn resumed_delivery_draft_returns_to_planning_when_the_formal_plan_is_missing() 
         verdict.fallback = None;
         verdict.route = "technical_plan".into();
         cp.triage_verdict = Some(verdict);
+        cp.stages.plan = Some(true);
         cp.record_instruction(serde_json::from_value(draft).unwrap(), &context);
         save_checkpoint(&db, &mut cp).unwrap();
 

@@ -157,9 +157,8 @@ impl AgentCheckpoint {
         self.approved_plan_summary = Some(reply.chars().take(500).collect());
         self.record_human_review_waiver(db, context, &format!("问: {question} → 答: {reply}"));
         self.last_review_blocking_count = 0;
-        self.last_reviewed_diff_hash = None;
-        self.last_review_result = None;
-        self.reviewer_retry_count = 0;
+        // 方案裁决会改变终审材料指纹，但不清除先前的有效终审意见。
+        self.pending_finalization = None;
     }
 }
 

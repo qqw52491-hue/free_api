@@ -132,7 +132,7 @@ pub(crate) fn execute_command_with_images(
             return crate::agent::tools::view_image::dispatch(params, workspace_root, session_id, pending);
         }
     }
-    execute_command_in_run(db, session_id, tool, action, params, registry, workspace_root, run_id, shell_guard)
+    execute_command_in_run(db, session_id, tool, action, params, registry, workspace_root, run_id, shell_guard, pending)
 }
 
 pub(crate) fn execute_command_inner(
@@ -144,7 +144,7 @@ pub(crate) fn execute_command_inner(
     registry: &PluginRegistry,
     workspace_root: Option<&std::path::Path>,
 ) -> DispatchResult {
-    execute_command_in_run(db, session_id, tool, action, params, registry, workspace_root, None, None)
+    execute_command_in_run(db, session_id, tool, action, params, registry, workspace_root, None, None, None)
 }
 
 fn execute_command_in_run(
@@ -157,7 +157,12 @@ fn execute_command_in_run(
     workspace_root: Option<&std::path::Path>,
     run_id: Option<&str>,
     shell_guard: Option<&std::sync::Arc<ShellExecutionGuard>>,
+    pending: Option<&crate::agent::tools::view_image::PendingImageQueue>,
 ) -> DispatchResult {
+    // Resolve the core alias before validation and runtime authorization.
+    let tool = if tool.eq_ignore_ascii_case("core") && action.eq_ignore_ascii_case("job_cancel") {
+        "job_cancel"
+    } else { tool };
     let normalized = if tool.eq_ignore_ascii_case("local_shell") {
         match crate::agent::tool_params::normalize_shell_params(params) {
             Ok(value) => Some(value),
@@ -176,6 +181,14 @@ fn execute_command_in_run(
     }
     if let (Some(guard), Some(workspace)) = (shell_guard, workspace_root) {
         if let Some(result) = guard.check(tool, action, params, workspace) { return result; }
+    }
+    if tool.eq_ignore_ascii_case("job_cancel") {
+        let Some(id) = run_id else {
+            return crate::agent::tools::input_validation::rejection(
+                "job_cancel 缺少当前运行归属，本次未发送信号。请在原任务中调用。".into(),
+            );
+        };
+        return crate::agent::job_engine::cancel_shell(db, session_id, id, params);
     }
     // 0. 宿主层安全防护：
     // 项目专属会话禁止切换工作区（锁定在项目根目录，防止越界串扰）
@@ -422,7 +435,14 @@ fn execute_command_in_run(
                     .get("isError")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
-                let content = format_mcp_model_output(&out);
+                let mut content = format_mcp_model_output(&out);
+                if !is_error {
+                    if let Some(queue) = pending {
+                        crate::agent::tools::view_image::enqueue_mcp_images(
+                            &out, &plugin_name, &tool_name, queue, &mut content,
+                        );
+                    }
+                }
                 let view = Some(mcp_raw_result_view(
                     &plugin_name,
                     &tool_name,
@@ -512,7 +532,10 @@ fn execute_command_in_run(
     let builtin_list = crate::agent::prompt_assembly::build_builtin_tools_compact_list();
     // 顶层独立动作被误当工具调用：模型熟悉的 {"tool","action","params"} 形状
     // 不适用于方案提交/交付预检这类状态转换动作，报错须点破格式而非只说"拼写错"。
-    let standalone_hint = if tool == "todo_update" {
+    let standalone_hint = if lower_tool == "core" && core_action == "read" {
+        r#"
+本次未读取。读取文件请用 {"tool":"local_file","params":{"action":"read","path":"文件路径"}}；回查步骤用 get_step_output。"#.to_string()
+    } else if tool == "todo_update" {
         "\n提示：todo_update 是指令 JSON 的顶层数组字段，不是工具。请把 todo_update: [...] 与本轮实际 tool/params 并列提交；本次工具调用未执行。".to_string()
     } else if let Some(action) = tool.strip_prefix("project_resources/")
         .filter(|action| matches!(*action, "list_resources" | "read_resource" | "register_resource")) {
@@ -656,7 +679,7 @@ pub(crate) fn take_tool_durable_output(result: &mut DispatchResult, fallback: &s
     } else {
         fallback.to_string()
     };
-    if (result.route.starts_with("plan_tree_") || result.route.starts_with("pipeline_"))
+    if (result.route.starts_with("plan_tree_") || result.route.starts_with("pipeline_") || result.route == "review:parallel")
         && result.view.as_ref().is_some_and(is_mcp_raw_results_view)
     {
         result.view.as_mut().unwrap()["execution_output"] = json!(complete);

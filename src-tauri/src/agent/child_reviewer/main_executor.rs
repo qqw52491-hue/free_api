@@ -240,6 +240,7 @@ pub(crate) fn start(
     interrupt: watch::Receiver<u64>,
     progress_member_id: Option<&str>,
     progress: Option<std::sync::Arc<crate::agent::reviewer_gatekeeper::progress::ReviewProgress>>,
+    visual: Option<crate::agent::review_visual::Delivery>,
 ) -> Result<(), String> {
     let managed = app
         .try_state::<DbState>()
@@ -285,6 +286,7 @@ pub(crate) fn start(
         "auto".into(),
         None,
         Some(crate::agent::child_task::runtime::ReviewRelay {
+            visual,
             member_id: progress_member_id.map(str::to_owned),
             label: program.role_label.as_ref().and_then(Value::as_str).map(str::to_owned),
             model: model.to_owned(),
@@ -452,6 +454,7 @@ pub(crate) mod mcp_tools;
 mod parallel;
 
 async fn invoke_read_tool(
+    media: &mcp_tools::Media,
     db: &DbState,
     id: &str,
     program: &ReviewProgram,
@@ -475,7 +478,7 @@ async fn invoke_read_tool(
         if interrupt.has_changed().unwrap_or(true) {
             return Err("审查已收到停止信号，本次取证未执行。".into());
         }
-        return mcp_tools::call(&client, &format!("task-{id}"), &tool, params).await;
+        return mcp_tools::call(media, &client, &format!("task-{id}"), &tool, params).await;
     }
     let (db, id, program, name, interrupt) = (
         db.clone(), id.to_owned(), program.clone(), name.to_owned(), interrupt.clone(),
@@ -490,6 +493,7 @@ async fn invoke_read_tool(
 
 
 pub(crate) async fn tool(
+    pending: &crate::agent::tools::view_image::PendingImageQueue,
     db: &DbState,
     id: &str,
     program: &ReviewProgram,
@@ -497,8 +501,11 @@ pub(crate) async fn tool(
     registry: &tokio::sync::Mutex<crate::agent::mcp::PluginRegistry>,
     interrupt: &mut watch::Receiver<u64>,
 ) -> crate::agent::types::DispatchResult {
+    let media = mcp_tools::Media::new(pending);
     if let Some(branches) = &inst.parallel {
-        return parallel::run(db, id, program, branches, registry, interrupt).await;
+        let mut result = parallel::run(&media, db, id, program, branches, registry, interrupt).await;
+        result.view = media.into_view();
+        return result;
     }
     let result: Result<String, String> = async {
         let requested_name = inst.get_tool();
@@ -552,7 +559,7 @@ pub(crate) async fn tool(
             snapshot.save(db)?;
             return serde_json::to_string(&results).map_err(|e| e.to_string());
         }
-        invoke_read_tool(db, id, program, registry, &requested_name, &action, params, interrupt).await
+        invoke_read_tool(&media, db, id, program, registry, &requested_name, &action, params, interrupt).await
     }
     .await;
     match result {
@@ -561,7 +568,7 @@ pub(crate) async fn tool(
             stderr: String::new(),
             success: true,
             route: "review:read_only_tool".into(),
-            view: None,
+            view: media.into_view(),
         },
         Err(stderr) => crate::agent::types::DispatchResult {
             stdout: String::new(),
@@ -642,6 +649,7 @@ pub(crate) async fn run_final(
     config: &ModelConfig,
     messages: &[Value],
     parent_prefix: Option<crate::agent::task_context::ParentRequestPrefix>,
+    visual: Option<crate::agent::review_visual::Delivery>,
     fingerprint: &str,
     obligations: Vec<crate::agent::review_contract::ReviewObligation>,
     evidence_since: chrono::DateTime<chrono::Utc>,
@@ -704,6 +712,7 @@ pub(crate) async fn run_final(
         interrupt.clone(),
         Some(progress_member_id),
         progress,
+        visual,
     ) {
         crate::agent::execution::runtime::fail_checkpoint(db, &id, error.clone());
         return Err(error.into());

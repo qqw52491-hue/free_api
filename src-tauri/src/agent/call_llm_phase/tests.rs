@@ -960,3 +960,66 @@ fn desktop_direct_plan_batch_inherits_only_for_the_selected_member() {
         workspace_access::revoke_session(&session);
     });
 }
+
+#[tokio::test]
+async fn reviewer_receives_executor_pixels_in_first_http_request_only() {
+    let verdict = json!({"tool":"finish","params":{"summary":"inspection"}}).to_string();
+    let fixture = Fixture::new(vec![
+        response(&verdict, Some("stop")),
+        response(&verdict, Some("stop")),
+    ])
+    .await;
+    let app = tauri::test::mock_app();
+    app.manage(fixture.data.db.clone());
+    let (_tx, mut rx) = watch::channel(0u64);
+    let routing = crate::agent::router::ModelRoutingConfig {
+        vision: "mock".into(),
+        ..Default::default()
+    };
+    let mut parent = SandwichContext::new("parent".into(), "page".into());
+    let data="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=";
+    parent
+        .pending_view_images
+        .push(("chart".into(), data.into()));
+    parent.remember_review_images(88);
+    parent.pending_view_images.clear();
+    let mut reviewer = SandwichContext::new("independent".into(), "check visible controls".into());
+    parent
+        .review_delivery(&routing, "mock")
+        .unwrap()
+        .inject(&mut reviewer);
+    let session = format!("visual-review-{}", uuid::Uuid::new_v4());
+    for step in 0..2 {
+        call_llm(
+            &reviewer,
+            &app.state::<DbState>(),
+            "mock".into(),
+            "vision",
+            None,
+            step,
+            &session,
+            None,
+            true,
+            0,
+            "auto",
+            false,
+            &mut rx,
+        )
+        .await
+        .unwrap();
+        reviewer.pending_view_images.clear();
+    }
+    let log_path = std::path::PathBuf::from("agent_logs").join(format!("{session}.json"));
+    let logged = std::fs::read_to_string(&log_path).unwrap();
+    std::fs::remove_file(log_path).unwrap();
+    assert!(logged.contains("审查附图已省略") && !logged.contains(data));
+    let requests = fixture.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert!(requests[0]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|m| m["content"][1]["image_url"]["url"] == data));
+    assert!(requests[0]["messages"].to_string().contains("step=88"));
+    assert!(!requests[1].to_string().contains(data));
+}

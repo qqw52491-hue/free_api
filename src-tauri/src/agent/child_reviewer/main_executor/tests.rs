@@ -12,7 +12,7 @@ async fn tool(
     interrupt: &mut watch::Receiver<u64>,
 ) -> crate::agent::types::DispatchResult {
     let registry = tokio::sync::Mutex::new(crate::agent::mcp::PluginRegistry::new());
-    super::tool(db, id, program, inst, &registry, interrupt).await
+    super::tool(&Default::default(), db, id, program, inst, &registry, interrupt).await
 }
 
 struct Fixture {
@@ -752,6 +752,7 @@ async fn reviewer_prepare_receives_the_same_review_payload_as_finish() {
 async fn configured_mcp_tools_are_shared_by_single_and_parallel_review_calls() {
     use crate::agent::mcp::{McpClient, PluginRegistry, PluginSource};
 
+    let pending = crate::agent::tools::view_image::PendingImageQueue::default();
     let f = Fixture::new();
     let name = format!("review-test-{}", Uuid::new_v4());
     let calls = f.root.join("mcp-calls");
@@ -770,6 +771,8 @@ for line in sys.stdin:
     elif req['method'] == 'tools/call':
         with open(sys.argv[1], 'a') as log: log.write(req['params']['name']+'\n')
         result = {'structuredContent':{'evidence':'MCP-REVIEW-EVIDENCE','args':req['params']['arguments']}}
+        if req['params']['arguments'].get('query') == 'batch':
+            result['content'] = [{'type':'image','mimeType':'image/png','data':'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aX1sAAAAASUVORK5CYII='}]
     else:
         result = {}
     print(json.dumps({'jsonrpc':'2.0','id':req['id'],'result':result}), flush=True)
@@ -792,7 +795,7 @@ for line in sys.stdin:
     let single: AgentInstruction = serde_json::from_value(json!({
         "tool":lookup,"params":{"query":"record"}
     })).unwrap();
-    let result = super::tool(&f.db, &f.id, &f.program, &single, &registry, &mut rx).await;
+    let result = super::tool(&pending, &f.db, &f.id, &f.program, &single, &registry, &mut rx).await;
     assert!(!result.success && result.stderr.contains("未获审查取证授权"));
     assert!(!calls.exists());
     assert!(mcp_tools::set_configured_tools(&f.db, &config, vec!["nonexistent".into()]).is_err());
@@ -814,19 +817,19 @@ for line in sys.stdin:
         ).unwrap();
     };
     save_execution(&execution);
-    let result = super::tool(&f.db, &f.id, &f.program, &single, &registry, &mut rx).await;
+    let result = super::tool(&pending, &f.db, &f.id, &f.program, &single, &registry, &mut rx).await;
     assert!(!result.success && result.stderr.contains("执行配置未允许"));
     assert!(!calls.exists());
     execution.allowed_tools.as_mut().unwrap().push(format!("{lookup}.read"));
     save_execution(&execution);
     let action_alias = serde_json::from_value(json!({"tool":lookup,"action":"read"})).unwrap();
-    let result = super::tool(&f.db, &f.id, &f.program, &action_alias, &registry, &mut rx).await;
+    let result = super::tool(&pending, &f.db, &f.id, &f.program, &action_alias, &registry, &mut rx).await;
     assert!(!result.success && result.stderr.contains("执行配置未允许"));
     assert!(!calls.exists());
     execution.allowed_tools.as_mut().unwrap().push(lookup.clone());
     save_execution(&execution);
 
-    let result = super::tool(&f.db, &f.id, &f.program, &single, &registry, &mut rx).await;
+    let result = super::tool(&pending, &f.db, &f.id, &f.program, &single, &registry, &mut rx).await;
     assert!(result.success, "{}", result.stderr);
     let payload: Value = serde_json::from_str(&result.stdout).unwrap();
     assert_eq!(payload["structuredContent"]["args"]["query"], "record");
@@ -836,18 +839,21 @@ for line in sys.stdin:
         {"tool":unapproved},
         {"tool":"read_file","params":{"path":"evidence.txt"}}
     ]})).unwrap();
-    let result = super::tool(&f.db, &f.id, &f.program, &batch, &registry, &mut rx).await;
+    let result = super::tool(&pending, &f.db, &f.id, &f.program, &batch, &registry, &mut rx).await;
     assert!(!result.success);
+    assert_eq!(pending.lock().unwrap().len(), 1);
+    assert!(!result.stdout.contains("iVBORw0") && !result.stderr.contains("iVBORw0"));
+    assert!(result.view.as_ref().unwrap().to_string().contains("iVBORw0"));
     assert!(result.stdout.contains("MCP-REVIEW-EVIDENCE"));
     assert!(result.stdout.contains("original evidence"));
     assert!(result.stdout.contains("未获审查取证授权"));
 
     mcp_tools::set_configured_tools(&f.db, &config, vec![]).unwrap();
-    let result = super::tool(&f.db, &f.id, &f.program, &single, &registry, &mut rx).await;
+    let result = super::tool(&pending, &f.db, &f.id, &f.program, &single, &registry, &mut rx).await;
     assert!(!result.success && result.stderr.contains("未获审查取证授权"));
     mcp_tools::set_configured_tools(&f.db, &config, vec!["lookup".into()]).unwrap();
     f.db.0.lock().unwrap().execute("UPDATE mcp_plugins SET enabled=0 WHERE name=?1", [&name]).unwrap();
-    let result = super::tool(&f.db, &f.id, &f.program, &single, &registry, &mut rx).await;
+    let result = super::tool(&pending, &f.db, &f.id, &f.program, &single, &registry, &mut rx).await;
     assert!(!result.success);
     f.db.0.lock().unwrap().execute("UPDATE mcp_plugins SET enabled=1 WHERE name=?1", [&name]).unwrap();
     let mut changed_config = config.clone();
@@ -856,7 +862,7 @@ for line in sys.stdin:
         "UPDATE mcp_plugins SET args=?2 WHERE name=?1",
         params![name, serde_json::to_string(&changed_config.args).unwrap()],
     ).unwrap();
-    let result = super::tool(&f.db, &f.id, &f.program, &single, &registry, &mut rx).await;
+    let result = super::tool(&pending, &f.db, &f.id, &f.program, &single, &registry, &mut rx).await;
     assert!(!result.success && result.stderr.contains("未获审查取证授权"));
     mcp_tools::set_configured_tools(&f.db, &changed_config, vec![]).unwrap();
     assert!(mcp_tools::configured_tools(&f.db, &changed_config).unwrap().is_empty());

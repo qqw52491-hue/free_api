@@ -89,7 +89,7 @@ impl AuditLedger {
             if act.starts_with("read") || act.starts_with("list") {
                 return false;
             }
-            if act.starts_with("write") || act.starts_with("edit") {
+            if act.starts_with("write") || act.starts_with("edit") || act == "multi_edit" {
                 if Self::is_temporary_draft_path(params) {
                     return false;
                 }
@@ -206,7 +206,7 @@ impl AuditLedger {
             || action_name.contains("exec")
             || action_name.contains("deploy")
             || act.starts_with("write")
-            || act.starts_with("edit")
+            || act.starts_with("edit") || act == "multi_edit"
             || act.starts_with("delete")
             || act.starts_with("save")
             || act.starts_with("rename")
@@ -397,6 +397,31 @@ impl AuditLedger {
 }
 
 impl SandwichContext {
+    /// Session step numbers can repeat on resume. Keep the original timestamp
+    /// and only report observed paths from this run, never inferred coverage.
+    pub(crate) fn recent_change_anchors(&self) -> String {
+        let effects = self.side_effects.get(self.inherited_side_effects_count..).unwrap_or_default();
+        let mut seen = std::collections::HashSet::new();
+        let mut lines = Vec::new();
+        for effect in effects.iter().rev() {
+            for path in &effect.affected_paths {
+                if path.is_empty() || !seen.insert(path) {
+                    continue;
+                }
+                let short = if path.chars().count() > 110 {
+                    format!("…{}", path.chars().rev().take(108).collect::<Vec<_>>().into_iter().rev().collect::<String>())
+                } else {
+                    path.clone()
+                };
+                lines.push(format!("step_{} {} {:?}", effect.step_id, effect.timestamp, short));
+                if lines.len() == 6 { break; }
+            }
+            if lines.len() == 6 { break; }
+        }
+        if lines.is_empty() { return String::new(); }
+        format!("【本轮最近副作用记录（每路径取最后登记，至多 6 条）】\n{}\n按对象对照回执时间和实际测试范围。较早结果能否沿用要看后续改动；登记不证明写入归属。\n", lines.join("\n"))
+    }
+
     pub fn render_side_effects_ledger(&self) -> String {
         AuditLedger::render_ledger(&self.side_effects)
     }

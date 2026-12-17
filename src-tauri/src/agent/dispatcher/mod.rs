@@ -134,7 +134,7 @@ pub fn is_write_or_side_effect_tool(inst: &AgentInstruction) -> bool {
         if act.starts_with("read") || act.starts_with("list") {
             return false;
         }
-        if act.starts_with("write") || act.starts_with("edit") {
+        if act.starts_with("write") || act.starts_with("edit") || act == "multi_edit" {
             return true;
         }
     }

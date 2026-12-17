@@ -155,7 +155,7 @@ fn canonical_name(name: &str) -> &str {
         "local_file.read" => "read_file",
         "local_file.list" => "list_dir",
         "local_file.write" => "write_file",
-        "local_file.edit" => "edit_file",
+        "local_file.edit" | "local_file.multi_edit" => "edit_file",
         "local_shell.execute" => "run_command",
         "child_task.send" => "send_message",
         "child_task.ask" => "ask_agent",
@@ -335,7 +335,12 @@ pub fn bind_primary_model(routing: &mut crate::agent::router::ModelRoutingConfig
         .insert(crate::agent::router::roles::EXECUTOR.into(), model.into());
 }
 pub fn workflow_blocker(config: &ExecutionConfig, plan_approved: bool) -> Option<String> {
-    ((config.stages.plan == Some(true) || (config.stages.plan != Some(false) && matches!(config.workflow.plan_mode.as_deref(),Some("cross_review"|"plan_approval"))))&&!plan_approved)
+    // Registration alone is checked by configured_plan_missing, including read-only delivery.
+    ((config.stages.plan_review == Some(true)
+        || config.workflow.plan_mode.as_deref() == Some("plan_approval")
+        || (config.stages.plan != Some(false) && config.stages.plan_review != Some(false)
+            && config.workflow.plan_mode.as_deref() == Some("cross_review")))
+        && !plan_approved)
         .then(||"当前执行配置要求先完成方案讨论或批准；尚未取得已批准的方案状态，请先 submit_plan 并完成对应流程。".into())
 }
 

@@ -88,6 +88,8 @@ pub(crate) fn step_metrics_json(
             "prompt_tokens": u.prompt_tokens,
             "completion_tokens": u.completion_tokens,
             "total_tokens": u.total_tokens,
+            "context_window": u.context_window,
+            "usage_percent": u.usage_percent,
             "cached_tokens": u.cached_tokens,
             "cache_hit_rate": u.cache_hit_rate,
             "tokens_per_second": u.tokens_per_second,
@@ -554,6 +556,19 @@ mod tests {
     use super::*;
     use rusqlite::Connection;
     use std::sync::Mutex;
+
+    #[test]
+    fn step_metrics_keep_request_window_and_zero_cache_hits() {
+        let usage = crate::agent::types::TokenUsage::new(
+            125_222, 9_375, 0, 1_048_576, 583, 10_476, 950.0,
+        );
+        let metrics = step_metrics_json(Some(&usage), 10_476, 43).unwrap();
+        assert_eq!(metrics["context_window"], 1_048_576);
+        assert_eq!(metrics["total_tokens"], 134_597);
+        assert_eq!(metrics["usage_percent"], usage.usage_percent);
+        assert_eq!(metrics["cache_hit_rate"], 0.0);
+        assert_eq!(metrics["cached_tokens"], 0);
+    }
 
     fn mcp_dedup_test_db() -> DbState {
         let connection = Connection::open_in_memory().unwrap();

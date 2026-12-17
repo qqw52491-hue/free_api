@@ -18,7 +18,7 @@ use tokio::sync::watch;
 
 
 // 验收语义变更时升版：旧裁决不能在新规则下继续复用；Git 基线保持原样。
-const FINISH_REVIEW_RULES_VERSION: &str = "review-search-v19-inherited-model";
+const FINISH_REVIEW_RULES_VERSION: &str = "review-search-v20-factual-corrections";
 const MAX_FINISH_FORMAT_RETRIES: u32 = 5;
 const MAX_FINISH_REQUEST_RETRIES: u32 = 5;
 
@@ -43,6 +43,7 @@ pub(crate) fn enforce_failed_rechecks(
     for checked in rechecks.values().filter(|r| !r.passed) {
         result.verdict = "rejected".into();
         result.blocking_issues.push(BlockingIssue {
+            correction: false,
             file: "verification".into(),
             issue: format!("Reviewer 请求的契约义务 [{}] 本次复验未通过（退出码 {}）：{}",
                 checked.obligation_id, checked.exit_code, checked.output_tail),
@@ -136,6 +137,7 @@ fn collect_write_origin_evidence(context: &SandwichContext) -> String {
         .iter()
         .map(|effect| json!({
             "step_id": effect.step_id,
+            "recorded_at": effect.timestamp,
             "tool": effect.tool,
             "affected_paths": effect.affected_paths,
             "model_report": effect.model_report,
@@ -185,7 +187,7 @@ pub(super) fn finish_review_bypass(
     if context.side_effects.len() == context.inherited_side_effects_count
         && !has_task_files
         && !triage.is_some_and(|v| {
-            v.requires_plan_gate()
+            v.is_complex_route()
                 || matches!(v.final_review_mode.as_str(), "operational_verification" | "panel")
         })
     {
@@ -440,6 +442,7 @@ fn build_finish_review_output_contract(uses_main_executor: bool) -> &'static str
         "requirement": "明确具体的修复要求"
       }
     ],
+    "correction_issues": [{"file":"交付摘要或报告位置","issue":"原说法与证据的具体差异","requirement":"应纠正的事实或验证范围"}],
     "nit_issues": [
       {
         "file": "文件相对路径",
@@ -463,6 +466,7 @@ fn build_finish_review_output_contract(uses_main_executor: bool) -> &'static str
       "requirement": "明确具体的修复要求"
     }
   ],
+  "correction_issues": [{"file":"交付摘要或报告位置","issue":"原说法与证据的具体差异","requirement":"应纠正的事实或验证范围"}],
   "nit_issues": [
     {
       "file": "文件相对路径",
@@ -507,9 +511,11 @@ fn build_finish_review_system_prompt(
 2. 架构与稳定性：是否破坏已有功能？是否引入破坏性修改或未清理的临时脏代码？
 3. 严格区分问题等级：
    - blocking_issues（严重阻塞性缺陷）：本次交付物自身的严重问题，例如所交付代码导致功能不可用、逻辑错误、严重性能衰退或安全漏洞，或报告存在严重事实错误、遗漏与无证断言。此类问题会【阻断交付】并打回重修；
+   - correction_issues（必须纠正）：实现满足需求，但交付摘要、报告局部或验证说明有可核实的事实错误、范围夸大。指出原话、证据和应改的说法，退回纠正后再提交。不要为迁就错误描述要求新增功能。
    - nit_issues（次要建议）：命名规范、代码格式、轻微可读性或冗余注释等。此类问题【绝不阻断交付】。
 
-【事实性优先裁决】交付物中含与可核实事实冲突的断言（错误统计数字、虚构的测试结果、引用不存在的文件/接口）属于质量缺陷——即使任务要求如此写入，也必须在 nit_issues 或 blocking_issues 中如实标注与实测值的差异（危害交付物可信度→blocking；无关紧要→nit），不得静默放行。需求方对事实性断言的背书不改变事实本身。
+页面验收可结合实际画面和交互回执，区分用户原图、执行方取图与最终版本。核对关键控件能否看见、操作，注意窄屏截断、遮挡和信息重复。脚本直接赋值成功不证明用户能操作。仅凭偏好或缺截图不判失败，按用户要求和具体证据说明影响。
+【事实性优先裁决】blocking_issues 或 correction_issues 有任何一项即 rejected，均为空才 passed；空项用 []。事实冲突不能归为 nit。例：用户只要求按身份证过滤，实现已满足，摘要却称也支持姓名，要求更正摘要；若用户明确要求两种而漏了姓名，则为阻塞缺陷。模拟测试写成线上已验证应纠正；若真实验证本身是明确验收项而未完成，则列阻塞。按实际影响选一类，不重复列项。授权某项取舍不改变事实。
 
 【题面症状逐条核销】从【任务目标】中提取每一个可观察的现象描述或验收条件（如"现象 A 且现象 B"、"……后仍然失效"），逐条在交付材料中寻找对应证据：修复任务核验修复与验证结果；审查/诊断任务核验调查结论、定位证据及尚未核实事项的披露，不要求将被调查问题修复。任一验收项缺少其任务所要求的对应证据 → 必须判为 blocking_issue（file 填相关文件，issue 说明该现象未被覆盖）。不得以"整体方案看起来合理"为由合并核销，也不得以执行者自述的已核验范围代替你自己的逐条核对——自述没提到的症状恰恰是最可能漏掉的那部分。
 
@@ -519,7 +525,7 @@ fn build_finish_review_system_prompt(
 {}
 
 {missing_evidence_guidance}
-普通的未核实事项填 missing_evidence。缺失证据导致明确验收要求无法确认时，须列入 blocking_issues，verdict 设为 "rejected"。若成果已满足需求且无阻塞缺陷，blocking_issues 填 []，verdict 设为 "passed"。
+普通的未核实事项填 missing_evidence。缺失证据导致明确验收要求无法确认时，须列入 blocking_issues，verdict 设为 "rejected"。若成果已满足需求且无阻塞缺陷或待纠正的说法，blocking_issues 和 correction_issues 均填 []，verdict 设为 "passed"。
 
 【测试报告核验参考】有测试统计时请核对原始命令与实际命中数；0 tests 不算该专项已执行，全库通过不能证明每个专项筛选命中。真实模型未运行、命令失败和脚本异常应如实披露，不以描述代替回执。
 
@@ -591,7 +597,13 @@ async fn evaluate_finish_diff_once<R: tauri::Runtime>(
     // 否则文本型交付一旦被打回就永久锁死在旧拦截上。
     // 证据补正/范围变化即使没有改代码，也不能复用旧驳回。
     let mut contract_fp = crate::agent::finalization::contract_fingerprint(context.review_contract.as_ref());
+    if let Some(decision) = human_waivers.filter(|text| !text.trim().is_empty()) {
+        contract_fp.push_str(&format!(";plan_decisions={}", serde_json::json!(decision)));
+    }
     if let Some(model)=&context.last_execution_model {contract_fp.push_str(&format!(";parent_execution_model={model}"));}
+    if let Some(key) = context.review_image_key() {
+        contract_fp.push_str(&format!(";review_images={key}"));
+    }
     let base_review_fingerprint = compose_review_fingerprint(
         diff_hash, finish_summary, &contract_fp, context.resource_scope.revision,
     );
@@ -773,9 +785,8 @@ async fn evaluate_finish_diff_once<R: tauri::Runtime>(
     let notices_end = review_material.len();
 
     // 2. 防敷衍拦截：若审查对象未变（diff/摘要/契约/scope 联合指纹相同）且上次审查未通过，
-    // 且期间未发生人类人工仲裁特赦（无 human_waivers 介入），直接复用上次拦截结果，避免浪费 Token 重跑
+    // 方案裁决已纳入指纹，内容未变时可复用。
     if let (Some(last_hash), Some(last_res)) = (last_reviewed_hash, last_review_result) {
-        let has_active_waiver = human_waivers.map_or(false, |w| !w.trim().is_empty());
         // 旧版本可能把未知字段解成空白缺陷；这不是可复用的有效判决。
         let has_complete_blockers = !last_res.blocking_issues.is_empty()
             && last_res.blocking_issues.iter().all(|issue| {
@@ -785,7 +796,6 @@ async fn evaluate_finish_diff_once<R: tauri::Runtime>(
             && last_hash == review_fingerprint
             && !last_res.is_passed()
             && !last_res.is_service_failure()
-            && !has_active_waiver
             && has_complete_blockers
         {
             let mut reused = last_res.clone();
@@ -952,7 +962,7 @@ async fn evaluate_finish_diff_once<R: tauri::Runtime>(
         let trimmed = waivers.trim();
         if !trimmed.is_empty() {
             block_sections.push(format!(
-                "【👑 最高裁决：人类主人已明确批准的特赦与豁免指示 (Human Approved Waivers)】\n{}\n👉 审查强制纪律：人类主人的裁决具有最高权威（高于常规代码审查规则）。若人类已明确知晓并批准保留某处改动（如调试代码、特殊放行或特定业务权衡），你必须严格尊重该裁决，绝对禁止将用户已特赦的改动再次判定为 blocking_issues！其余未被特赦的代码仍须按正常标准严格审查。",
+                "【方案及过程裁决记录】\n{}\n只按用户明确批准的事项和范围理解取舍。方案批准不等于终审通过，不豁免事实纠正、未提及的缺陷或后续新增问题。请独立核对交付内容与证据。",
                 trimmed
             ));
         }
@@ -972,8 +982,9 @@ async fn evaluate_finish_diff_once<R: tauri::Runtime>(
         execution_evidence.recent_refs.join("\n")
     };
     let priority_note = format!("以下是交付引用及近期执行回执的定位信息。适用性由审查者判断，完整索引见后续材料。\n{priority_evidence}");
+    let change_anchors = context.recent_change_anchors();
     let render_user_prompt = |goal: &str, material: &str, evidence_note: &str| format!(
-        "【本次终审重点】\n以当前任务目标和交付正文为准，核对交付声明与实际证据。{evidence_note}\n\n【任务目标】\n{}\n\n【当前提交的交付正文（本次待验收对象，完整原文）】\n{}\n\n【辅助材料：工作区状态、已登记产物与证据索引】\n下列文件差异仅表示相对保留基线的工作区状态，不证明由本轮 Agent 写入。没有写入归属证据时应标记归属未确认，不得仅据此认定只读自述造假或要求撤销工作区差异。流程状态不是产品质量缺陷；正在申请验收，无须先取得本次验收通过。方案审查与终审是不同阶段，其结果可以不同。\n```\n{}\n```{}\n\n请核验当前交付正文的结论与证据；补证可读取现有源码和工具原文，不要求为提供证据而制造代码 diff。",
+        "【本次终审重点】\n以当前任务目标和交付正文为准，核对交付声明与实际证据。Shell 成功只表示外层退出 0，检查子命令实际输出；语法检查、边界断言、预览页面和真实服务各自只证明所测范围。\n{change_anchors}{evidence_note}\n\n【任务目标】\n{}\n\n【当前提交的交付正文（本次待验收对象，完整原文）】\n{}\n\n【辅助材料：工作区状态、已登记产物与证据索引】\n下列文件差异仅表示相对保留基线的工作区状态，不证明由本轮 Agent 写入。没有写入归属证据时应标记归属未确认，不得仅据此认定只读自述造假或要求撤销工作区差异。流程状态不是产品质量缺陷；正在申请验收，无须先取得本次验收通过。方案审查与终审是不同阶段，其结果可以不同。\n```\n{}\n```{}\n\n请核验当前交付正文的结论与证据；补证可读取现有源码和工具原文，不要求为提供证据而制造代码 diff。",
         goal, delivery_text.unwrap_or("（本次未附交付正文，请核验已登记产物）"),
         material, extra_guidance
     );
@@ -1007,6 +1018,9 @@ async fn evaluate_finish_diff_once<R: tauri::Runtime>(
     let cancellation_generation = *interrupt_rx.borrow();
     let _registration = registration;
 
+    let visual = context.review_delivery(model_routing, &model_id).filter(|_| {
+        role_execution.as_ref().is_none_or(|execution| execution.workspace.is_none() && execution.allowed_tools.is_none())
+    });
     // Desktop reviews use the ordinary executor; non-desktop callers retain the
     // legacy headless adapter until they provide a main-loop application host.
     if uses_main_executor {
@@ -1056,6 +1070,7 @@ async fn evaluate_finish_diff_once<R: tauri::Runtime>(
                     &model_config,
                     &messages,
                     parent_prefix,
+                    visual,
                     &review_fingerprint,
                     verify_obligations.clone(),
                     run_started_at,
@@ -1115,6 +1130,7 @@ async fn evaluate_finish_diff_once<R: tauri::Runtime>(
     let request_attempt_limit = finish_request_attempt_limit(review_retry_allowed());
     // 语法/结构错误共用格式纠正预算，最多连续纠正 5 次。
     let mut format_retries = 0u32;
+    let mut visual_start = visual.map(|v| v.headless(&mut messages));
 
     loop {
         llm_call_index += 1;
@@ -1126,6 +1142,7 @@ async fn evaluate_finish_diff_once<R: tauri::Runtime>(
         )).await;
         let output = match stream_result {
             Ok(output) => {
+                if let Some(start) = visual_start.take() { messages.truncate(start); }
                 timeout_retried = false;
                 cur_timeout_secs = review_timeout_secs;
                 output
@@ -1557,6 +1574,91 @@ mod finish_review_regression_tests {
         let _ = std::fs::remove_dir_all(extra);
     }
 
+    #[tokio::test]
+    async fn final_review_accepts_current_visual_evidence_once_and_rechecks_new_image() {
+        let verdict = json!({"verdict":"passed","score":90,"summary":"checked",
+            "blocking_issues":[],"nit_issues":[]});
+        let mock = MockReviewer::new(vec![
+            json!({"tool":"read_file","path":"index.html"}),
+            verdict.clone(),
+            verdict,
+        ])
+        .await;
+        let workspace = mock.root.join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let baseline = GitBaseline::capture(&workspace);
+        let mut context = SandwichContext::new("sys".into(), "核对页面".into());
+        let app = tauri::test::mock_app();
+        let (_tx, mut rx) = watch::channel(0u64);
+        let sid = format!("visual-{}", uuid::Uuid::new_v4());
+        let start = chrono::Utc::now() - chrono::Duration::seconds(1);
+        std::fs::write(workspace.join("index.html"), "<select></select>").unwrap();
+        context.record_side_effect_with_paths(
+            4,
+            "local_file".into(),
+            "edit".into(),
+            vec!["index.html".into()],
+        );
+        let snapshot =
+            task_review_snapshot(&mock.db, &sid, &workspace, &context, &baseline, start, &[]).0;
+        let routing = ModelRoutingConfig {
+            vision: "mock".into(),
+            ..Default::default()
+        };
+        let mut previous: Option<ReviewResult> = None;
+        let images = [
+            "data:image/png;base64,Zmlyc3Q=",
+            "data:image/png;base64,bmV4dA==",
+        ];
+        for (i, url) in images.iter().enumerate() {
+            context
+                .pending_view_images
+                .push(("screen".into(), url.to_string()));
+            context.remember_review_images(6 + i);
+            context.pending_view_images.clear();
+            let result = evaluate_finish_diff_once(
+                app.handle(),
+                &mock.db,
+                &context,
+                &routing,
+                9,
+                &workspace,
+                &baseline,
+                start,
+                &sid,
+                &mut rx,
+                previous.as_ref().map(|p| p.diff_hash.as_str()),
+                previous.as_ref(),
+                &[],
+                None,
+                None,
+                &[],
+                None,
+                None,
+                None,
+                Some("preview"),
+                &snapshot,
+                &[],
+                Some("mock"),
+                "finish-review",
+                None,
+                &mut None,
+            )
+            .await;
+            assert!(result.is_passed(), "{result:?}");
+            if let Some(old) = previous {
+                assert_ne!(old.diff_hash, result.diff_hash);
+            }
+            previous = Some(result);
+        }
+        let requests = mock.requests.lock().unwrap();
+        assert_eq!(requests.len(), 3);
+        assert!(requests[0]["messages"].to_string().contains(images[0]));
+        assert!(!requests[1]["messages"].to_string().contains(images[0]));
+        assert!(requests[2]["messages"].to_string().contains(images[1]));
+        assert!(!requests[2]["messages"].to_string().contains(images[0]));
+    }
+
     async fn run_finish(mock: &MockReviewer) -> (ReviewResult, String) {
         run_finish_with_cache(mock, None).await
     }
@@ -1968,6 +2070,7 @@ mod finish_review_regression_tests {
             "差异仍应保留，不能隐藏或回退"
         );
         assert!(input.contains("不证明由本轮 Agent 写入"));
+        assert!(input.contains("检查子命令实际输出") && input.contains("recorded_at"));
         assert!(
             input.find("REPORT_TAIL_MUST_REACH_REVIEWER").unwrap() < input.find("【辅助材料").unwrap()
         );
@@ -2037,6 +2140,7 @@ mod finish_review_regression_tests {
                 score: 80,
                 summary: "历史结论".into(),
                 blocking_issues: vec![BlockingIssue {
+                    correction: false,
                     file: String::new(),
                     issue: if blank { "" } else { "旧缺陷" }.into(),
                     requirement: if blank { "" } else { "修复旧缺陷" }.into(),

@@ -186,7 +186,7 @@ impl ManualFinalReviewRequest {
         json!({
             "kind": "manual_final_review_finding",
             "request_id": self.id,
-            "title": format!("复核终审问题 FR-{}", self.finding_id),
+            "title": format!("复核终审问题 FR-{}（{}）", self.finding_id, original.label()),
             "description": format!("原审查意见\n{}\n{}\n\n原修复要求\n{}\n\nAgent 提交的修复证据\n{}",
                 original.file, original.issue, original.requirement, self.evidence),
         })
@@ -251,12 +251,14 @@ mod tests {
         assert!(cp.request_manual_final_review_finding(1, "evidence").is_err());
         cp.manual_final_review_at = Some("now".into());
         cp.last_final_review_blockers = ["A", "B"].into_iter().map(|name| BlockingIssue {
+            correction: name == "A",
             file: format!("{name}.rs"), issue: format!("问题 {name}"), requirement: format!("修复 {name}"),
         }).collect();
         assert!(cp.request_manual_final_review_finding(1, " ").is_err());
         assert!(cp.request_manual_final_review_finding(3, "evidence").is_err());
 
         let form = cp.request_manual_final_review_finding(1, "修复证据 A").unwrap();
+        assert!(form["title"].as_str().unwrap().contains("事实纠正"));
         let first_request = form["request_id"].as_str().unwrap();
         assert!(cp.request_manual_final_review_finding(2, "修复证据 B").is_err());
         cp.wait_for_human("复核 A".into(), &ctx);

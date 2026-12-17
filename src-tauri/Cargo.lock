@@ -1366,6 +1366,7 @@ dependencies = [
  "tauri-plugin-process",
  "tauri-plugin-updater",
  "tauri-plugin-wdio-webdriver",
+ "tempfile",
  "tokio",
  "ts-rs",
  "uuid",

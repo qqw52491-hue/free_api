@@ -88,7 +88,7 @@ pub(super) fn record_file_reads(
     notices
 }
 
-fn share_budget(needs: &[usize], mut remaining: usize) -> Vec<usize> {
+pub(super) fn share_budget(needs: &[usize], mut remaining: usize) -> Vec<usize> {
     let mut grants = vec![0; needs.len()];
     let mut order: Vec<usize> = (0..needs.len()).collect();
     order.sort_by_key(|&i| needs[i]);
@@ -100,7 +100,7 @@ fn share_budget(needs: &[usize], mut remaining: usize) -> Vec<usize> {
     grants
 }
 
-fn prefix_within(text: &str, tokens: usize) -> &str {
+pub(super) fn prefix_within(text: &str, tokens: usize) -> &str {
     if conservative_token_estimate(text) <= tokens {
         return text;
     }
@@ -191,7 +191,7 @@ pub(super) fn parallel(
     lookup_scope: &str,
 ) -> Option<String> {
     let header = format!(
-        "{PARALLEL_LABEL}\noutput_id: {output_id}\n{} 个分支。各段正文为连续前缀。回查本批原文可用 get_step_output 或 search_step_output，传本批 output_id 和原始 branch_id。回查页按标注的原始回执和 next_offset 续读。\n{lookup_scope}",
+        "{PARALLEL_LABEL}\noutput_id: {output_id}\n{} 个分支。文件按行展示，长命令与检索结果可节选。回查本批原文可用 get_step_output 或 search_step_output，传本批 output_id 和原始 branch_id。回查页按标注的原始回执和 next_offset 续读。\n{lookup_scope}",
         nodes.len()
     );
     let mut branches = Vec::with_capacity(nodes.len());
@@ -244,27 +244,28 @@ pub(super) fn parallel(
             branch_text(node).0
         };
         overhead += conservative_token_estimate(&label) + 32;
-        branches.push((label, page, body));
+        branches.push((label, page, body, tool));
     }
     if branches.is_empty() || overhead >= cap {
         return None;
     }
     let needs: Vec<_> = branches
         .iter()
-        .map(|(_, _, body)| {
+        .map(|(_, _, body, _)| {
             conservative_token_estimate(body).min(ContextBudget::SINGLE_OBSERVATION_INGRESS_CAP)
         })
         .collect();
     let grants = share_budget(&needs, cap - overhead);
     let mut text = header;
-    for ((label, page, body), grant) in branches.iter().zip(grants) {
-        let shown = prefix_within(body, grant);
+    for ((label, page, body, tool), grant) in branches.iter().zip(grants) {
+        let native = super::native::project(tool, body, grant);
+        let shown = native.as_deref().unwrap_or_else(|| prefix_within(body, grant));
         text.push_str(&label);
         text.push('\n');
         if let Some(page) = page {
             text.push_str(&page.locator(shown.chars().count() as u64));
             text.push('\n');
-        } else if shown.len() < body.len() {
+        } else if native.is_some() || shown.len() < body.len() {
             text.push_str("[分支正文已节选，可回查原文]\n");
         }
         text.push_str(shown);

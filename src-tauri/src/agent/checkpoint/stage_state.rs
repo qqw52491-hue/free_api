@@ -46,6 +46,7 @@ struct StageReceipt {
 #[derive(Default)]
 struct Member {
     findings: BTreeMap<String, ReviewFinding>,
+    withdrawn: BTreeSet<String>,
     deferred: BTreeSet<String>,
     maintained_rounds: BTreeMap<String, u32>,
     latest_run: String,
@@ -71,11 +72,11 @@ impl StageReviewState {
         view
     }
 
-    fn reduce(&self, include_cleared: bool, open_findings: &mut Vec<(String, String, String, String)>) -> (u32, Option<String>, Vec<String>, u32, Option<String>) {
+    fn members(&self, include_cleared: bool) -> BTreeMap<String, Member> {
         let mut history: Vec<_> = self.receipts.iter().collect();
         history.sort_by(|a, b| a.1.source.cmp(&b.1.source).then(a.0.cmp(b.0)));
         let mut members: BTreeMap<String, Member> = BTreeMap::new();
-        let mut final_only = BTreeSet::new();
+
         for (run, receipt) in history {
             let key = task_key(&receipt.source);
             if !include_cleared && self
@@ -112,6 +113,7 @@ impl StageReviewState {
                     .map(|v| v.finding_id.clone()),
             );
             for id in &withdrawn {
+                member.withdrawn.insert(id.clone());
                 member.findings.remove(id);
                 member.maintained_rounds.remove(id);
                 member.deferred.remove(id);
@@ -129,6 +131,7 @@ impl StageReviewState {
                     member.maintained_rounds.remove(&id);
                     member.deferred.remove(&id);
                 }
+                member.withdrawn.remove(&id);
                 member.findings.insert(id, finding.clone());
             }
             let active: Vec<_> = member
@@ -165,6 +168,12 @@ impl StageReviewState {
                 }
             }
         }
+        members
+    }
+
+    fn reduce(&self, include_cleared: bool, open_findings: &mut Vec<(String, String, String, String)>) -> (u32, Option<String>, Vec<String>, u32, Option<String>) {
+        let members = self.members(include_cleared);
+        let mut final_only = BTreeSet::new();
         let mut count = self.legacy_blockers;
         let mut source = None;
         let mut rounds = 0;
@@ -399,5 +408,117 @@ impl AgentCheckpoint {
         self.stage_review_blocker_source_run_id = None;
         self.stage_review_confrontation_failures = 0;
         self.stage_review_confrontation_target = None;
+    }
+}
+
+impl AgentCheckpoint {
+    /// Only a reviewer can decide if a later edit actually fixed an issue.
+    /// Use the same task/attempt reduction as the gate, even after a batch reset.
+    pub(crate) fn review_followup(
+        &self,
+        context: &crate::agent::context::SandwichContext,
+    ) -> Option<String> {
+        let clip = |s: &str, max| {
+            let mut chars = s.chars();
+            let mut out: String = chars.by_ref().take(max).collect();
+            if chars.next().is_some() {
+                out.push('…');
+            }
+            out
+        };
+        let mut rows = Vec::new();
+        let baseline = if let Some(batch) = self.stage_review_batch_id.as_ref() {
+            if let Some(state) = &self.stage_review_state {
+                for (key, member) in state.members(true) {
+                    if member
+                        .latest_source
+                        .as_ref()
+                        .and_then(|s| s.batch_id.as_ref())
+                        != Some(batch)
+                    {
+                        continue;
+                    }
+                    rows.push(format!("上批审查 {}", member.latest_run));
+                    for id in &member.withdrawn {
+                        rows.push(format!("[{id}] 已撤回"));
+                    }
+                    for (id, f) in &member.findings {
+                        let status = if state.arbitrated.get(&key).and_then(|items| items.get(id))
+                            == Some(&member.latest_run)
+                        {
+                            "人工移交终审"
+                        } else if member.deferred.contains(id) || f.finality.eq_ignore_ascii_case("final_only") {
+                            "留待终审核对"
+                        } else {
+                            "按当前证据复核"
+                        };
+                        let detail = [&f.current, &f.why, &f.suggestion]
+                            .into_iter().find(|s| !s.is_empty()).map(String::as_str).unwrap_or("");
+                        rows.push(format!(
+                            "[{id} {} · {status}] {} {}",
+                            f.severity,
+                            clip(&f.location, 70),
+                            clip(detail, 90)
+                        ));
+                    }
+                }
+            }
+            self.stage_review_baseline_side_effects as usize
+        } else {
+            for (source, f) in self.current_review_finding_states() {
+                let status = self
+                    .review_finding_todos
+                    .iter()
+                    .find_map(|(id, binding)| {
+                        if !source.same_task(&binding.source) || binding.finding_id != f.id {
+                            return None;
+                        }
+                        context
+                            .todo_list
+                            .iter()
+                            .find(|t| t.id == *id && t.description == binding.description)
+                            .map(|t| format!("待办 {} {}", t.id, t.status))
+                    })
+                    .unwrap_or_else(|| "未关联待办".into());
+                rows.push(format!(
+                    "方案审查 {} · {} · {} {}",
+                    source.task_id, f.severity, status,
+                    clip(&f.display_line(), 130)
+                ));
+            }
+            context.inherited_side_effects_count
+        };
+        if rows.is_empty() {
+            return None;
+        }
+        let changes = context.side_effects.iter()
+            .skip(baseline.max(context.inherited_side_effects_count));
+        let count = changes.len();
+        let mut locations = changes.rev().take(4).map(|effect| {
+            let target = if effect.affected_paths.is_empty() {
+                effect.description.clone()
+            } else {
+                effect.affected_paths.join(", ")
+            };
+            format!("step_{} {} {}", effect.step_id, effect.tool, clip(&target, 100))
+        });
+        let since = if self.stage_review_batch_id.is_some() {
+            "上批派发后"
+        } else {
+            "本轮"
+        };
+        let mut lines = vec![
+            "【复核线索】结合新证据说明旧问题的变化，仍成立时保留依据。写入和待办状态不证明已修复。".to_owned(),
+            format!("{since}新增变更记录 {count} 条"),
+        ];
+        if let Some(last) = locations.next() {
+            lines.push(format!("最近一条 {last}"));
+        }
+        lines.extend(rows);
+        if count > 1 {
+            lines.push("其他近期变更节选".to_owned());
+            lines.extend(locations);
+        }
+        Some(clip(&lines.join("\n"), 1800))
     }
 }

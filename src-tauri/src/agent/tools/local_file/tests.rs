@@ -269,6 +269,13 @@ fn test_optimistic_lock_external_modification_intercepted() {
     let res_edit_conflict = dispatch(&db, session, "edit", &p_edit, Some(&ws));
     assert!(!res_edit_conflict.success);
     assert!(res_edit_conflict.stderr.contains("并发冲突拦截"));
+    for result in [&res_conflict, &res_edit_conflict] {
+        assert!(result.stderr.contains("Shell") && result.stderr.contains("local_file.read"));
+        assert!(!result.stderr.contains("已被外部修改"));
+    }
+    assert_eq!(std::fs::read_to_string(ws.join("file.txt")).unwrap(), "external user modified content");
+    assert!(dispatch(&db, session, "read", &p_read, Some(&ws)).success);
+    assert!(dispatch(&db, session, "edit", &p_edit, Some(&ws)).success);
 
     let _ = std::fs::remove_dir_all(ws);
 }
@@ -436,4 +443,63 @@ fn valid_read_range_defaults_aliases_and_edges_stay_supported() {
     let result = dispatch(&db, "valid-window", "read", &json!({"path":"lines.txt","startLine":2,"endLine":2}), Some(&ws));
     assert!(result.stdout.contains("second") && !result.stdout.contains("first") && !result.stdout.contains("third"));
     std::fs::remove_dir_all(ws).unwrap();
+}
+
+#[test]
+fn multi_edit_uses_original_ranges_and_refreshes_the_baseline() {
+    let root = tempfile::tempdir().unwrap();
+    let file = root.path().join("x.txt");
+    let db = mock_db();
+    let run = |action, params| dispatch(&db, "batch", action, &params, Some(root.path()));
+    std::fs::write(&file, "一\r\n二\r\n三\r\n四").unwrap();
+    assert!(run("read", json!({"path":"x.txt"})).success);
+    let params = json!({"path":"x.txt","action":"multi_edit","edits":[
+        {"target_content":"三","replacement_content":""},
+        {"target_content":"一\n二","replacement_content":"三\n新"}
+    ]});
+    let result = run("", params.clone());
+    assert!(result.success, "{}",result.stderr);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(),"三\r\n新\r\n\r\n四");
+    let view = result.view.unwrap();
+    assert_eq!(view["ranges"],json!([{"index":1,"start_line":1,"end_line":2},{"index":0,"start_line":3,"end_line":3}]));
+    assert!(run("edit",json!({"path":"x.txt","target_content":"新","replacement_content":"二"})).success);
+    std::fs::write(&file, "外部更新").unwrap();
+    let conflict = run("multi_edit",params);
+    assert!(!conflict.success && conflict.stderr.contains("哈希不匹配"));
+    assert_eq!(std::fs::read_to_string(file).unwrap(),"外部更新");
+}
+
+#[test]
+fn multi_edit_invalid_batch_never_writes_a_prefix() {
+    let root = tempfile::tempdir().unwrap();
+    let file = root.path().join("x");
+    let db = mock_db();
+    let original = "aaa\nstart\nend";
+    std::fs::write(&file,original).unwrap();
+    for (target,reason) in [("aa","不唯一"),("missing","未找到"),("start\nend","重叠"),("start","重叠"),("","空白")] {
+        let result = dispatch(&db,"batch","multi_edit",&json!({"path":"x","edits":[
+            {"target_content":"start","replacement_content":"changed"},
+            {"target_content":target,"replacement_content":"bad"}
+        ]}),Some(root.path()));
+        assert!(!result.success && result.stderr.contains(reason) && result.stderr.contains("第 2 项"),"{}", result.stderr);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(),original);
+    }
+    for params in [json!({"path":"x"}),json!({"path":"x","edits":[]}),json!({"path":"x","edits":[{"target_content":"start"}]})] {
+        assert!(!dispatch(&db,"batch","multi_edit",&params,Some(root.path())).success);
+    }
+    assert!(edits::commit(&file, "old", "new").is_err());
+    assert_eq!(std::fs::read_to_string(&file).unwrap(),original);
+}
+
+#[test]
+fn multi_edit_uses_write_classification_and_path_guard() {
+    use crate::agent::{context::audit::AuditLedger, dispatcher, types::AgentInstruction};
+    let params = json!({"path":"../outside","edits":[{"target_content":"x","replacement_content":"y"}]});
+    let instruction: AgentInstruction = serde_json::from_value(json!({"tool":"local_file","action":"multi_edit","params":params})).unwrap();
+    assert!(dispatcher::is_write_or_side_effect_tool(&instruction));
+    assert!(AuditLedger::is_mutating_side_effect_with_action("local_file","multi_edit",&params));
+    let root = tempfile::tempdir().unwrap();
+    let result = dispatch(&mock_db(),"batch","multi_edit",&params,Some(root.path()));
+    assert!(!result.success && result.route.ends_with("path_denied"));
+    assert!(!dispatch(&mock_db(),"batch","read",&params,Some(root.path())).success);
 }

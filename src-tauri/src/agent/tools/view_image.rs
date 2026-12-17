@@ -1,5 +1,5 @@
 //! 一次性图片注入的共享内核：单步与复合分支共用路径、格式和大小检查。
-//! 图片只进入本次派发的内存队列，不进入工具输出、持久化历史或结构化视图。
+//! 注入的图片只进入本次派发的内存队列，不写入对话历史。MCP 原始回执仍按原有规则归档。
 use crate::agent::types::DispatchResult;
 use serde_json::Value;
 use std::path::Path;
@@ -42,7 +42,7 @@ pub(crate) fn resolve_and_encode_image(
         Some(session_id),
         false,
     )
-    .map_err(|e| (e, "view_image:path_denied"))?;
+    .map_err(|e| (format!("{e}\n本次未读取图片。若是 MCP 截图或其他图片，可按该工具规格请求内嵌图片，或选择双方均可读取的目录。"), "view_image:path_denied"))?;
 
     if !resolved.canonical_path.is_file() {
         return Err((
@@ -138,9 +138,121 @@ pub(crate) fn dispatch(
     ));
     DispatchResult {
         view: None,
-        stdout: format!("✅ 图片已注入下一次调用：{}（{} 字节，仅当轮可见不落历史；关键信息请写进步骤文本，需再看请重新调用）。", display_path, size),
+        stdout: format!("✅ 图片已注入下一次调用：{}（{} 字节，执行方仅当轮可见，最近一批图片可随阶段审查或终审首轮发送；关键信息请写进步骤文本，需再看请重新调用）。", display_path, size),
         stderr: String::new(), success: true, route: "view_image".to_string(),
     }
+}
+
+pub(crate) const INLINE_IMAGE_HINT: &str =
+    "需要看图时按工具规格优先请求内嵌位图。若文件名或路径仅用于另存且可选，可省略。保留明确的保存要求。";
+
+// A file reference can guide the next call. It never authorizes a file read.
+pub(crate) fn image_reference(block: &Value) -> bool {
+    match block["type"].as_str() {
+        Some("resource_link") => block["mimeType"].as_str().is_some_and(|s| s.starts_with("image/")),
+        Some("text") => block["text"].as_str().is_some_and(|text| {
+            text.lines().any(|line| {
+                let line = line.trim();
+                let target = line.rsplit_once("](").and_then(|(_, tail)| tail.strip_suffix(')'))
+                    .unwrap_or(line);
+                target.len() < 2048 && image_mime_for(Path::new(target)).is_some()
+            })
+        }),
+        _ => false,
+    }
+}
+
+// Only process inline MCP content. Never open paths, resource links or URLs from a server.
+pub(crate) fn enqueue_mcp_images(
+    result: &Value,
+    service: &str,
+    tool: &str,
+    pending: &PendingImageQueue,
+    text: &mut String,
+) {
+    let mut notice = String::new();
+    let mut count = 0;
+    for (index, block) in result["content"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .enumerate()
+    {
+        let (media, key) = match block["type"].as_str() {
+            Some("image") => (block, "data"),
+            Some("resource_link")
+                if block["mimeType"]
+                    .as_str()
+                    .is_some_and(|s| s.starts_with("image/")) =>
+            {
+                notice.push_str(&format!(
+                    "第 {} 个内容块仅含图片链接，未读取链接。",
+                    index + 1
+                ));
+                continue;
+            }
+            Some("resource")
+                if block["resource"]["mimeType"]
+                    .as_str()
+                    .is_some_and(|s| s.starts_with("image/")) =>
+            {
+                (&block["resource"], "blob")
+            }
+            _ => continue,
+        };
+        let n = index + 1;
+        let outcome = inline_bitmap(media, key).and_then(|url| {
+            pending.lock().map_err(|_| "图片暂存队列不可用")?.push((
+                format!("【MCP 图片】{service}/{tool} 返回的第 {n} 个内容块"),
+                url,
+            ));
+            Ok(())
+        });
+        match outcome {
+            Ok(()) => count += 1,
+            Err(reason) => notice.push_str(&format!("第 {n} 个内容块未注入图片（{reason}）。")),
+        }
+    }
+    if count > 0 {
+        notice.push_str(&format!(
+            "{count} 张 MCP 图片已排入下一次模型调用，仅当轮可见。最近一批图片可随阶段审查或终审首轮发送。"
+        ));
+    }
+    if count == 0 && result["content"].as_array().is_some_and(|blocks| blocks.iter().any(image_reference)) {
+        notice.push_str("本次未注入图片，路径或链接不会自动读取。");
+        notice.push_str(INLINE_IMAGE_HINT);
+    }
+    if !notice.is_empty() {
+        text.insert_str(0, &format!("[宿主] {notice}\n"));
+    }
+}
+
+fn inline_bitmap(media: &Value, key: &str) -> Result<String, &'static str> {
+    use base64::Engine;
+    let data = media[key].as_str().ok_or("缺少图片数据")?;
+    let limit = MAX_IMAGE_BYTES as usize;
+    if data.len() > limit.div_ceil(3) * 4 {
+        return Err("超过 8 MB");
+    }
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(data)
+        .map_err(|_| "base64 无效")?;
+    if bytes.len() > limit {
+        return Err("超过 8 MB");
+    }
+    let mime = match media["mimeType"].as_str() {
+        Some("image/png") if bytes.starts_with(b"\x89PNG\r\n\x1a\n") => "image/png",
+        Some("image/jpeg" | "image/jpg") if bytes.starts_with(b"\xff\xd8\xff") => "image/jpeg",
+        Some("image/webp") if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") => {
+            "image/webp"
+        }
+        Some("image/gif") if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") => {
+            "image/gif"
+        }
+        Some("image/bmp") if bytes.starts_with(b"BM") => "image/bmp",
+        _ => return Err("图片格式不支持或与文件头不符"),
+    };
+    Ok(format!("data:{mime};base64,{data}"))
 }
 
 /// 派发结束后交给当前 agent；即使其它分支失败，成功读取的图片仍可用于下一轮。
@@ -241,6 +353,7 @@ mod integration_tests {
         transfer_pending_images(queue, &mut ctx.pending_view_images).unwrap();
         assert!(queue.lock().unwrap().is_empty());
         assert_eq!(ctx.pending_view_images.len(), expected);
+        ctx.remember_review_images(7);
         let messages = ctx.assemble_messages();
         let image_count = messages
             .iter()
@@ -253,9 +366,84 @@ mod integration_tests {
         assert!(!serde_json::to_string(&ctx).unwrap().contains(data_url));
         // call_llm_phase performs this clear once the request returns.
         ctx.pending_view_images.clear();
+        let route = crate::agent::router::ModelRoutingConfig { vision:"review".into(), ..Default::default() };
+        let mut review = SandwichContext::new("review".into(),"check".into());
+        if let Some(images) = ctx.review_delivery(&route, "review") {
+            images.inject(&mut review);
+        }
+        assert_eq!(review.pending_view_images.len(), usize::from(expected > 0));
+        assert_eq!(serde_json::to_string(&review.assemble_messages()).unwrap().contains(data_url), expected > 0);
+        assert!(!serde_json::to_string(&review).unwrap().contains(data_url));
         assert!(!serde_json::to_string(&ctx.assemble_messages())
             .unwrap()
             .contains(data_url));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn mcp_stdio_images_reach_request_but_not_text_or_history() {
+        use crate::agent::mcp::{McpClient, PluginConfig};
+        let (root, db, url) = fixture();
+        let b64 = url.split_once(',').unwrap().1.to_string();
+        let script = r#"
+import sys,json
+for line in sys.stdin:
+    req=json.loads(line)
+    if 'id' not in req: continue
+    result={"protocolVersion":"2024-11-05","capabilities":{"tools":{}},"serverInfo":{"name":"mock","version":"1"}}
+    if req["method"] == "tools/call":
+        result={"isError":req['params']['arguments'].get("fail",False),"content":[
+            {"type":"text","text":"chart result"},
+            {"type":"image","mimeType":"image/png","data":sys.argv[1]},
+            {"type":"resource","resource":{"mimeType":"image/png","blob":sys.argv[1],"uri":"mock://img"}},
+            {"type":"image","mimeType":"image/png","data":"broken"}]}
+    print(json.dumps({"jsonrpc":"2.0","id":req["id"],"result":result}),flush=True)
+"#;
+        let cfg: PluginConfig = serde_json::from_value(
+            json!({"name":"mock","command":"python3","args":["-u","-c",script,b64]}),
+        )
+        .unwrap();
+        let mut registry = PluginRegistry::new();
+        registry
+            .clients
+            .insert("mock".into(), Arc::new(McpClient::spawn(cfg).unwrap()));
+        tokio::task::spawn_blocking(move || {
+            for (input, expected) in [
+                (json!({"tool":"mock/render_chart","params":{}}),2),
+                (json!({"parallel":[{"tool":"mock/render_chart","params":{}},{"tool":"local_file","params":{"path":"probe.txt"}}]}),2),
+                (json!({"commands":[{"tool":"mock/render_chart","params":{}},{"tool":"local_file","params":{"action":"read","path":"probe.txt"}}]}),2),
+                (json!({"tool":"mock/render_chart","params":{"fail":true}}),0),
+            ] {
+                let queue = PendingImageQueue::default();
+                let instruction = serde_json::from_value(input).unwrap();
+                let result = run_agent_step_with_images(&db,"image-dispatch",&instruction,&registry,Some(&root),&queue,None,None);
+                assert_eq!(result.success, expected > 0,"{}",result.stderr);
+                assert!(!result.stdout.contains(&b64) && !result.stderr.contains(&b64));
+                if expected > 0 {
+                    assert!(result.stdout.contains("chart result") && result.stdout.contains("base64 无效"),"{}",result.stdout);
+                }
+                assert_handoff(&queue,expected,&url);
+            }
+            std::fs::remove_dir_all(root).unwrap();
+        }).await.unwrap();
+    }
+
+    #[test]
+    fn mcp_link_and_text_do_not_read_server_paths() {
+        let (root, _, _) = fixture();
+        let queue = PendingImageQueue::default();
+        let mut text = root.join("a.png").display().to_string();
+        let result = json!({"content":[{"type":"text","text":text},
+            {"type":"resource_link","mimeType":"image/png","uri":format!("file://{text}")}]});
+        enqueue_mcp_images(&result, "custom", "any_tool", &queue, &mut text);
+        assert!(queue.lock().unwrap().is_empty());
+        assert!(text.contains("仅含图片链接"));
+        let result = json!({"content":[{"type":"text","text":"Result\n[download](../charts/a.png)"}]});
+        let mut text = String::from("server response");
+        enqueue_mcp_images(&result, "other", "plot", &queue, &mut text);
+        assert!(text.contains("本次未注入图片") && text.contains("可省略"));
+        assert!(text.ends_with("server response") && queue.lock().unwrap().is_empty());
+        assert!(!image_reference(&json!({"type":"text","text":"[report](notes.md)"})));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -363,6 +551,11 @@ mod integration_tests {
         ] {
             let result = dispatch(&params, Some(&root), "image-dispatch", &queue);
             assert_eq!(result.route, route);
+            if route == "view_image:path_denied" {
+                assert!(
+                    result.stderr.contains("MCP 截图") && result.stderr.contains("本次未读取图片")
+                );
+            }
             assert!(!result.success);
             assert!(queue.lock().unwrap().is_empty());
         }

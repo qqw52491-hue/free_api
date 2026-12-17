@@ -51,7 +51,7 @@ mod tests {
         assert_eq!(resumed.stages.final_review, Some(true));
         assert_eq!(resumed.stage_review_blockers_open, 1);
         assert!(crate::agent::plan_gate::stage_blocker_interception(&resumed, &db).is_some());
-        assert!(crate::agent::stage_review::should_fire(&resumed, &db, &ctx, &Default::default(), &Default::default()).is_none());
+        assert!(crate::agent::stage_review::reminder(&resumed, &db, &ctx, &Default::default(), &Default::default(), (0, 0)).is_none());
         assert!(AgentCheckpoint::new(cp.run_id, &ctx).stages.stage_review.is_none());
     }
     #[test]
@@ -95,7 +95,7 @@ mod tests {
         ));
         assert!(!cp.plan_gate_projection().plan_required);
         assert!(
-            crate::agent::stage_review::should_fire(&cp, &db, &c, &inst, &Default::default())
+            crate::agent::stage_review::reminder(&cp, &db, &c, &inst, &Default::default(), (0, 0))
                 .is_none()
         );
         save_checkpoint(&db, &mut cp).unwrap();
@@ -123,7 +123,8 @@ mod tests {
         let result =
             crate::agent::plan_submit::record_plan_without_review(&mut cp, &plan, 3).unwrap();
         assert!(result.success);
-        assert!(cp.plan_phase.is_approved());
+        assert!(!cp.plan_phase.is_approved());
+        assert!(!crate::agent::plan_gate::configured_plan_missing(&cp));
         assert!(cp.submitted_plan.is_some());
         assert_eq!(cp.plan_review_expected_count, 0);
         assert!(!cp.plan_reviewer_consumed);
@@ -181,6 +182,6 @@ impl StageSettings {
     }
 
     pub fn prompt(&self) -> String {
-        format!("【宿主固定环节配置】{}。关闭表示不自动触发该环节；仍可自行思考、核对结果。人工批准模式下用 submit_plan 提交正式方案；宿主按配置派审、收齐结果后自动呈报人工批准，Agent 审查不替代人工批准。权限、明确验证、人工批准和已有有效阻塞不因此撤销。", self.values_text())
+        format!("【宿主固定环节配置】{}。正式方案开启要求登记；自动模式下 submit_plan 只登记，需要讨论时再 request_plan_review。明确开启方案审查或交叉审查时提交即派审。关闭方案审查时不派发。阶段审查由你按需调用 request_stage_review，开启只增加提醒，关闭时不可派发。人工批准模式下用 submit_plan 提交正式方案；宿主按配置派审、收齐结果后自动呈报人工批准，Agent 审查不替代人工批准。权限、明确验证、人工批准和已有有效阻塞不因此撤销。", self.values_text())
     }
 }

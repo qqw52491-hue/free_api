@@ -62,9 +62,15 @@ pub(crate) fn parse_final_review_json(
         .get("blocking_issues")
         .and_then(Value::as_array)
         .ok_or("blocking_issues 缺失或类型错误：必须显式提供数组，无缺陷时为 []")?;
+    let corrections = match value.get("correction_issues") {
+        Some(v) => v.as_array().ok_or("correction_issues 类型错误：必须为数组")?.as_slice(),
+        None => &[],
+    };
     let mut blocking_issues = Vec::new();
-    for (index, item) in items.iter().enumerate() {
-        let path = format!("blocking_issues[{index}]");
+    for (field, (index, item)) in items.iter().enumerate().map(|i| ("blocking_issues", i))
+        .chain(corrections.iter().enumerate().map(|i| ("correction_issues", i)))
+    {
+        let path = format!("{field}[{index}]");
         if !item.is_object() {
             return Err(format!("{path} 必须为对象"));
         }
@@ -100,13 +106,14 @@ pub(crate) fn parse_final_review_json(
         )?;
         let file = review_file(item, &path)?;
         blocking_issues.push(BlockingIssue {
+            correction: field == "correction_issues",
             file,
             issue,
             requirement,
         });
     }
     if verdict != "passed" && blocking_issues.is_empty() {
-        return Err("verdict 表示拒绝，但 blocking_issues 为空：请提供缺陷或纠正 verdict".into());
+        return Err("verdict 表示拒绝，但 blocking_issues 和 correction_issues 为空：请提供缺陷或纠正 verdict".into());
     }
     let mut nit_issues = Vec::new();
     if let Some(items) = value.get("nit_issues") {
@@ -131,7 +138,7 @@ pub(crate) fn parse_final_review_json(
         if let Some(fields) = extensions.as_object_mut() {
             for name in [
                 "verdict", "score", "summary", "conclusion", "verdict_reason", "decision_basis",
-                "blocking_issues", "nit_issues", "missing_evidence",
+                "blocking_issues", "correction_issues", "nit_issues", "missing_evidence",
             ] {
                 if !schema.fields.iter().any(|field| field.name == name) {
                     fields.remove(name);
@@ -278,6 +285,8 @@ mod feedback_preservation_tests {
             (json!({"score":null}), "score"),
             (json!({"score":101}), "score"),
             (json!({"summary":null}), "summary"),
+            (json!({"correction_issues":null}), "correction_issues"),
+            (json!({"correction_issues":[{"issue":"差异"}]}), "correction_issues[0].requirement"),
             (json!({"nit_issues":[{}]}), "nit_issues[0].suggestion"),
             (json!({"missing_evidence":{}}), "missing_evidence"),
             (json!({"verdict":null}), "verdict"),

@@ -142,7 +142,7 @@ impl AgentCheckpoint {
         for w in &self.human_waivers {
             let item = w.trim();
             if !item.is_empty() && !parts.iter().any(|p| p.contains(item)) {
-                parts.push(format!("人工特赦: {}", item));
+                parts.push(format!("过程裁决: {}", item));
             }
         }
         if parts.is_empty() {

@@ -220,7 +220,7 @@ pub struct AgentCheckpoint {
     pub review_total_withdrawn: u32,
     #[serde(default)]
     pub review_total_maintained: u32,
-    /// ---- 阶段级写入审查（双触发：todo 阶段推进 / 累计写入文件数兜底）----
+    /// ---- 阶段审查（执行方请求派发，变更计数仅提醒）----
     /// 已派发的阶段审查次数
     #[serde(default)]
     pub stage_review_budget_used: u32,
@@ -313,7 +313,7 @@ pub struct AgentCheckpoint {
     pub consecutive_gate_blocked: u32,
     /// shell 类工具造成的文件变更累计数（git 探针实测；非 git 环境按每次调用计 1）。
     /// 防旁路：shell_exec 一条命令可改 N 个文件且全部绕过 write_file 门禁，
-    /// 该计数让阶段审查的文件数阈值对 shell 副作用同样生效。
+    /// 该计数用于阶段审查的变更提醒。
     #[serde(default)]
     pub uncovered_shell_mutations: u32,
     /// 阶段审查派发时的 shell 变更基线（派发前已存在的变更视为本轮已覆盖；

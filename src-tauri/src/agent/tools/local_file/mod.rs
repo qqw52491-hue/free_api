@@ -3,7 +3,7 @@
 //! 设计目标：
 //! 1. 终结大文件全量覆盖改动痛点，提供原子级 `edit`（search-and-replace）能力；
 //! 2. 严格的物理路径牢笼（`path_guard::ensure_allowed_path`），严防越界；
-//! 3. 严格的 action 白名单校验：只支持 `read`、`write`、`edit`、`list`；
+//! 3. 严格的 action 白名单校验：只支持 `read`、`write`、`edit`、`multi_edit`、`list`；
 //! 4. edit 唯一性保障：命中多处时精确返回所有匹配行号列表，引导模型一轮内补充上下文修正。
 
 use crate::agent::path_guard::{ensure_allowed_path, ensure_readable_path};
@@ -14,6 +14,8 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
+
+mod edits;
 
 const MAX_READ_BYTES: usize = 2 * 1024 * 1024; // 2MB 单次读取上限
 
@@ -33,7 +35,7 @@ pub fn resolve_act<'a>(act: &'a str, params: &'a serde_json::Value) -> &'a str {
     } else {
         act
     };
-    let write_shaped = params.get("content").is_some()
+    let write_shaped = params.get("edits").is_some() || params.get("content").is_some()
         || params.get("target_content").is_some()
         || params.get("replacement_content").is_some();
     if act.eq_ignore_ascii_case("local_file") && !write_shaped {
@@ -76,7 +78,7 @@ pub fn dispatch(
     match act {
         "read" => execute_read(ws_root, session_id, params),
         "write" => execute_write(ws_root, session_id, params),
-        "edit" => execute_edit(ws_root, session_id, params),
+        "edit" | "multi_edit" => execute_edit(ws_root, session_id, params, act == "multi_edit"),
         "list" => execute_list(ws_root, session_id, params),
         unknown => {
             let hint = if unknown == "local_file" {
@@ -87,7 +89,7 @@ pub fn dispatch(
             DispatchResult { view: None,
                 stdout: String::new(),
                 stderr: format!(
-                    "❌ [非法动作] local_file 不支持 action='{}'。允许的 action 必须严格为：read、write、edit、list 之一。{}",
+                    "❌ [非法动作] local_file 不支持 action='{}'。允许的 action 必须严格为：read、write、edit、multi_edit、list 之一。{}",
                     unknown, hint
                 ),
                 success: false,
@@ -140,6 +142,19 @@ pub enum BaselineStatus {
 }
 
 const MAX_GLOBAL_BASELINES: usize = 50_000;
+
+// Serialize baseline checks and commits for the same native file across branches.
+fn mutation_lock(path: &Path) -> std::sync::Arc<Mutex<()>> {
+    use std::sync::{Arc, Weak};
+    static LOCKS: LazyLock<Mutex<HashMap<PathBuf, Weak<Mutex<()>>>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+    let mut locks = LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+    locks.retain(|_, lock| lock.strong_count() > 0);
+    if let Some(lock) = locks.get(path).and_then(Weak::upgrade) { return lock; }
+    let lock = Arc::new(Mutex::new(()));
+    locks.insert(path.to_owned(), Arc::downgrade(&lock));
+    lock
+}
 
 static FILE_BASELINES: LazyLock<Mutex<HashMap<(String, PathBuf), String>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -356,21 +371,7 @@ fn execute_read(
         resolved.display_path, total_lines, start_line, slice_end, resolved.canonical_path.display()
     );
 
-    // 导航提示：窗口式读取时提示"可整读"，引导模型一次性建立文件全貌而非碎片化重读。
-    // 阈值与 SINGLE_OBSERVATION_INGRESS_CAP(4k tokens) 对齐：含行号前缀后
-    // ~300 行是整读无损上限；301~1200 行整读会触发头尾采样（中部经句柄回查）。
-    if (start_line > 1 || slice_end < total_lines) && total_lines <= 300 {
-        output.push_str(&format!(
-            "\n💡 该文件共 {} 行，未指定行号区间即可一次读取全文，避免碎片化重读。\n",
-            total_lines
-        ));
-    } else if (start_line > 1 || slice_end < total_lines) && total_lines <= 1200 {
-        output.push_str(&format!(
-            "\n💡 该文件共 {} 行：整读会按入口预算截为头尾摘要+output_id 句柄（中部不在上下文内），如需中部内容请按行号窗口定向读取。\n",
-            total_lines
-        ));
-    }
-
+    // Only the context sampler knows whether this receipt fits in the model request.
     for (idx, line) in all_lines[slice_start..slice_end].iter().enumerate() {
         let line_num = slice_start + idx + 1;
         output.push_str(&format!("{:4}: {}\n", line_num, line));
@@ -458,6 +459,8 @@ fn execute_write(
         }
     }
 
+    let lock = mutation_lock(&resolved.canonical_path);
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
     // 🌟 乐观并发与盲写拦截保护：如果文件已在磁盘存在且未开启 force
     let force = params.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
     if !force && resolved.canonical_path.exists() {
@@ -478,7 +481,7 @@ fn execute_write(
                         return DispatchResult { view: None,
                             stdout: String::new(),
                             stderr: format!(
-                                "❌ [并发冲突拦截] 文件 \"{}\" 自上次读取后已被外部修改 (哈希不匹配: 读时={}, 当前={})。\n💡 建议：为防止意外覆盖外部修改（丢失更新），写入已中止。请先调用 local_file.read 读取最新内容，或在确实需要强行覆盖时传入 force: true。\n<!-- 结构化元数据: {} -->",
+                                "❌ [并发冲突拦截] 文件 \"{}\" 当前内容与本会话基线不同 (哈希不匹配: 读时={}, 当前={})。\n💡 建议：本次未写入。此前的 Shell 脚本、格式化或其他编辑都可能改变内容。请用 local_file.read 重读最新内容，保留已有改动后再写入。\n<!-- 结构化元数据: {} -->",
                                 resolved.display_path, conflict.known_hex, conflict.live_hex, payload
                             ),
                             success: false,
@@ -551,6 +554,7 @@ fn execute_edit(
     workspace_root: &Path,
     session_id: &str,
     params: &serde_json::Value,
+    batch: bool,
 ) -> DispatchResult {
     let raw_path = match params.get("path").and_then(|v| v.as_str()) {
         Some(p) if !p.trim().is_empty() => p.trim(),
@@ -560,30 +564,6 @@ fn execute_edit(
                 stderr: "❌ edit 操作缺少必填参数 'path'。".to_string(),
                 success: false,
                 route: "local_file:edit:missing_path".to_string(),
-            };
-        }
-    };
-
-    let target_content = match params.get("target_content").and_then(|v| v.as_str()) {
-        Some(t) if !t.is_empty() => t,
-        _ => {
-            return DispatchResult { view: None,
-                stdout: String::new(),
-                stderr: "❌ edit 操作缺少必填参数 'target_content'（待替换的目标原文本）。".to_string(),
-                success: false,
-                route: "local_file:edit:missing_target".to_string(),
-            };
-        }
-    };
-
-    let replacement_content = match params.get("replacement_content").and_then(|v| v.as_str()) {
-        Some(r) => r,
-        None => {
-            return DispatchResult { view: None,
-                stdout: String::new(),
-                stderr: "❌ edit 操作缺少必填参数 'replacement_content'（替换后的新内容）。".to_string(),
-                success: false,
-                route: "local_file:edit:missing_replacement".to_string(),
             };
         }
     };
@@ -609,6 +589,8 @@ fn execute_edit(
         };
     }
 
+    let lock = mutation_lock(&resolved.canonical_path);
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
     let current_content = match std::fs::read_to_string(&resolved.canonical_path) {
         Ok(c) => c,
         Err(e) => {
@@ -637,7 +619,7 @@ fn execute_edit(
             return DispatchResult { view: None,
                 stdout: String::new(),
                 stderr: format!(
-                    "❌ [并发冲突拦截] 文件 \"{}\" 自上次读取后已被外部修改 (哈希不匹配: 读时={}, 当前={})。\n💡 建议：为防止基于过时代码上下文产生错误局部替换，编辑已中止。请先调用 local_file.read 读取最新代码核对行号与上下文，或在确实需要强行修改时传入 force: true。\n<!-- 结构化元数据: {} -->",
+                    "❌ [并发冲突拦截] 文件 \"{}\" 当前内容与本会话基线不同 (哈希不匹配: 读时={}, 当前={})。\n💡 建议：本次未编辑。此前的 Shell 脚本、格式化或其他编辑都可能改变内容。请用 local_file.read 重读目标区块，按最新内容更新 target_content 后再编辑。\n<!-- 结构化元数据: {} -->",
                     resolved.display_path, conflict.known_hex, conflict.live_hex, payload
                 ),
                 success: false,
@@ -646,115 +628,29 @@ fn execute_edit(
         }
     }
 
-    // 严格检查匹配次数与位置
-    // CRLF 文件：模型给的 target_content 几乎总是 LF，原样匹配会“目标文本未找到”。
-    // 文件是 CRLF、目标不含 \r 且原样匹配不到时，把目标与替换内容都转成 CRLF 再匹配（保持文件原有换行风格）。
-    let crlf_pair = if current_content.contains("\r\n")
-        && !target_content.contains('\r')
-        && !current_content.contains(target_content)
-    {
-        Some((
-            crate::agent::tools::local_file::to_crlf(target_content),
-            crate::agent::tools::local_file::to_crlf(replacement_content),
-        ))
+    let items = if batch {
+        params["edits"].as_array().unwrap().as_slice()
     } else {
-        None
+        std::slice::from_ref(params)
     };
-    let (target_content, replacement_content): (&str, &str) = match &crlf_pair {
-        Some((t, r)) => (t.as_str(), r.as_str()),
-        None => (target_content, replacement_content),
+    let changes = match edits::plan(&current_content, items, &resolved.display_path) {
+        Ok(changes) => changes,
+        Err(error) => return error,
     };
-    let matches: Vec<(usize, &str)> = current_content.match_indices(target_content).collect();
-
-    if matches.is_empty() {
-        return DispatchResult { view: None,
-            stdout: String::new(),
-            stderr: format!(
-                "❌ [编辑失败：目标文本未找到] 在文件 \"{}\" 中未找到指定的 target_content。\n💡 建议：请先调用 local_file.read 读取该文件的最新内容，核对准确的文本、换行符和缩进。",
-                resolved.display_path
-            ),
-            success: false,
-            route: "local_file:edit:target_not_found".to_string(),
-        };
-    }
-
-    if matches.len() > 1 {
-        let line_numbers: Vec<usize> = matches
-            .iter()
-            .map(|(idx, _)| current_content[..*idx].lines().count() + 1)
-            .collect();
-        return DispatchResult { view: None,
-            stdout: String::new(),
-            stderr: format!(
-                "❌ [编辑失败：目标文本不唯一] 在文件 \"{}\" 中找到了 {} 处匹配（分别位于第 {:?} 行）。\n💡 建议：为避免误伤，请在 target_content 中多包含前后几行独特的上下文代码，确保在文件中全局唯一后重试。",
-                resolved.display_path,
-                matches.len(),
-                line_numbers
-            ),
-            success: false,
-            route: "local_file:edit:target_ambiguous".to_string(),
-        };
-    }
-
-    // 唯一匹配成功，计算替换行号并就地替换
-    let match_char_offset = matches[0].0;
-    let start_line = current_content[..match_char_offset].lines().count() + 1;
-    let replaced_lines_count = target_content.lines().count().max(1);
-    let end_line = start_line + replaced_lines_count - 1;
-
-    let new_content = current_content.replacen(target_content, replacement_content, 1);
-
-    if let Err(e) = std::fs::write(&resolved.canonical_path, &new_content) {
-        return DispatchResult { view: None,
-            stdout: String::new(),
+    let new_content = edits::apply(&current_content, &changes);
+    let written = if batch {
+        edits::commit(&resolved.canonical_path, &current_content, &new_content)
+    } else {
+        std::fs::write(&resolved.canonical_path, &new_content)
+    };
+    if let Err(e) = written {
+        return DispatchResult { view: None, stdout: String::new(),
             stderr: format!("写入编辑结果失败 ({}): {}", resolved.display_path, e),
-            success: false,
-            route: "local_file:edit:io_error".to_string(),
+            success: false, route: "local_file:edit:io_error".to_string(),
         };
     }
-
-    // 编辑写入成功后立即刷新内存基线
     record_file_baseline(session_id, &resolved.canonical_path, new_content.as_bytes());
-
-    let payload = json!({
-        "path": resolved.display_path,
-        "resolved_path": resolved.canonical_path.to_string_lossy(),
-        "is_tmp": resolved.is_session_tmp,
-        "start_line": start_line,
-        "end_line": end_line,
-        "replaced_bytes": replacement_content.len(),
-        "message": format!(
-            "✅ 已成功局部修改 \"{}\"（精准替换了第 {} 至 {} 行的内容）",
-            resolved.display_path, start_line, end_line
-        )
-    });
-
-    // UI 结构化视图：removed/added 行直供（各截 30 行），前端渲染真 diff 高亮卡，
-    // 不再从 stdout 文本正则反推增删数。
-    const DIFF_VIEW_MAX_LINES: usize = 30;
-    let removed: Vec<&str> = target_content.lines().collect();
-    let added: Vec<&str> = replacement_content.lines().collect();
-    let view = json!({
-        "kind": "diff",
-        "path": resolved.display_path,
-        "resolved_path": resolved.canonical_path.to_string_lossy(),
-        "is_tmp": resolved.is_session_tmp,
-        "start_line": start_line,
-        "end_line": end_line,
-        "removed_lines": removed.iter().take(DIFF_VIEW_MAX_LINES).collect::<Vec<_>>(),
-        "added_lines": added.iter().take(DIFF_VIEW_MAX_LINES).collect::<Vec<_>>(),
-        "removed_total": removed.len(),
-        "added_total": added.len(),
-        "truncated": removed.len() > DIFF_VIEW_MAX_LINES || added.len() > DIFF_VIEW_MAX_LINES,
-    });
-
-    DispatchResult {
-        view: Some(view),
-        stdout: serde_json::to_string_pretty(&payload).unwrap_or_default(),
-        stderr: String::new(),
-        success: true,
-        route: "local_file:edit:success".to_string(),
-    }
+    edits::receipt(&changes, &resolved.display_path, &resolved.canonical_path, resolved.is_session_tmp, batch)
 }
 
 fn execute_list(

@@ -11,7 +11,7 @@ pub(crate) fn tool(config: &ExecutionConfig, name: &str) -> bool {
             && ["send", "ask"]
                 .iter()
                 .any(|action| config.permits(&format!("{name}.{action}"))))
-        || ["read", "list", "write", "edit", "execute"]
+        || ["read", "list", "write", "edit", "multi_edit", "execute"]
             .iter()
             .any(|action| config.permits(&format!("{name}.{action}")))
         || config

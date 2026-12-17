@@ -65,7 +65,7 @@ pub(crate) fn is_confined_session_tmp_write(
     if !inst.get_tool().eq_ignore_ascii_case("local_file")
         || !matches!(
             inst.get_action().to_ascii_lowercase().as_str(),
-            "write" | "edit"
+            "write" | "edit" | "multi_edit"
         )
     {
         return false;
@@ -439,7 +439,7 @@ pub fn is_plan_gate_exempt_write(
         action
     };
     let is_write = action.starts_with("write");
-    let is_edit = action.starts_with("edit");
+    let is_edit = action.starts_with("edit") || action == "multi_edit";
     if !is_write && !is_edit {
         return false;
     }

@@ -1,13 +1,16 @@
 //! 阶段级写入审查：补齐「方案批准后 → 收尾审查前」中段零独立审查的缺口。
 //!
-//! 自动阶段审查按实际写入阈值触发，分别追踪工具写入及 Shell 探针发现的变更。
+//! 变更数量只触发提醒。执行方通过 request_stage_review 主动派发。
 //!
 //! 拦截语义：blocking_regardless（中间态即错）未解决时拦截写入，解套唯一路径是
 //! resume_child 对质撤回；blocking_if_final 只记账带入收尾审查。
-//! 基础设施失败（超时/取消）不烧预算且该阶段视为「未审」——计数不清零，会重新触发。
+//! 基础设施失败（超时/取消）不烧预算且该阶段视为「未审」——可按需重新申请。
 
+mod request;
+pub(super) use request::{reminder, request};
+pub(crate) mod wait;
 use crate::agent::events::EngineEmit;
-use crate::agent::checkpoint::{AgentCheckpoint, PlanExecutionMode, MAX_STAGE_REVIEWS};
+use crate::agent::checkpoint::{AgentCheckpoint, MAX_STAGE_REVIEWS};
 use crate::agent::context::SandwichContext;
 use crate::agent::router::{self, AgentRouter, ModelRoutingConfig};
 use crate::agent::types::AgentInstruction;
@@ -50,9 +53,14 @@ fn stage_review_max_files() -> u32 {
 
 /// Project milestone transitions before applying todo_update. Repeating an
 /// already-completed item does not schedule another read-only stage review.
+#[cfg(test)]
 pub(crate) fn milestone_instruction(context: &SandwichContext, instruction: &AgentInstruction) -> AgentInstruction {
     AgentInstruction {
-        tool: Some(instruction.get_tool()),
+        tool: Some(if instruction.prepare_finish.is_some() {
+            "prepare_finish".into()
+        } else {
+            instruction.get_tool()
+        }),
         todo_update: instruction.todo_update.iter().filter(|incoming| {
             !context.todo_list.iter().any(|old| old.id == incoming.id
                 && matches!(old.status.trim().to_ascii_lowercase().as_str(), "done" | "completed"))
@@ -67,7 +75,6 @@ pub(crate) fn record_milestones(cp: &mut AgentCheckpoint, step: usize, inst: &Ag
     if cp.stages.stage_review == Some(false) { return false; }
     if cp.stages.stage_review != Some(true) {
         if cp.triage_verdict.as_ref().is_some_and(|v| !v.needs_stage_review()) || !stage_review_enabled() { return false; }
-        if cp.plan_mode == PlanExecutionMode::Auto && !crate::agent::plan_gate::formal_plan_required(cp) { return false; }
     }
     let done: Vec<_> = inst.todo_update.iter().filter(|t| matches!(t.status.trim().to_ascii_lowercase().as_str(), "done" | "completed")).cloned().collect();
     if done.is_empty() || cp.stage_review_pending_milestones.iter().any(|(s,_)| *s==step) { return false; }
@@ -93,90 +100,6 @@ pub(crate) fn settle_milestones(cp: &mut AgentCheckpoint, db: &DbState) -> bool 
         cp.stage_review_milestone_cutoff=None;
     }
     complete
-}
-
-/// 返回达到自动阶段审查阈值的原因。
-pub fn should_fire(
-    checkpoint: &AgentCheckpoint,
-    db: &DbState,
-    context: &SandwichContext,
-    instruction: &AgentInstruction,
-    model_routing: &ModelRoutingConfig,
-) -> Option<String> {
-    if checkpoint.stages.stage_review == Some(false) { return None; }
-    let explicitly_enabled = checkpoint.stages.stage_review == Some(true);
-    // 任务入口分流判决 stage_review_mode="none" → 阶段审查整体关闭；
-    // 注意这只关闭"中段复审"，已判出的 stage blockers 拦截在写入门禁处仍生效。
-    if !explicitly_enabled && checkpoint
-        .triage_verdict
-        .as_ref()
-        .is_some_and(|v| !v.needs_stage_review())
-    {
-        return None;
-    }
-    // 0. 会话级阶段审查门禁覆盖检查（若为 disabled/none 则直通免审）
-    if let Some(ref ovr) = model_routing.stage_reviewer_override.as_ref().filter(|_| !explicitly_enabled) {
-        let clean = ovr.trim();
-        if clean.eq_ignore_ascii_case("disabled") || clean.eq_ignore_ascii_case("none") {
-            return None;
-        }
-    }
-    // 任务正在调用 finish 交付结果时绝不触发异步阶段审查（防止与终态门禁冲突导致自己拦截自己）
-    if instruction.get_tool().eq_ignore_ascii_case("finish") {
-        return None;
-    }
-    // 方案批准后介入；Auto 仅对已选方案讨论的复杂任务开放自动里程碑审查
-    if !explicitly_enabled && !checkpoint.plan_phase.is_approved() {
-        return None;
-    }
-    if !explicitly_enabled && checkpoint.plan_mode == PlanExecutionMode::Auto
-        && !crate::agent::plan_gate::formal_plan_required(checkpoint) {
-        return None;
-    }
-    if !explicitly_enabled && !stage_review_enabled() {
-        return None;
-    }
-    // 已有在途审查或尚有未解决的拦截时，不重复派发（等消费或对质收敛）
-    if checkpoint.stage_review_in_flight(db) {
-        return None;
-    }
-    if checkpoint.stage_review_blockers_open > 0 {
-        return None;
-    }
-    if checkpoint.stage_review_budget_used >= stage_review_budget_max() {
-        return None;
-    }
-
-    // 触发 3（先于 writes_since 早退判定）：shell 批量修改兜底——shell_exec 一条命令可改
-    // N 个文件并绕过 write_file 门禁，以 git 探针实测的未覆盖变更数独立兜底
-    //（非 git 环境按每次调用计 1，阈值语义不变）。
-    let shell_uncovered = checkpoint
-        .uncovered_shell_mutations
-        .saturating_sub(checkpoint.stage_review_shell_baseline);
-    if shell_uncovered >= stage_review_max_files() {
-        return Some(format!(
-            "自上次阶段审查以来 shell 类工具修改了约 {} 个文件（阈值 {}）",
-            shell_uncovered,
-            stage_review_max_files()
-        ));
-    }
-
-    let writes_since = context
-        .side_effects
-        .len()
-        .saturating_sub(checkpoint.stage_review_baseline_side_effects as usize) as u32;
-
-    if writes_since == 0 { return None; }
-
-    // 触发 2：行为兜底——累计写入达到阈值
-    if writes_since >= stage_review_max_files() {
-        return Some(format!(
-            "距上次阶段审查已累计写入 {} 个文件（阈值 {}）",
-            writes_since,
-            stage_review_max_files()
-        ));
-    }
-    None
 }
 
 /// 自动自适应优选审查专家：
@@ -319,6 +242,9 @@ fn record_stage_dispatch(
     if checkpoint.stage_review_batch_id.as_deref() == Some(batch_id) {
         return;
     }
+    // Only reset the previous stage after a real child was registered.
+    // Existing blocking findings preclude a new request. Keep final_only across batches.
+    checkpoint.clear_stage_review_blockers();
     checkpoint.stage_review_batch_id = Some(batch_id.to_owned());
     checkpoint.stage_review_milestone_cutoff = checkpoint.stage_review_pending_milestones
         .last().map(|(step, _)| *step);
@@ -329,8 +255,8 @@ fn record_stage_dispatch(
 
 /// 派发一次阶段审查。宿主分别提供完整父任务目标和阶段证据包，
 /// reviewer 走自适应专家挂载或跨家族异构模型优选。在联合会审模式下，并发唤起多位专家。
-pub async fn dispatch(
-    app: &AppHandle,
+async fn dispatch(
+    app: Option<&AppHandle>,
     db: &DbState,
     parent_run_id: &str,
     session_id: &str,
@@ -339,10 +265,18 @@ pub async fn dispatch(
     context: &SandwichContext,
     model_routing: &ModelRoutingConfig,
     step_id: usize,
-    inherit_parent_context: bool,
+    inst: &AgentInstruction,
     interrupt_rx: watch::Receiver<u64>,
-) -> Result<(), String> {
+) -> Result<Vec<String>, String> {
     use crate::agent::review_team::{ReviewModels, NO_REVIEW_MODEL};
+    if let Some(reason) = request::unavailable(checkpoint, db, model_routing) {
+        return Err(reason.into());
+    }
+    let params = inst.get_params();
+    let focus = params.get("question").and_then(|v| v.as_str()).unwrap_or("").trim();
+    let inherit_parent_context = crate::agent::task_context::prefer_parent_context(
+        inst.stage_review_inherit_parent_context.as_ref().or_else(|| params.get("inherit_parent_context")),
+    );
     let routing = AgentRouter::route_for_role(
         context, model_routing, step_id, router::roles::REVIEWER,
     );
@@ -350,13 +284,18 @@ pub async fn dispatch(
     let (default_model, cross_family_note) = models.default_model(db, model_routing, &routing.model_id)?;
     let Some(role_cards) = select_stage_cards(db, context, checkpoint, model_routing,
         |card| models.model_for_role(Some(card), &default_model, model_routing).is_some()) else {
-        return Ok(());
+        return Err("本任务已关闭阶段审查。".into());
     };
     let (role_cards, notices) = stage_cards_with_available_inputs(
         role_cards, model_routing.stage_reviewer_override.as_deref(),
     )?;
+    let log = |note: String| {
+        if let Some(handle) = app {
+            let _ = handle.emit_agent_log(session_id, note);
+        }
+    };
     for notice in notices {
-        let _ = app.emit_agent_log(&session_id, notice);
+        log(notice);
     }
     let role_models = role_cards.iter().map(|card| {
         models.model_for_role(Some(card), &default_model, model_routing).ok_or(NO_REVIEW_MODEL)
@@ -369,9 +308,6 @@ pub async fn dispatch(
         None
     };
 
-    // 新一轮阶段审查重置拦截状态（final_only 跨阶段累加 carry-over 到收尾审查，不可清空）
-    checkpoint.clear_stage_review_blockers();
-
     // 保留写方线索，不生成自动消费点清单或裁决 refs。
     let write_context = if crate::agent::impact_pack::write_context_enabled() {
         crate::agent::reviewer_gatekeeper::GitBaseline::capture(workspace)
@@ -382,10 +318,21 @@ pub async fn dispatch(
         String::new()
     };
     let mut extras = stage_extra_sections(db, session_id);
+    if let Some(previous) = checkpoint.review_followup(context) {
+        extras.insert(0, previous);
+    }
     if !write_context.is_empty() {
         extras.push(write_context.clone());
     }
 
+    extras.insert(0, request::summary(checkpoint, context));
+    let question_for = |role: &str| {
+        if focus.is_empty() {
+            format!("阶段审查（{role}）。核对本阶段目标和实际变更，结合新证据检查旧问题与回归。")
+        } else {
+            focus.to_owned()
+        }
+    };
     let stage_prefix = context.last_parent_request_prefix.as_deref()
         .filter(|prefix| inherit_parent_context && prefix.belongs_to(context))
         .map(|prefix| prefix.clone().record_plan_scope(context, session_id).for_stage_review())
@@ -403,7 +350,7 @@ pub async fn dispatch(
 
     if let Some(model_to_use) = base_reviewer {
         let evidence = build_stage_evidence(context, workspace, None, &extras);
-        let question = "阶段级写入审查：审查当前阶段变更是否满足阶段目标且无 blocking 缺陷".to_string();
+        let question = question_for("综合");
         let params = json!({
             "role": "stage_reviewer",
             "role_label": "🛡️ 阶段综合审查官",
@@ -429,18 +376,16 @@ pub async fn dispatch(
         .with_effort(model_routing.reasoning_effort_for(&routing.tier));
 
         let child_run_id = envelope
-            .dispatch_with_plan_reuse(Some(app.clone()), db, workspace, interrupt_rx, stage_reuse.as_ref())
+            .dispatch_with_plan_reuse(app.cloned(), db, workspace, interrupt_rx, stage_reuse.as_ref(),
+                context.review_delivery(model_routing, model_to_use))
             .await?;
 
         record_stage_dispatch(checkpoint, context, &stage_batch_id, &child_run_id, &envelope);
 
         let note_text = cross_family_note.filter(|_| model_to_use == default_model)
             .map(|note| format!("：{note}")).unwrap_or_default();
-        let _ = app.emit_agent_log(
-            &session_id,
-            format!("📋 阶段审查已派发 ({}){}", child_run_id, note_text),
-        );
-        return Ok(());
+        log(format!("📋 阶段审查已派发 ({}){}", child_run_id, note_text));
+        return Ok(vec![child_run_id]);
     }
 
     // 挂载专家审查（单审或多专家联合会审并发派发）
@@ -465,10 +410,7 @@ pub async fn dispatch(
         };
 
         let evidence = build_stage_evidence(context, workspace, focus_context.as_deref(), &extras);
-        let question = format!(
-            "阶段级写入审查（专家角色：{}）：审查当前阶段变更是否满足阶段目标、无 blocking 缺陷并符合角色规范",
-            card.label
-        );
+        let question = question_for(&card.label);
         let params = json!({
             "role": card.name,
             "role_label": card.label,
@@ -484,7 +426,7 @@ pub async fn dispatch(
         let params = match crate::agent::tools::role_manager::merge_execution_defaults_for_card(&params, Some("reviewer"), card) {
             Ok(params) => params,
             Err(error) => {
-                let _ = app.emit_agent_log(&session_id, format!("{} 的角色配置无效：{error}", card.label));
+                log(format!("{} 的角色配置无效：{error}", card.label));
                 continue;
             }
         };
@@ -510,11 +452,12 @@ pub async fn dispatch(
             envelope = envelope.with_custom_schema(schema);
         }
 
-        let child_run_id = match envelope.dispatch_with_plan_reuse(Some(app.clone()), db, workspace, interrupt_rx.clone(), stage_reuse.as_ref()).await {
+        let child_run_id = match envelope.dispatch_with_plan_reuse(app.cloned(), db, workspace, interrupt_rx.clone(), stage_reuse.as_ref(),
+            context.review_delivery(model_routing, model_to_use)).await {
             Ok(id) => id,
             Err(error) => {
                 let notice = format!("{} 未启动：{error}", card.label);
-                let _ = app.emit_agent_log(&session_id, &notice);
+                log(notice.clone());
                 launch_failures.push(notice);
                 continue;
             }
@@ -522,10 +465,7 @@ pub async fn dispatch(
         record_stage_dispatch(checkpoint, context, &stage_batch_id, &child_run_id, &envelope);
         dispatched_run_ids.push(child_run_id.clone());
 
-        let _ = app.emit_agent_log(
-            &session_id,
-            format!("📋 阶段审查已派发 ({}) (挂载专家: {})", child_run_id, card.label),
-        );
+        log(format!("📋 阶段审查已派发 ({}) (挂载专家: {})", child_run_id, card.label));
     }
     if dispatched_run_ids.is_empty() {
         if !launch_failures.is_empty() {
@@ -535,13 +475,10 @@ pub async fn dispatch(
     }
 
     if dispatched_run_ids.len() > 1 {
-        let _ = app.emit_agent_log(
-            &session_id,
-            format!("👥 联合会审已启动：共唤起 {} 位审查专家并发把关", dispatched_run_ids.len()),
-        );
+        log(format!("👥 联合会审已启动：共唤起 {} 位审查专家并发把关", dispatched_run_ids.len()));
     }
 
-    Ok(())
+    Ok(dispatched_run_ids)
 }
 
 /// 阶段审查补充材料：会话 tmp 产物清单 + 执行轨迹摘要（与终审同源复用）。
@@ -714,11 +651,11 @@ pub fn apply_stage_receipt(
         };
     }
 
-    // 基础设施失败：该阶段视为「未审」，会重新触发。
+    // 基础设施失败时保留“未审”事实，不自动补派。
     // 退款不在此内联结算——标记 refund_pending 由调用方批后统一 settle。
     if !receipt.is_success() {
         return StageReceiptOutcome {
-            note: "⚠️ 阶段审查任务未正常完成。该阶段视为未审，累计写入达到阈值后将自动重审。".to_string(),
+            note: "⚠️ 阶段审查任务未正常完成。本批未取得有效结论。可按需重新调用 request_stage_review，或将未核实事项交终审。".to_string(),
             refund_pending: true,
         };
     }

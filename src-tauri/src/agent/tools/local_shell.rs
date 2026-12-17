@@ -1020,6 +1020,7 @@ fn promote_timed_out_shell(
         let _watcher = watcher;
         rt.block_on(async move {
             let status = child.wait().await;
+            let duration_ms = stream_started.elapsed().as_millis() as u64;
             let ((o, out_complete), (e, err_complete)) = join_drains(drain_stdout, drain_stderr, Duration::from_secs(3)).await;
             ticker.abort();
             let tail_now = live_tail.lock().map(|g| g.clone()).unwrap_or_default();
@@ -1055,7 +1056,7 @@ fn promote_timed_out_shell(
                     &db_state,
                     &job_id_w,
                     status_str,
-                    0,
+                    duration_ms,
                     Some(&result.to_string()),
                     error_kind.as_deref(),
                 );
@@ -1337,7 +1338,7 @@ fn execute_command_blocking(
             let (kind, retryable, safe_to_retry, recommended_action) = if success {
                 ("success", false, true, "inspect_output_and_verify_goal")
             } else if search_no_match {
-                ("no_matches", false, false, "no_match_means_absent")
+                ("no_matches", false, false, "inspect_search_scope")
             } else if shell_syntax_error {
                 ("shell_syntax", true, false, "fix_quoting_or_use_args_array")
             } else {
@@ -1348,8 +1349,7 @@ fn execute_command_blocking(
                 format!("ℹ️ [进程正常退出] (exit_code: 0, 耗时: {}ms)\n{}", duration_ms, PROCESS_EXIT_NOTE)
             } else if search_no_match {
                 format!(
-                    "🔍 [无匹配] (exit_code: 1 — 检索命令的 1 是'没有命中'不是执行失败，\
-                     目标很可能不存在，请改用 list/read 验证符号或文件名而不是重试, 耗时: {}ms)",
+                    "🔍 [末段检索退出 1] 请核对检索范围及已有输出，耗时 {}ms",
                     duration_ms
                 )
             } else if shell_syntax_error {
@@ -1472,9 +1472,8 @@ fn execute_command_blocking(
                 String::new()
             } else if search_no_match {
                 format!(
-                    "检索命令未命中（exit 1 = 无匹配，非命令错误）：目标 `{}` 很可能不存在于搜索范围。\
-                     建议用 list/read 验证文件名或符号名是否存在，勿仅换参数重试同一目标。",
-                    cmd_str
+                    "末段检索退出 1，可能无匹配。请核对实际范围和前序输出，不据此判定文件不存在。\n{}",
+                    failure_diagnostics(&stdout_trimmed, &stderr_trimmed)
                 )
             } else if shell_syntax_error {
                 format!(
@@ -2048,6 +2047,17 @@ mod tests {
         assert!(preserved.stdout.contains("\"exit_scope\":\"shell_process\""));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn grep_miss_keeps_preceding_stdout() {
+        let temp = TempDirGuard::new();
+        let db = test_db();
+        let result = dispatch(&db, "grep-miss", "exec",
+            &json!({"command":"printf 'count=472\n'; grep missing /dev/null"}), Some(temp.path()));
+        assert!(!result.success);
+        assert!(result.stderr.contains("count=472") && result.stderr.contains("末段检索退出 1"), "{}", result.stderr);
+    }
+
     /// 事故同形：构建失败被 OR-list 吞掉，最后的端口探针返回 0。
     /// 不解析日志猜业务结果，也不静默改写用户脚本；必须明确披露状态边界。
     #[cfg(unix)]
@@ -2367,12 +2377,19 @@ mod tests {
             std::thread::sleep(Duration::from_millis(150));
         }
         assert!(marker.exists(), "到点转后台后进程应自然跑完并落产物");
+        while crate::agent::job_engine::shell_has_local_watcher(job_id) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let duration: i64 = db.0.lock().unwrap().query_row(
+            "SELECT duration_ms FROM agent_background_jobs WHERE id=?1", [job_id], |r| r.get(0),
+        ).unwrap();
+        assert!(duration >= 1900, "must include the initial synchronous wait: {duration}");
     }
 
     /// 卡死中止链路：长睡后台任务 → job 行取 pid → kill_process_group →
     /// 看守线程 wait() 返回后写终态。覆盖"模型发现卡死可主动 kill"的诉求。
-    #[test]
-    fn background_job_is_killed_and_row_turns_terminal() {
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn background_job_is_killed_and_row_turns_terminal() {
         let temp = TempDirGuard::new();
         let ws = temp.path();
         let db = test_db();
@@ -2399,7 +2416,24 @@ mod tests {
                 .get("pid").unwrap().as_u64().unwrap() as u32
         };
 
-        kill_process_group(pid, "TERM");
+        assert!(pid > 0);
+        let task = "host-shell-test-run";
+        let session = "test_sess_bg_kill";
+        let cancel = json!({"job_id":job_id});
+        for (sid, run) in [(session, "other-run"), ("other-session", task)] {
+            let denied = crate::agent::job_engine::cancel_shell(&db, sid, run, &cancel);
+            assert_eq!(denied.route, "job_cancel:not_found");
+        }
+        let registry = crate::agent::mcp::PluginRegistry::new();
+        let tree = serde_json::from_value(json!({"parallel":[
+            {"tool":"job_cancel","params":cancel},
+            {"tool":"local_file","params":{"action":"list","path":"."}}
+        ]})).unwrap();
+        let result = crate::agent::plan_tree_dispatch::run_plan_tree_sync_with_images(
+            &db, session, &tree, &registry, Some(ws), None, Some(task), None,
+        );
+        assert!(result.success, "{}", result.stderr);
+        assert!(result.stdout.contains("发送终止信号"), "{}", result.stdout);
 
         let deadline = std::time::Instant::now() + Duration::from_secs(15);
         let mut status = String::new();
