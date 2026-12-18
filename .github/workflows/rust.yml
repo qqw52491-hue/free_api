@@ -51,6 +51,51 @@ jobs:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: env PATH=/nonexistent HOME=/nonexistent
         run: cargo test --locked --manifest-path src-tauri/Cargo.toml --lib agent::retrieval::tests::test_code_search
 
+  windows-release:
+    name: Windows Release Build & Startup
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+
+      - run: npm ci
+      - name: Build the release executable with the production frontend
+        run: npm run tauri -- build --no-bundle -- --locked
+
+      # Release 下命令分发的栈溢出可能在窗口加载后才出现。
+      - name: Check that the main window opens and stays responsive
+        shell: pwsh
+        timeout-minutes: 2
+        run: |
+          $env:FREE_API_DB_PATH = Join-Path $env:RUNNER_TEMP 'release-smoke.db'
+          $config = Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json
+          $app = Start-Process './src-tauri/target/release/free-api-chat.exe' -PassThru
+          try {
+            $deadline = (Get-Date).AddSeconds(60)
+            while ($true) {
+              $app.Refresh()
+              if ($app.HasExited) { throw "Startup failed with exit code $($app.ExitCode)" }
+              if ($app.MainWindowTitle -eq $config.app.windows[0].title) { break }
+              if ((Get-Date) -ge $deadline) { throw "Main window did not open" }
+              Start-Sleep -Milliseconds 500
+            }
+            if ($app.WaitForExit(10000)) { throw "App exited with code $($app.ExitCode)" }
+            $app.Refresh()
+            if ($app.MainWindowHandle -eq [IntPtr]::Zero -or !$app.Responding) {
+              throw "Main window unresponsive"
+            }
+          } finally {
+            if (!$app.HasExited) { $app.Kill($true) }
+            $app.Dispose()
+          }
+
   native-directory-permissions:
     name: Native Shell and Directory Permissions (${{ matrix.os }})
     strategy:
