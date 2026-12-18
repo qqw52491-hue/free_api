@@ -157,7 +157,6 @@ pub(super) async fn dispatch_wait_jobs(
                     ""
                 };
                 let mut out = String::new();
-                let mut background_feedback = String::new();
                 if completed_jobs.is_empty() {
                     match crate::agent::job_engine::empty_wait_message(
                         ctx.state.inner(), ctx.parent_run_id, target_ids.as_deref(), effective_timeout,
@@ -171,22 +170,15 @@ pub(super) async fn dispatch_wait_jobs(
                     out.push_str(refund_note);
                     out.push_str(&format!("后台任务返回 {} 条结果（其中 {} 条暂未接收，将继续等待处理）：\n", completed_jobs.len(), deferred_ids.len()));
                     for job in &completed_jobs {
-                        let projection = projections.get(&job.job_id);
-                        let result = format!(
-                            "\n- 【任务 ID: {} | 类型: {}】状态: {}, 耗时: {}ms\n  描述: {}\n  输出: {}\n",
-                            job.job_id,
-                            job.job_type,
-                            job.status,
-                            job.duration_ms,
-                            job.title,
-                            // 子任务回执用 reducer 产出的收敛投影；非子任务走通用限界投影
-                            projection
-                                .cloned()
-                                .unwrap_or_else(|| project_job_result_for_model(job))
-                        );
-                        out.push_str(&result);
-                        if projection.is_none() {
-                            background_feedback.push_str(&result);
+                        if let Some(projection) = projections.get(&job.job_id) {
+                            out.push_str(&format!(
+                                "\n- 【任务 ID: {} | 类型: {}】状态: {}, 耗时: {}ms\n  描述: {}\n  输出: {}\n",
+                                job.job_id, job.job_type, job.status, job.duration_ms, job.title, projection
+                            ));
+                        } else {
+                            out.push_str(&job.deliver_background(
+                                ctx.state.inner(), ctx.final_session_id, ctx.step_id, ctx.context,
+                            ));
                         }
                     }
                 }
@@ -197,9 +189,6 @@ pub(super) async fn dispatch_wait_jobs(
                     if !refund_note.is_empty() {
                         ctx.context.add_host_feedback(refund_note);
                     }
-                    if !background_feedback.is_empty() {
-                        ctx.context.add_error_feedback(&background_feedback);
-                    }
                     crate::agent::checkpoint::save_checkpoint_and_consume_jobs(
                         ctx.state.inner(), ctx.checkpoint, ctx.context, &applied_receipts,
                         ctx.parent_run_id, &job_ids,
@@ -209,7 +198,7 @@ pub(super) async fn dispatch_wait_jobs(
                     stdout: out,
                     stderr: String::new(),
                     success: true,
-                    route: "wait_jobs:resolved".to_string(),
+                    route: if completed_jobs.is_empty() { "wait_jobs:empty" } else { "wait_jobs:resolved" }.into(),
                 }
             }
             Err(err) => DispatchResult { view: None,
@@ -221,11 +210,6 @@ pub(super) async fn dispatch_wait_jobs(
         }
     // --- B2.6 特殊工具：resume_child 追问已完成的子任务 ---
     }))
-}
-
-/// wait_jobs 输出的模型可见投影（委托统一实现 BackgroundJobResult::model_projection）。
-fn project_job_result_for_model(job: &crate::agent::job_engine::BackgroundJobResult) -> String {
-    job.model_projection()
 }
 
 /// 后台任务主动中止（job_cancel）：模型判定后台任务卡死/跑偏/不再需要时

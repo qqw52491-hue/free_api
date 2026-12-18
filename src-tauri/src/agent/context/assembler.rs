@@ -357,7 +357,8 @@ pub(crate) fn dehydrate_historical_turn(msg: &ChatMessage) -> ChatMessage {
     }
 
     // 2. 旧报错只做文字脱水；这里没有核销信息，不能宣称后续已处理。
-    if text.starts_with("【❌ 格式或执行错误】") && text.len() > 300 {
+    if (text.starts_with("【❌ 格式或执行错误】") || text.starts_with("【工具执行失败】")
+        || text.starts_with("【指令格式错误】")) && text.len() > 300 {
         let body = text.strip_prefix("【❌ 格式或执行错误】").unwrap_or(text);
         let body = body.split("请根据上述错误反思原因并调整策略").next().unwrap_or(body).trim();
         let compact_err = if body.chars().count() > 1200 {

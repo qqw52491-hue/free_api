@@ -141,7 +141,7 @@ pub(crate) fn bind_async(db: &DbState, session_id: &str, async_id: &str, inherit
     }
 }
 
-fn async_group(db: &DbState, session_id: &str, async_id: &str) -> Option<WorkGroup> {
+pub(crate) fn async_group(db: &DbState, session_id: &str, async_id: &str) -> Option<WorkGroup> {
     let conn = db.0.lock().ok()?;
     let mut stmt = conn.prepare(
         "SELECT json_extract(j.value,'$.origin') FROM agent_memory_nodes n, json_each(n.metadata_json,'$.async_origins') j

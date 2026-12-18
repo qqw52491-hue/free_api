@@ -807,7 +807,7 @@ pub(crate) async fn run_agent_main_loop_in_workspace_inner(
             );
     }
     if !is_resuming_existing && !git_baseline.pre_dirty.is_empty() {
-        context.add_error_feedback(&git_baseline.origin_notice(&workspace_dir));
+        context.add_host_feedback(&git_baseline.origin_notice(&workspace_dir));
     }
     let task_started_at = *checkpoint.task_started_at.get_or_insert_with(|| {
         if is_resuming_existing {
@@ -1289,7 +1289,6 @@ pub(crate) async fn run_agent_main_loop_in_workspace_inner(
     )?;
     // 仅在从 phase=RunTool 且尚无 pending 的 checkpoint 恢复时使用。
     let mut recovered_instruction: Option<AgentInstruction> = None;
-    let action_history: std::collections::VecDeque<String> = std::collections::VecDeque::new();
 
     advance_run_state(
         &app,
@@ -1536,7 +1535,6 @@ pub(crate) async fn run_agent_main_loop_in_workspace_inner(
             git_baseline,
             task_started_at,
             recovered_instruction,
-            action_history,
             max_steps,
             spent_prompt_tokens,
             budget_stop_reason,

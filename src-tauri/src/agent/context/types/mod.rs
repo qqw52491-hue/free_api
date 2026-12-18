@@ -1320,8 +1320,16 @@ impl SandwichContext {
         });
     }
 
-    /// 注入错误反馈信息，告知 AI 修正它的输出（带安全截断，防止海量报错或异常全量 JSON 打爆上下文）
+    /// 仅在模型未返回合法指令时要求修正格式。
     pub fn add_error_feedback(&mut self, error_msg: &str) {
+        self.append_failure(error_msg, true);
+    }
+
+    pub(crate) fn add_execution_failure(&mut self, error_msg: &str) {
+        self.append_failure(error_msg, false);
+    }
+
+    fn append_failure(&mut self, error_msg: &str, invalid_instruction: bool) {
         let trimmed_msg = if error_msg.chars().count() > 3000 {
             let head: String = error_msg.chars().take(1500).collect();
             let tail: String = error_msg
@@ -1337,15 +1345,15 @@ impl SandwichContext {
             error_msg.to_string()
         };
 
-        let msg = ChatMessage {
-            role: "user".to_string(),
-            content: json!(format!(
-                "【❌ 格式或执行错误】\n{}\n\
-                请根据上述错误反思原因并调整策略，严格按照 System Prompt 要求输出合法的纯 JSON 格式！", 
-                trimmed_msg
-            )),
+        let text = if invalid_instruction {
+            format!("【指令格式错误】\n{trimmed_msg}")
+        } else {
+            format!("【工具执行失败】\n{trimmed_msg}")
         };
-        self.turns_history.push(msg);
+        self.turns_history.push(ChatMessage {
+            role: "user".to_string(),
+            content: json!(text),
+        });
     }
 
     /// 检查历史流或当前会话中是否已注入过同一份工具/插件手册。

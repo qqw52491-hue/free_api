@@ -195,9 +195,9 @@ const BUILTIN_TOOL_SPECS: &[BuiltinToolSpec] = &[
     },
     BuiltinToolSpec {
         name: "wait_jobs",
-        quick: "顶层单独等待 job_ids?、timeout_secs?，只剩阶段审查时 finish 会自动等待并复核原稿",
+        quick: "顶层单独等待 job_ids?、timeout_secs?，后台回执按 output_id 回查。只剩阶段审查时 finish 会自动等待并复核原稿",
         summary: "顶层单独调用，挂起等待已登记的后台命令或子任务。finish / prepare_finish 只待本批阶段审查时宿主自动等待并复核原稿，超时可续等；等待本身不调用模型，完成或中断即唤醒。默认窗口 180s，同批连续等待最多扩到 600s；窗口结束不等于任务失败，继续等待复用 job_id，不要重启任务",
-        actions: &["wait_jobs(job_ids?: string[], timeout_secs?: number)"],
+        actions: &["wait_jobs(job_ids?: string[], timeout_secs?: number) — 已自动送达的任务无需再等。按各 job_id 的执行状态判断，后台结果节选可用 get_step_output 或 search_step_output 查该项 output_id，子任务按回执的 read_full 读取。"],
     },
     BuiltinToolSpec {
         name: "job_cancel",

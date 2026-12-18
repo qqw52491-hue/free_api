@@ -124,13 +124,13 @@ fn apply_state_updates(
         if let Some((id, res)) = escalation_result {
             match res {
                 Ok(_) => {
-                    context.add_error_feedback(&format!(
+                    context.add_host_feedback(&format!(
                         "【🚀 逃生通道已激活】目标块 [{}] 已成功申请临时 Pro 强模型支援，下一步骤将使用 Pro 执行复杂推理。",
                         id
                     ));
                 }
                 Err(err) => {
-                    context.add_error_feedback(&format!("【⚠️ 逃生通道申请驳回】{}", err));
+                    context.add_host_feedback(&format!("【⚠️ 逃生通道申请驳回】{}", err));
                 }
             }
         }
@@ -140,7 +140,7 @@ fn apply_state_updates(
     if let Some(ref ext) = instruction.scope_extension {
         if !ext.paths.is_empty() {
             if ext.reason.trim().is_empty() {
-                context.add_error_feedback("【⚠️ Scope 扩展驳回】申请扩展修改边界时必须在 reason 字段中提供正当的技术联动理由，不得空置。");
+                context.add_host_feedback("【⚠️ Scope 扩展驳回】申请扩展修改边界时必须在 reason 字段中提供正当的技术联动理由，不得空置。");
             } else {
                 let expanded_info = if let Some(block) = context.active_target_block_mut() {
                     block.expand_scope(&ext.paths);
@@ -219,7 +219,7 @@ pub(crate) fn apply_todo_update_guarded(
         }
     }
     for restored in dropped_findings {
-        context.add_error_feedback(&format!(
+        context.add_host_feedback(&format!(
             "【审查发现待办被剔除，已自动恢复】\"{}\" 是审查环节的监管产出，禁止静默删除。要销账请在 todo_update 中保留该条目并置为 done（附处理说明）。",
             restored.description
         ));

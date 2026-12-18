@@ -61,7 +61,11 @@ fn stopped_task_restores_goal_contract_and_review_requirements() {
     let triage = serde_json::to_value(&cp.triage_verdict).unwrap();
     let plan = serde_json::to_value(&cp.submitted_plan).unwrap();
     let mut next = SandwichContext::new("new model prompt".into(), "继续".into());
+    cp.data.needs_observation_refresh = true;
     cp.restore_task_for_entry(&mut next, "换 Flash，继续");
+    let history = serde_json::to_string(&next.turns_history).unwrap();
+    assert!(history.contains("系统恢复提示") && history.contains("同一任务续跑"));
+    assert!(!history.contains("格式或执行错误"));
     cp.apply_entry_execution_mode(true, None, true);
     assert_eq!(next.current_goal, original.current_goal);
     assert_eq!(next.user_goal, original.user_goal);

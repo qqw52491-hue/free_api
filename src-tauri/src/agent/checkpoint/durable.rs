@@ -227,7 +227,7 @@ impl DurableAgentContext {
         context.maybe_compact_history();
 
         if self.needs_observation_refresh {
-            context.add_error_feedback(
+            context.add_host_feedback(
                 "【系统恢复提示】任务从 checkpoint 恢复。请确认当前工作区状态并继续执行。",
             );
         }

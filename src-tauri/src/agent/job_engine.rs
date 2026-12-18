@@ -59,6 +59,15 @@ pub struct BackgroundJobResult {
     pub attempt_id: u32,
 }
 
+/// 有返回结果的 wait_jobs 已将逐项回执随检查点保存。空等、查询失败照常传递原文。
+pub(crate) fn step_observation<'a>(route: &str, output: &'a str) -> &'a str {
+    if route == "wait_jobs:resolved" {
+        "本次等待的结果见前面的后台或子任务回执。按各项状态判断，暂未接收的任务仍需回收。"
+    } else {
+        output
+    }
+}
+
 impl BackgroundJobResult {
     /// 归一为 DeliveryReceipt：wait_jobs / 后台信箱等传输层的结果统一转成
     /// 交付回执，消费语义只由 reducer（child_receipt）决定，与运输通道无关。
@@ -97,6 +106,41 @@ impl BackgroundJobResult {
         }
     }
 
+    /// 自动收件和主动等待共用。每条独立追加，避免多任务拼接后中间整条丢失。
+    /// 复用完成时按会话和 job_id 保存的观察。无分组的任务在回收时补存，不猜派发计划。
+    pub(crate) fn deliver_background(
+        &self, db: &DbState, session: &str, step: usize, context: &mut crate::agent::context::SandwichContext,
+    ) -> String {
+        let group = crate::agent::work_history::async_group(db, session, &self.job_id);
+        let raw = serde_json::json!({
+            "job_id": self.job_id, "status": self.status, "result": self.result_json, "error_kind": self.error_kind
+        }).to_string();
+        let reference = match crate::agent::run_trace::save_group_observation(
+            db, session, group.as_ref().map_or(step, |g| g.step_id), "async_result",
+            &format!("后台回执 {}", self.job_id), &self.status, &raw, group.as_ref(), Some(&self.job_id),
+        ) {
+            Ok(id) => format!("output_id: {id}"),
+            Err(error) => {
+                eprintln!("后台回执索引保存失败: {error}");
+                "回查索引未保存，以下为本次收到的结果。".into()
+            }
+        };
+        let mut text = format!(
+            "【后台任务回执】\n{reference}\njob_id: {}\n类型: {}\n执行状态: {}\n耗时: {}ms\n任务描述: {}\n",
+            self.job_id, self.job_type, self.status, self.duration_ms, self.title
+        );
+        if let Some(error) = &self.error_kind {
+            text.push_str(&format!("异常类别: {error}\n"));
+        }
+        text.push_str("输出/结论:\n");
+        text.push_str(&self.model_projection());
+        text.push('\n');
+        context.turns_history.push(crate::agent::context::ChatMessage {
+            role: "user".into(), content: serde_json::json!(&text),
+        });
+        text
+    }
+
     /// 模型可见有界投影：保存与展示分离——完整 result_json 持久化在任务
     /// 账本里，模型侧只给收敛视图。writer 走结构化视图（diff 已由
     /// build_changed_files 分级降级，全量补丁经 patch_ref 工件取回）；
@@ -124,7 +168,7 @@ impl BackgroundJobResult {
             .take(JOB_RESULT_PROJECTION_MAX_CHARS)
             .collect();
         format!(
-            "{}\n…（输出共 {} 字符，已截断展示；完整结果持久化于任务账本 job_id={}）",
+            "{}\n…（输出共 {} 字符，已节选，按回执 output_id 用 get_step_output 或 search_step_output 查已保存内容，job_id={}）",
             head, total, self.job_id
         )
     }
@@ -986,7 +1030,7 @@ mod tests {
         save_checkpoint(&db, &mut checkpoint).unwrap();
         let mut stale = checkpoint.clone();
         save_checkpoint(&db, &mut checkpoint).unwrap();
-        context.add_error_feedback("both shell results");
+        context.add_host_feedback("both shell results");
         assert!(save_checkpoint_and_claim_chats_and_jobs(&db, &mut stale, "run", &mut context, &[first.clone(), second.clone()]).is_err());
         assert_eq!(poll_pending_inbox(&db, "run", 10).unwrap().len(), 2);
         let mut current = load_checkpoint(&db, "session").unwrap().unwrap();
@@ -1163,7 +1207,8 @@ mod tests {
         assert_eq!(poll_pending_inbox(&db, "parent", 5).unwrap().len(), 1);
         let mut updated = crate::agent::checkpoint::load_checkpoint(&db, "session").unwrap().unwrap();
         let mut context_with_result = context;
-        context_with_result.add_error_feedback("result");
+        let jobs = poll_pending_inbox(&db, "parent", 5).unwrap();
+        jobs[0].deliver_background(&db, "session", 1, &mut context_with_result);
         save_checkpoint_and_consume_jobs(&db, &mut updated, &context_with_result, &[], "parent", &[id]).unwrap();
         assert!(poll_pending_inbox(&db, "parent", 5).unwrap().is_empty());
         let saved = crate::agent::checkpoint::load_checkpoint(&db, "session").unwrap().unwrap();
@@ -1217,7 +1262,7 @@ mod tests {
         assert_eq!(crate::agent::child_reviewer::poll_completed_delivery_receipts(&db, "c", Some(&[child.clone()])).unwrap().len(), 1);
         assert_eq!(poll_pending_inbox(&db, "c", 5).unwrap().len(), 1);
         assert_eq!(poll_targeted_inbox(&db, "c", &[id.clone()]).unwrap().len(), 1);
-        context.add_error_feedback("evidence");
+        context.add_host_feedback("evidence");
         save_checkpoint_and_consume_jobs(&db, &mut cp, &context, &[], "c", &[id.clone(), foreign.clone()]).unwrap();
         assert!(poll_pending_inbox(&db, "c", 5).unwrap().is_empty());
         assert_eq!(poll_pending_inbox(&db, "foreign", 5).unwrap()[0].job_id, foreign);

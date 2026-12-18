@@ -59,7 +59,7 @@ impl AgentCheckpoint {
         }
         self.record_human_waiver(waiver);
         if ambiguous {
-            context.add_error_feedback("人工放行已留痕；部分旧审查待办的来源存在歧义，未按 F 编号批量核销，请按具体任务核对。");
+            context.add_host_feedback("人工放行已留痕；部分旧审查待办的来源存在歧义，未按 F 编号批量核销，请按具体任务核对。");
         }
     }
 

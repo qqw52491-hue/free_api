@@ -202,7 +202,7 @@ impl AgentCheckpoint {
             AgentPhase::CallLlm
         };
 
-        context.add_error_feedback(&format!(
+        context.add_host_feedback(&format!(
             "【同一任务续跑】已恢复原目标、方案、契约和审查要求。上次停止原因：{}\n本次用户说明：{}\n旧运行的后台等待句柄不再沿用；失败/取消不算审查通过。",
             stopped_reason, reply,
         ));
@@ -223,7 +223,7 @@ impl AgentCheckpoint {
                 serde_json::to_string(&self.submitted_plan).unwrap_or_default()));
         } else if !self.plan_phase.is_approved() {
             if let Some(plan) = &self.submitted_plan {
-                context.add_error_feedback(&format!(
+                context.add_host_feedback(&format!(
                     "【已保存的待审方案】此前尚未获得放行，不能等待已取消的旧审查。可沿用现有证据与以下方案重新提交审查；真实驳回意见仍在任务状态中。\n{}",
                     serde_json::to_string(plan).unwrap_or_default(),
                 ));

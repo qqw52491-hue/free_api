@@ -278,7 +278,7 @@ pub async fn run_call_llm_and_run_tool_phases(
                 reason: error_detail.clone(),
             },
         )?;
-        context.add_error_feedback(&error_detail);
+        context.add_execution_failure(&error_detail);
         checkpoint.record_recoverable_error(error_detail, context);
         save_checkpoint(state.inner(), checkpoint)?;
         crate::agent::advance_run_state(
@@ -874,7 +874,7 @@ pub async fn run_call_llm_and_run_tool_phases(
             }
 
             if repeat_failure_blocked {
-                context.add_error_feedback(&error_detail);
+                context.add_execution_failure(&error_detail);
                 break (inst, dispatch_result);
             }
 
@@ -953,7 +953,7 @@ pub async fn run_call_llm_and_run_tool_phases(
                     max_retries
                 );
                 // 将重试超限的错误详情注入上下文，以便模型在下一步决策中反思并调整策略或进行总结交付
-                context.add_error_feedback(&format!(
+                context.add_execution_failure(&format!(
                     "{}\n\n⚠️ 注意：该工具动作连续重试 {} 次均失败，请勿再重复调用相同参数！请调整方案、使用其他工具或根据已知信息进行总结。",
                     error_detail, max_retries
                 ));
@@ -968,7 +968,7 @@ pub async fn run_call_llm_and_run_tool_phases(
                 ),
             )
             .map_err(|e| e.to_string())?;
-            context.add_error_feedback(&error_detail);
+            context.add_execution_failure(&error_detail);
 
             checkpoint.record_recoverable_error(error_detail.clone(), &context);
             save_checkpoint(state.inner(), &mut checkpoint)?;

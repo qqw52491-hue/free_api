@@ -615,7 +615,8 @@ impl ParentRequestPrefix {
                     }
                 }
                 Some("user") => {
-                    let text = text.strip_prefix("【❌ 格式或执行错误】\n").unwrap_or(text);
+                    let text = text.strip_prefix("【宿主反馈】\n")
+                        .or_else(|| text.strip_prefix("【❌ 格式或执行错误】\n")).unwrap_or(text);
                     let Some((heading, body)) = text.split_once('\n') else {
                         continue;
                     };

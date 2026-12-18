@@ -30,7 +30,6 @@ pub(super) struct MainExecution<'a, 'b> {
     pub(super) git_baseline: crate::agent::reviewer_gatekeeper::GitBaseline,
     pub(super) task_started_at: chrono::DateTime<Utc>,
     pub(super) recovered_instruction: Option<AgentInstruction>,
-    pub(super) action_history: std::collections::VecDeque<String>,
     pub(super) max_steps: usize,
     pub(super) spent_prompt_tokens: i64,
     pub(super) budget_stop_reason: Option<String>,
@@ -69,7 +68,6 @@ pub(super) async fn turn_main<'a, 'b>(
         git_baseline,
         task_started_at,
         mut recovered_instruction,
-        mut action_history,
         max_steps,
         mut spent_prompt_tokens,
         mut budget_stop_reason,
@@ -89,7 +87,7 @@ pub(super) async fn turn_main<'a, 'b>(
             &workspace_dir,
             &mut context,
         ) {
-            context.add_error_feedback(
+            context.add_host_feedback(
                 "【目录权限更新】使用当前权限表；原任务、方案和审查状态保持不变。",
             );
         }
@@ -138,7 +136,7 @@ pub(super) async fn turn_main<'a, 'b>(
                 &mut checkpoint,
                 &revision,
             );
-            context.add_error_feedback(&feedback);
+            context.add_host_feedback(&feedback);
             crate::agent::telemetry::record_gate_fire(
                 state.inner(),
                 &crate::agent::telemetry::GateFireRecord {
@@ -217,7 +215,7 @@ pub(super) async fn turn_main<'a, 'b>(
         // ⚡ 通用后台任务信箱 (Durable Pending Inbox) 轮询：获取任意后台任务完成结果
         if let Ok(jobs) = crate::agent::job_engine::poll_pending_inbox(state.inner(), &run_id, 5) {
             if !jobs.is_empty() {
-                let mut job_injection = String::new();
+                let mut delivered_background = false;
                 let applied_before_jobs = applied_receipts.len();
                 for job in jobs {
                     // 子任务回执走统一 reducer（failover/交付/退款语义单点）；
@@ -247,23 +245,13 @@ pub(super) async fn turn_main<'a, 'b>(
                         continue;
                     }
                     background_job_ids.push(job.job_id.clone());
-                    job_injection.push_str(&format!(
-                        "\n【⚡ 后台异步任务已完成 (ID: {}, 类型: {})】\n任务描述: {}\n执行状态: {}\n耗时: {}ms\n输出/结论:\n{}\n",
-                        job.job_id,
-                        job.job_type,
-                        job.title,
-                        job.status,
-                        job.duration_ms,
-                        job.model_projection()
-                    ));
-                    if let Some(ref err) = job.error_kind {
-                        job_injection.push_str(&format!("异常类别: {}\n", err));
-                    }
+                    job.deliver_background(state.inner(), &final_session_id, checkpoint.step_id, &mut context);
+                    delivered_background = true;
                 }
-                if !job_injection.is_empty() {
-                    context.add_error_feedback(&job_injection);
+                if delivered_background {
+                    context.maybe_compact_history();
                 }
-                if !job_injection.is_empty() || applied_receipts.len() > applied_before_jobs {
+                if delivered_background || applied_receipts.len() > applied_before_jobs {
                     let _ = app.emit_agent_log(
                         &final_session_id,
                         "⚡ 后台异步任务结果已注入父 Agent 上下文".to_string(),
@@ -273,7 +261,7 @@ pub(super) async fn turn_main<'a, 'b>(
         }
         // 两路回执合并后统一结算一次阶段审查退款
         if stage_refund_pending && checkpoint.settle_stage_review_refund(state.inner()) {
-            context.add_error_feedback(
+            context.add_host_feedback(
                 "\n🔄 阶段审查次数已退还（本轮含 infra 失败且无专家产出 blocking，视为未有效审查）。",
             );
         }
@@ -464,7 +452,7 @@ pub(super) async fn turn_main<'a, 'b>(
                 &final_session_id,
                 retry_warn.clone(),
             );
-            context.add_error_feedback(&retry_warn);
+            context.add_host_feedback(&retry_warn);
             tokio::time::sleep(std::time::Duration::from_secs(backoff_secs)).await;
         };
         let outcome = match outcome {
@@ -542,50 +530,6 @@ pub(super) async fn turn_main<'a, 'b>(
             )
             .await?;
             return Ok(ControlFlow::Break(None));
-        }
-
-        // ================================================================
-        // 以下是成功跳出规划+执行重试循环后的处理逻辑
-        // ================================================================
-
-        // --- 网关层硬拦截：死循环检测 ---
-        action_history.push_back(instruction.get_action().to_lowercase());
-        if action_history.len() > 4 {
-            action_history.pop_front();
-        }
-
-        // 连续 3 次 extract 才触发（放宽阈值，避免合理的"extract→等待→extract"被误判）
-        let is_loop = if action_history.len() >= 3 {
-            let len = action_history.len();
-            action_history[len - 3] == "extract"
-                && action_history[len - 2] == "extract"
-                && action_history[len - 1] == "extract"
-        } else {
-            false
-        };
-
-        // extract → scroll → extract 这个死循环模式依然保留
-        let is_loop_3 = if action_history.len() >= 3 {
-            let len = action_history.len();
-            let last_three = (
-                &action_history[len - 3],
-                &action_history[len - 2],
-                &action_history[len - 1],
-            );
-            last_three.0 == "extract" && last_three.1 == "scroll" && last_three.2 == "extract"
-        } else {
-            false
-        };
-
-        if is_loop || is_loop_3 {
-            let error_detail = "【🚨 网关强制阻断】: 系统检测到你陷入了认知死胡同（连续无意义的 extract 循环）！当前页面的目标元素大概率不存在，或者你理解错了页面状态！请立刻通过 `back` 返回上一页，或者更改搜索关键词重新 `goto`，严禁再次执行 extract！";
-            context.add_error_feedback(error_detail);
-            app.emit_agent_log(
-                &final_session_id,
-                "🚨 网关层拦截：发现违规连续 extract 操作，强制注入纠偏机制！",
-            )
-            .ok();
-            action_history.clear(); // 阻断后清空历史，重新积累
         }
 
         // --- 阶段审查提醒（实际文件变更与 Shell 探针）---
@@ -1109,6 +1053,7 @@ pub(super) async fn turn_main<'a, 'b>(
                 eprintln!("⚠️ 无法保存 step_output: {}", e);
                 "unknown_output_id".to_string()
             });
+            // 已回收的正文与 consumed 同事务进入检查点，工具步骤只追加可回查的索引。
             let observation = if instruction.parallel.is_some()
                 && matches!(result.route.as_str(), "plan_tree_success" | "plan_tree_failed" | "review:parallel")
             {
@@ -1116,6 +1061,7 @@ pub(super) async fn turn_main<'a, 'b>(
             } else {
                 finish_observation.unwrap_or(&model_output_text)
             };
+            let observation = crate::agent::job_engine::step_observation(&result.route, observation);
             context.add_step(&instruction, observation, &output_id, step_id);
             output_id
         };
@@ -1473,7 +1419,6 @@ pub(super) async fn turn_main<'a, 'b>(
         git_baseline,
         task_started_at,
         recovered_instruction,
-        action_history,
         max_steps,
         spent_prompt_tokens,
         budget_stop_reason,

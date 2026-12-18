@@ -101,7 +101,7 @@ pub(crate) fn try_auto_verify_change(
         } else {
             cmd.clone()
         };
-        context.add_error_feedback(&format!(
+        context.add_host_feedback(&format!(
             "存在性探针 `{}` 返回非零退出（step_{}）。若该状态正是目标\
             （卸载/禁用/删除类任务），请调用 change_verification_update\
             （status=verified, evidence_refs=[\"step_{}\"]）显式举证闭合验证；\

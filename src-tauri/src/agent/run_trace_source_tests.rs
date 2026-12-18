@@ -373,3 +373,67 @@ fn human_exchange_legacy_projection_requires_exact_receipt_and_preserves_raw() {
     db.0.lock().unwrap().execute("UPDATE agent_run_steps SET step_json=json_set(step_json,'$.output_id','oa') WHERE run_id='b'",[]).unwrap();
     assert_eq!(get(false)["raw_output"], saved);
 }
+
+#[test]
+fn background_receipts_keep_long_results_separate_and_wait_only_adds_a_reference() {
+    use crate::agent::job_engine::{step_observation, BackgroundJobResult};
+    let (_guard, _outputs) = super::super::tests::IsolatedOutputs::new();
+    let db = db();
+    let mut ctx = SandwichContext::new("sys".into(), "goal".into());
+    ctx.add_host_feedback("既有前缀");
+    let before = json!(ctx.turns_history);
+    let mut out = String::new();
+    for (i, status) in ["succeeded", "failed", "cancelled"].iter().enumerate() {
+        let job = BackgroundJobResult {
+            job_id: format!("job-{i}"),
+            job_type: "shell".into(),
+            title: "运行测试".into(),
+            duration_ms: 10,
+            status: status.to_string(),
+            error_kind: None,
+            task_id: None,
+            purpose: None,
+            attempt_id: 1,
+            result_json: format!(
+                "{}独立标记{i}{}末尾{i}",
+                "甲".repeat(4500),
+                "乙".repeat(if i == 1 { 15000 } else { 4000 })
+            ),
+        };
+        let text = job.deliver_background(&db, "s", 4, &mut ctx);
+        assert!(text.contains(&format!("执行状态: {status}")));
+        assert_eq!(text.contains(&format!("末尾{i}")), i != 1);
+        let id = text
+            .lines()
+            .nth(1)
+            .unwrap()
+            .strip_prefix("output_id: ")
+            .unwrap();
+        let raw = crate::agent::run_trace::get_step_output(&db, "s", id).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&raw).unwrap()["result"],
+            job.result_json
+        );
+        assert!(crate::agent::run_trace::get_step_output(&db, "other", id).is_err());
+        out.push_str(&text);
+    }
+    let step: AgentInstruction =
+        serde_json::from_value(json!({"tool":"wait_jobs","params":{}})).unwrap();
+    ctx.add_step(
+        &step,
+        step_observation("wait_jobs:resolved", &out),
+        "wait-output",
+        4,
+    );
+    assert_eq!(json!(&ctx.turns_history[..1]), before);
+    let history = json!(ctx.assemble_messages()).to_string();
+    for i in 0..3 {
+        assert_eq!(history.matches(&format!("独立标记{i}")).count(), 1);
+    }
+    assert!(!history.contains("格式或执行错误") && !history.contains("错误详情较长"));
+    assert_eq!(step_observation("wait_jobs:empty", "仍在执行"), "仍在执行");
+    assert_eq!(
+        step_observation("wait_jobs:interrupted_or_failed", "等待中断"),
+        "等待中断"
+    );
+}
