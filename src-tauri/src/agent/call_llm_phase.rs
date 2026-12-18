@@ -396,6 +396,7 @@ pub async fn run_call_llm_and_run_tool_phases(
         // 规则文案事件化：首次激活/恢复缺事件/压缩重发在同一点补齐，
         // 补齐后尾部状态卡只投影动态状态行，规则文本进可缓存前缀。
         context.ensure_rule_events();
+        crate::agent::tool_manual::ensure_review_guides(context, checkpoint);
         let llm_call = call_llm(
             &context,
             &state,
@@ -894,7 +895,12 @@ pub async fn run_call_llm_and_run_tool_phases(
                 context.active_tool = Some(attempted_tool.clone());
                 // 服务级能力目录不能替代具体 MCP 子工具的参数 schema。
                 // 失败后只为当前失败的完整工具名披露一次精确规格，不改写模型参数。
-                if !context.has_tool_manual(&attempted_tool) {
+                if !context.has_tool_manual(&attempted_tool)
+                    && !crate::agent::tool_manual::handle_builtin(
+                        context, &attempted_tool, true, &app.path().resource_dir().unwrap_or_default(),
+                        state.inner(), run_id,
+                    )
+                {
                     let mut tool_detail = {
                         let registry = registry_state.inner().lock().await;
                         let exact = registry.format_tool_detail(&attempted_tool);
@@ -932,15 +938,7 @@ pub async fn run_call_llm_and_run_tool_phases(
                     }
 
                     if !tool_detail.trim().is_empty() {
-                        context.turns_history.push(crate::agent::context::types::ChatMessage {
-                            role: "user".to_string(),
-                            content: json!(format!(
-                                "【工具/Skill 操作手册: {}】\n{}\n(已写入历史流，后续调用可直接参考此规格)",
-                                attempted_tool,
-                                tool_detail.trim()
-                            )),
-                        });
-                        context.fetched_tools.insert(attempted_tool.clone());
+                        crate::agent::tool_manual::append_manual(context, &attempted_tool, &tool_detail);
                         println!(
                             "🔄 [重试修正] 为 AI 紧急追加了工具说明书至历史流: {}",
                             attempted_tool

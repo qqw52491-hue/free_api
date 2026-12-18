@@ -350,9 +350,9 @@ export const CONTEXT_BUDGET_MODES: ContextBudgetModeOption[] = [
         id: "deep_coding",
         label: "长程",
         icon: "🚀",
-        tag: "75% 窗口",
+        tag: "历史上限 300K",
         description: "长程沉浸 (推荐)",
-        tooltip: "🚀 长程深度编码：75% 窗口 / 85% 触发 / 50% 回落，保留几十步完整代码记忆",
+        tooltip: "历史预算为窗口的 75%，最高 300K。满额时超过 100K 可精简旧回执，超过 255K 归档到约 35K，优先保留最近约 20K 原文，其余用于摘要和回执索引。系统提示词和状态卡另计，小窗口按比例缩放。",
     },
     {
         id: "cost_saving",

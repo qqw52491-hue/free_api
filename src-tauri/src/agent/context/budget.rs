@@ -75,6 +75,9 @@ pub struct ContextBudgetConfig {
     pub low_watermark_ratio: f64,
     /// 近期严格保护区比例（例如 0.25）
     pub recent_protected_ratio: f64,
+    /// 长程模式在节选、归档时使用同一近期保护区，触发归档后以低水位为目标。
+    #[serde(default)]
+    pub compact_to_low_watermark: bool,
     /// 防爆窗安全防御余量比例（例如 0.10）
     pub safety_margin_ratio: f64,
     /// 尾部状态卡档位（旧配置无此字段 → 默认 Full 保持原行为）
@@ -110,15 +113,16 @@ impl Default for ContextBudgetConfig {
 
 impl ContextBudgetConfig {
     /// 预设 1：长程深度编码模式（Deep Coding，推荐默认）
-    /// 允许使用 75% 窗口，85% 高水位触发，50% 低水位回落，充分保留数十步的完整代码上下文
+    /// 历史预算 300K 时，255K 触发，目标 35K，优先保留最近 20K。小窗口按比例缩放。
     pub const fn deep_coding() -> Self {
         Self {
             active_history_ratio: 0.75,
             active_history_cap_max: 300_000,
             active_history_cap_min: 24_000,
             high_watermark_ratio: 0.85,
-            low_watermark_ratio: 0.50,
-            recent_protected_ratio: 0.25,
+            low_watermark_ratio: 35.0 / 300.0,
+            recent_protected_ratio: 20.0 / 300.0,
+            compact_to_low_watermark: true,
             safety_margin_ratio: 0.10,
             state_card_level: StateCardLevel::Full,
         }
@@ -134,6 +138,7 @@ impl ContextBudgetConfig {
             high_watermark_ratio: 0.75,
             low_watermark_ratio: 0.35,
             recent_protected_ratio: 0.20,
+            compact_to_low_watermark: false,
             safety_margin_ratio: 0.15,
             state_card_level: StateCardLevel::Minimal,
         }
@@ -149,6 +154,7 @@ impl ContextBudgetConfig {
             high_watermark_ratio: 0.65,
             low_watermark_ratio: 0.25,
             recent_protected_ratio: 0.15,
+            compact_to_low_watermark: false,
             safety_margin_ratio: 0.15,
             state_card_level: StateCardLevel::Minimal,
         }
@@ -165,6 +171,9 @@ pub struct ContextBudget {
     pub max_allowed_history_tokens: usize,
     pub high_watermark_tokens: usize,
     pub low_watermark_tokens: usize,
+    pub recent_protected_tokens: usize,
+    pub dehydration_protected_tokens: usize,
+    early_excerpt_tokens: usize,
 }
 
 impl ContextBudget {
@@ -173,22 +182,18 @@ impl ContextBudget {
     pub const DEFAULT_TAIL_STATE_TOKENS: usize = 1_000;
     pub const SINGLE_OBSERVATION_INGRESS_CAP: usize = 4_000; // 单条观测入口硬截断 4k tokens
     pub const DEFAULT_HIGH_WATERMARK_RATIO: f64 = 0.85; // 85% 高水位触发
-    pub const DEFAULT_LOW_WATERMARK_RATIO: f64 = 0.50; // 50% 目标回落水位
-    pub const RECENT_PROTECTED_RATIO: f64 = 0.25; // 25% 近期保护区
     /// 至少净省这么多估算 tokens 才改写旧回执，避免小幅裁剪打断缓存前缀。
     pub(super) const DEHYDRATION_MIN_BATCH_SAVINGS_TOKENS: usize = 2_000;
-    /// 提前节选保留的固定尾窗（估算 tokens），保护模型正在消费的近期回执。
-    pub const DEHYDRATION_PROTECTED_TOKENS: usize = 15_000;
     /// 每次检查或节选后，历史再增长这么多估算 tokens 才重扫。
     pub const DEHYDRATION_REARM_DELTA_TOKENS: usize = 15_000;
 
-    /// 提前节选默认沿用本会话的历史预算低水位，保留既有手动覆盖。
+    /// 提前节选与完整归档分开，降低归档目标不应更早改写前缀。
     pub(super) fn dehydration_watermark_tokens(&self) -> usize {
         std::env::var("FREE_API_DEHYDRATE_WATERMARK_TOKENS")
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
             .filter(|v| *v > 0)
-            .unwrap_or(self.low_watermark_tokens)
+            .unwrap_or(self.early_excerpt_tokens)
     }
 
     /// 按模型上下文窗口推导活跃历史工作集上限（使用默认配置）。
@@ -251,11 +256,21 @@ impl ContextBudget {
             .min(Self::active_history_cap_with_config(window, config))
             .max(2_048);
 
-        let min_safe_low_ratio = config.recent_protected_ratio + 0.15;
+        // 长程的 15K 摘要与索引空间随历史上限缩放。其余模式维持原保护余量。
+        let reserve = if config.compact_to_low_watermark { 15.0 / 300.0 } else { 0.15 };
+        let min_safe_low_ratio = config.recent_protected_ratio + reserve;
         let safe_low_ratio = config.low_watermark_ratio.clamp(min_safe_low_ratio, 0.75);
 
         let high_watermark = (max_allowed_history as f64 * config.high_watermark_ratio) as usize;
         let low_watermark = (max_allowed_history as f64 * safe_low_ratio) as usize;
+        let (recent_protected_tokens, dehydration_protected_tokens) = if config.compact_to_low_watermark {
+            let recent = (max_allowed_history as f64 * config.recent_protected_ratio) as usize;
+            // 低水位节选仍保护 50K。只有越过高水位进行完整压缩时才使用 20K。
+            (recent, max_allowed_history / 6)
+        } else {
+            // 省流和极速原来在归档时保护 25%，提前节选时保护固定 15K。
+            (max_allowed_history / 4, 15_000)
+        };
 
         Self {
             context_window_tokens: window,
@@ -265,6 +280,13 @@ impl ContextBudget {
             max_allowed_history_tokens: max_allowed_history,
             high_watermark_tokens: high_watermark,
             low_watermark_tokens: low_watermark,
+            recent_protected_tokens,
+            dehydration_protected_tokens,
+            early_excerpt_tokens: if config.compact_to_low_watermark {
+                max_allowed_history / 3
+            } else {
+                low_watermark
+            },
         }
     }
 }
@@ -300,6 +322,36 @@ mod tests {
         let small_budget = ContextBudget::derive(16_000, 2_048, 1_000);
         assert!(small_budget.max_allowed_history_tokens < 16_000);
         assert!(small_budget.high_watermark_tokens > small_budget.low_watermark_tokens);
+    }
+
+    #[test]
+    fn compaction_presets_keep_distinct_thresholds_and_recent_windows() {
+        let thresholds = |window, config: ContextBudgetConfig| {
+            let b = ContextBudget::derive_with_config(window, 4096, 5000, &config);
+            (
+                b.max_allowed_history_tokens,
+                b.high_watermark_tokens,
+                b.low_watermark_tokens,
+                b.recent_protected_tokens,
+                b.dehydration_protected_tokens,
+            )
+        };
+        assert_eq!(
+            thresholds(1_048_576, ContextBudgetConfig::default()),
+            (300_000, 255_000, 35_000, 20_000, 50_000)
+        );
+        assert_eq!(
+            thresholds(128_000, ContextBudgetConfig::deep_coding()),
+            (96_000, 81_600, 11_200, 6_400, 16_000)
+        );
+        assert_eq!(
+            thresholds(1_048_576, ContextBudgetConfig::cost_saving()),
+            (128_000, 96_000, 44_800, 32_000, 15_000)
+        );
+        assert_eq!(
+            thresholds(1_048_576, ContextBudgetConfig::ultra_fast()),
+            (64_000, 41_600, 19_200, 16_000, 15_000)
+        );
     }
 
     #[test]

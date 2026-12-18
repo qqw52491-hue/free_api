@@ -1,7 +1,7 @@
 //! 静态提示词与内置工具菜单组装。
 //!
 //! 从 main_loop 抽出的纯组装逻辑：核心系统提示词加载、task_store 数据区说明、
-//! 内置本地工具菜单扫描。输出与原内联实现字节级一致，便于前缀缓存。
+//! 内置本地工具菜单扫描。索引顺序固定，完整用法按需追加，便于前缀缓存。
 
 use tauri::AppHandle;
 use tauri::Manager;
@@ -36,6 +36,7 @@ pub fn load_base_prompt(app: &AppHandle) -> String {
 #[derive(Clone, Copy)]
 pub(crate) struct BuiltinToolSpec {
     pub(crate) name: &'static str,
+    pub(crate) quick: &'static str,
     pub(crate) summary: &'static str,
     pub(crate) actions: &'static [&'static str],
 }
@@ -45,28 +46,32 @@ pub(crate) fn builtin_tool_specs() -> &'static [BuiltinToolSpec] {
     BUILTIN_TOOL_SPECS
 }
 
-/// 内置工具的首轮最小可执行契约。
+/// 内置工具常驻索引和按需契约。
 ///
 /// 它只承载稳定的工具名、动作、必填字段与确认条件；长范例、罕见边界
 /// 和外部 MCP schema 仍由 tool_manual 按需加载。真实 handler 继续负责最终校验。
 const BUILTIN_TOOL_SPECS: &[BuiltinToolSpec] = &[
     BuiltinToolSpec {
         name: "current_model",
+        quick: "查询刚才实际调用的模型，无参数",
         summary: "按需查询自己刚才一轮实际请求的模型 ID 和名称；与可派发模型目录分开。旧记录缺少字段时返回 null。",
         actions: &[crate::llm::CURRENT_MODEL_TOOL_PROMPT],
     },
     BuiltinToolSpec {
         name: "context_usage",
+        quick: "上轮输入输出、上下文占比和计量来源，无参数",
         summary: "按需查询自己刚完成请求的输入、输出、上下文窗口、占比和计量来源。",
         actions: &[crate::agent::types::CONTEXT_USAGE_TOOL_PROMPT],
     },
     BuiltinToolSpec {
         name: "fail_task",
+        quick: "无法继续时单独输出 {\"fail_task\":{\"reason\":\"具体原因\"}}",
         summary: "无法继续时明确失败停止，不是成功交付：单独输出 {\"fail_task\":{\"reason\":\"具体失败原因\"}}。宿主保留已有改动/证据/TODO/审查要求并停止后台任务；无需先完成或豁免义务。不要附带写入或把未完成任务包装为 finish。",
         actions: &["fail_task(reason: non-empty string)"],
     },
     BuiltinToolSpec {
         name: "finish",
+        quick: "交付 summary、details?、artifacts?，阻塞项修复后重交，事实纠正据实改文，人工接管按提示用 ask_human(kind: final_review_takeover)",
         summary: "终态交付：工作完成后优先直接调用 finish，宿主会执行与 prepare_finish 相同的适用验收，复杂任务同样适用；直接交付不表示跳过验证或审查。有终审时先由宿主验收，审过后才展示该稿；未要求终审的普通问答可直接 finish，无需再跑 prepare_finish。涉及验证时，summary 写实际检查及结果，点明影响结论的未实测环节。较长说明放在 command.details；两者正文均支持 Markdown，字符串按 JSON 规则转义。代码类任务先完成适用验证并处理已有待办与审查问题；文件产物路径放进 command.artifacts（支持 tmp/ 会话产物路径）。【直接交付示例】用户问接口能否访问，但只查了服务状态时：{\"tool\":\"finish\",\"command\":{\"summary\":\"服务状态为 active，接口能否访问尚未实测。\",\"details\":\"本轮查询了服务管理器，未向接口发送请求。\"}}。示例内容应替换为本次实际结果。【可选预检】需要先查看尚未满足的验收条件时，可单独调用 prepare_finish，并在 prepare_finish 对象内提交准备交付的 summary、details 及适用的产物和角色输出字段；就绪后将相同交付内容放入 finish 参数，材料与验收状态未变时复用收据。正文补充或修改后需要重新核验；未就绪时按具体反馈补正后可直接 finish。只需要本次收尾审查独立上下文时，finish 参数或 prepare_finish 同级可填 inherit_parent_context:false；只影响材料传递，不跳过审查。",
         actions: &[
             "finish(summary: string, details?: string, artifacts?: string[])",
@@ -78,6 +83,7 @@ const BUILTIN_TOOL_SPECS: &[BuiltinToolSpec] = &[
     },
     BuiltinToolSpec {
         name: "ask_human",
+        quick: "普通提问传 message，可附 form(kind,title,options?)。选择题用 form.options 数组，每项含 id、label。普通提问省略 params.kind",
         summary: "请求人类输入、选择或确认；form支持 single_select|multi_select|confirm|text|file_picker|custom_html",
         actions: &[
             "ask_human(message: string, kind?: plan_approval|stage_review_arbitration|final_review_takeover|manual_final_review_finding, form?: {kind, title, options?: [{id, label}]}) — 普通询问不授予审批。方案审批须明确指定 plan_approval；阶段争议可选人工仲裁，修复无需先仲裁",
@@ -87,11 +93,13 @@ const BUILTIN_TOOL_SPECS: &[BuiltinToolSpec] = &[
     },
     BuiltinToolSpec {
         name: "get_step_output",
+        quick: "按 output_id 回查工具原文，offset?、limit?，翻页沿用 next_offset",
         summary: "分页取回宿主已保存的工具回执；上游未返回、截断或采集失败而未保存的内容无法恢复。归档摘要是历史线索，具体事实可按 output_id 回查核实，不保证所有历史无损还原",
         actions: &["get_step_output(output_id: string, branch_id?: string [批量回执中的原始分支 ID，选中后 offset 在分支内计数], offset?: number, limit?: number [默认 3000，最多 6000 字符], raw?: boolean) — has_more 为 true 且需要继续读取时，保持 output_id、分支及 raw 设置，用返回的 next_offset 作为下一页 offset。"],
     },
     BuiltinToolSpec {
         name: "capability_search",
+        quick: "查询 query，kind?=builtin|mcp|skill|instruction|role，namespace?、offset?、limit?，精确工具 ID 取规格",
         summary: "统一能力检索：按动作关键词搜索时，少量 MCP 候选直接带完整 input_schema，可立即调用；精确填写插件名/工具名返回该工具完整规格。query 只填插件名则分页浏览真实动作目录；has_more 时沿 next_request 继续。已有名称和足够参数时可直接使用，不要求先查询；缺规格的候选可用 load_request 精确加载。next_tool_hint 是可选的指令顶层预加载字段，不放进 command。",
         actions: &[
             "search(query: string [动作关键词或插件名或完整工具 ID], kind?: builtin|mcp|skill|instruction|role, namespace?: string [插件名/目录名，定向搜索可用], limit?: <=40 [默认动作搜索 5、插件目录 40], offset?: number)",
@@ -99,15 +107,17 @@ const BUILTIN_TOOL_SPECS: &[BuiltinToolSpec] = &[
     },
     BuiltinToolSpec {
         name: "search",
+        quick: "检索 query，kinds 为数组，可选 history、code、all，查代码必传 path，按定位线索和 output_id 取原文",
         summary: "代码与历史定位工具。可先看定位线索，用 output_id 和对应 branch_id 回查原文。需要理解完整代码结构时，建议按 file:line 使用 local_file.read 读取目标区块，仍在定位其他符号时可继续搜索",
         actions: &["search(query: string, kinds?: history|code|all, path?: string [kinds 含 code 时必填，缺省会被拒], ...) — 单文件命中带 ±3 行；同文件自上次成功读取后第 6 次非缓存检索起附读取建议，不暂停或拒绝搜索"],
     },
     BuiltinToolSpec {
         name: "task_store",
+        quick: "会话数据 create_resource(kind,label?)、upsert_records(resource_id,records)、list_resources、list_records(resource_id)、get_record(resource_id,record_key)、get_work_group(group_id)、evidence_record、evidence_find、evidence_inspect、evidence_compare",
         summary: "会话内结构化数据写入、分页读取与状态更新",
         actions: &[
-            "create_resource(kind: string, label: string)",
-            "upsert_records(resource_id: string, records: array)",
+            "create_resource(kind: string, label?: string, resource_id?: string) — label 默认与 kind 相同。使用返回的 resource.resource_id 读写记录",
+            "upsert_records(resource_id: string, records: array) — 每批 1 至 1000 条。按 record_key、id、key 的顺序取键，同键替换整条记录",
             "list_resources()",
             "get_resource(resource_id: string)",
             "list_records(resource_id: string, limit?: <=100, offset?: number)",
@@ -122,21 +132,25 @@ const BUILTIN_TOOL_SPECS: &[BuiltinToolSpec] = &[
     },
     BuiltinToolSpec {
         name: "submit_plan",
+        quick: "单独用顶层 submit_plan，含 plan_summary、target_files、evidence_refs，获批后改方案附 revision_reason",
         summary: "单独提交的顶层动作。普通自动模式保存或更新方案；固定方案审查、交叉审查或已送审的修订会派审。人工批准模式自动呈报",
         actions: &[r#"{"submit_plan":{"plan_summary":"拟采用的方案","target_files":[],"evidence_refs":[]}}。可附 intended_verification、assumptions、open_questions；固定审查按证据策略提供引用，获批后修订填 revision_reason。"#],
     },
     BuiltinToolSpec {
         name: "request_plan_review",
+        quick: "主动送审已登记方案 request_plan_review(question?,inherit_parent_context?)，单独调用",
         summary: "主动送审最近一次 submit_plan 登记的方案，复用原方案及其证据，可补充关注点。单独调用，已派发时用 wait_jobs 收取结论。仅有局部疑问可用 child_reviewer 的 ad_hoc",
         actions: &["request_plan_review(question?: string [希望核实的问题], inherit_parent_context?: boolean)"],
     },
     BuiltinToolSpec {
         name: "request_stage_review",
+        quick: "按需核对近期改动 request_stage_review(question?,inherit_parent_context?)，单独调用，文件数仅提醒",
         summary: "按需发起本任务的正式阶段审查，单独调用。可直接修复审查发现，问题保留给终审核验。可在关键接口定稿、后续修改依赖当前决定时发起，无需等文件数量提醒。已关闭时不派发。自动带上近期变更、可用证据和复核线索，派发后可继续独立工作或 wait_jobs 等待。方案审查、终审仍按原配置执行",
         actions: &["request_stage_review(question?: string [希望核实的具体问题], inherit_parent_context?: boolean [默认允许按条件复用父上下文])"],
     },
     BuiltinToolSpec {
         name: "child_reviewer",
+        quick: "只读 investigate，每项必传 question，另至少传 evidence_refs 字符串数组、evidence_excerpt 字符串或 resource_ids 字符串数组之一。专项咨询显式填 review_purpose=ad_hoc",
         summary: "受限只读子调查：审查父证据包，回交带 ID/严重级别/物理行号的结构化 findings 与 routing（certain/needs_alignment/blocked）；专项咨询由你按需选择 ad_hoc，无需登记方案。正式方案审查建议先登记，已启动的正式批次需收回结论，派发全部失败保持原方案状态。根据证据决定如何处理意见。可使用宿主授权的只读取证工具，不可写入文件；支持单发或 dispatches 批量并发派发多个专家会审",
         actions: &[
             "investigate(question: string, inherit_parent_context?: boolean [默认建议复用父上下文；仅当任务完全自包含或旧历史会干扰时填 false；宿主复核权限与实际模型请求], context?: string [派发方背景，作为待核对材料], review_purpose?: ad_hoc [主动专项审查，独立结果，不参与方案审批；可引用本次调查发现的证据，引用本身不代表宿主已核实；例如 params 中填 review_purpose=ad_hoc；省略沿用方案审查], model_id?: string [仅主动专项审查；先用 child_task.models 取得精确 ID；角色默认可覆盖，用户锁定优先], role?: string [挂载专精角色卡标识], evidence_refs?: string[] [去重后合计 <=16384 字符，含分隔；无固定条数或单条长度限制], evidence_excerpt?: string <=6000 chars, resource_ids?: string[] <=2 [仅当前项目会话的受管资源；不得传路径] 【⚠️证据三选一必填：refs/excerpt/resource_ids 至少供给一项（通常为你刚读过的文件路径列表），本次调用未提供三者中的任一项会被拒】, custom_inputs?: object [专项业务参数；角色卡声明必填项必须供给；verified_facts/hard_constraints/definition_of_done 分节呈现，字段名不认证来源；入口分流另以可修正的 triage_reference 附带；注意 plan_summary 不算证据], dispatches?: Array<{question, review_purpose?, inherit_parent_context?, role?, model_id?, evidence_refs|evidence_excerpt|resource_ids 三选一必填, ...}> [每项 review_purpose 必须一致；一步批量并发派发多个审查员会审，inherit_parent_context 写在所选成员自己的参数里，不影响其他成员])",
@@ -144,6 +158,7 @@ const BUILTIN_TOOL_SPECS: &[BuiltinToolSpec] = &[
     },
     BuiltinToolSpec {
         name: "child_writer",
+        quick: "实施角色兼容入口 dispatch(task,focus_paths?,test_command?)、apply",
         summary: "实施角色兼容入口：等价 child_task.dispatch(profile=writer)，使用通用主循环并直接修改共享父工作区。apply 仅用于已有的历史隔离补丁。模型按显式派发或角色、工位默认选择，用户锁定优先；指定测试命令进入现有验证契约。",
         actions: &[
             "dispatch(task: string, model_id?: string [可覆盖角色默认模型], test_command?: string [可选单条命令；指定后须执行，未指定按实际任务选择验证], focus_paths?: string[] <=5, role?: string, context_excerpts?: {background?: string, todo_slice?: string[], file_hints?: string[], prior_findings?: string[]}, custom_inputs?: object [专项业务参数；verified_facts/hard_constraints/definition_of_done 分节呈现，字段名不认证来源；入口分流另以可修正的 triage_reference 附带], dispatches?: Array<{task, test_command?, ...}> [一步批量派发多个 writer])",
@@ -152,6 +167,7 @@ const BUILTIN_TOOL_SPECS: &[BuiltinToolSpec] = &[
     },
     BuiltinToolSpec {
         name: "child_task",
+        quick: "协作 dispatch(task,profile?,role?,model_id?,execution?)、models、list、status(child_run_id)、send/ask(target,至少一项 message/data/refs)、inbox、receipt(message_id)、wait(child_run_id?)、read_agent_result(child_run_id,view?)、result(child_run_id)、resume(child_run_id,message)、cancel(child_run_id)，支持项目外部 Agent",
         summary: "统一子任务入口：未指定动作时默认 dispatch，查询成员可用 params.action=list；各动作单步调用，逐次派发的任务在后台并行。profile=task/worker/writer 均使用通用执行器，worker/writer 选择调查/实施角色；reviewer 保留正式审查；role 挂载人设/模型/默认组合，任务标题不决定类型。worker/writer 也能直接通信，无需为通信改选 task。立即返回身份与结果回收方式；共享工作区可并行，相关变更需协调；普通任务最多五层（主任务为第零层）；消息不是人工授权，专用 Agent 原契约保留",
         actions: &[
             "dispatch(task: string, inherit_parent_context?: boolean [默认建议复用；任务完全自包含或历史无关时填 false；由宿主复核], model_id?: string [普通子任务或主动专项审查可用已启用模型的精确 ID；省略依次沿用角色默认、工位默认、父执行模型；用户锁定优先], context?: string [task+context <=65536 字符；可附本次任务相关的背景与文件、回执出处], role?: string, profile?: task|worker|writer|reviewer, custom_inputs?: object [普通子任务按已有事实线索、约束和完成定义分节展示], execution?: {stages?: {plan?: boolean, plan_review?: boolean, stage_review?: boolean, final_review?: boolean} [按本次子任务分别设置；省略沿用角色与子任务默认流程], allowed_tools?: string[], workflow?: {plan_mode?: auto|cross_review|plan_approval, completion?: handoff|delivery, entry_triage?: boolean}}) — 普通 task/worker/writer 可单独选择交回结果或完整交付；已有人工批准要求须保留 plan_approval 和正式方案。模型在宿主授权范围内选工具；allowed_tools 可按工具或 tool.action 进一步缩小范围，空数组禁用业务工具。reviewer 需提供 evidence_refs、evidence_excerpt 或 resource_ids；主动审查填 review_purpose=ad_hoc。正式审查由宿主选取允许的模型。返回 child_run_id",
@@ -171,6 +187,7 @@ const BUILTIN_TOOL_SPECS: &[BuiltinToolSpec] = &[
     },
     BuiltinToolSpec {
         name: "child_worker",
+        quick: "调查角色兼容入口 dispatch(task,focus_paths?,role?)",
         summary: "调查角色兼容入口：等价 child_task.dispatch(profile=worker)，使用通用主循环、共享工具/Skill/MCP、独立检查点和角色契约；默认交回结果，可传 model_id；省略沿用角色默认、探针工位或父执行模型，用户锁定优先。共享工作区可并行，相关任务由主 Agent 协调；按每项实际回执确认受理；wait_jobs 或 child_task.wait 回收结果。用户要求只读时按任务执行，需要工具硬限制可显式配置 allowed_tools。",
         actions: &[
             "dispatch(task: string [自包含侦察任务], model_id?: string [可覆盖角色默认模型], focus_paths?: string[] <=5 [工作区内路径], role?: string, context_excerpts?: {background?: string, todo_slice?: string[], file_hints?: string[], prior_findings?: string[]}, custom_inputs?: object [专项业务参数；verified_facts/hard_constraints/definition_of_done 分节呈现，字段名不认证来源；入口分流另以可修正的 triage_reference 附带], dispatches?: Array<{task, focus_paths?, role?, ...}> [一步批量派发多个 worker])",
@@ -178,16 +195,19 @@ const BUILTIN_TOOL_SPECS: &[BuiltinToolSpec] = &[
     },
     BuiltinToolSpec {
         name: "wait_jobs",
+        quick: "顶层单独等待 job_ids?、timeout_secs?，只剩阶段审查时 finish 会自动等待并复核原稿",
         summary: "顶层单独调用，挂起等待已登记的后台命令或子任务。finish / prepare_finish 只待本批阶段审查时宿主自动等待并复核原稿，超时可续等；等待本身不调用模型，完成或中断即唤醒。默认窗口 180s，同批连续等待最多扩到 600s；窗口结束不等于任务失败，继续等待复用 job_id，不要重启任务",
         actions: &["wait_jobs(job_ids?: string[], timeout_secs?: number)"],
     },
     BuiltinToolSpec {
         name: "job_cancel",
+        quick: "中止本任务后台 Shell，传 job_id，可与独立分支并行，回收确认终态",
         summary: "中止本任务的后台 Shell（含同步超时转后台）。可单独或与独立分支并行调用。信号已发送不等于已退出，终态由 wait_jobs 或自动回收确认",
         actions: &["job_cancel(job_id: string)"],
     },
     BuiltinToolSpec {
         name: "resume_child",
+        quick: "专用子任务追问、方案或阶段对质，传 child_run_id、message，附 finding ID",
         summary: "追问既有专用子任务或对质审查结论：继承原对话历史（隔离 writer 另继承工作区副本）；对方案或阶段审查请指定 finding ID，审查员可裁定 withdraw(撤回) 或 maintain(维持)。终审复审走正式交付入口。需提供 child_run_id 与追问 message",
         actions: &[
             "dispatch(child_run_id: string, message: string, test_command?: string [writer 类可重设])",
@@ -195,6 +215,7 @@ const BUILTIN_TOOL_SPECS: &[BuiltinToolSpec] = &[
     },
     BuiltinToolSpec {
         name: "role_manager",
+        quick: "专精角色与默认模型、权限、流程，list、upsert、toggle、delete",
         summary: "专精角色池维护：角色卡包含人设、模型、适用场景、输入输出契约和 execution_defaults 默认组合；派发时传 role 挂载，显式 profile/流程可调整默认值，工具列表仍是权限上限",
         actions: &[
             "list()",
@@ -205,6 +226,7 @@ const BUILTIN_TOOL_SPECS: &[BuiltinToolSpec] = &[
     },
     BuiltinToolSpec {
         name: "watch_start",
+        quick: "监听 kind=file|command、target、interval_secs?，仅变化时通知",
         summary: "持续监听：周期巡检工作区内文件或命令输出，仅在检测到变化时把事件自动注入上下文；finish 前必须释放全部监听",
         actions: &[
             "watch_start(kind: \"file\"|\"command\", target: string, interval_secs?: 5–600)",
@@ -212,21 +234,25 @@ const BUILTIN_TOOL_SPECS: &[BuiltinToolSpec] = &[
     },
     BuiltinToolSpec {
         name: "watch_stop",
+        quick: "交付前释放监听，省略 watch_id 停止本次全部",
         summary: "停止持续监听；省略 watch_id 时停止当前运行的全部监听",
         actions: &["watch_stop(watch_id?: string)"],
     },
     BuiltinToolSpec {
         name: "web_search",
+        quick: "联网查来源，传 query",
         summary: "全网检索并返回带来源的结果",
         actions: &["web_search(query: string, max_results?: <=10)"],
     },
     BuiltinToolSpec {
         name: "web_fetch",
+        quick: "网页正文转 Markdown，传 url",
         summary: "提取网页正文为 Markdown",
         actions: &["web_fetch(url: string)"],
     },
     BuiltinToolSpec {
         name: "model_manager",
+        quick: "平台、模型和档位管理，list_platforms、list_models、key_usage、preview_request、update_model 等，增量用 capabilities_patch",
         summary: "维护模型配置、提供商连接与平台模型绑定",
         actions: &[
             "list_platforms()",
@@ -245,6 +271,7 @@ const BUILTIN_TOOL_SPECS: &[BuiltinToolSpec] = &[
     },
     BuiltinToolSpec {
         name: "mcp_manager",
+        quick: "按文档增量安装配置，list、search_registry、runtime_status 只读，其余传 confirm:true，含 ensure_runtime、install_ref、add_http、add_stdio、update、diagnose、list_tools、refresh",
         summary: "按供应商文档安装、诊断和增量配置 MCP。先查已有配置。除 list/runtime_status/search_registry 外传 confirm:true，用户已委托的安装和验证不逐步追问。普通工具调用无需重连。",
         actions: &[
             "list() / runtime_status()（只读查系统、Shell、代码检索后端、Node/uv、Python、Chrome、git、rg、codex、soffice、pdftoppm、pdfinfo、ffmpeg、ffprobe 的路径，发现文件不代表已运行） / search_registry(query: string)",
@@ -260,6 +287,7 @@ const BUILTIN_TOOL_SPECS: &[BuiltinToolSpec] = &[
     },
     BuiltinToolSpec {
         name: "skill_manager",
+        quick: "技能和自定义提示词，list、install(url)、add(name,content)、delete(id 或 name,confirm:true)，先查重",
         summary: "管理自定义 Skill 与提示词；可从 Git 仓库/本地目录自助安装技能资产包",
         actions: &[
             "list()",
@@ -270,6 +298,7 @@ const BUILTIN_TOOL_SPECS: &[BuiltinToolSpec] = &[
     },
     BuiltinToolSpec {
         name: "schedule_manager",
+        quick: "定时任务管理和微信推送，先 list 核对已有计划",
         summary: "定时任务管理：创建/维护按时间自动派发的计划任务，到点自动运行并把结果推送到主人微信",
         actions: &[
             "list()",
@@ -281,6 +310,7 @@ const BUILTIN_TOOL_SPECS: &[BuiltinToolSpec] = &[
     },
     BuiltinToolSpec {
         name: "project_manager",
+        quick: "工作区白名单 list，create/delete 先获用户确认再传 confirm:true",
         summary: "项目（工作区白名单）管理：create/delete 会改变可访问文件范围，必须先向用户确认再传 confirm: true",
         actions: &[
             "list()",
@@ -292,11 +322,13 @@ const BUILTIN_TOOL_SPECS: &[BuiltinToolSpec] = &[
     },
     BuiltinToolSpec {
         name: "system_info",
+        quick: "本机系统、负载、内存和磁盘余量，overview",
         summary: "本机运行状态：主机/系统、负载、内存、磁盘余量（回答机器状态类问题优先用本工具而非 shell）",
         actions: &["overview()"],
     },
     BuiltinToolSpec {
         name: "wechat_manager",
+        quick: "微信通道 status、近期任务、notify 通知，需选择用 ask_human",
         summary: "微信通道：查看桥在线/登录状态与最近任务流水；notify 可在任务执行途中主动给主人微信捎话（非阻塞知会，需要用户决定仍用 ask_human）",
         actions: &[
             "status()",
@@ -306,6 +338,7 @@ const BUILTIN_TOOL_SPECS: &[BuiltinToolSpec] = &[
     },
     BuiltinToolSpec {
         name: "project_resources",
+        quick: "仅项目会话，list_resources、read_resource(resource_id)、登记共享文件",
         summary: "仅项目会话可用：查看或读取受管文件，支持将项目内关键文件登记为跨会话共享受管资源",
         actions: &[
             "list_resources(offset?: number, limit?: <=200)",
@@ -315,6 +348,7 @@ const BUILTIN_TOOL_SPECS: &[BuiltinToolSpec] = &[
     },
     BuiltinToolSpec {
         name: "artifact_manager",
+        quick: "产物 create_document(title,content,format)、register_file(path) 登记已有文件，tmp/ 指会话目录",
         summary: "生成独立受管交付产物（Markdown分析报告、网页看板、数据导出）并登记持久化账本供用户预览/导出；省略 action 默认 create_document，登记已有文件须显式指定 action=register_file",
         actions: &[
             "create_document(title: string, content: string, format: md|html|json|csv|txt)",
@@ -325,6 +359,7 @@ const BUILTIN_TOOL_SPECS: &[BuiltinToolSpec] = &[
     },
     BuiltinToolSpec {
         name: "local_file",
+        quick: "默认 read(path,start_line?,end_line?) 建基线，write(path,content)、edit(path,target_content,replacement_content)、multi_edit(path,edits)",
         summary: "本地文件读写与精准局部替换（受双白名单保护与SHA256乐观并发锁防覆盖保护）：单处替换用 edit，同文件多处可用 multi_edit。注：tmp/ 相对路径自动路由到会话专属临时草稿目录",
         actions: &[
             "read(path: string, start_line?: number, end_line?: number) — 读取文件并建立并发哈希基线。长回执标注实际展示行号，按需续读或按 search 的 file:line 定位。成功读取会重置该文件的检索建议计数；省略 action 默认 read",
@@ -336,6 +371,7 @@ const BUILTIN_TOOL_SPECS: &[BuiltinToolSpec] = &[
     },
     BuiltinToolSpec {
         name: "local_shell",
+        quick: "执行 command、cwd?，按本机 Shell 语法，交付目录用 SESSION_TMP_DIR，超时转后台后等原任务",
         summary: "本地工作区终端命令执行工具：执行构建、测试、代码检查与环境探针（受工作区物理边界与超时保护，工具链PATH自动补齐）。检索优先用 search，从项目范围和已知文件开始，必要时再扩大范围。读取编辑基线用 local_file.read",
         actions: &[
             "调用格式优先 {\"tool\":\"local_shell\",\"params\":{\"command\":\"cargo check\",\"cwd\":\".\"}}。兼容旧 command 参数对象及非空命令字符串简写；简写只整理参数形状，仍走同一权限/目录/审查检查，不自动添加 cwd；附加选项放 params，两个来源冲突时不执行并报具体字段",
@@ -348,33 +384,85 @@ const BUILTIN_TOOL_SPECS: &[BuiltinToolSpec] = &[
     },
     BuiltinToolSpec {
         name: "view_image",
+        quick: "看白名单内图片 path，仅下一轮可见，MCP 内嵌位图自动送入，文件名若仅用于另存可省略，保存成功不代表已看图",
         summary: "把图片文件拉进你的下一次调用（视觉信道）：截图/渲染帧/图表/原型图生成后想看内容时用；是否查看、看哪张由你判断，非强制。图片仅当轮可见、不落历史——看到的关键信息写进步骤文本，需再看就重新调用。支持 png/jpg/jpeg/webp/gif/bmp，≤8MB；视频不能直看——自行 ffmpeg 抽帧（contact sheet 最省）后看图",
         actions: &["view_image(path: string) — 图片仅注入下一次 LLM 调用；本地白名单（工作区 ∪ 会话 tmp）内路径。MCP 成功返回的内嵌位图自动进入下一轮，无需重复 view_image。阶段审查和终审可收到最近一批工具图片。页面改动后优先查看更新后的画面，结合实际点击核对控件可见性。看图时按规格优先请求内嵌位图，可省略仅用于另存的可选参数，只有路径或链接时不会自动读取。保存成功不代表已看图"],
     },
 ];
 
-/// 从稳定的内置契约渲染首轮工具目录。
-///
-/// 目录不再解析 Markdown，因此手册格式和资源目录可用性不会改变可执行工具集。
+/// 常驻索引与按需手册使用相同的工具身份，运行时加载状态不参与前缀组装。
 pub fn build_local_tools_menu() -> String {
-    let mut local_tools_menu = String::from("\n## 内置本地工具 (Built-in Tools)\n");
-    for tool in BUILTIN_TOOL_SPECS {
-        local_tools_menu.push_str(&format!("- {}: {}\n", tool.name, tool.summary));
-        for action in tool.actions {
-            local_tools_menu.push_str(&format!("  - {}\n", action));
-        }
+    let mut menu = String::from("\n## 内置本地工具 (Built-in Tools)\n按工具名直接调用，动作名放 params.action。括号内为参数，? 表示可选。精确用法可用 capability_search 查询工具名，或在上一步顶层附 next_tool_hint。\n");
+    for spec in BUILTIN_TOOL_SPECS {
+        menu.push_str(&format!("- {}: {}\n", spec.name, spec.quick));
     }
-    local_tools_menu
+    // 只追加固定示例。当前任务的 ID、工具加载状态和审查进度留在历史中。
+    menu.push_str(include_str!("../../prompts/guides/quick_examples.md"));
+    menu
+}
+
+pub(crate) fn builtin_contract(name: &str) -> Option<String> {
+    let spec = BUILTIN_TOOL_SPECS.iter().find(|s| s.name == name)?;
+    let mut text = format!("- {}: {}\n", spec.name, spec.summary);
+    for action in spec.actions {
+        text.push_str(&format!("  - {}\n", action));
+    }
+    Some(text)
+}
+
+/// 详细示例只走历史事件，避免挤占 capability_search 的单条回执窗口。
+pub(crate) fn builtin_manual(name: &str) -> Option<String> {
+    let mut text = builtin_contract(name)?;
+    let guide = match name {
+        "submit_plan" => include_str!("../../prompts/guides/plan.md"),
+        "request_stage_review" => include_str!("../../prompts/guides/stage.md"),
+        "finish" => include_str!("../../prompts/guides/delivery.md"),
+        "child_task" => include_str!("../../prompts/guides/delegation.md"),
+        _ => "",
+    };
+    text.push_str(guide);
+    Some(text)
+}
+
+#[cfg(test)]
+fn detailed_tools_menu() -> String {
+    BUILTIN_TOOL_SPECS.iter().map(|s| builtin_contract(s.name).unwrap()).collect()
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{build_local_tools_menu, BUILTIN_TOOL_SPECS};
+    use super::{detailed_tools_menu, BUILTIN_TOOL_SPECS};
 
     #[test]
-    fn core_child_task_examples_reach_real_parameter_and_profile_parsers() {
-        use crate::agent::{execution::runtime::ExecutionConfig, types::AgentInstruction};
+    fn stable_menu_covers_every_builtin_without_loading_full_manuals() {
+        use crate::agent::context::budget::conservative_token_estimate as estimate;
         let core = include_str!("../../prompts/core_logic.md");
+        let menu = super::build_local_tools_menu();
+        for spec in BUILTIN_TOOL_SPECS {
+            assert!(!spec.quick.is_empty());
+            assert_eq!(menu.matches(&format!("- {}: ", spec.name)).count(), 1);
+            let contract = super::builtin_contract(spec.name).unwrap();
+            assert!(contract.contains(spec.summary));
+            for action in spec.actions {
+                assert!(contract.contains(action));
+            }
+        }
+        for term in ["next_tool_hint", "capability_search", "request_plan_review(question?",
+                     "ask_human(kind: final_review_takeover)", "事实纠正", "multi_edit", "SESSION_TMP_DIR"] {
+            assert!(menu.contains(term), "{term}");
+        }
+        assert!(!menu.contains("add_platform(name: string"));
+        assert!(!core.contains("完整子目标交接示例"));
+        let fixed = estimate(&format!("{core}{menu}"));
+        eprintln!("core={} menu={} fixed={fixed}", estimate(core), estimate(&menu));
+        // 典型会话另有约 3.5K 目录和工作区信息。仅检查源码体积，不截断运行时内容。
+        assert!(fixed <= 12_000, "fixed prompt grew to {fixed}");
+    }
+
+    #[test]
+    fn child_task_manual_examples_reach_real_parameter_and_profile_parsers() {
+        use crate::agent::{execution::runtime::ExecutionConfig, types::AgentInstruction};
+        let core = super::builtin_manual("child_task").unwrap();
         let examples = core.split("```json").skip(1)
             .filter_map(|block| serde_json::from_str::<serde_json::Value>(block.split("```").next()?.trim()).ok())
             .filter(|value| value["tool"] == "child_task")
@@ -409,15 +497,15 @@ mod tests {
     }
 
     #[test]
-    fn builtin_catalog_exposes_first_turn_required_fields_and_confirmation() {
-        let menu = build_local_tools_menu();
+    fn builtin_contract_exposes_required_fields_and_confirmation() {
+        let menu = detailed_tools_menu();
         for action in ["add_stdio", "install_ref", "runtime_status", "ensure_runtime", "search_registry", "diagnose", "list_tools", "refresh"] {
             assert!(menu.contains(&format!("{action}(")));
         }
         assert!(!menu.contains("batch_import(input_text"));
         assert!(menu.contains("add(name: string, content: string"));
         assert!(menu.contains("delete(id|name: string, confirm: true)"));
-        assert!(menu.contains("upsert_records(resource_id: string, records: array)"));
+        assert!(menu.contains("upsert_records(resource_id: string, records: array) — 每批 1 至 1000 条。按 record_key、id、key 的顺序取键，同键替换整条记录"));
         assert!(menu.contains("get_step_output(output_id: string"));
         assert!(menu.contains("默认 3000，最多 6000 字符"));
         assert!(menu.contains("用返回的 next_offset 作为下一页 offset"));
@@ -434,9 +522,9 @@ mod tests {
         use crate::agent::{checkpoint::AgentCheckpoint, context::SandwichContext,
             finalization::{acceptance_fingerprint, delivery_body}, types::AgentInstruction};
         let spec = BUILTIN_TOOL_SPECS.iter().find(|s| s.name == "finish").unwrap();
-        assert!(build_local_tools_menu().contains("ask_human(kind: final_review_takeover)"));
-        assert!(build_local_tools_menu().contains("request_plan_review(question?"));
-        assert!(build_local_tools_menu().contains("事实纠正"));
+        assert!(detailed_tools_menu().contains("ask_human(kind: final_review_takeover)"));
+        assert!(detailed_tools_menu().contains("request_plan_review(question?"));
+        assert!(detailed_tools_menu().contains("事实纠正"));
         let start = spec.summary.find('{').expect("交付示例缺失");
         let value = serde_json::Deserializer::from_str(&spec.summary[start..])
             .into_iter::<serde_json::Value>().next().unwrap().unwrap();
@@ -456,7 +544,7 @@ mod tests {
 
     #[test]
     fn existing_artifact_example_delivers_a_path_through_finish() {
-        let menu = build_local_tools_menu();
+        let menu = detailed_tools_menu();
         let line = menu.lines()
             .find(|line| line.contains("取 artifact_manager.list_artifacts 返回的 canonical_path"))
             .expect("已有文件交付示例缺失");
@@ -479,7 +567,7 @@ mod tests {
     fn register_file_description_names_tmp_as_valid_drop() {
         // path_guard 认 tmp/ 路由，工具文案必须同步说清——上次漏写导致模型
         // 照"工作区"字面意思把会话产物拷进项目目录。
-        let menu = build_local_tools_menu();
+        let menu = detailed_tools_menu();
         let line = menu
             .lines()
             .find(|l| l.contains("register_file(path: string)"))
@@ -492,7 +580,7 @@ mod tests {
 
     #[test]
     fn search_and_read_actions_document_nonblocking_advisory() {
-        let menu = build_local_tools_menu();
+        let menu = detailed_tools_menu();
         assert!(menu.contains("第 6 次非缓存检索"));
         assert!(menu.contains("不暂停或拒绝搜索"));
         assert!(menu.contains("成功读取会重置该文件的检索建议计数"));
@@ -504,7 +592,7 @@ mod tests {
         // shell 里裸相对 tmp/ 会落到执行目录而非会话产物区（实测把订单 xlsx
         // 写进了 src-tauri/tmp 差点提交进库）——SESSION_TMP_DIR 环境变量早已注入
         // 但工具文案从未提及，模型无从知晓。此断言防文案与机制再次脱节。
-        let menu = build_local_tools_menu();
+        let menu = detailed_tools_menu();
         let line = menu
             .lines()
             .find(|l| l.contains("产物落点"))
@@ -518,7 +606,7 @@ mod tests {
 mod shell_params_prompt_tests {
     #[test]
     fn shell_params_menu_explains_the_canonical_container_and_compatibility() {
-        let menu=super::build_local_tools_menu();
+        let menu=super::detailed_tools_menu();
         assert!(menu.contains(r#"{"tool":"local_shell","params":{"command":"cargo check","cwd":"."}}"#));
         assert!(menu.contains("非空命令字符串简写") && menu.contains("不自动添加 cwd"));
         assert!(menu.contains("verification_status=not_assessed"));
@@ -531,7 +619,7 @@ mod shell_params_prompt_tests {
 
     #[test]
     fn local_file_menu_defers_write_gate_to_execution_mode_contract() {
-        let menu = super::build_local_tools_menu();
+        let menu = super::detailed_tools_menu();
         assert!(menu.contains("详见执行模式契约与当前开关"));
         for prompt in [menu.as_str(), include_str!("../../prompts/core_logic.md")] {
             for term in ["multi_edit", "edits", "target_content", "replacement_content", "MCP", "内嵌位图", "output_id", "定位线索", "自动等待并复核原稿", "仅用于另存"] {

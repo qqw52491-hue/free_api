@@ -306,7 +306,7 @@ pub(crate) async fn run_agent_main_loop_in_workspace_inner(
     let initial_review = crate::agent::child_reviewer::main_executor::load(state.inner(), &run_id)?;
     let base_prompt = crate::agent::prompt_assembly::load_base_prompt(&app);
 
-    // 2. 稳定的内置工具契约首轮常驻；长范例与外部 MCP schema 仍按需加载。
+    // 2. 首轮仅渲染稳定的内置索引，详细契约和 MCP schema 按需加载。
     let local_tools_menu = if initial_review.is_some() { String::new() }
         else if initial_execution_config.allowed_tools.is_some() { crate::agent::task_context::visibility::restricted_menu(&initial_execution_config) }
         else { crate::agent::prompt_assembly::build_local_tools_menu() };

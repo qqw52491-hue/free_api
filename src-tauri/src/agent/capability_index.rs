@@ -50,7 +50,7 @@ fn collect_entries(
             id: spec.name.to_string(),
             description: spec.summary.to_string(),
             extra_text: spec.actions.join(" "),
-            load_hint: "已在内置工具清单中常驻，可直接调用".to_string(),
+            load_hint: format!("可直接调用，查完整参数用精确 ID 或顶层 next_tool_hint: \"{}\"", spec.name),
         });
     }
 
@@ -425,6 +425,12 @@ pub(crate) fn search_with_scope(
                 "load_hint": e.load_hint,
             });
             if browse_namespace.is_none() { entry["score"] = json!(score); }
+            if e.kind == "builtin" && e.id.eq_ignore_ascii_case(&query) {
+                if let Some(contract) = crate::agent::prompt_assembly::builtin_contract(&e.id) {
+                    entry["contract"] = json!(contract);
+                    entry["load_hint"] = json!(format!("已附调用契约，按当前权限使用。更多示例可用顶层 next_tool_hint: \"{}\"", e.id));
+                }
+            }
             if let Some(tool) = mcp_tools.get(&e.id) {
                 entry["parameters"] = json!(crate::agent::mcp_catalog::concise_schema_fields(&tool.schema));
                 let exact = e.id.eq_ignore_ascii_case(&query);
@@ -446,6 +452,8 @@ pub(crate) fn search_with_scope(
             }
             entry["load_request"] = if e.kind == "mcp_tool" && entry.get("input_schema").is_none() {
                 json!({"tool":"capability_search","command":{"query":e.id,"kind":"mcp"}})
+            } else if e.kind == "builtin" && entry.get("contract").is_none() {
+                json!({"tool":"capability_search","params":{"query":e.id,"kind":"builtin"}})
             } else { Value::Null };
             entry
         })
@@ -498,7 +506,7 @@ pub(crate) fn search_with_scope(
         } else if browse_namespace.is_some() {
             "这是插件工具目录，按 ID 排序，不是相关性排名。可按动作关键词并带 namespace 定向搜索；含 input_schema 的项可直接使用，缺参数细节时再按 load_request 加载。has_more=true 可用 next_request 继续浏览。"
         } else {
-            "命中项按相关性排序，不保证语义适用。含 input_schema 的 MCP 项已返回完整参数，可直接调用，无需重复查询；其余项可按 load_request 精确加载。has_more=true 可用 next_request 翻页，不必反复换描述词。Skill 沿用 load_hint；内置工具与角色已可直接使用。"
+            "命中项按相关性排序，不保证语义适用。含 input_schema 的 MCP 项已返回完整参数，可直接调用，无需重复查询；其余项可按 load_request 精确加载。has_more=true 可用 next_request 翻页，不必反复换描述词。内置工具精确查询返回 contract。Skill 沿用 load_hint。"
         };
 
         let note = if matches.iter().any(|entry| entry["kind"] == "mcp_tool") {
@@ -648,6 +656,27 @@ mod tests {
             .filter_map(|m| m["id"].as_str())
             .collect();
         assert!(ids.contains(&"local_file"), "应召回 local_file: {:?}", ids);
+    }
+
+    #[test]
+    fn builtin_details_are_available_by_exact_name_and_not_fuzzy_matches() {
+        let db = test_db();
+        let registry = PluginRegistry::default();
+        let listing = result(&db, &registry, json!({"kind":"builtin","query":"网页正文"}));
+        let item = listing["matches"].as_array().unwrap().iter()
+            .find(|m| m["id"] == "web_fetch").unwrap();
+        assert!(item.get("contract").is_none());
+        let loaded = result(&db, &registry, item["load_request"]["params"].clone());
+        assert!(loaded["matches"][0]["contract"].as_str().unwrap().contains("web_fetch(url:"));
+        for spec in crate::agent::prompt_assembly::builtin_tool_specs() {
+            let exact = result(&db, &registry, json!({"kind":"builtin","query":spec.name}));
+            let first = &exact["matches"][0];
+            assert_eq!(first["id"], spec.name);
+            assert!(first["contract"].as_str().unwrap().contains(spec.summary));
+            let size = crate::agent::context::budget::conservative_token_estimate(&serde_json::to_string_pretty(&exact).unwrap());
+            assert!(size <= crate::agent::context::budget::ContextBudget::SINGLE_OBSERVATION_INGRESS_CAP,
+                "exact {}: {size}", spec.name);
+        }
     }
 
     #[test]

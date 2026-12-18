@@ -811,6 +811,7 @@ pub(super) async fn turn_main<'a, 'b>(
             &instruction,
             &workspace_dir,
             state.inner(),
+            &run_id,
         )
         .await;
 

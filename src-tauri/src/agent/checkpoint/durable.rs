@@ -136,6 +136,43 @@ impl DurableAgentContext {
         }
     }
 
+    /// 续接和恢复共享同一前缀。当前组装结果只在下一次完整归档时生效，
+    /// 避免每次重新进入会话都覆盖新版提示词，或重复追加相同的更新通知。
+    fn restore_prompt_epoch(&self, context: &mut SandwichContext) {
+        context.next_epoch_system_prompt = None;
+        let Some(baseline) = self.epoch_system_prompt.as_ref().filter(|s| !s.trim().is_empty()) else {
+            context.epoch_system_prompt = Some(context.system_prompt.clone());
+            return;
+        };
+        context.epoch_system_prompt = Some(baseline.clone());
+        if baseline == &context.system_prompt {
+            return;
+        }
+        let incoming = std::mem::replace(&mut context.system_prompt, baseline.clone());
+        if incoming.trim().is_empty() {
+            return;
+        }
+        let diff = generate_prompt_diff_summary(baseline, &incoming);
+        context.next_epoch_system_prompt = Some(incoming);
+        if diff.is_empty() {
+            return;
+        }
+        const HEADER: &str = "【系统能力/规约更新事件】\n";
+        let event = format!(
+            "{HEADER}检测到项目规约或能力配置已发生变更，最新变更如下：\n{diff}\n(已写入当前会话历史流，本会话自此步起遵循最新规约)"
+        );
+        let last = context.turns_history.iter().rev()
+            .filter(|m| m.role == "user")
+            .filter_map(|m| m.content.as_str())
+            .find(|s| s.starts_with(HEADER));
+        if last != Some(event.as_str()) {
+            context.turns_history.push(ChatMessage {
+                role: "user".into(),
+                content: json!(event),
+            });
+        }
+    }
+
     pub fn restore_into(&self, context: &mut SandwichContext) {
         context.user_goal = self.user_goal.clone();
         // 旧 checkpoint 无 current_goal 字段（反序列化为空串）→ 回退锚点，语义等价
@@ -179,31 +216,7 @@ impl DurableAgentContext {
             context.path_scope_pointer = Some(pointer.clone());
         }
 
-        // 🌟 统一不变性保护：保持已有会话的 M0 顶层系统提示词绝对恒定，稳吃 Prefix Cache！
-        if let Some(baseline_prompt) = &self.epoch_system_prompt {
-            if !baseline_prompt.trim().is_empty() {
-                let incoming_prompt = context.system_prompt.clone();
-                context.system_prompt = baseline_prompt.clone();
-                context.epoch_system_prompt = Some(baseline_prompt.clone());
-
-                // 若检测到外部环境/项目规约/MCP/Skill 发生了变更，作为事件追加至历史流水
-                if baseline_prompt != &incoming_prompt {
-                    let diff_summary =
-                        generate_prompt_diff_summary(baseline_prompt, &incoming_prompt);
-                    if !diff_summary.is_empty() {
-                        context.turns_history.push(ChatMessage {
-                            role: "user".to_string(),
-                            content: serde_json::json!(format!(
-                                "【系统能力/规约更新事件】\n检测到项目规约或能力配置已发生变更，最新变更如下：\n{}\n(已写入当前会话历史流，本会话自此步起遵循最新规约)",
-                                diff_summary
-                            )),
-                        });
-                    }
-                }
-            }
-        } else {
-            context.epoch_system_prompt = Some(context.system_prompt.clone());
-        }
+        self.restore_prompt_epoch(context);
 
         // 工具说明书是派生缓存，必须依照当前 Runtime 重新加载。
         context.active_tool_detail.clear();
@@ -250,30 +263,7 @@ impl DurableAgentContext {
             context.conversation_cursor = self.conversation_cursor.clone();
         }
 
-        // 保持已有会话的 M0 系统提示词恒定，若发生变更作为事件追加
-        if let Some(baseline_prompt) = &self.epoch_system_prompt {
-            if !baseline_prompt.trim().is_empty() {
-                let incoming_prompt = context.system_prompt.clone();
-                context.system_prompt = baseline_prompt.clone();
-                context.epoch_system_prompt = Some(baseline_prompt.clone());
-
-                if baseline_prompt != &incoming_prompt {
-                    let diff_summary =
-                        generate_prompt_diff_summary(baseline_prompt, &incoming_prompt);
-                    if !diff_summary.is_empty() {
-                        context.turns_history.push(ChatMessage {
-                            role: "user".to_string(),
-                            content: serde_json::json!(format!(
-                                "【系统能力/规约更新事件】\n检测到项目规约或能力配置已发生变更，最新变更如下：\n{}\n(已写入当前会话历史流，本会话自此步起遵循最新规约)",
-                                diff_summary
-                            )),
-                        });
-                    }
-                }
-            }
-        } else {
-            context.epoch_system_prompt = Some(context.system_prompt.clone());
-        }
+        self.restore_prompt_epoch(context);
 
         for (key, value) in &self.memories {
             context

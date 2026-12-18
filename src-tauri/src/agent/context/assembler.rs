@@ -5,8 +5,8 @@ use crate::agent::context::types::{ChatMessage, SandwichContext};
 use serde_json::json;
 
 impl SandwichContext {
-    /// 组装发给大模型的消息体（真·三明治架构：顶层面包真静态 + 中间夹心纯追加 + 底层面包状态卡）
-    pub fn assemble_messages(&self) -> Vec<ChatMessage> {
+    /// 归档摘要和日常执行共享相同的角色、目标与工作区前缀。
+    pub(super) fn static_messages(&self) -> Vec<ChatMessage> {
         let mut messages = Vec::new();
 
         // ════════════════════════════════════════════════════════════════
@@ -46,6 +46,13 @@ impl SandwichContext {
                 });
             }
         }
+
+        messages
+    }
+
+    /// 组装发给大模型的消息体（真·三明治架构：顶层面包真静态 + 中间夹心纯追加 + 底层面包状态卡）
+    pub fn assemble_messages(&self) -> Vec<ChatMessage> {
+        let mut messages = self.static_messages();
 
         // ════════════════════════════════════════════════════════════════
         // 🥩 2. 中间夹心（纯 Append-only 线性历史流水：工具手册事件、执行流水、目标变更事件）

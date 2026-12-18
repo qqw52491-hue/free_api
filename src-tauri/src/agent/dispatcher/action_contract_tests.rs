@@ -60,6 +60,75 @@ impl Drop for Fixture {
 }
 
 #[test]
+fn first_turn_examples_match_tool_inputs_and_task_store_receipts() {
+    use crate::agent::{child_reviewer, prompt_assembly, tools::input_validation};
+    let f = Fixture::new();
+    let menu = prompt_assembly::build_local_tools_menu();
+    let mut resource_id = String::new();
+    let mut actions = Vec::new();
+    for line in menu.lines().filter(|s| s.starts_with("`{")) {
+        let example = line.trim_matches('`').replace("<资源ID>", &resource_id);
+        let inst: AgentInstruction = serde_json::from_str(&example).unwrap();
+        if let Some(rejection) = input_validation::instruction_rejection(&f.db, &inst) {
+            panic!("{example} -> {}", rejection.stderr);
+        }
+        let params = inst.get_params();
+        let action = inst.get_action();
+        match inst.get_tool().as_str() {
+            "child_reviewer" => {
+                assert_eq!(params["review_purpose"], "ad_hoc");
+                child_reviewer::parse_child_review_request(&params).unwrap();
+            }
+            "task_store" => {
+                let (_, reply) = f.execute(serde_json::from_str(&example).unwrap());
+                assert!(reply.success, "{}", reply.stderr);
+                let out: serde_json::Value = serde_json::from_str(&reply.stdout).unwrap();
+                match action.as_str() {
+                    "create_resource" => {
+                        resource_id = out["resource"]["resource_id"].as_str().unwrap().to_owned();
+                        assert!(!resource_id.is_empty());
+                    }
+                    "upsert_records" => assert_eq!(out["written"], 1),
+                    "list_records" => assert_eq!(out["records"][0]["key"], "empty"),
+                    _ => panic!("unexpected example: {action}"),
+                }
+            }
+            "ask_human" => {
+                assert!(params.get("kind").is_none());
+                assert!(params["message"].as_str().is_some_and(|m| !m.is_empty()));
+                let form = &params["form"];
+                assert_eq!(form["kind"], "single_select");
+                assert!(form["title"].is_string());
+                let mut ids = std::collections::HashSet::new();
+                for option in form["options"].as_array().unwrap() {
+                    assert!(ids.insert(option["id"].as_str().unwrap()));
+                    assert!(option["label"].is_string());
+                }
+                assert_eq!(ids.len(), 2);
+            }
+            "child_task" => {
+                input_validation::validate_native("child_task", &action, &params).unwrap();
+                if action == "dispatch" {
+                    crate::agent::child_worker::parse_worker_request(&params).unwrap();
+                }
+            }
+            other => panic!("unexpected tool: {other}"),
+        }
+        actions.push(action);
+    }
+    assert_eq!(actions, [
+        "investigate", "investigate", "create_resource", "upsert_records", "list_records",
+        "ask_human", "dispatch", "send", "ask", "wait", "read_agent_result", "result",
+    ]);
+    let (_, reply) = f.execute(json!({
+        "tool":"task_store","params":{"action":"create_resource","kind":"notes"}
+    }));
+    assert!(reply.success, "{}", reply.stderr);
+    let out: serde_json::Value = serde_json::from_str(&reply.stdout).unwrap();
+    assert_eq!(out["resource"]["label"], "notes");
+}
+
+#[test]
 fn state_and_native_namespace_errors_explain_the_correct_shape_without_execution() {
     let f = Fixture::new();
     let (_, result) = f.execute(json!({"tool":"todo_update","params":{"items":[]}}));

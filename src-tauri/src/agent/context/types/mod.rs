@@ -256,7 +256,7 @@ pub struct SandwichContext {
     // ════════════════════════════════════════════════════════════════════
     // 🍞 1. 顶层面包 (Static Prefix Zone - 100% 静态，锁死前缀缓存)
     // ════════════════════════════════════════════════════════════════════
-    /// 系统核心契约与安全规则 (core_logic.md + 内置工具手册)
+    /// 系统核心契约与安全规则 (core_logic.md + 内置工具索引)
     pub system_prompt: String,
     /// The selected role belongs to the current submission, outside the cached epoch baseline.
     #[serde(skip)]
@@ -373,6 +373,9 @@ pub struct SandwichContext {
     /// 当前纪元（Epoch）锁定的 M0 顶层系统提示词基线（保住跨轮次长前缀缓存）
     #[serde(default)]
     pub epoch_system_prompt: Option<String>,
+    /// 入口重新组装的系统提示词，仅在真正归档历史后替换前缀，恢复时重新构建。
+    #[serde(skip)]
+    pub(crate) next_epoch_system_prompt: Option<String>,
     /// 无进展重复检测：相同工具+相同参数+相同输出/失败的运行时事实（策略级提示用）。
     #[serde(default)]
     pub no_progress: NoProgressTracker,
@@ -539,6 +542,7 @@ impl SandwichContext {
             project_resource_manifest: None,
             path_scope_pointer: None,
             epoch_system_prompt: None,
+            next_epoch_system_prompt: None,
             no_progress: NoProgressTracker::default(),
             zero_hit: ZeroHitTracker::default(),
             last_reported_prompt_tokens: None,
@@ -1386,25 +1390,30 @@ impl SandwichContext {
         )
         .is_some();
         if verification_pending && !self.verification_rules_emitted {
-            self.turns_history.push(ChatMessage {
-                role: "user".to_string(),
-                content: serde_json::json!(format!(
-                    "【写入后验证规则卡（一次性历史事件，后续轮次以此为准）】\n{}",
-                    crate::agent::context::render::VERIFICATION_RULES_TEXT
-                )),
-            });
+            self.append_rule_once(
+                "【写入后验证规则卡（一次性历史事件，后续轮次以此为准）】",
+                crate::agent::context::render::VERIFICATION_RULES_TEXT,
+            );
             self.verification_rules_emitted = true;
         }
         // 审查契约：契约存在时注入一次闭合规则
         if self.review_contract.is_some() && !self.contract_rules_emitted {
-            self.turns_history.push(ChatMessage {
-                role: "user".to_string(),
-                content: serde_json::json!(format!(
-                    "【审查契约规则卡（一次性历史事件，后续轮次以此为准）】\n{}",
-                    crate::agent::context::render::CONTRACT_RULES_TEXT
-                )),
-            });
+            self.append_rule_once(
+                "【审查契约规则卡（一次性历史事件，后续轮次以此为准）】",
+                crate::agent::context::render::CONTRACT_RULES_TEXT,
+            );
             self.contract_rules_emitted = true;
+        }
+    }
+
+    fn append_rule_once(&mut self, header: &str, body: &str) {
+        // 恢复与压缩会重置标记，受保护的近期历史仍可能保留整张卡。
+        let text = format!("{header}\n{body}");
+        if !self.turns_history.iter().any(|m| m.role == "user" && m.content.as_str() == Some(&text)) {
+            self.turns_history.push(ChatMessage {
+                role: "user".into(),
+                content: serde_json::json!(text),
+            });
         }
     }
 
@@ -1418,7 +1427,7 @@ impl SandwichContext {
         }
         let header = format!("【工具/Skill 操作手册: {}】", clean_key);
         self.turns_history.iter().any(|m| match &m.content {
-            serde_json::Value::String(s) => s.contains(&header),
+            serde_json::Value::String(s) => m.role == "user" && s.starts_with(&header),
             _ => false,
         })
     }
@@ -1426,19 +1435,15 @@ impl SandwichContext {
     /// 从已有的历史消息流水中反向扫描并同步已加载的手册集合（防止会话续接或重跑时重复注入 20k 文档）
     pub fn sync_fetched_tools_from_history(&mut self) {
         for msg in &self.turns_history {
-            if let serde_json::Value::String(s) = &msg.content {
-                if s.contains("【工具/Skill 操作手册") {
-                    if let Some(start) = s.find("【工具/Skill 操作手册") {
-                        if let Some(colon_pos) = s[start..].find(": ") {
-                            let after_colon = &s[start + colon_pos + 2..];
-                            if let Some(end_bracket) = after_colon.find("】") {
-                                let key = after_colon[..end_bracket].trim();
-                                if !key.is_empty() {
-                                    self.fetched_tools.insert(key.to_string());
-                                }
-                            }
-                        }
-                    }
+            if msg.role != "user" {
+                continue;
+            }
+            if let Some((key, _)) = msg.content.as_str()
+                .and_then(|s| s.strip_prefix("【工具/Skill 操作手册: "))
+                .and_then(|s| s.split_once('】'))
+            {
+                if !key.trim().is_empty() {
+                    self.fetched_tools.insert(key.trim().to_owned());
                 }
             }
         }

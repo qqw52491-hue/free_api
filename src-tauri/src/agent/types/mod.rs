@@ -940,7 +940,7 @@ impl AgentInstruction {
             let list: Vec<String> = raw_hint
                 .split(|c| c == ',' || c == ';' || c == '，' || c == '；' || c == '、')
                 .map(|s| s.trim())
-                .filter(|s| !s.is_empty() && *s != "finish" && *s != "core")
+                .filter(|s| !s.is_empty() && *s != "core")
                 .map(|s| s.to_string())
                 .collect();
             if !list.is_empty() {

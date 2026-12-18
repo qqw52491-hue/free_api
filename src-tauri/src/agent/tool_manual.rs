@@ -2,7 +2,7 @@
 //!
 //! Write-Once 按需把手册追加为历史事件并去重（保护前缀缓存）；显式
 //! next_tool_hint 未命中时注入可用插件名纠错反馈；命中插件但目录缓存为
-//! 空/过期时现场刷新。行为与原 main_loop 内联实现完全一致。
+//! 空/过期时现场刷新。内置工具仅在点名、错误重试或审查状态需要时追加。
 
 use crate::agent::context::types::{ChatMessage, SandwichContext};
 use crate::agent::mcp::PluginRegistry;
@@ -15,6 +15,87 @@ use tokio::sync::Mutex;
 
 const SKILL_DOC_MAX_CHARS: usize = 20_000;
 
+pub(crate) fn append_manual(context: &mut SandwichContext, target: &str, text: &str) {
+    context.turns_history.push(ChatMessage {
+        role: "user".into(),
+        content: json!(format!(
+            "【工具/Skill 操作手册: {target}】\n{}\n(已写入历史流，后续调用可直接参考此规格)",
+            text.trim()
+        )),
+    });
+    context.fetched_tools.insert(target.to_owned());
+}
+
+fn local_manual(name: &str, resource_dir: &std::path::Path) -> Option<String> {
+    let filename = format!("{name}.md");
+    [
+        std::path::PathBuf::from("src-tauri/prompts/tools"),
+        std::path::PathBuf::from("prompts/tools"),
+        std::path::PathBuf::from("../src-tauri/prompts/tools"),
+        resource_dir.join("prompts/tools"),
+    ]
+    .iter()
+    .find_map(|root| std::fs::read_to_string(root.join(&filename)).ok())
+}
+
+/// 已识别的内置名称不再按同名插件或 Skill 解析。权限与能力检索使用同一可见性判定。
+pub(crate) fn handle_builtin(
+    context: &mut SandwichContext,
+    target: &str,
+    requested: bool,
+    resource_dir: &std::path::Path,
+    db: &crate::db::DbState,
+    run_id: &str,
+) -> bool {
+    if !crate::agent::prompt_assembly::builtin_tool_specs()
+        .iter()
+        .any(|s| s.name == target)
+    {
+        return false;
+    }
+    if !requested || context.has_tool_manual(target) {
+        return true;
+    }
+    if !crate::agent::execution::runtime::config(db, run_id)
+        .is_ok_and(|config| crate::agent::task_context::visibility::tool(&config, target))
+    {
+        return true;
+    }
+    if let Some(mut text) = crate::agent::prompt_assembly::builtin_manual(target) {
+        if let Some(extra) = local_manual(target, resource_dir) {
+            text.push_str(&extra);
+        }
+        append_manual(context, target, &text);
+    }
+    true
+}
+
+/// 只读已生效的流程状态。开关、文件数量、普通建议都不发起审查或加载规则。
+pub(crate) fn ensure_review_guides(
+    context: &mut SandwichContext,
+    cp: &crate::agent::checkpoint::AgentCheckpoint,
+) {
+    let plan = context.plan_gate.as_ref().is_some_and(|gate| {
+        gate.formal_plan_missing
+            || (gate.plan_required && gate.phase != "approved")
+            || matches!(gate.phase.as_str(), "reviewing" | "awaiting_approval")
+    });
+    let stage = cp.stage_review_batch_id.is_some() || cp.stage_review_blockers_open > 0;
+    let delivery = cp.last_review_result.as_ref()
+        .is_some_and(|r| r.verdict == "rejected" || r.is_service_failure());
+    for (active, target) in [
+        (plan, "submit_plan"),
+        (stage, "request_stage_review"),
+        (delivery, "finish"),
+    ] {
+        if active && !context.has_tool_manual(target) {
+            if let Some(text) = crate::agent::prompt_assembly::builtin_manual(target) {
+                append_manual(context, target, &text);
+            }
+        }
+    }
+}
+
 pub async fn load_tool_manual_for_next_step(
     app: &AppHandle,
     registry_state: &Arc<Mutex<PluginRegistry>>,
@@ -22,14 +103,24 @@ pub async fn load_tool_manual_for_next_step(
     instruction: &AgentInstruction,
     workspace_root: &std::path::Path,
     db: &crate::db::DbState,
+    run_id: &str,
 ) {
+    let is_explicit = instruction.next_tool_hint.as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+    // get_next_tool_hints 保留旧 MCP 的隐式预取。内置动作 read/list 等不是插件名。
+    if !is_explicit
+        && crate::agent::prompt_assembly::builtin_tool_specs()
+            .iter()
+            .any(|s| Some(s.name) == instruction.tool.as_deref())
+    {
+        return;
+    }
     let targets = instruction.get_next_tool_hints();
     if targets.is_empty() {
         return;
     }
 
     let resource_dir = app.path().resource_dir().unwrap_or_default();
-    let is_explicit = instruction.next_tool_hint.is_some();
 
     for raw_target in targets {
         // dedup/命中键使用完整目标：支持 "插件名/工具名" 粒度——
@@ -42,13 +133,16 @@ pub async fn load_tool_manual_for_next_step(
             .unwrap_or(target.as_str())
             .trim()
             .to_string();
-        if tool_key.is_empty() || tool_key == "finish" || tool_key == "core" {
+        if tool_key.is_empty() || tool_key == "core" {
             continue;
         }
         if context.has_tool_manual(&target) {
             continue;
         }
 
+        if handle_builtin(context, &target, is_explicit, &resource_dir, db, run_id) {
+            continue;
+        }
         load_single_tool_manual(
             &target,
             &tool_key,
@@ -91,22 +185,9 @@ async fn load_single_tool_manual(
     // 若先做本地文件手册查找，恰好同名的 <插件>.md Skill 会返回
     // 文档而不是 MCP 工具 Schema（名称碰撞）。
     let is_exact_mcp_target = target.contains('/');
-    let tool_filename = format!("{}.md", tool_key);
-    let candidate_paths = [
-        std::path::PathBuf::from("src-tauri/prompts/tools").join(&tool_filename),
-        std::path::PathBuf::from("prompts/tools").join(&tool_filename),
-        std::path::PathBuf::from("../src-tauri/prompts/tools").join(&tool_filename),
-        resource_dir.join("prompts/tools").join(&tool_filename),
-    ];
-
     let mut tool_detail = String::new();
     if !is_exact_mcp_target {
-        for cp in &candidate_paths {
-            if let Ok(content) = std::fs::read_to_string(cp) {
-                tool_detail = content;
-                break;
-            }
-        }
+        tool_detail = local_manual(tool_key, resource_dir).unwrap_or_default();
         if tool_detail.is_empty() && load_skill_into_context(context, db, &skill_dirs, tool_key, None) {
             return;
         }
@@ -173,15 +254,7 @@ async fn load_single_tool_manual(
             context.fetched_tools.insert(target.to_string());
             println!("⚠️ [Tool Manifest] 插件 [{}] 处于离线/连接失败状态，已注入不可用简短提示", target);
         } else {
-            context.turns_history.push(ChatMessage {
-                role: "user".to_string(),
-                content: json!(format!(
-                    "【工具/Skill 操作手册: {}】\n{}\n(已写入历史流，后续调用可直接参考此规格)",
-                    target,
-                    tool_detail.trim()
-                )),
-            });
-            context.fetched_tools.insert(target.to_string());
+            append_manual(context, target, &tool_detail);
             println!("📖 [Tool Manifest Cache] 首次引入工具手册 [{}] 并作为事件追加至历史流 (已标记 fetched)", target);
         }
     }
@@ -239,6 +312,92 @@ mod tests {
     use super::*;
     use crate::agent::triage::SkillRecommendation;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn builtin_manual_is_opt_in_scoped_and_append_only() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(r#"CREATE TABLE agent_child_runs(id TEXT PRIMARY KEY, execution_config_json TEXT);
+            INSERT INTO agent_child_runs VALUES ('child','{"allowed_tools":["search"]}');"#).unwrap();
+        let db = crate::db::DbState(Arc::new(std::sync::Mutex::new(conn)));
+        let dir = std::path::Path::new(".");
+        let menu = crate::agent::prompt_assembly::build_local_tools_menu();
+        let prefix = format!("{}\n{menu}", include_str!("../../prompts/core_logic.md"));
+        let mut ctx = SandwichContext::new(prefix, "核对".into());
+        ctx.turns_history.push(ChatMessage {
+            role: "user".into(),
+            content: json!("【历史工具回执（节选）】引用【工具/Skill 操作手册: model_manager】"),
+        });
+        ctx.sync_fetched_tools_from_history();
+        let before = ctx.assemble_messages();
+        assert!(handle_builtin(&mut ctx, "model_manager", false, dir, &db, "main"));
+        assert!(handle_builtin(&mut ctx, "model_manager", true, dir, &db, "child"));
+        assert!(!handle_builtin(&mut ctx, "model_manager/tool", true, dir, &db, "main"));
+        assert_eq!(ctx.turns_history.len(), 1);
+        let inst: AgentInstruction = serde_json::from_value(json!({
+            "tool":"search", "next_tool_hint":["model_manager","finish"]
+        })).unwrap();
+        for name in inst.get_next_tool_hints() {
+            assert!(handle_builtin(&mut ctx, &name, true, dir, &db, "main"));
+        }
+        let after = ctx.assemble_messages();
+        assert_eq!(menu, crate::agent::prompt_assembly::build_local_tools_menu());
+        for i in 0..3 {
+            assert_eq!(before[i].role, after[i].role);
+            assert_eq!(before[i].content, after[i].content);
+        }
+        let manual = ctx.turns_history[1].content.as_str().unwrap();
+        assert!(manual.contains("capabilities_patch"));
+        assert!(manual.contains(include_str!("../../prompts/tools/model_manager.md").trim()));
+        assert!(ctx.has_tool_manual("finish"));
+        ctx.fetched_tools.clear();
+        ctx.sync_fetched_tools_from_history();
+        assert!(handle_builtin(&mut ctx, "model_manager", true, dir, &db, "main"));
+        assert_eq!(ctx.turns_history.len(), 3);
+    }
+
+    #[test]
+    fn review_guides_follow_active_phases_and_surviving_events() {
+        use crate::agent::{checkpoint::AgentCheckpoint, reviewer_gatekeeper::ReviewResult};
+        let mut ctx = SandwichContext::new("固定前缀".into(), "核对".into());
+        let mut cp = AgentCheckpoint::new("main".into(), &ctx);
+        ensure_review_guides(&mut ctx, &cp);
+        assert!(ctx.turns_history.is_empty());
+        let mut gate = cp.plan_gate_projection();
+        gate.formal_plan_missing = true;
+        ctx.plan_gate = Some(gate);
+        ensure_review_guides(&mut ctx, &cp);
+        assert!(ctx.has_tool_manual("submit_plan"));
+        assert_eq!(ctx.turns_history.len(), 1);
+        cp.stage_review_batch_id = Some("batch".into());
+        cp.last_review_result = Some(ReviewResult::rejected_with_scope_drift("缺少证据", "diff"));
+        ensure_review_guides(&mut ctx, &cp);
+        assert!(ctx.has_tool_manual("request_stage_review"));
+        assert!(ctx.has_tool_manual("finish"));
+        ctx.fetched_tools.clear();
+        ensure_review_guides(&mut ctx, &cp);
+        assert_eq!(ctx.turns_history.len(), 3);
+        ctx.turns_history.remove(0);
+        ensure_review_guides(&mut ctx, &cp);
+        assert_eq!(ctx.turns_history.len(), 3);
+        assert!(ctx.has_tool_manual("submit_plan"));
+    }
+
+    #[test]
+    fn retained_rule_cards_are_not_duplicated_after_recovery() {
+        let mut ctx = SandwichContext::new("系统".into(), "任务".into());
+        ctx.review_contract = Some(crate::agent::review_contract::ReviewContract {
+            scope_statement: "核对恢复后的交付".to_owned(),
+            obligations: vec![],
+        });
+        ctx.ensure_rule_events();
+        ctx.contract_rules_emitted = false;
+        ctx.ensure_rule_events();
+        assert_eq!(ctx.turns_history.len(), 1);
+        ctx.turns_history.clear();
+        ctx.contract_rules_emitted = false;
+        ctx.ensure_rule_events();
+        assert_eq!(ctx.turns_history.len(), 1);
+    }
 
     fn temp_skills_dir() -> std::path::PathBuf {
         let n = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
