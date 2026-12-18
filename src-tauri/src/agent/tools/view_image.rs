@@ -144,7 +144,7 @@ pub(crate) fn dispatch(
 }
 
 pub(crate) const INLINE_IMAGE_HINT: &str =
-    "需要看图时按工具规格优先请求内嵌位图。若文件名或路径仅用于另存且可选，可省略。保留明确的保存要求。";
+    "需要看图时按工具规格优先请求内嵌位图（image 或图片资源 blob）。仅返回路径或链接不会注入图片。若文件名或路径仅用于另存且可选，可省略。保留明确的保存要求。";
 
 // A file reference can guide the next call. It never authorizes a file read.
 pub(crate) fn image_reference(block: &Value) -> bool {

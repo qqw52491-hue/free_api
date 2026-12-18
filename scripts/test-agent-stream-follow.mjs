@@ -1,0 +1,53 @@
+import assert from 'node:assert/strict';
+import { withAgentBrowser } from './agent-browser-fixture.mjs';
+
+const entry = `
+import { createApp, h, reactive } from 'vue';
+import Chat from '/src/components/agent/AgentChatStream.vue';
+window.testChat = reactive({
+    currentGoal: '', isRunning: false, completionPending: false, completionMessage: '',
+    finalSummary: '', finalArtifacts: [], steps: [], historyTurns: [], humanInterventions: [],
+    legacyMessages: Array.from({length: 12}, (_, i) => ({
+        id: 'old-' + i, role: i % 2 ? 'assistant' : 'user',
+        content: '历史内容 ' + i + '\\n\\n'.repeat(2) + ('历史段落。\\n\\n').repeat(12),
+    })),
+});
+createApp({render: () => h(Chat, window.testChat)}).mount('#app');
+`;
+const css = 'html,body,#app{margin:0;height:100%;display:flex;flex-direction:column;width:100%}';
+const viewport = 'document.querySelector(".process-tree")';
+const bottom = `(${viewport}.scrollHeight - ${viewport}.scrollTop - ${viewport}.clientHeight < 4)`;
+const waitFrames = 'new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(r))))';
+
+await withAgentBrowser({ entry, style: css }, async ({ evaluate, waitFor }) => {
+    await waitFor(`${viewport}?.scrollHeight > ${viewport}?.clientHeight * 2`, 'chat with scrollable history');
+    await evaluate(`${viewport}.scrollTop = 80;${waitFrames}`);
+    await evaluate("Object.assign(testChat,{currentGoal:'新问题',isRunning:true})");
+    await waitFor(bottom, 'send follows the new question from older history');
+    await evaluate('testChat.completionPending = true');
+    await waitFor('!!document.querySelector(".completion-pending-banner")');
+    await waitFor(bottom, 'pending review follows newly mounted content');
+
+    const finish = (prefix) => evaluate(`Object.assign(testChat, {
+        isRunning: false, completionPending: false, completionMessage: '完成',
+        finalSummary: (${JSON.stringify(prefix)} + '\\n\\n').repeat(70)
+    })`);
+    await finish('这是终审通过后显示的长回答。');
+    await waitFor('!!document.querySelector(".final-response")');
+    await waitFor(bottom, 'approved long answer remains at the bottom when running turns off');
+
+    await evaluate(`Object.assign(testChat,{finalSummary:'',completionMessage:'',currentGoal:'下一条',isRunning:true})`);
+    await waitFor(bottom, 'second send follows the latest turn');
+    await evaluate(`${viewport}.scrollTop = 120;${waitFrames}`);
+    const readingTop = await evaluate(`${viewport}.scrollTop`);
+    await finish('翻看历史时不应被新答案拉走。');
+    await evaluate(waitFrames);
+    assert.equal(await evaluate(`${viewport}.scrollTop`), readingTop, 'finishing never pulls a reader out of history');
+    await evaluate('document.querySelector(".follow-latest").click()');
+    await waitFor(bottom, 'jump to latest works after completion');
+
+    // Simulate intrinsic size changes after the final text was already committed.
+    await evaluate(`document.querySelector('.final-response').style.minHeight = (document.querySelector('.final-response').offsetHeight + 800) + 'px';${waitFrames}`);
+    await waitFor(bottom, 'late layout growth keeps the viewport following');
+    console.log('PASS: send, reviewed completion, manual reading, jump to latest and late layout growth');
+});

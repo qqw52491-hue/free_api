@@ -24,6 +24,12 @@
     font-weight: 400;
 }
 .app-layout[data-appearance="v3"] :is(.task-label, .session-leaf .leaf-label) { font-size: 14px; font-weight: 400; }
+/* Brighten resting conversation titles without changing row icons or selection states. */
+:root[data-theme="dark"] .app-layout[data-appearance="v3"] .app-sidebar
+    :is(.task-row:not(.active, .split-visible, .is-draft, :hover) > .task-label,
+        .session-leaf:not(.active, .split-visible, .is-draft, :hover) > .leaf-label) {
+    color: #d5d5d5;
+}
 .app-layout[data-appearance="v3"] :is(.nav-row, .task-row):is(.active, :hover, .new-task) {
     background: var(--v3-control);
     color: var(--theme-text-primary);
@@ -68,6 +74,20 @@
     line-height: 1.75;
 }
 .app-layout[data-appearance="v3"] .markdown-segment :is(p, li) { line-height: 1.75; }
+/* Only answer prose: retain the reading-size control and widget typography. */
+.app-layout[data-appearance="v3"] .saved-message.from-agent :is(.agent-text-body, .summary-rich)
+    .markdown-segment > :is(p, ul, ol) {
+    font-size: max(12px, calc(var(--agent-body, 16px) - 1px));
+    color: var(--v3-answer-prose-color, inherit);
+    line-height: 1.65;
+}
+.app-layout[data-appearance="v3"] .saved-message.from-agent :is(.agent-text-body, .summary-rich)
+    .markdown-segment > :is(ul, ol) :is(p, li) {
+    line-height: 1.65;
+}
+:root[data-theme="dark"] .app-layout[data-appearance="v3"] {
+    --v3-answer-prose-color: #dedede;
+}
 .app-layout[data-appearance="v3"] .user-message-bubble {
     padding: 10px 17px;
     font-size: max(12px, calc(var(--agent-body) - 1px));

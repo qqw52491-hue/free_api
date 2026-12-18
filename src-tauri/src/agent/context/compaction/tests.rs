@@ -107,26 +107,22 @@ fn long_history_accounts_for_archive_index_and_preserves_recent_receipts() {
     let before = ctx.history_estimated_tokens();
     assert!(before > 255_000);
     let recent = ctx.turns_history[556..].to_vec();
-    let receipt_outside = ctx.turns_history[479].clone();
+    let original = ctx.turns_history.clone();
     let budget = ctx.current_budget();
     let prefix = budget.static_prefix_tokens + budget.tail_state_tokens;
     ctx.last_reported_history_estimate_tokens = Some(before);
     ctx.last_reported_prompt_tokens = Some(prefix + 255_000);
     ctx.maybe_compact_history();
-    assert_eq!(ctx.turns_history.len(), 600, "达到边界时仅节选旧输出");
-    assert_ne!(ctx.turns_history[479], receipt_outside);
-    assert!(ctx.turns_history.ends_with(&recent));
-    let excerpted = ctx.history_estimated_tokens();
-    assert!((100_000..255_000).contains(&excerpted));
+    assert_eq!(ctx.turns_history, original, "长程在高水位边界仍保留原前缀");
 
-    ctx.last_reported_history_estimate_tokens = Some(excerpted);
+    ctx.last_reported_history_estimate_tokens = Some(before);
     ctx.last_reported_prompt_tokens = Some(prefix + 255_001);
     ctx.maybe_compact_history();
     let after = ctx.history_estimated_tokens();
     assert!(ctx.turns_history[0].content.as_str().unwrap().starts_with("【历史早期执行归档"));
     assert!(ctx.turns_history.ends_with(&recent));
     assert!((33_000..=35_500).contains(&after), "含归档索引的历史为 {after}");
-    println!("长程历史估算 {before} → 节选后 {excerpted} → 归档后 {after}");
+    println!("长程历史估算 {before} → 归档后 {after}");
 }
 
 #[test]
@@ -159,12 +155,9 @@ fn dehydration_uses_the_active_budget_and_preserves_first_parallel_receipt() {
 
     let mut ctx = SandwichContext::new("SYS".to_string(), "Goal".to_string());
     ctx.context_window_tokens = 1_000_000;
-    let budget = ctx.current_budget();
-    assert_eq!(budget.max_allowed_history_tokens, 300_000);
-    assert_eq!(budget.dehydration_watermark_tokens(), 100_000);
     ctx.budget_config = crate::agent::context::budget::ContextBudgetConfig::cost_saving();
-    assert_eq!(ctx.current_budget().dehydration_watermark_tokens(), 44_800);
-    ctx.budget_config = Default::default();
+    let budget = ctx.current_budget();
+    assert_eq!(budget.max_allowed_history_tokens, 128_000);
 
     let db = DbState(Arc::new(Mutex::new(db::init_db(&":memory:".into()).unwrap())));
     let session = "dehydration-fixture";
@@ -178,16 +171,7 @@ fn dehydration_uses_the_active_budget_and_preserves_first_parallel_receipt() {
     }
 
     let before = ctx.history_estimated_tokens();
-    assert!(before > 45_000 && before < budget.dehydration_watermark_tokens());
-    let original = ctx.turns_history.clone();
-    ctx.maybe_compact_history();
-    assert_eq!(ctx.turns_history, original, "大窗口中 45K 以上的旧回执仍保持原样");
-
-    for i in 25..65 {
-        ctx.turns_history.push(tool_receipt(&format!("out_{i}"), &payload));
-    }
-    let before = ctx.history_estimated_tokens();
-    assert!(before > budget.dehydration_watermark_tokens() && before < budget.high_watermark_tokens);
+    assert!(before > budget.low_watermark_tokens && before < budget.high_watermark_tokens);
     let latest_receipt = ctx.turns_history.last().unwrap().clone();
     let instruction: AgentInstruction = serde_json::from_value(json!({
         "parallel": [{"tool":"local_shell"}, {"tool":"local_shell"}]
@@ -208,7 +192,7 @@ fn dehydration_uses_the_active_budget_and_preserves_first_parallel_receipt() {
     let latest = ctx.turns_history.last().unwrap().content.as_str().unwrap();
     assert!(latest.starts_with("【执行输出 · 并行分支】"));
     assert!(latest.contains(&first_body) && latest.contains(&second_body));
-    assert_eq!(ctx.turns_history[64], latest_receipt);
+    assert_eq!(ctx.turns_history[24], latest_receipt);
     assert!(ctx.history_estimated_tokens() < before);
     let excerpt = ctx.turns_history[0].content.as_str().unwrap();
     assert!(excerpt.starts_with("【历史工具回执（节选）】"));
@@ -216,8 +200,8 @@ fn dehydration_uses_the_active_budget_and_preserves_first_parallel_receipt() {
     assert_eq!(run_trace::get_step_output(&db, session, &old_id).unwrap(), payload);
 
     // 并行回执成为旧历史后也会被节选，正式工具仍可按原分支 ID 读回完整正文。
-    ctx.turns_history.push(ChatMessage { role: "assistant".into(), content: json!("c".repeat(420_000)) });
-    ctx.turns_history.push(ChatMessage { role: "assistant".into(), content: json!("recent") });
+    ctx.turns_history.push(ChatMessage { role: "assistant".into(), content: json!("c".repeat(120_000)) });
+    ctx.turns_history.push(tool_receipt("latest", "recent"));
     ctx.maybe_compact_history();
     let parallel_excerpt = ctx.turns_history[parallel_index].content.as_str().unwrap();
     assert!(parallel_excerpt.starts_with("【历史工具回执（节选）】"));
@@ -238,14 +222,51 @@ fn dehydration_uses_the_active_budget_and_preserves_first_parallel_receipt() {
 }
 
 #[test]
+fn long_mode_preserves_cached_history_until_full_compaction() {
+    let mut ctx = SandwichContext::new("SYS".into(), "Goal".into());
+    ctx.context_window_tokens = 1_048_576;
+    for i in 0..46 {
+        ctx.turns_history.push(tool_receipt(&format!("old_{i}"), &"a".repeat(8_000)));
+    }
+    let budget = ctx.current_budget();
+    let before = ctx.history_estimated_tokens();
+    assert_eq!(budget.dehydration_watermark_tokens(), None);
+    assert!(before > 100_000 && before < budget.high_watermark_tokens);
+    let original = ctx.turns_history.clone();
+    let prefix = serde_json::to_vec(&original).unwrap();
+    ctx.maybe_compact_history();
+    assert_eq!(serde_json::to_vec(&ctx.turns_history).unwrap(), prefix);
+    assert_eq!(ctx.dehydration_rearm_tokens, 0);
+
+    let snapshot = crate::agent::checkpoint::DurableAgentContext::capture(&ctx);
+    snapshot.restore_into(&mut ctx);
+    ctx.maybe_compact_history();
+    assert_eq!(ctx.turns_history, original, "续跑不能恢复已删除的提前节选");
+
+    // 普通对话不会被回执节选缩短，确保走实际归档分支。
+    ctx.turns_history.insert(0, ChatMessage { role: "assistant".into(), content: json!("b".repeat(126_000)) });
+    let prompt_high = budget.static_prefix_tokens + budget.tail_state_tokens
+        + budget.high_watermark_tokens;
+    ctx.last_reported_history_estimate_tokens = Some(ctx.history_estimated_tokens());
+    ctx.last_reported_prompt_tokens = Some(prompt_high + 1);
+    ctx.turns_history.push(ChatMessage { role: "assistant".into(), content: json!("latest") });
+    ctx.maybe_compact_history();
+    assert!(ctx.history_estimated_tokens() <= budget.low_watermark_tokens + 500);
+    assert!(ctx.turns_history.first().unwrap().content.as_str().unwrap()
+        .starts_with("【历史早期执行归档卡片"));
+    assert_eq!(ctx.turns_history.last().unwrap().content, json!("latest"));
+}
+
+#[test]
 fn below_minimum_batch_savings_keeps_history_bytes_unchanged() {
     let mut ctx = SandwichContext::new("SYS".into(), "Goal".into());
     ctx.context_window_tokens = 1_000_000;
+    ctx.budget_config = crate::agent::context::budget::ContextBudgetConfig::cost_saving();
     let short_receipt = tool_receipt("old", &"a".repeat(4_200));
     let excerpt = crate::agent::context::assembler::dehydrate_historical_turn(&short_receipt);
     assert_ne!(short_receipt, excerpt, "存在可缩短、但收益不足的旧回执");
     ctx.turns_history.push(short_receipt);
-    ctx.turns_history.push(ChatMessage { role: "assistant".into(), content: json!("b".repeat(425_000)) });
+    ctx.turns_history.push(ChatMessage { role: "assistant".into(), content: json!("b".repeat(175_000)) });
     ctx.turns_history.push(ChatMessage { role: "assistant".into(), content: json!("recent") });
     let before = ctx.history_estimated_tokens();
     assert!(before > ctx.current_budget().low_watermark_tokens);
@@ -263,12 +284,13 @@ fn dehydration_waits_for_history_growth_even_after_resume() {
     };
     let mut ctx = SandwichContext::new("SYS".into(), "Goal".into());
     ctx.context_window_tokens = 1_000_000;
+    ctx.budget_config = crate::agent::context::budget::ContextBudgetConfig::cost_saving();
     let candidate = tool_receipt("protected-first-pass", &"a".repeat(16_800));
     ctx.turns_history = vec![
         tool_receipt("old", &"b".repeat(16_800)),
-        plain_history(150_000),
+        plain_history(48_000),
         candidate.clone(),
-        plain_history(47_000),
+        plain_history(12_000),
     ];
     ctx.maybe_compact_history();
     assert!(ctx.turns_history[0].content.as_str().unwrap().starts_with("【历史工具回执（节选）】"));
@@ -276,7 +298,7 @@ fn dehydration_waits_for_history_growth_even_after_resume() {
     let after_batch = ctx.history_estimated_tokens();
     assert!(after_batch > ctx.current_budget().low_watermark_tokens);
 
-    // 4K 新增历史已把上一份回执挤出 50K 尾窗，但离重扫阈值仍有距离。
+    // 4K 新增历史已把上一份回执挤出 15K 尾窗，但离重扫阈值仍有距离。
     ctx.turns_history.push(plain_history(4_000));
     ctx.maybe_compact_history();
     assert_eq!(ctx.turns_history[2], candidate);
@@ -285,6 +307,7 @@ fn dehydration_waits_for_history_growth_even_after_resume() {
         serde_json::from_str(&serde_json::to_string(&snapshot).unwrap()).unwrap();
     let mut resumed = SandwichContext::new("SYS".into(), "Goal".into());
     resumed.context_window_tokens = 1_000_000;
+    resumed.budget_config = ctx.budget_config;
     snapshot.restore_into(&mut resumed);
     assert_eq!(resumed.turns_history[2], candidate);
     assert_eq!(resumed.dehydration_rearm_tokens, after_batch + ContextBudget::DEHYDRATION_REARM_DELTA_TOKENS);

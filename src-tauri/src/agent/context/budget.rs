@@ -172,8 +172,7 @@ pub struct ContextBudget {
     pub high_watermark_tokens: usize,
     pub low_watermark_tokens: usize,
     pub recent_protected_tokens: usize,
-    pub dehydration_protected_tokens: usize,
-    early_excerpt_tokens: usize,
+    early_excerpt_tokens: Option<usize>,
 }
 
 impl ContextBudget {
@@ -187,13 +186,16 @@ impl ContextBudget {
     /// 每次检查或节选后，历史再增长这么多估算 tokens 才重扫。
     pub const DEHYDRATION_REARM_DELTA_TOKENS: usize = 15_000;
 
-    /// 提前节选与完整归档分开，降低归档目标不应更早改写前缀。
-    pub(super) fn dehydration_watermark_tokens(&self) -> usize {
-        std::env::var("FREE_API_DEHYDRATE_WATERMARK_TOKENS")
-            .ok()
-            .and_then(|v| v.trim().parse::<usize>().ok())
-            .filter(|v| *v > 0)
-            .unwrap_or(self.early_excerpt_tokens)
+    /// 仅省流和极速在完整归档之前允许改写旧回执。
+    pub(super) fn dehydration_watermark_tokens(&self) -> Option<usize> {
+        let default = self.early_excerpt_tokens?;
+        Some(
+            std::env::var("FREE_API_DEHYDRATE_WATERMARK_TOKENS")
+                .ok()
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .filter(|v| *v > 0)
+                .unwrap_or(default),
+        )
     }
 
     /// 按模型上下文窗口推导活跃历史工作集上限（使用默认配置）。
@@ -263,13 +265,10 @@ impl ContextBudget {
 
         let high_watermark = (max_allowed_history as f64 * config.high_watermark_ratio) as usize;
         let low_watermark = (max_allowed_history as f64 * safe_low_ratio) as usize;
-        let (recent_protected_tokens, dehydration_protected_tokens) = if config.compact_to_low_watermark {
-            let recent = (max_allowed_history as f64 * config.recent_protected_ratio) as usize;
-            // 低水位节选仍保护 50K。只有越过高水位进行完整压缩时才使用 20K。
-            (recent, max_allowed_history / 6)
+        let recent_protected_tokens = if config.compact_to_low_watermark {
+            (max_allowed_history as f64 * config.recent_protected_ratio) as usize
         } else {
-            // 省流和极速原来在归档时保护 25%，提前节选时保护固定 15K。
-            (max_allowed_history / 4, 15_000)
+            max_allowed_history / 4
         };
 
         Self {
@@ -281,12 +280,7 @@ impl ContextBudget {
             high_watermark_tokens: high_watermark,
             low_watermark_tokens: low_watermark,
             recent_protected_tokens,
-            dehydration_protected_tokens,
-            early_excerpt_tokens: if config.compact_to_low_watermark {
-                max_allowed_history / 3
-            } else {
-                low_watermark
-            },
+            early_excerpt_tokens: (!config.compact_to_low_watermark).then_some(low_watermark),
         }
     }
 }
@@ -333,24 +327,24 @@ mod tests {
                 b.high_watermark_tokens,
                 b.low_watermark_tokens,
                 b.recent_protected_tokens,
-                b.dehydration_protected_tokens,
+                b.early_excerpt_tokens,
             )
         };
         assert_eq!(
             thresholds(1_048_576, ContextBudgetConfig::default()),
-            (300_000, 255_000, 35_000, 20_000, 50_000)
+            (300_000, 255_000, 35_000, 20_000, None)
         );
         assert_eq!(
             thresholds(128_000, ContextBudgetConfig::deep_coding()),
-            (96_000, 81_600, 11_200, 6_400, 16_000)
+            (96_000, 81_600, 11_200, 6_400, None)
         );
         assert_eq!(
             thresholds(1_048_576, ContextBudgetConfig::cost_saving()),
-            (128_000, 96_000, 44_800, 32_000, 15_000)
+            (128_000, 96_000, 44_800, 32_000, Some(44_800))
         );
         assert_eq!(
             thresholds(1_048_576, ContextBudgetConfig::ultra_fast()),
-            (64_000, 41_600, 19_200, 16_000, 15_000)
+            (64_000, 41_600, 19_200, 16_000, Some(19_200))
         );
     }
 

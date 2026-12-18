@@ -303,6 +303,20 @@ impl ShellExecutionGuard {
             return false;
         };
         let path = components.join("/");
+        if let Some(captured) = expected.strip_prefix(
+            crate::agent::reviewer_gatekeeper::GIT_SNAPSHOT_MARKER,
+        ) {
+            // The stored reference proves this is the captured worktree, not
+            // HEAD. Require a real blob at the exact target (not an old
+            // untracked path, absent file, tree, or submodule).
+            return captured == base && Command::new(crate::platform_env::program("git"))
+                .args(["cat-file", "-t", &format!("{base}:{path}")])
+                .current_dir(repo_root).output()
+                .is_ok_and(|out| out.status.success() && out.stdout == b"blob\n");
+        }
+        if expected.len() != 64 || !expected.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return false;
+        }
         let Ok(output) = Command::new(crate::platform_env::program("git"))
             .args(["show", &format!("{base}:{path}")])
             .current_dir(repo_root)

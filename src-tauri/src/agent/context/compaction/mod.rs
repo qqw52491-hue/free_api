@@ -269,6 +269,10 @@ impl SandwichContext {
     /// 历史超过预算低水位且旧回执能腾出足够空间时，批量写入节选。
     /// 回执原文和读取台账保留，近期输出继续原样提供给模型。
     fn maybe_dehydrate_low_watermark(&mut self, budget: &ContextBudget, current_tokens: usize) {
+        let Some(watermark) = budget.dehydration_watermark_tokens() else {
+            return;
+        };
+        const RECENT_PROTECTED_TOKENS: usize = 15_000;
         // 与上方高水位同源的真实校准：本地保守估算会高估 CJK/JSON/代码，
         // 用最近一次服务端回传的完整 prompt 反推历史真实占用。
         let history_volume = match (
@@ -281,7 +285,6 @@ impl SandwichContext {
                 .saturating_add(current_tokens.saturating_sub(history_at_request)),
             _ => current_tokens,
         };
-        let watermark = budget.dehydration_watermark_tokens();
         // 滞后步距和节选收益都用本地估算，避免供应商回传的上一轮基线跳动提前触发重扫。
         if history_volume <= watermark || current_tokens < self.dehydration_rearm_tokens {
             return;
@@ -307,7 +310,7 @@ impl SandwichContext {
                 other => conservative_token_estimate(&other.to_string()),
             };
             protected_from_back += 1;
-            if back_tokens >= budget.dehydration_protected_tokens
+            if back_tokens >= RECENT_PROTECTED_TOKENS
                 && protected_from_back >= 2
                 && (!recent_parallel || recent_observations >= 2
                     || back_tokens >= budget.max_allowed_history_tokens / 2)
@@ -397,7 +400,7 @@ impl SandwichContext {
             .unwrap_or(current_tokens > budget.high_watermark_tokens);
 
         // 未达高水位，绝不轻易压缩（保护前缀缓存命中率）；
-        // 但大窗口下高水位日常不可达——先检查低水位批量脱水（一次性事件，非滚动改写）。
+        // 仅省流和极速仍可批量节选；长程模式保留已发送的历史前缀。
         if !reached_high_watermark {
             self.maybe_dehydrate_low_watermark(&budget, current_tokens);
             return;

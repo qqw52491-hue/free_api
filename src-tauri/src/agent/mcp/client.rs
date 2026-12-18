@@ -14,6 +14,9 @@ use tokio::process::Command;
 use tokio::sync::{mpsc, oneshot, Mutex, RwLock};
 
 pub struct McpClient {
+    launch_dir: Option<std::path::PathBuf>,
+    // 仅在当前连接、聊天会话与子工具内参考，不写入共享工具目录。
+    observed_roots: std::sync::Mutex<HashMap<(String, String), String>>,
     pub config: PluginConfig,
     request_tx: Option<mpsc::Sender<RequestEnvelope>>,
     notification_tx: Option<mpsc::Sender<serde_json::Value>>,
@@ -30,6 +33,50 @@ pub struct McpClient {
 }
 
 impl McpClient {
+    /// 服务返回的目录仅是观察值，不能改变文件授权。HTTP 主机可能使用另一种路径格式。
+    pub(crate) fn observe_roots(&self, session: &str, tool: &str, error: &str) -> bool {
+        if session.is_empty() {
+            return false;
+        }
+        let Some(roots) = error.lines().find_map(|line| {
+            let (_, roots) = line.split_once("Allowed roots:")?;
+            let roots = roots.trim();
+            roots.split(',').all(|part| {
+                let path = part.trim();
+                path.starts_with('/') || path.starts_with(r"\\")
+                    || matches!(path.as_bytes(), [b'a'..=b'z' | b'A'..=b'Z', b':', b'/' | b'\\', ..])
+            }).then_some(roots)
+        }) else { return false };
+        if let Ok(mut seen) = self.observed_roots.lock() {
+            seen.insert((session.to_owned(), tool.to_owned()), roots.to_owned());
+        }
+        true
+    }
+
+    pub(crate) fn annotate_tool_error(&self, session: &str, tool: &str, content: &mut String) {
+        if self.observe_roots(session, tool, content) {
+            content.insert_str(0, "[宿主] 下列允许目录由服务报告，不授予本机权限。普通相对路径由服务解析。若仅需看图，可按规格省略只用于另存的可选路径。\n");
+        }
+    }
+
+    pub(crate) fn path_context(&self, session: Option<&str>, tool: &str) -> serde_json::Value {
+        let mut info = if self.request_tx.is_some() {
+            json!({"transport":"stdio","launch_cwd":self.launch_dir})
+        } else {
+            json!({"transport":"http","note":"服务端目录未知，本机路径未必可达"})
+        };
+        info["paths"] = json!("相对路径由服务解释，启动目录不代表允许目录。workspace:// 和 session-tmp:// 显式映射本机路径。");
+        info["images"] = json!(crate::agent::tools::view_image::INLINE_IMAGE_HINT);
+        if let Some(id) = session {
+            if let Ok(seen) = self.observed_roots.lock() {
+                if let Some(roots) = seen.get(&(id.to_owned(), tool.to_owned())) {
+                    info["reported_roots"] = json!(roots);
+                }
+            }
+        }
+        info
+    }
+
     pub fn spawn(config: PluginConfig) -> Result<Self, String> {
         let mut builder = reqwest::Client::builder().timeout(Duration::from_secs(60));
         if !config.headers.is_empty() {
@@ -51,6 +98,8 @@ impl McpClient {
             if !url.trim().is_empty() {
                 println!("🌐 [MCP:{}] 初始化原生 HTTP 直连客户端", config.name);
                 return Ok(Self {
+                    launch_dir: None,
+                    observed_roots: Default::default(),
                     config,
                     request_tx: None,
                     notification_tx: None,
@@ -103,6 +152,7 @@ impl McpClient {
             cmd.env(k, resolve_env_value(v)?);
         }
 
+        let launch_dir = std::env::current_dir().ok();
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("[MCP:{}] spawn 失败: {}", config.name, e))?;
@@ -265,6 +315,8 @@ impl McpClient {
         );
 
         Ok(Self {
+            launch_dir,
+            observed_roots: Default::default(),
             config,
             request_tx: Some(request_tx),
             notification_tx: Some(notification_tx),

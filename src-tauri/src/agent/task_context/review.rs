@@ -1,6 +1,6 @@
 use super::section;
 use serde_json::Value;
-pub(crate) const REVIEW_PROTOCOL: &str = "\n【当前只读审查执行协议】本次仅取证并交回审查结果，不实施修改、不派发子任务、不启动嵌套审查。以上审查格式是结果字段契约，工具调用使用 {\"tool\":\"工具名\",\"params\":{...}}；最终使用 {\"tool\":\"finish\",\"params\":{\"summary\":\"审查完成说明\",...原审查结果字段}} 提交，不直接返回无动作的结果 JSON。权限由宿主执行。完整历史可用 list_execution_steps/list_child_runs/read_child_result 分页导航，get_step_output/read_step_output(output_id,offset,limit,可选run_id) 读取；目录、描述和自述不是验证事实。页面任务区分需求图与执行方图片，结合改动时序核对可见性、遮挡、截断和布局。程序赋值不证明用户能操作控件。说明具体观察与未验范围，审美偏好作为建议。";
+pub(crate) const REVIEW_PROTOCOL: &str = "\n【当前审查执行协议】本次取证并交回审查结果，不实施业务交付、不派发子任务、不启动嵌套审查。内置工具只读取证；MCP 沿用父任务权限与审批，按审查需要操作。以上审查格式是结果字段契约，工具调用使用 {\"tool\":\"工具名\",\"params\":{...}}；最终使用 {\"tool\":\"finish\",\"params\":{\"summary\":\"审查完成说明\",...原审查结果字段}} 提交，不直接返回无动作的结果 JSON。权限由宿主执行。完整历史可用 list_execution_steps/list_child_runs/read_child_result 分页导航，get_step_output/read_step_output(output_id,offset,limit,可选run_id) 读取；目录、描述和自述不是验证事实。页面任务区分需求图与执行方图片，结合改动时序核对可见性、遮挡、截断和布局。程序赋值不证明用户能操作控件。说明具体观察与未验范围，审美偏好作为建议。";
 pub(crate) fn review_system(messages: &[Value]) -> String {
     let mut text = messages
         .iter()

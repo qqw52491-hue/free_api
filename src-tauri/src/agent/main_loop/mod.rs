@@ -413,7 +413,7 @@ pub(crate) async fn run_agent_main_loop_in_workspace_inner(
                 crate::agent::review_tools::forensic_budget(), review.final_fingerprint.is_some() && !review.verify_obligations.is_empty())
         } else { crate::agent::prompt_assembly::builtin_tool_specs().iter().filter(|s| initial_review.is_none() && crate::agent::task_context::visibility::tool(&initial_execution_config,s.name)).map(|s|s.name).collect::<Vec<_>>().join(", ") };
         let (review_mcp_index, review_mcp_menu) = if initial_review.is_some() {
-            crate::agent::child_reviewer::main_executor::mcp_tools::menu(state.inner(), &registry, &initial_execution_config)
+            crate::agent::child_reviewer::main_executor::mcp_tools::menu(state.inner(), &registry, &run_id, &initial_execution_config)
         } else { Default::default() };
         let mcp_part = if review_mcp_index.is_empty() { mcp_part } else { review_mcp_index };
         let compact = format!("- 原生内置: {}\n- MCP 插件:\n{}", builtin_list, mcp_part);
@@ -757,7 +757,7 @@ pub(crate) async fn run_agent_main_loop_in_workspace_inner(
     }
     let ordinary_child = delegation.is_some() && review_program.is_none();
     if review_program.is_some() {
-        context.add_host_feedback("【当前审查职责】只读取证并交回审查结果；不能实施修改或再次委派。父任务流程配置见审查材料，内部防递归配置不改变父任务设置。");
+        context.add_host_feedback("【当前审查职责】内置工具仍只读取证，不得再次委派；MCP 工具沿用父任务授权和审批，仅为本次审查使用。父任务流程配置见审查材料，内部防递归配置不改变父任务设置。");
     } else {
         context.stage_notice = Some(checkpoint.stages.prompt());
         context.ensure_stage_notice();

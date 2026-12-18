@@ -104,6 +104,7 @@ pub async fn load_tool_manual_for_next_step(
     workspace_root: &std::path::Path,
     db: &crate::db::DbState,
     run_id: &str,
+    session_id: &str,
 ) {
     let is_explicit = instruction.next_tool_hint.as_deref()
         .is_some_and(|s| !s.trim().is_empty());
@@ -152,6 +153,7 @@ pub async fn load_tool_manual_for_next_step(
             registry_state,
             context,
             db,
+            session_id,
         )
         .await;
     }
@@ -166,6 +168,7 @@ async fn load_single_tool_manual(
     registry_state: &Arc<Mutex<PluginRegistry>>,
     context: &mut SandwichContext,
     db: &crate::db::DbState,
+    session_id: &str,
 ) {
     let skill_dirs = crate::agent::skill_context::searchable_skill_dirs(Some(workspace_root));
     if let Some(name) = target.strip_prefix("skill/") {
@@ -206,7 +209,7 @@ async fn load_single_tool_manual(
             let registry = registry_state.lock().await;
             // 完整目标直通 format_tool_detail："plugin/tool" 取单工具 Schema，
             // "plugin" 取插件级清单（内部已有超大插件截断）。
-            tool_detail = registry.format_tool_detail(target);
+            tool_detail = registry.format_tool_detail(target, Some(session_id));
         } else if is_explicit_hint {
             // 显式 hint 未命中任何手册/Skill/插件时必须给模型可行动的纠错事实，
             // 否则它会重复猜测不存在的名字，永远拿不到工具契约。
@@ -428,7 +431,7 @@ mod tests {
             let result: serde_json::Value = serde_json::from_str(&result.stdout).unwrap();
             let hint = result["matches"][0]["load_hint"].as_str().unwrap();
             let target = hint.strip_prefix("next_tool_hint: \"").unwrap().strip_suffix('"').unwrap();
-            load_single_tool_manual(target, "skill", true, &root, &root, &registry, &mut context, &db).await;
+            load_single_tool_manual(target, "skill", true, &root, &root, &registry, &mut context, &db, "test").await;
             let body = context.turns_history.last().unwrap().content.as_str().unwrap();
             assert!(body.contains(expected), "{body}");
             assert!(!body.contains("工作区同名版本"));
@@ -472,11 +475,16 @@ mod tests {
         }).count();
         assert_eq!(manuals, 1, "手册事件只应注入一次");
 
+        let prefix = ctx.turns_history.clone();
+        let actual = dunce::canonicalize(dir.join("code_diagnosis.md")).unwrap();
+        assert!(prefix.last().unwrap().content.as_str().unwrap().contains(&json!(actual).to_string()));
+
         // 二次调用不重复注入（与 next_tool_hint 同一去重口径）
         let mut verdict2 = TriageVerdict::fallback("test2");
         verdict2.skill_recommendations = vec![SkillRecommendation { name: "code_diagnosis".into(), reason: "again".into() }];
         apply_triage_skill_recommendations(&mut ctx, &mut verdict2, std::slice::from_ref(&dir), &db);
         assert!(verdict2.loaded_skills.is_empty(), "已加载的 Skill 不应重复注入");
+        assert_eq!(ctx.turns_history, prefix);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

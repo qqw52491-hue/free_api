@@ -1,6 +1,6 @@
 <template>
     <div ref="streamShell" class="agent-stream-shell" @click.capture="stopSelectionClick">
-        <div v-if="!workerPosition || (isRunning && !followLiveTail)" class="stream-sticky-actions">
+        <div v-if="!workerPosition || !followLiveTail" class="stream-sticky-actions">
             <div v-if="!workerPosition" class="stream-view-toggle floating-view-toggle" @click.stop>
                 <button
                     type="button"
@@ -21,12 +21,12 @@
                     <span class="toggle-text">⚡ 全量</span>
                 </button>
             </div>
-            <button v-if="isRunning && !followLiveTail" type="button" class="follow-latest" @click="resumeLiveFollow">跟随最新输出</button>
+            <button v-if="!followLiveTail" type="button" class="follow-latest" @click="resumeLiveFollow">{{ isRunning ? "跟随最新输出" : "跳到最新消息" }}</button>
         </div>
         <AgentQuestionNav v-if="!workerPosition" :marks="questionMarks" :active-id="activeQuestionId" @select="jumpToQuestion" />
-    <div ref="streamElement" class="process-tree" data-preview-viewport :class="{ 'is-running': isRunning }" aria-label="Agent 分层执行过程" @scroll.passive="onStreamScroll">
+    <div ref="streamElement" class="process-tree" data-preview-viewport :class="{ 'is-running': isRunning, 'is-following-tail': followLiveTail }" aria-label="Agent 分层执行过程" @scroll.passive="onStreamScroll">
 
-        <div class="stream-centered-content" data-selection-gutter :class="{ 'is-ambient': streamViewMode === 'ambient' }">
+        <div ref="streamContentElement" class="stream-centered-content" data-selection-gutter :class="{ 'is-ambient': streamViewMode === 'ambient' }">
             <section v-if="!currentGoal && !timelineEntries.length && !visibleLegacyMessages.length" class="empty-conversation">
                 <div class="empty-logo">
                     <svg width="22" height="22" viewBox="0 0 24 24" fill="currentColor" stroke="none">
@@ -1985,6 +1985,7 @@ function handleDownloadArtifact(_artifact: ArtifactDescriptor) {
     // 下载逻辑由 ArtifactCard 自带处理，此处保留钩子
 }
 const streamElement = ref<HTMLElement | null>(null);
+const streamContentElement = ref<HTMLElement | null>(null);
 const streamShell = useTemplateRef<HTMLElement>("streamShell");
 const legacyHistoryList = ref<{ reveal(id: string): Promise<boolean> } | null>(null);
 const timelineSectionsRef = ref<{ reveal(id: string): Promise<boolean> } | null>(null);
@@ -3504,13 +3505,14 @@ const BOTTOM_THRESHOLD_PX = 56;
 function isNearBottom(element: HTMLElement) { return element.scrollHeight - element.scrollTop - element.clientHeight <= BOTTOM_THRESHOLD_PX; }
 let scrollRafId: number | null = null;
 let programmaticScrollTop: number | null = null;
+let streamResizeObserver: ResizeObserver | null = null;
 function followLatest() {
-    if (props.viewActive && followLiveTail.value && props.isRunning && streamElement.value) {
-        if (scrollRafId !== null) cancelAnimationFrame(scrollRafId);
+    // The final reply can render in the same update that stops the run, or later.
+    if (props.viewActive && followLiveTail.value && streamElement.value && scrollRafId === null) {
         scrollRafId = requestAnimationFrame(() => {
             scrollRafId = null;
             const el = streamElement.value;
-            if (!props.viewActive || !followLiveTail.value || !props.isRunning || !el) return;
+            if (!props.viewActive || !followLiveTail.value || !el?.clientHeight) return;
             const before = el.scrollTop;
             el.scrollTop = el.scrollHeight;
             if (el.scrollTop !== before) programmaticScrollTop = el.scrollTop;
@@ -3530,7 +3532,7 @@ function onStreamScroll(event: Event) {
         if (!nearBottom) navigationLeavingBottom = false;
     } else if (programmaticScrollTop !== null && Math.abs(el.scrollTop - programmaticScrollTop) <= 1) {
         programmaticScrollTop = null;
-        if (!nearBottom && followLiveTail.value && props.isRunning) followLatest();
+        if (!nearBottom && followLiveTail.value) followLatest();
     } else {
         programmaticScrollTop = null;
         followLiveTail.value = nearBottom;
@@ -3632,6 +3634,12 @@ onMounted(() => {
         el.scrollTop = props.workerPosition.top ?? (props.isRunning ? el.scrollHeight : 0);
         followLiveTail.value = isNearBottom(el);
     }
+    // Covers late Markdown/image layout, and viewport changes from the composer or inspector.
+    if (streamElement.value && streamContentElement.value && typeof ResizeObserver !== "undefined") {
+        streamResizeObserver = new ResizeObserver(followLatest);
+        streamResizeObserver.observe(streamElement.value);
+        streamResizeObserver.observe(streamContentElement.value);
+    }
     if (streamShell.value) unbindChatSelection = bindChatSelection(streamShell.value);
     // The anchored tooltip can stop Escape before it reaches the document.
     window.addEventListener("keydown", onSelectionEscape, true);
@@ -3648,6 +3656,7 @@ onBeforeUnmount(() => {
         props.workerPosition.top = el.scrollTop;
     }
     cancelPendingScrollRestore();
+    streamResizeObserver?.disconnect();
     unbindChatSelection?.();
     window.removeEventListener("keydown", onSelectionEscape, true);
     streamElement.value?.removeEventListener("scroll", recordVisibleStreamScroll);
@@ -4268,7 +4277,7 @@ watch(() => props.isRunning, (running, wasRunning) => {
         followLatest();
     }
     if (!running && wasRunning) followLatest();
-});
+}, { flush: "post" });
 
 // 仅在新节点挂载时入场。跳过首次渲染、历史回放和连续到达的执行步骤。
 let streamReady = false;

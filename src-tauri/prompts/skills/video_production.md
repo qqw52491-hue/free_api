@@ -1,5 +1,6 @@
 ---
 name: video_production
+related_skills: kinetic-reel, painted-animation
 description: 程序化视频/动画制作（Procedural Video in Code）。当用户要求制作视频、动画短片、动态排版片、产品宣传片、音乐 MV、手绘风格动画时触发。可复用 opus-video-skills 工程模板（每帧是时间纯函数，无头 Chrome 逐帧渲染 + FFmpeg 编码）。
 when_to_use: 制作 MP4 视频、动画短片、动态排版/运镜短片、产品宣传视频、音乐可视化、手绘水彩动画、3D 几何视觉片头时。
 ---
@@ -8,7 +9,7 @@ when_to_use: 制作 MP4 视频、动画短片、动态排版/运镜短片、产�
 
 ## 0. 先定位本机资源
 
-按当前命令环境选择语法。可从技能目录和 skill_manager 查询 kinetic-reel、painted-animation，使用实际技能目录定位模板及脚本。下面是 opus-video-skills 的常见布局。缺少模板时可依项目现有工具制作，说明实际使用的方案。
+按当前命令环境选择语法。查看手册开头的关联 Skill 位置。使用对应模板的 directory 作为脚本、references 和 template 的基准，manual 是手册文件。位置缺失时用 skill_manager.resolve(name) 核对。下面是 opus-video-skills 的常见布局。缺少模板时可依项目现有工具制作，说明实际使用的方案。
 按需用 mcp_manager 的 runtime_status 查询 Node、Chrome、ffmpeg、ffprobe。它只查本机文件，版本和可用性以实际执行为准。
 
 ```

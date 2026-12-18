@@ -39,6 +39,7 @@ pub(crate) use baseline::*;
 pub(crate) use evidence::*;
 pub(crate) use task_files::*;
 pub(crate) use task_baselines::*;
+pub(crate) use baseline::GIT_SNAPSHOT_MARKER;
 pub(crate) use review_types::*;
 pub(crate) use git_utils::*;
 pub(crate) use finish_diff::*;
@@ -50,8 +51,8 @@ const MAX_DIFF_CHARS: usize = 25_000;
 pub struct GitBaseline {
     pub is_git: bool,
     pub base_head: Option<String>,
-    /// 任务启动时工作区里已经是脐的文件（用户自己的未提交改动）→ 内容哈希。
-    /// 终审/变更清单排除「内容自启动以来没再变」的文件，避免把用户原有改动算到本次任务头上。
+    /// Existing changes at task start: Git snapshot reference or filesystem
+    /// metadata, with legacy SHA-256 entries supported on resume.
     #[serde(default)]
     pub pre_dirty: std::collections::HashMap<String, String>,
 }

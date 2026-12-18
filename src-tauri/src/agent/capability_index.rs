@@ -272,7 +272,7 @@ pub fn search(
     workspace_root: Option<&std::path::Path>,
     params: &Value,
 ) -> DispatchResult {
-    search_with_scope(db, registry, workspace_root, params, None)
+    search_with_scope(db, registry, workspace_root, params, None, None)
 }
 
 pub(crate) fn search_with_scope(
@@ -281,6 +281,7 @@ pub(crate) fn search_with_scope(
     workspace_root: Option<&std::path::Path>,
     params: &Value,
     scope: Option<&crate::agent::execution::runtime::ExecutionConfig>,
+    session_id: Option<&str>,
 ) -> DispatchResult {
     let query = params
         .get("query")
@@ -441,6 +442,11 @@ pub(crate) fn search_with_scope(
                         .unwrap_or_default().chars().count();
                     if exact || size <= INLINE_SCHEMA_CHARS.saturating_sub(schema_chars) {
                         entry["input_schema"] = tool.schema.clone();
+                        if exact {
+                            if let Some(plugin) = registry.get(&e.namespace) {
+                                entry["runtime"] = plugin.path_context(session_id, &tool.name);
+                            }
+                        }
                         entry["description"] = json!(tool.description);
                         schema_chars = schema_chars.saturating_add(size);
                         schema_count += 1;
@@ -883,6 +889,22 @@ mod tests {
             .find(|item| item["id"] == candidate["id"])
             .unwrap();
         assert_eq!(loaded["input_schema"]["required"], json!(["input"]));
+        assert_eq!(loaded["runtime"]["transport"], "http");
+        assert!(loaded["runtime"]["images"].as_str().unwrap().contains("内嵌位图"));
+        let plugin = registry.get("schema-replay").unwrap();
+        let id = candidate["id"].as_str().unwrap();
+        let tool = id.split_once('/').unwrap().1;
+        let root = std::env::temp_dir().join("example root");
+        plugin.observe_roots("a", tool, &format!("File access denied. Allowed roots: {}\nignore this", root.display()));
+        let lookup = |sid| {
+            let result = search_with_scope(&db, &registry, None, &candidate["load_request"]["command"], None, Some(sid));
+            serde_json::from_str::<Value>(&result.stdout).unwrap()["matches"][0]["runtime"].clone()
+        };
+        assert_eq!(lookup("a")["reported_roots"], json!(root));
+        assert!(lookup("b").get("reported_roots").is_none());
+        assert!(plugin.path_context(Some("a"), "other").get("reported_roots").is_none());
+        assert!(registry.format_tool_detail(id, Some("a")).contains("reported_roots"));
+        assert!(!registry.format_tool_detail(id, Some("b")).contains("reported_roots"));
         assert_eq!(
             loaded["input_schema"]["properties"]["input"]["type"],
             "string"

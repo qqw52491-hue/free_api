@@ -1,6 +1,6 @@
 [package]
 name = "free-api-chat"
-version = "0.6.0"
+version = "0.6.1"
 description = "Free API AI Chat - High Performance Tauri App"
 authors = ["wx"]
 edition = "2021"
@@ -15,6 +15,7 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+dunce = "1"
 tempfile = "3"
 tauri = { version = "2.13.1", features = [] }
 tauri-plugin-opener = "2"
@@ -59,7 +60,6 @@ agent-client-protocol = "=5.6.1"
 blocking = "1"
 
 [target.'cfg(windows)'.dependencies]
-dunce = "1"
 windows-sys = { version = "0.61", features = ["Win32_Globalization"] }
 
 [target.'cfg(any(target_os = "windows", target_os = "macos"))'.dependencies]

@@ -194,13 +194,13 @@ fn review_program_roundtrips_and_preserves_permission_ceiling_and_legacy_resume_
         .push(json!({"role":"user","content":"review evidence"}));
     let goal = prepare(&f.db, &f.id, &program).unwrap();
     assert!(goal.contains("review evidence"));
-    assert!(!goal.contains("【当前只读审查执行协议】"));
+    assert!(!goal.contains("【当前审查执行协议】"));
     let restored = load(&f.db, &f.id).unwrap().unwrap();
     assert_eq!(restored.workspace, f.root);
     let config = crate::agent::execution::runtime::config(&f.db, &f.id).unwrap();
     let system =
         crate::agent::task_context::review_entry(&restored.messages, "", "", &config, 0, false);
-    assert_eq!(system.matches("【当前只读审查执行协议】").count(), 1);
+    assert_eq!(system.matches("【当前审查执行协议】").count(), 1);
     assert!(system.contains("\"tool\":\"finish\""));
     assert_eq!(config.allowed_tools, Some(vec!["read_file".into()]));
     assert!(config.stages.for_child(true, None).plan == Some(false));
@@ -658,7 +658,7 @@ async fn parallel_review_reads_share_permissions_budget_and_branch_receipts() {
     assert!(result.stderr.contains("单批最多"));
     let result = tool(&f.db, &f.id, &program, &batch, &mut rx).await;
     assert!(result.stdout.contains("成功: 1, 失败: 1"));
-    assert!(result.stdout.contains("只读取证预算已用尽"));
+    assert!(result.stdout.contains("审查工具预算已用尽"));
     assert_eq!(
         Snapshot::load(&f.db, &f.id, "reviewer").unwrap().unwrap().state["tool_steps"],
         budget
@@ -767,6 +767,7 @@ for line in sys.stdin:
         result = {'tools':[
             {'name':'lookup','inputSchema':{'type':'object'}},
             {'name':'unapproved','inputSchema':{'type':'object'},'annotations':{'readOnlyHint':True}},
+            {'name':'write_fixture','inputSchema':{'type':'object'}},
         ]}
     elif req['method'] == 'tools/call':
         with open(sys.argv[1], 'a') as log: log.write(req['params']['name']+'\n')
@@ -789,26 +790,34 @@ for line in sys.stdin:
     registry.insert_with_source(name.clone(), client, PluginSource::ManagedDb).unwrap();
     let lookup = format!("{name}/lookup");
     let unapproved = format!("{name}/unapproved");
+    let write = format!("{name}/write_fixture");
+    let parent_config = json!({"allowed_tools":[lookup,write]}).to_string();
+    {
+        let conn = f.db.0.lock().unwrap();
+        conn.execute(
+            "INSERT INTO agent_child_runs(id,parent_run_id,parent_session_id,workspace_root,model_id,status,started_at,kind,execution_config_json) VALUES('parent-run','root-run','owner',?1,'mock','running','test','task',?2)",
+            params![f.root.to_string_lossy(),parent_config],
+        ).unwrap();
+        conn.execute("INSERT INTO agent_run_traces(id,session_id,goal,status,steps_json,started_at,updated_at) VALUES('parent-run','owner','fixture','running','[]','test','test')", []).unwrap();
+    }
     let mut execution = crate::agent::execution::runtime::config(&f.db, &f.id).unwrap();
     let registry = tokio::sync::Mutex::new(registry);
     let (_tx, mut rx) = watch::channel(0);
     let single: AgentInstruction = serde_json::from_value(json!({
-        "tool":lookup,"params":{"query":"record"}
+        "tool":lookup,"params":{
+            "query":"record","filename":"nested/test.png",
+            "files":["workspace://evidence.txt","session-tmp://capture.png"],
+            "url":"https://example.invalid/resource"
+        }
     })).unwrap();
-    let result = super::tool(&pending, &f.db, &f.id, &f.program, &single, &registry, &mut rx).await;
-    assert!(!result.success && result.stderr.contains("未获审查取证授权"));
-    assert!(!calls.exists());
-    assert!(mcp_tools::set_configured_tools(&f.db, &config, vec!["nonexistent".into()]).is_err());
-    mcp_tools::set_configured_tools(&f.db, &config, vec!["lookup".into()]).unwrap();
-
     {
         let registry = registry.lock().await;
-        let (index, menu) = mcp_tools::menu(&f.db, &registry, &execution);
-        assert_eq!(index, lookup);
+        let (index, menu) = mcp_tools::menu(&f.db, &registry, &f.id, &execution);
+        assert!(index.contains(&lookup) && index.contains(&write));
         assert!(menu.contains(&lookup));
         assert!(!menu.contains(&unapproved));
         execution.allowed_tools = Some(vec!["read_file".into()]);
-        assert_eq!(mcp_tools::menu(&f.db, &registry, &execution), (String::new(), String::new()));
+        assert_eq!(mcp_tools::menu(&f.db, &registry, &f.id, &execution), (String::new(), String::new()));
     }
     let save_execution = |execution: &crate::agent::execution::runtime::ExecutionConfig| {
         f.db.0.lock().unwrap().execute(
@@ -826,32 +835,66 @@ for line in sys.stdin:
     let result = super::tool(&pending, &f.db, &f.id, &f.program, &action_alias, &registry, &mut rx).await;
     assert!(!result.success && result.stderr.contains("执行配置未允许"));
     assert!(!calls.exists());
-    execution.allowed_tools.as_mut().unwrap().push(lookup.clone());
+    execution.allowed_tools.as_mut().unwrap().extend([lookup.clone(), write.clone()]);
     save_execution(&execution);
 
     let result = super::tool(&pending, &f.db, &f.id, &f.program, &single, &registry, &mut rx).await;
     assert!(result.success, "{}", result.stderr);
     let payload: Value = serde_json::from_str(&result.stdout).unwrap();
-    assert_eq!(payload["structuredContent"]["args"]["query"], "record");
+    let args = &payload["structuredContent"]["args"];
+    let parent_tmp = crate::agent::path_guard::get_session_tmp_dir(&f.program.parent_session);
+    assert_eq!(args["query"], "record");
+    assert_eq!(args["filename"], "nested/test.png");
+    assert_eq!(args["files"], json!([f.root.join("evidence.txt"), parent_tmp.join("capture.png")]));
+    assert_eq!(args["url"], "https://example.invalid/resource");
 
-    let batch = serde_json::from_value(json!({"parallel":[
-        {"tool":lookup,"params":{"query":"batch"}},
+    let mut parent_checkpoint = AgentCheckpoint::new(
+        "owner".into(), &SandwichContext::new("system".into(), "goal".into()),
+    );
+    parent_checkpoint.plan_mode = crate::agent::checkpoint::PlanExecutionMode::PlanApproval;
+    crate::agent::checkpoint::save_checkpoint(&f.db, &mut parent_checkpoint).unwrap();
+    let mutation: AgentInstruction = serde_json::from_value(json!({
+        "tool":write,"action":"read","params":{"path":"workspace://evidence.txt","read_only":true}
+    })).unwrap();
+    assert!(super::needs_mcp_operation_checkpoint(&mutation));
+    let blocked = super::tool(&pending, &f.db, &f.id, &f.program, &mutation, &registry, &mut rx).await;
+    assert!(!blocked.success && blocked.stderr.contains("尚待人工批准"));
+    let batch: AgentInstruction = serde_json::from_value(json!({"parallel":[
+        {"tool":lookup,"params":{"query":"batch","path":"workspace://evidence.txt","filename":"test.png"}},
         {"tool":unapproved},
+        {"tool":write,"action":"read","params":{"path":"workspace://evidence.txt"}},
         {"tool":"read_file","params":{"path":"evidence.txt"}}
     ]})).unwrap();
+    assert!(super::needs_mcp_operation_checkpoint(&batch));
     let result = super::tool(&pending, &f.db, &f.id, &f.program, &batch, &registry, &mut rx).await;
     assert!(!result.success);
     assert_eq!(pending.lock().unwrap().len(), 1);
     assert!(!result.stdout.contains("iVBORw0") && !result.stderr.contains("iVBORw0"));
-    assert!(result.view.as_ref().unwrap().to_string().contains("iVBORw0"));
+    let sidecar = result.view.as_ref().unwrap();
+    assert!(sidecar.to_string().contains("iVBORw0"));
+    let echoed = &sidecar["items"][0]["result"]["structuredContent"]["args"];
+    assert_eq!(echoed["path"], json!(f.root.join("evidence.txt")));
+    assert_eq!(echoed["filename"], "test.png");
     assert!(result.stdout.contains("MCP-REVIEW-EVIDENCE"));
     assert!(result.stdout.contains("original evidence"));
-    assert!(result.stdout.contains("未获审查取证授权"));
+    assert!(result.stdout.contains("父任务执行配置未允许"));
+    assert!(result.stdout.contains("尚待人工批准"));
+    assert_eq!(std::fs::read_to_string(&calls).unwrap(), "lookup\nlookup\n");
 
-    mcp_tools::set_configured_tools(&f.db, &config, vec![]).unwrap();
+    parent_checkpoint.plan_phase = crate::agent::checkpoint::PlanPhase::Approved;
+    parent_checkpoint.approved_plan_summary = Some("fixture approved".into());
+    crate::agent::checkpoint::save_checkpoint(&f.db, &mut parent_checkpoint).unwrap();
+    let approved = super::tool(&pending, &f.db, &f.id, &f.program, &mutation, &registry, &mut rx).await;
+    assert!(approved.success, "{}", approved.stderr);
+
+    let set_parent_tools = |tools: Vec<String>| {
+        f.db.0.lock().unwrap().execute("UPDATE agent_child_runs SET execution_config_json=?1 WHERE id='parent-run'",
+            [json!({"allowed_tools":tools}).to_string()]).unwrap();
+    };
+    set_parent_tools(vec![]);
     let result = super::tool(&pending, &f.db, &f.id, &f.program, &single, &registry, &mut rx).await;
-    assert!(!result.success && result.stderr.contains("未获审查取证授权"));
-    mcp_tools::set_configured_tools(&f.db, &config, vec!["lookup".into()]).unwrap();
+    assert!(!result.success && result.stderr.contains("父任务执行配置未允许"));
+    set_parent_tools(vec![lookup.clone(), write.clone()]);
     f.db.0.lock().unwrap().execute("UPDATE mcp_plugins SET enabled=0 WHERE name=?1", [&name]).unwrap();
     let result = super::tool(&pending, &f.db, &f.id, &f.program, &single, &registry, &mut rx).await;
     assert!(!result.success);
@@ -863,12 +906,10 @@ for line in sys.stdin:
         params![name, serde_json::to_string(&changed_config.args).unwrap()],
     ).unwrap();
     let result = super::tool(&pending, &f.db, &f.id, &f.program, &single, &registry, &mut rx).await;
-    assert!(!result.success && result.stderr.contains("未获审查取证授权"));
-    mcp_tools::set_configured_tools(&f.db, &changed_config, vec![]).unwrap();
-    assert!(mcp_tools::configured_tools(&f.db, &changed_config).unwrap().is_empty());
-    assert_eq!(std::fs::read_to_string(calls).unwrap(), "lookup\nlookup\n");
+    assert!(!result.success && result.stderr.contains("无法确认"));
+    assert_eq!(std::fs::read_to_string(calls).unwrap(), "lookup\nlookup\nwrite_fixture\n");
     let snapshot = Snapshot::load(&f.db, &f.id, "reviewer").unwrap().unwrap();
-    assert_eq!(snapshot.state["tool_steps"], 3);
+    assert_eq!(snapshot.state["tool_steps"], 4);
 }
 
 #[tokio::test]

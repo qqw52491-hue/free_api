@@ -99,7 +99,7 @@ const BUILTIN_TOOL_SPECS: &[BuiltinToolSpec] = &[
     },
     BuiltinToolSpec {
         name: "capability_search",
-        quick: "查询 query，kind?=builtin|mcp|skill|instruction|role，namespace?、offset?、limit?，精确工具 ID 取规格",
+        quick: "查询 query，kind?=builtin|mcp|skill|instruction|role，namespace?、offset?、limit?，精确工具 ID 取规格，MCP 附运行目录与看图提示",
         summary: "统一能力检索：按动作关键词搜索时，少量 MCP 候选直接带完整 input_schema，可立即调用；精确填写插件名/工具名返回该工具完整规格。query 只填插件名则分页浏览真实动作目录；has_more 时沿 next_request 继续。已有名称和足够参数时可直接使用，不要求先查询；缺规格的候选可用 load_request 精确加载。next_tool_hint 是可选的指令顶层预加载字段，不放进 command。",
         actions: &[
             "search(query: string [动作关键词或插件名或完整工具 ID], kind?: builtin|mcp|skill|instruction|role, namespace?: string [插件名/目录名，定向搜索可用], limit?: <=40 [默认动作搜索 5、插件目录 40], offset?: number)",
@@ -290,9 +290,10 @@ const BUILTIN_TOOL_SPECS: &[BuiltinToolSpec] = &[
     },
     BuiltinToolSpec {
         name: "skill_manager",
-        quick: "技能和自定义提示词，list、install(url)、add(name,content)、delete(id 或 name,confirm:true)，先查重",
+        quick: "技能和自定义提示词，resolve(name) 查实际路径、list、install(url)、add(name,content)、delete(id 或 name,confirm:true)，先查重",
         summary: "管理自定义 Skill 与提示词；可从 Git 仓库/本地目录自助安装技能资产包",
         actions: &[
+            r#"定位技能 {"tool":"skill_manager","params":{"action":"resolve","name":"技能名"}} 返回 directory 与 manual 绝对路径。database 为纯数据库手册，not_found 未定位，ambiguous 时查看 candidates。"#,
             "list()",
             "add(name: string, content: string, kind?|description?|model_id?)",
             "install(url: string, name?: string) —— clone/复制技能仓库到技能目录并自动登记可路由卡片（探测 SKILL.md，无则回结构清单）",
@@ -390,7 +391,7 @@ const BUILTIN_TOOL_SPECS: &[BuiltinToolSpec] = &[
             "调用格式优先 {\"tool\":\"local_shell\",\"params\":{\"command\":\"cargo check\",\"cwd\":\".\"}}。兼容旧 command 参数对象及非空命令字符串简写；简写只整理参数形状，仍走同一权限/目录/审查检查，不自动添加 cwd；附加选项放 params，两个来源冲突时不执行并报具体字段",
             "exec(command: string, args?: string[], cwd?: string, timeout_secs?: number [默认 60s，同步等待窗口上限 300s——到点不杀，自动转后台 job 交你裁决], env?: object, background?: boolean) — 在项目工作区执行 shell 命令行（支持参数数组与自定义环境变量；使用本机命令环境中注明的解释器，args 按字面传递；SESSION_TMP_DIR 与 TMPDIR 指向会话产物目录）。预估超过 5 分钟的任务（视频渲染/大构建/批处理）传 background:true 或 timeout_secs>300 直接后台执行——立即返回 job_id，输出实时写日志文件，wait_jobs 挂起回收 / job_cancel 中止；同步命令跑满 300s 未结束也会自动转为后台任务（不杀进程），由你决定续等还是中止",
             "副作用补报：命令执行后可用 get_step_output 回查原回执，也可自行执行只读核对。随后随下一步在 JSON 顶层附 side_effect_report:{output_id, description, verification_output_id?}。output_id 指原 Shell 回执；verification_output_id 指可选的核对回执。宿主已观察到的写入自动记录，只读或证据不足可省略补报。",
-            "退出码仅代表外层进程。Python 执行测试可用 subprocess.run(..., check=True) 或汇总失败后非零退出，打印 returncode 不会传递退出码。包装脚本需保留关键检查退出码，例如 POSIX sh 下可用 sh check.sh >check.log 2>&1; rc=$?; tail -n 40 check.log; exit \"$rc\"。管道、分号、|| true、后台启动或最后的 echo/tail 可能掩盖内部失败；构建与重启建议拆成独立调用，先确认构建结果再重启。set -e 对 &&/|| 条件列表并非全覆盖。success 仅指进程退出，verification_status=not_assessed 不表示编译或业务通过；远端脚本也应传回退出码",
+            "退出码仅代表外层进程。制作产物与可选检索建议分开调用，组合命令非零先核对已有产物，避免重复执行。Python 执行测试可用 subprocess.run(..., check=True) 或汇总失败后非零退出，打印 returncode 不会传递退出码。包装脚本需保留关键检查退出码，例如 POSIX sh 下可用 sh check.sh >check.log 2>&1; rc=$?; tail -n 40 check.log; exit \"$rc\"。管道、分号、|| true、后台启动或最后的 echo/tail 可能掩盖内部失败；构建与重启建议拆成独立调用，先确认构建结果再重启。set -e 对 &&/|| 条件列表并非全覆盖。success 仅指进程退出，verification_status=not_assessed 不表示编译或业务通过；远端脚本也应传回退出码",
             "⚠️【产物落点】shell 内写交付产物请用会话目录变量 SESSION_TMP_DIR（见本机命令环境）——裸相对路径 tmp/x 会落在当前执行目录下的 tmp/，既不是会话产物区也不随会话清理（系统会检测并提醒）；tmp/ 前缀路由只在 local_file/register_file 等工具参数中有效",
             "⚠️【基线提示】读取文件建议用 local_file(action: \"read\")——shell 读文件不建立乐观并发哈希基线，长命令回显可节选，优先展示 stdout/stderr，完整回执按 output_id 回查。Shell 改过文件后，先 local_file.read 重读目标区块，再按最新内容 edit/write",
         ],

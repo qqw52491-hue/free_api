@@ -341,7 +341,8 @@ pub fn ensure_allowed_path(
 /// 应用技能目录（只读可达）：`<data_dir>/free-api-chat/skills`。
 /// 技能会要求模型去读其 SKILL.md/模板，此前 local_file 读它们被"工作区越界"拦下，模型只能绕道 cat。
 pub fn skills_root() -> Option<PathBuf> {
-    dirs_next::data_dir().map(|b| b.join("free-api-chat").join("skills"))
+    std::env::var_os("FREE_API_SKILLS_DIR").filter(|s| !s.is_empty()).map(PathBuf::from)
+        .or_else(|| dirs_next::data_dir().map(|b| b.join("free-api-chat").join("skills")))
 }
 
 /// 目标路径（绝对路径）经 canonicalize 后落在 root 内则返回解析结果；禁止 `..`/符号链接逃逸。

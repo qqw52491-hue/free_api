@@ -1,5 +1,5 @@
 //! Review contracts on the ordinary main executor. This adapter owns evidence,
-//! read-only tools and result conversion, never a model/tool execution loop.
+//! restricted tools and result conversion, never a model execution loop.
 use super::*;
 use crate::agent::{child_task::TaskBinding, execution::runtime::Snapshot};
 use tauri::Manager;
@@ -203,7 +203,7 @@ pub(crate) fn prepare(db: &DbState, id: &str, program: &ReviewProgram) -> Result
         // first dispatch's output-reference list. Keep the schema, read-only
         // permissions, evidence time boundary and original review obligations.
         program.allowed_refs.clear();
-        program.messages.push(json!({"role":"user","content":"【本轮审查续接】可以引用本轮对质补充或通过只读取证取得的新证据；首次派发的引用列表不限制本轮 evidence_refs。原有来源归属、任务时间边界、结果字段契约和只读权限继续适用。"}));
+        program.messages.push(json!({"role":"user","content":"【本轮审查续接】可以引用本轮对质补充或通过只读取证取得的新证据；首次派发的引用列表不限制本轮 evidence_refs。原有来源归属、任务时间边界、结果字段契约和父任务权限继续适用。"}));
     }
     snapshot.state["main_review"] = serde_json::to_value(&program).map_err(|e| e.to_string())?;
     snapshot.save(db)?;
@@ -339,7 +339,7 @@ fn reserve_tool_step(
     let budget = u64::from(crate::agent::review_tools::forensic_budget());
     if used >= budget {
         return Err(format!(
-            "只读取证预算已用尽（{used}/{budget}），本次未执行；请用 finish 提交完整审查结果。"
+            "审查工具预算已用尽（{used}/{budget}），本次未执行；请用 finish 提交完整审查结果。"
         ));
     }
     snapshot.state["tool_steps"] = json!(used + 1);
@@ -453,6 +453,89 @@ fn read_tool(
 pub(crate) mod mcp_tools;
 mod parallel;
 
+/// MCP 的 action 只是描述；远端只收到完整工具名与 arguments。
+fn mcp_instruction(name: &str, params: &Value) -> crate::agent::types::AgentInstruction {
+    crate::agent::types::AgentInstruction {
+        tool: Some(name.to_owned()),
+        params: Some(params.clone()),
+        ..Default::default()
+    }
+}
+
+pub(crate) fn needs_mcp_operation_checkpoint(inst: &crate::agent::types::AgentInstruction) -> bool {
+    let risky = |name: &str, args: &Value| name.contains('/')
+        && crate::agent::dispatcher::is_write_or_side_effect_tool(&mcp_instruction(name, args));
+    risky(&inst.get_tool(), &inst.get_params()) || inst.parallel.as_ref().is_some_and(|branches| {
+        branches.iter().any(|branch| {
+            serde_json::from_value::<crate::agent::plan_tree::PlanNodeObj>(branch.clone())
+                .is_ok_and(|node| node.get_args().is_ok_and(|args| risky(&node.get_tool(), &args)))
+        })
+    })
+}
+
+fn check_mcp_parent_policy(
+    db: &DbState,
+    parent_run: &str,
+    program: &ReviewProgram,
+    name: &str,
+    requested: &Value,
+    effective: &Value,
+) -> Result<(), String> {
+    use crate::agent::{checkpoint, dispatcher, plan_gate};
+    let inst = mcp_instruction(name, requested);
+    let mutating = dispatcher::is_write_or_side_effect_tool(&inst);
+    let shell = dispatcher::extract_shell_command_string(&inst);
+    if !mutating && shell.is_none() {
+        return Ok(());
+    }
+    let active: bool = db.reader()?.query_row(
+        "SELECT EXISTS(SELECT 1 FROM agent_run_traces WHERE id=?1 AND session_id=?2 AND status='running')",
+        params![parent_run, &program.parent_session], |row| row.get(0),
+    ).map_err(|error| error.to_string())?;
+    if !active {
+        return Err("无法确认父任务仍在运行；本次 MCP 操作未执行。".into());
+    }
+    let mut parent = checkpoint::load_checkpoint(db, &program.parent_session)?
+        .ok_or("无法确认父任务的操作与审批状态；本次 MCP 操作未执行。")?;
+    if parent.phase.is_terminal() {
+        return Err("父任务已结束；本次 MCP 操作未执行。".into());
+    }
+    let mut context = crate::agent::context::SandwichContext::new(String::new(), String::new());
+    parent.data.restore_into(&mut context);
+    crate::agent::workspace_access::sync_context(&program.parent_session, &program.workspace, &mut context);
+
+    if let Some(command) = shell.as_deref() {
+        if let Some(reason) = dispatcher::sensitive_shell_access_review(command) {
+            return Err(format!("该命令需要父任务另行确认，本次 MCP 操作未执行：{reason}"));
+        }
+        if let Some(rejected) = dispatcher::ShellExecutionGuard::capture(&context, &parent, &program.workspace)
+            .check(name, "", effective, &program.workspace)
+        {
+            return Err(rejected.stderr);
+        }
+    }
+    if mutating {
+        if let Some(reason) = plan_gate::delegated_ancestor_plan_pending(db, &program.parent_session)
+            .or_else(|| plan_gate::ancestor_plan_pending(&parent, db))
+        {
+            return Err(format!("父任务审批未通过：{reason}。本次 MCP 操作未执行。"));
+        }
+        if let Some(blocked) = plan_gate::command_policy_without_discussion(&parent, &context, &inst) {
+            return Err(blocked.stderr);
+        }
+        if plan_gate::pre_write_plan_required(&parent, &context, &inst, &program.parent_session, &program.workspace) {
+            let step = parent.step_id;
+            if let Some(blocked) = plan_gate::check_pre_write_gatekeeper(&mut parent, &context, db, parent_run, step, false) {
+                return Err(blocked.stderr);
+            }
+        }
+        if let Some(outside) = context.resource_scope.guard_known_outside_write(name, effective) {
+            return Err(format!("{}；本次 MCP 操作未执行。", outside.render()));
+        }
+    }
+    Ok(())
+}
+
 async fn invoke_read_tool(
     media: &mcp_tools::Media,
     db: &DbState,
@@ -467,19 +550,21 @@ async fn invoke_read_tool(
     if interrupt.has_changed().unwrap_or(true) {
         return Err("审查已收到停止信号，本次取证未执行。".into());
     }
-    let plugin = if name.contains('/') {
-        Some(mcp_tools::resolve(db, registry, name).await?)
-    } else {
-        None
-    };
-    // Charge on the parent task before starting I/O. Workers do not write the checkpoint.
-    reserve_tool_step(db, id, name, action, &params)?;
-    if let Some((client, tool)) = plugin {
+    if name.contains('/') {
+        let parent = mcp_tools::parent_run(db, id)?;
+        let (client, tool) = mcp_tools::resolve(db, registry, &parent, name).await?;
+        // 文件根与内置取证一致；MCP 连接会话仍按审查 run 隔离。
+        let args = crate::agent::dispatcher::prepare_mcp_tool_params(
+            params.clone(), &program.parent_session, Some(&program.workspace),
+        );
+        check_mcp_parent_policy(db, &parent, program, name, &params, &args)?;
+        reserve_tool_step(db, id, name, action, &params)?;
         if interrupt.has_changed().unwrap_or(true) {
-            return Err("审查已收到停止信号，本次取证未执行。".into());
+            return Err("审查已收到停止信号，本次 MCP 操作未执行。".into());
         }
-        return mcp_tools::call(media, &client, &format!("task-{id}"), &tool, params).await;
+        return mcp_tools::call(media, &client, &format!("task-{id}"), &tool, args).await;
     }
+    reserve_tool_step(db, id, name, action, &params)?;
     let (db, id, program, name, interrupt) = (
         db.clone(), id.to_owned(), program.clone(), name.to_owned(), interrupt.clone(),
     );

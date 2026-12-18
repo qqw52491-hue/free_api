@@ -20,97 +20,48 @@ use tauri::{AppHandle, Emitter, State};
 
 use super::*;
 
-/// MCP 出站路径归一：外部进程不认识宿主侧的 "tmp/" 快捷路由（会按自己的 cwd
-/// 解析到错误位置），也不该猜"相对谁"。把 path 类参数值翻译成绝对路径再透传：
-///   tmp/x 或 ./tmp/x  → 会话专属临时目录；
-///   其他相对路径形态   → 当前工作区根（自由会话回落到会话 tmp，与内部工具一致）；
-///   绝对路径/URL/纯标识符（无分隔符无扩展名）→ 原样透传，不碰契约。
-pub(crate) fn looks_like_path_key(key: &str) -> bool {
-    let k = key.to_ascii_lowercase();
-    k.contains("path")
-        || k.contains("file")
-        || k.contains("dir")
-        || k.contains("folder")
-        || k.contains("output")
-        || k.contains("save")
-        || k.contains("dest")
-        || matches!(k.as_str(), "src" | "source" | "target" | "root" | "workspace" | "filename")
-}
-
-pub(crate) fn route_path_value(raw: &str, session_tmp: &std::path::Path, effective_ws: &std::path::Path) -> Option<String> {
-    let v = raw.trim();
-    // 显式作用域 URI（宿主私有 scheme，非真 URL——只做前缀剥头，容忍 2/3 斜杠）：
-    //   session-tmp://x → 会话临时目录；workspace://x → 当前工作区根。
-    // 放在 :// 通用放行之前，我们自己的 scheme 必须被翻译。
-    for (scheme, root) in [("session-tmp://", session_tmp), ("workspace://", effective_ws)] {
-        if let Some(rest) = v.strip_prefix(scheme) {
-            let rel = rest.trim_start_matches('/');
-            if rel.is_empty() || rel.split('/').any(|seg| seg == "..") {
-                return None;
-            }
-            return Some(root.join(rel).to_string_lossy().into_owned());
-        }
-    }
-    if v.is_empty() || v.contains("://") || v.starts_with('~') {
-        return None;
-    }
-    // Windows 盘符/UNC 已是绝对形态
-    if v.len() >= 2 && v.as_bytes()[1] == b':' && v.as_bytes()[0].is_ascii_alphabetic() {
-        return None;
-    }
-    if let Some(rel) = v.strip_prefix("./tmp/").or_else(|| v.strip_prefix("tmp/")) {
-        if rel.is_empty() || rel.split('/').any(|seg| seg == "..") {
-            return None;
-        }
-        return Some(session_tmp.join(rel).to_string_lossy().into_owned());
-    }
-    let v = v.strip_prefix("./").unwrap_or(v);
-    let p = std::path::Path::new(v);
-    if p.is_absolute() {
-        return None;
-    }
-    // 相对形态必须像路径（含分隔符或扩展名）；纯标识符（如 "presentation_1"）不动
-    if !v.contains('/') && !v.contains('\\') && p.extension().is_none() {
-        return None;
-    }
-    if v.split(['/', '\\']).any(|seg| seg == "..") {
-        return None;
-    }
-    Some(effective_ws.join(v).to_string_lossy().into_owned())
-}
-
+/// 只有完整的宿主 URI 是显式路由。普通相对路径和选择器由服务解释。
 pub(crate) fn normalize_mcp_path_params(
-    v: &mut serde_json::Value,
+    value: &mut serde_json::Value,
     session_tmp: &std::path::Path,
     effective_ws: &std::path::Path,
 ) -> usize {
-    match v {
-        serde_json::Value::Object(map) => {
-            let mut n = 0;
-            for (key, val) in map.iter_mut() {
-                let rewritten = match val {
-                    serde_json::Value::String(s) if looks_like_path_key(key) => {
-                        route_path_value(s, session_tmp, effective_ws)
-                    }
-                    _ => None,
-                };
-                if let Some(new_val) = rewritten {
-                    if let serde_json::Value::String(s) = val {
-                        *s = new_val;
-                    }
-                    n += 1;
-                } else {
-                    n += normalize_mcp_path_params(val, session_tmp, effective_ws);
-                }
+    use serde_json::Value;
+    match value {
+        Value::String(raw) => {
+            let (root, rest) = if let Some(rel) = raw.strip_prefix("session-tmp://") {
+                (session_tmp, rel)
+            } else if let Some(rel) = raw.strip_prefix("workspace://") {
+                (effective_ws, rel)
+            } else {
+                return 0;
+            };
+            let rel = rest.trim_start_matches('/');
+            if rel.is_empty() || rel.starts_with('\\') || rel.contains(':')
+                || rel.split(['/', '\\']).any(|part| part == "..")
+            {
+                return 0;
             }
-            n
+            *raw = root.join(rel).to_string_lossy().into_owned();
+            1
         }
-        serde_json::Value::Array(items) => items
-            .iter_mut()
-            .map(|i| normalize_mcp_path_params(i, session_tmp, effective_ws))
-            .sum(),
+        Value::Object(map) => map.values_mut()
+            .map(|v| normalize_mcp_path_params(v, session_tmp, effective_ws)).sum(),
+        Value::Array(items) => items.iter_mut()
+            .map(|v| normalize_mcp_path_params(v, session_tmp, effective_ws)).sum(),
         _ => 0,
     }
+}
+
+/// 两个 Agent 入口共享同一套显式路径协议；文件归属由各入口提供。
+pub(crate) fn prepare_mcp_tool_params(
+    mut params: serde_json::Value,
+    file_session: &str,
+    workspace: Option<&std::path::Path>,
+) -> serde_json::Value {
+    let session_tmp = crate::agent::path_guard::get_session_tmp_dir(file_session);
+    normalize_mcp_path_params(&mut params, &session_tmp, workspace.unwrap_or(&session_tmp));
+    params
 }
 
 /// 带当前 agent 的一次性图片通道；普通工具仍进入原同步路由。
@@ -293,7 +244,7 @@ fn execute_command_in_run(
             Ok(scope) => scope,
             Err(error) => return crate::agent::tools::input_validation::rejection(error),
         };
-        return crate::agent::capability_index::search_with_scope(db, registry, workspace_root, params, scope.as_ref());
+        return crate::agent::capability_index::search_with_scope(db, registry, workspace_root, params, scope.as_ref(), Some(session_id));
     }
 
     // 3.5 核心原生工具 D: web_search / web_fetch (互联网全网检索与网页正文 Markdown 提取)
@@ -322,7 +273,7 @@ fn execute_command_in_run(
 
     // 3.8 核心原生工具 G: skill_manager (工作区自定义技能与提示词库维护)
     if tool.eq_ignore_ascii_case("skill_manager") {
-        return crate::agent::tools::skill_manager::dispatch(db, core_action, params);
+        return crate::agent::tools::skill_manager::dispatch_in_workspace(db, core_action, params, workspace_root);
     }
     // 3.9 核心原生工具 H: role_manager (专精角色池维护——角色卡=人设+模型绑定+作用域)
     if tool.eq_ignore_ascii_case("role_manager") {
@@ -395,30 +346,7 @@ fn execute_command_in_run(
                 route: "host_rejection:mcp_service_requires_subtool".to_string(),
             };
         }
-        // MCP 子工具参数必须逐字按模型提供的契约透传；宿主不得补全、别名映射或截断。
-        // 唯一例外：tmp/ 与裸相对路径是宿主侧的路由约定——外部进程按其自身 cwd
-        // 解析会落到错误位置，这里统一翻译成绝对路径（模型写相对或绝对形式都正确）。
-        let mut clean_params = params.clone();
-        {
-            let session_tmp = crate::agent::path_guard::get_session_tmp_dir(session_id);
-            let effective_ws = workspace_root
-                .map(|p| p.to_path_buf())
-                .unwrap_or_else(|| session_tmp.clone());
-            let rewritten =
-                normalize_mcp_path_params(&mut clean_params, &session_tmp, &effective_ws);
-            if rewritten > 0 {
-                println!(
-                    "[mcp] 路径参数归一 {} 处（tmp/→{}, 相对→{}）",
-                    rewritten,
-                    session_tmp.display(),
-                    effective_ws.display()
-                );
-            }
-        }
-        println!(
-            "执行动作调用外部插件: {}/{} (会话: {}, 参数: {:?})",
-            plugin_name, tool_name, session_id, clean_params
-        );
+        let clean_params = prepare_mcp_tool_params(params.clone(), session_id, workspace_root);
         let call_res = if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.block_on(plugin.call_tool_for_session(
                 Some(session_id),
@@ -453,6 +381,7 @@ fn execute_command_in_run(
                     &out,
                 ));
                 if is_error {
+                    plugin.annotate_tool_error(session_id, &tool_name, &mut content);
                     return DispatchResult { view,
                         stdout: String::new(),
                         stderr: content,
@@ -469,6 +398,7 @@ fn execute_command_in_run(
                 }
             }
             Err(e) => {
+                plugin.observe_roots(session_id, &tool_name, &e);
                 return DispatchResult { view: None,
                     stdout: String::new(),
                     stderr: format!("插件调用异常: {:?}", e),

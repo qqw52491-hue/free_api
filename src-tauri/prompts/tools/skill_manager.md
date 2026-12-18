@@ -21,6 +21,10 @@
    - `id` 或 `name` (String, 必填): 技能 ID 或名称。
    - `confirm` (Boolean, 必填): 必须显式传入 `true`。
 
+5. `resolve` 按名称查看 Skill 的本机来源，传 `{"tool":"skill_manager","params":{"action":"resolve","name":"技能名"}}`。
+   - `directory` 是资产相对路径的起点，`manual` 是手册文件。纯数据库条目没有磁盘路径。未找到返回 `not_found`，多个同名目录返回 `ambiguous` 和候选手册位置。
+   - 手册需要其他技能的资产时，可在开头的 YAML 元数据写一行 `related_skills: name-a, name-b`。加载时只附关联位置，不自动执行或加载这些技能的正文。
+
 注意：本工具当前不支持批量导入（batch_import）与启用切换（toggle）。如需批量添加请逐条调用 `add`；如需更换现有内容，删除后重新 `add`（install 同名会自动更新）。
 `install` 的典型用法：调研阶段发现可复用技能仓库（含 SKILL.md 的 Claude/OpenAI skill 包）时，直接 `install` 安装；装完本轮即可 `next_tool_hint` 取回手册正文，下轮起进入 triage 路由索引。
 

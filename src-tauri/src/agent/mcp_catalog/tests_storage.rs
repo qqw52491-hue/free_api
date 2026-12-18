@@ -353,7 +353,8 @@ async fn custom_http_tool_returns_image_in_one_call_without_argument_changes() {
     registry
         .clients
         .insert(name.clone(), Arc::new(McpClient::spawn(cfg).unwrap()));
-    let params = json!({"dataset":"demo","style":{"scale":2}});
+    let params = json!({"dataset":"demo","style":{"scale":2,"target":"section.chart"},
+        "filename":"charts/preview.png","source":"data.csv","output":"tmp/relative.png"});
     let expected = params.clone();
     let worker = tokio::spawn(async move {
         next(&mut rx, "initialize", None)
@@ -408,4 +409,41 @@ async fn custom_http_tool_returns_image_in_one_call_without_argument_changes() {
         format!("data:image/png;base64,{png}")
     );
     assert!(!serde_json::to_string(&ctx).unwrap().contains(png));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn service_path_report_is_scoped_and_does_not_rewrite_next_request() {
+    use crate::agent::dispatcher::run_agent_step_with_images;
+    use crate::agent::mcp::PluginRegistry;
+    use crate::agent::tools::view_image::PendingImageQueue;
+
+    let (url, mut rx) = server().await;
+    let client = Arc::new(McpClient::spawn(config(url)).unwrap());
+    let name = client.config.name.clone();
+    let mut registry = PluginRegistry::new();
+    registry.clients.insert(name.clone(), client.clone());
+    let worker = tokio::spawn(async move {
+        next(&mut rx, "initialize", None).await.respond(200, Some("media"), json!({}));
+        for filename in ["test.png", "nested/test.png"] {
+            let req = next(&mut rx, "tools/call", Some("media")).await;
+            assert_eq!(req.body["params"]["arguments"], json!({"filename":filename}));
+            req.respond(200, None, json!({"isError":true,"content":[{"type":"text",
+                "text":"File access denied: outside allowed roots. Allowed roots: /srv/output, /srv/work"}]}));
+        }
+    });
+    tokio::task::spawn_blocking(move || {
+        let state = db(":memory:");
+        for filename in ["test.png", "nested/test.png"] {
+            let instruction = serde_json::from_value(json!({
+                "tool":format!("{name}/capture"), "params":{"filename":filename}
+            })).unwrap();
+            let result = run_agent_step_with_images(&state, "a", &instruction, &registry,
+                None, &PendingImageQueue::default(), None, None);
+            assert!(!result.success && result.stderr.contains("服务报告"), "{}", result.stderr);
+            assert_eq!(result.stderr.matches("/srv/output").count(), 1);
+            assert_eq!(client.path_context(Some("a"), "capture")["reported_roots"], "/srv/output, /srv/work");
+            assert!(client.path_context(Some("b"), "capture").get("reported_roots").is_none());
+        }
+    }).await.unwrap();
+    worker.await.unwrap();
 }

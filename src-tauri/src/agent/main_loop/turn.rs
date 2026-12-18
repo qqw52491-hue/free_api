@@ -756,6 +756,7 @@ pub(super) async fn turn_main<'a, 'b>(
             &workspace_dir,
             state.inner(),
             &run_id,
+            &final_session_id,
         )
         .await;
 

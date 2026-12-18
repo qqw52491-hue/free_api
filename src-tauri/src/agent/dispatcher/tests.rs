@@ -991,34 +991,24 @@
     }
 
     #[test]
-    fn mcp_outbound_tmp_and_relative_paths_become_absolute() {
+    fn mcp_only_explicit_host_uris_are_resolved() {
         let tmp = std::path::Path::new("/data/tmp/sess-1");
         let ws = std::path::Path::new("/repo/proj");
-        let mut params = json!({
-            "file_path": "tmp/report.pptx",
-            "output_dir": "./tmp/out",
-            "out_path": "session-tmp://chart.png",
-            "target_dir": "workspace://docs/spec.md",
-            "source": "src/main.rs",
-            "save_to": "plain_name.txt",
-            "presentation_id": "presentation_1",
-            "dest_url": "https://x.dev/tmp/a",
-            "absolute": "/etc/passwd",
-            "nested": {"in": [{"target_file": "tmp/deep.csv"}]}
+        let original = json!({
+            "filename": "call_rowgap_v1.png",
+            "nested": [{"filename": ".playwright-mcp/call_rowgap_v1.png"}],
+            "source":"src/main.rs", "target":"button.primary", "output":"v1.2",
+            "file_path":"tmp/report.pptx", "output_dir":"./tmp/out",
+            "url":"https://x.dev/tmp/a", "absolute":"/etc/passwd",
+            "text":"read workspace://file.txt", "unsafe":["workspace://../x","session-tmp://..\\file","workspace://C:\\Windows"]
         });
-        let n = normalize_mcp_path_params(&mut params, tmp, ws);
-        assert_eq!(n, 7, "tmp/×2 + URI×2 + 相对×2 + 嵌套×1");
-        assert_eq!(params["file_path"], "/data/tmp/sess-1/report.pptx");
-        assert_eq!(params["output_dir"], "/data/tmp/sess-1/out");
-        assert_eq!(params["out_path"], "/data/tmp/sess-1/chart.png");
-        assert_eq!(params["target_dir"], "/repo/proj/docs/spec.md");
-        assert_eq!(params["source"], "/repo/proj/src/main.rs");
-        assert_eq!(params["save_to"], "/repo/proj/plain_name.txt");
-        assert_eq!(params["nested"]["in"][0]["target_file"], "/data/tmp/sess-1/deep.csv");
-        // 不该碰的：纯标识符、URL、绝对路径
-        assert_eq!(params["presentation_id"], "presentation_1");
-        assert_eq!(params["dest_url"], "https://x.dev/tmp/a");
-        assert_eq!(params["absolute"], "/etc/passwd");
+        let mut params = original.clone();
+        assert_eq!(normalize_mcp_path_params(&mut params, tmp, ws), 0);
+        assert_eq!(params, original);
+        let mut explicit = json!({"files":["session-tmp://chart.png",{"custom":"workspace://docs/spec.md"}]});
+        assert_eq!(normalize_mcp_path_params(&mut explicit, tmp, ws), 2);
+        assert_eq!(explicit["files"][0], json!(tmp.join("chart.png")));
+        assert_eq!(explicit["files"][1]["custom"], json!(ws.join("docs/spec.md")));
     }
 
     #[test]

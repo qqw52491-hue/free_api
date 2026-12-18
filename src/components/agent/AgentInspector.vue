@@ -276,7 +276,7 @@
                     />
 
                     <!-- 错误诊断区 (如果步骤失败或存在错误) -->
-                    <div v-if="selectedStep.status === 'failed' || stepErrorText" class="error-diagnostic-card">
+                    <div v-if="stepErrorText" class="error-diagnostic-card">
                         <div class="card-header">
                             <span class="error-badge">⚠️ 异常报错与失败诊断</span>
                             <button type="button" class="btn-copy danger" @click="copyText(stepErrorText, '错误日志')">
@@ -331,7 +331,7 @@
                     </details>
 
                     <!-- 执行输出 -->
-                    <details :key="`output-${selectedStep.id}`" class="data-section payload-accordion" open>
+                    <details :key="`output-${selectedStep.id}`" class="data-section payload-accordion" :open="outputDisplay.expandOutput">
                         <summary class="section-title-row" style="cursor: pointer; list-style: none; user-select: none;">
                             <h4>执行输出</h4>
                             <button type="button" class="btn-copy" @click.stop="copyText(formattedOutput, '执行输出')">
@@ -401,6 +401,7 @@ import { formatClock, formatMilliseconds, formatPayload, renderMarkdown } from "
 import AgentTeamDeck from "./AgentTeamDeck.vue";
 import FileDiffViewer from "./FileDiffViewer.vue";
 import { toolViewComponents } from "./views";
+import { inspectorOutput } from "./inspectorOutput";
 import { extractDiffFromStep, parseStepFileChanges, aggregateFileChips, diffPayloadFromChip } from "./diffUtils";
 import { extractSubagentsFromStep, formatFinding } from "./workerUtils";
 
@@ -613,23 +614,8 @@ const formattedOutput = computed(() => {
     return formatPayload(selectedStep.value.rawResult ?? selectedStep.value.result ?? {});
 });
 
-const stepErrorText = computed(() => {
-    if (!selectedStep.value) return "";
-    const step = selectedStep.value;
-    const raw = step.rawResult ?? step.result;
-    if (typeof raw === "object" && raw !== null) {
-        const obj = raw as Record<string, unknown>;
-        if (obj.stderr && String(obj.stderr).trim()) return String(obj.stderr).trim();
-        if (obj.error && String(obj.error).trim()) return String(obj.error).trim();
-    }
-    if (typeof raw === "string" && step.status === "failed") {
-        return raw.trim();
-    }
-    if (step.status === "failed") {
-        return "工具调用执行异常，未返回标准成功信号。";
-    }
-    return "";
-});
+const outputDisplay = computed(() => inspectorOutput(selectedStep.value, formattedOutput.value));
+const stepErrorText = computed(() => outputDisplay.value.error);
 
 const contextTurnsCount = computed(() => {
     const ctx = props.latestContext;

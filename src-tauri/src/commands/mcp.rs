@@ -415,18 +415,6 @@ pub async fn configure_mcp_draft(
 }
 
 #[tauri::command]
-pub fn get_mcp_review_tools(state: State<'_, DbState>, name: String) -> Result<Vec<String>, String> {
-    let config = enabled_mcp_config(state.inner(), &name)?;
-    crate::agent::child_reviewer::main_executor::mcp_tools::configured_tools(state.inner(), &config)
-}
-
-#[tauri::command]
-pub fn set_mcp_review_tools(state: State<'_, DbState>, name: String, tools: Vec<String>) -> Result<(), String> {
-    let config = enabled_mcp_config(state.inner(), &name)?;
-    crate::agent::child_reviewer::main_executor::mcp_tools::set_configured_tools(state.inner(), &config, tools)
-}
-
-#[tauri::command]
 pub async fn get_mcp_tool_catalog(
     state: State<'_, DbState>,
     name: Option<String>,

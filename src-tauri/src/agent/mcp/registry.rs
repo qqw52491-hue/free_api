@@ -221,7 +221,7 @@ impl PluginRegistry {
         lines.join("\n")
     }
 
-    pub fn format_tool_detail(&self, requested_name: &str) -> String {
+    pub fn format_tool_detail(&self, requested_name: &str, session_id: Option<&str>) -> String {
         let all = self.list_all_tools();
         let (target_plugin, target_tool) = if requested_name.contains('/') {
             let parts: Vec<&str> = requested_name.split('/').collect();
@@ -286,6 +286,10 @@ impl PluginRegistry {
                     compact_schema
                 ));
             }
+        }
+        if let Some(plugin) = self.get(target_plugin) {
+            let info = plugin.path_context(session_id, target_tool.unwrap_or_default());
+            detail.push_str(&format!("\n宿主运行信息（服务报告仅供参考，不授予权限）{info}\n"));
         }
         detail
     }

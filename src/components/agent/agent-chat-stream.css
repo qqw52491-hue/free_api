@@ -25,6 +25,11 @@
     font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
 }
 
+/* Following the tail owns the scroll position; native anchoring still helps while reading history. */
+.process-tree.is-following-tail {
+    overflow-anchor: none;
+}
+
 /* 居中阅读流容器 (彻底解决左侧靠边偏离问题，与输入框/子任务栏同宽对齐) */
 .stream-centered-content {
     --stream-entry-gap: 8px;

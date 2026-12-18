@@ -49,6 +49,24 @@ fn stream_file_sha256(path: &Path, prefix_limit: usize) -> std::io::Result<(Stri
     Ok((format!("{:x}", hasher.finalize()), prefix, total))
 }
 
+/// Existing untracked files are not in a Git snapshot. Record metadata only:
+/// no opening unrelated files, including links or special files.
+fn baseline_metadata(path: &Path) -> Option<String> {
+    let metadata = std::fs::symlink_metadata(path).ok()?;
+    let modified = metadata.modified().ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some(format!("stat:v1:{:?}:{}:{}:{}:{}:{}:{}", modified, metadata.len(),
+            metadata.dev(), metadata.ino(), metadata.mode(), metadata.ctime(), metadata.ctime_nsec()))
+    }
+    #[cfg(not(unix))]
+    { Some(format!("stat:v1:{:?}:{:?}:{}:{}", modified, metadata.created().ok(),
+        metadata.len(), metadata.is_symlink())) }
+}
+
+pub(crate) const GIT_SNAPSHOT_MARKER: &str = "git-snapshot:";
+
 /// 仅在一次审查内保存材料与路径指纹，供变化复核定位；不新增持久化状态或门禁。
 pub(crate) struct ReviewMaterialSnapshot {
     pub material: String,
@@ -146,9 +164,12 @@ impl GitBaseline {
         if !self.is_git { return String::new(); }
         let mut paths: Vec<_> = self.pre_dirty.keys().collect();
         paths.sort();
+        let changed: std::collections::HashSet<_> =
+            self.collect_changed_file_paths(workspace, chrono::Utc::now()).into_iter().collect();
         let rows = paths.iter().take(32).map(|path| format!("- {}：{}", path,
-            if self.unchanged_since_baseline(workspace, path) { "任务开始前已有修改；当前内容仍与起点一致" }
-            else { "任务开始前已有修改；当前内容与起点不同，需对照本轮增量" }
+            if changed.contains(path.as_str()) { "任务开始前已有修改；当前内容与起点不同，需对照本轮增量" }
+            else if self.pre_dirty[path.as_str()].starts_with(GIT_SNAPSHOT_MARKER) { "任务开始前已有修改；当前内容仍与 Git 起点一致" }
+            else { "任务开始前已存在；文件元数据未显示变化，不代表逐字节核验" }
         )).collect::<Vec<_>>().join("\n");
         format!("【任务起点与已有修改（宿主记录）】\n适用工作区：{}（不覆盖其他仓库）。\n起点引用：{}；任务前已有未提交文件 {} 个，下面显示 {} 个。\n{}\n普通 git diff 的比较对象由命令参数决定；git checkout --/默认 git restore 会回到暂存区，不等于任务起点。若只撤销本轮修改，应先对照此起点，只撤销目标文件的本轮增量，保留任务前已有内容；后续叠加修改须先比较，不能整目录清空。已确认目标属于本轮修改且要整文件恢复起点时，可用 git restore --source=<上述起点引用> --worktree -- <精确目标路径>，不修改暂存区；不要用于覆盖后来叠加的其他修改。专用 git_diff 按任务起点提供差异。起点引用可能是快照提交，也可能仅为 HEAD，不能据此承诺所有未跟踪文件均有内容备份。\n",
             workspace.display(), self.base_head.as_deref().unwrap_or("未保存可用引用"), paths.len(), paths.len().min(32), rows)
@@ -225,15 +246,17 @@ impl GitBaseline {
         let mut b = Self::capture(workspace);
         if b.is_git {
             // 路径不是展示文本：-z 禁止 Git 对中文/引号/换行转义，也不能 trim 文件名。
-            let mut names = Vec::new();
-            for args in [
-                vec!["diff", "--name-only", "--no-renames", "--relative", "-z"],
-                vec!["diff", "--cached", "--name-only", "--no-renames", "--relative", "-z", "HEAD"],
-                vec!["ls-files", "--others", "--exclude-standard", "-z"],
+            let mut tracked = std::collections::BTreeSet::new();
+            let mut untracked = std::collections::BTreeSet::new();
+            for (args, is_untracked) in [
+                (vec!["diff", "--name-only", "--no-renames", "--relative", "-z"], false),
+                (vec!["diff", "--cached", "--name-only", "--no-renames", "--relative", "-z", "HEAD"], false),
+                (vec!["ls-files", "--others", "--exclude-standard", "-z"], true),
             ] {
+                let paths = if is_untracked { &mut untracked } else { &mut tracked };
                 if let Ok(output) = git_command(workspace).args(args).output() {
                     if output.status.success() {
-                        names.extend(output.stdout.split(|b| *b == 0)
+                        paths.extend(output.stdout.split(|b| *b == 0)
                             .filter(|b| !b.is_empty())
                             .filter_map(|b| String::from_utf8(b.to_vec()).ok()));
                     }
@@ -242,24 +265,25 @@ impl GitBaseline {
             if b.base_head.is_none() {
                 if let Ok(output) = git_command(workspace).args(["ls-files", "--cached", "-z", "--", "."]).output() {
                     if output.status.success() {
-                        names.extend(output.stdout.split(|b| *b == 0).filter(|b| !b.is_empty())
+                        tracked.extend(output.stdout.split(|b| *b == 0).filter(|b| !b.is_empty())
                             .filter_map(|b| String::from_utf8(b.to_vec()).ok()));
                     }
                 }
             }
-            for n in names.into_iter().filter(|n| !n.is_empty()) {
-                let h = Self::file_content_hash(workspace, &n);
-                b.pre_dirty.insert(n, h);
-            }
-            // 用 git 自己存「启动时的工作区状态」：stash create 只生成一个 commit 对象并返回其 sha，
-            // 不动工作区、不写 stash 列表。之后 `git diff <sha>` 就是「启动以来的改动」，
-            // 同一文件里用户原有的几行也能分开（未跟踪文件仍走上面的指纹）。
-            // 工作区干净或命令失败（如未配置身份）时返回空，继续用 HEAD 作起点。
-            if let Some(snap) = git_cmd(workspace, &["stash", "create"]) {
-                let snap = snap.trim().to_string();
-                if !snap.is_empty() {
-                    b.base_head = Some(snap);
-                }
+
+            // Git already snapshots tracked contents. Do not open the same files again.
+            // If Git cannot produce a snapshot, only metadata is available for attribution.
+            let snapshot = if tracked.is_empty() { None } else {
+                git_cmd(workspace, &["stash", "create"]).map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
+            };
+            if let Some(snapshot) = &snapshot { b.base_head = Some(snapshot.clone()); }
+            for path in tracked.union(&untracked) {
+                let recorded = if tracked.contains(path) && !untracked.contains(path) {
+                    snapshot.as_ref().map(|head| format!("{GIT_SNAPSHOT_MARKER}{head}"))
+                } else { None };
+                let recorded = recorded.or_else(|| baseline_metadata(&workspace.join(path)))
+                    .unwrap_or_else(|| "<missing>".into());
+                b.pre_dirty.insert(path.clone(), recorded);
             }
         }
         b
@@ -273,10 +297,29 @@ impl GitBaseline {
     }
 
     /// 该文件在任务启动时就是脐的，且内容至今没有变化（即本次任务没碰过）
+    #[cfg(test)]
     pub(crate) fn unchanged_since_baseline(&self, workspace: &Path, rel: &str) -> bool {
-        self.pre_dirty
-            .get(rel)
-            .is_some_and(|h| *h == Self::file_content_hash(workspace, rel))
+        self.pre_dirty.get(rel).is_some_and(|saved| {
+            if let Some(head) = saved.strip_prefix(GIT_SNAPSHOT_MARKER) {
+                return git_command(workspace).args(["diff", "--quiet", head, "--"])
+                    .arg(format!(":(literal){rel}")).status().is_ok_and(|s| s.success());
+            }
+            self.unchanged_non_snapshot_path(workspace, rel, saved)
+        })
+    }
+
+    fn unchanged_non_snapshot_path(&self, workspace: &Path, rel: &str, saved: &str) -> bool {
+        if saved.starts_with(GIT_SNAPSHOT_MARKER) { return false; }
+        if saved.starts_with("stat:v1:") {
+            return baseline_metadata(&workspace.join(rel)).as_deref() == Some(saved);
+        }
+        if saved == "<missing>" {
+            return std::fs::symlink_metadata(workspace.join(rel))
+                .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound);
+        }
+        // Serialized checkpoints created before metadata-only capture still have SHA-256.
+        saved.len() == 64 && saved.bytes().all(|b| b.is_ascii_hexdigit())
+            && saved == Self::file_content_hash(workspace, rel)
     }
 
     /// 自由会话降级构造：无真实工作区锚点（workspace_dir 实为进程 cwd 的"事故目录"）
@@ -334,12 +377,21 @@ impl GitBaseline {
                     }
                 }
             }
-            // 起点未跟踪文件后来被删除时，Git diff 本身看不到，指纹对照仍能发现。
-            paths.extend(self.pre_dirty.keys().filter(|p| !self.unchanged_since_baseline(workspace, p)).cloned());
+            paths.sort();
+            paths.dedup();
+            // Git covers tracked changes. Include old untracked paths even when later
+            // deleted, and compare their metadata once. Never open unrelated contents.
+            let mut candidates: std::collections::BTreeSet<_> = paths.into_iter().collect();
+            for (path, entry) in &self.pre_dirty {
+                if entry.starts_with(GIT_SNAPSHOT_MARKER) { continue; }
+                if self.unchanged_non_snapshot_path(workspace, path, entry) {
+                    candidates.remove(path);
+                } else if !is_noise_path(path) {
+                    candidates.insert(path.clone());
+                }
+            }
+            paths = candidates.into_iter().collect();
         }
-        paths.retain(|p| !self.unchanged_since_baseline(workspace, p));
-        paths.sort();
-        paths.dedup();
         paths
     }
 
@@ -358,22 +410,23 @@ impl GitBaseline {
             "--".to_string(),
             ".".to_string(),
         ];
-        // 排除任务启动时就脐、且本次没碰过的文件（用户原有的未提交改动）
-        let skip: Vec<&String> = self
-            .pre_dirty
-            .keys()
-            .filter(|p| self.unchanged_since_baseline(workspace, p))
-            .collect();
-        if !skip.is_empty() {
-            for p in &skip {
-                diff_args.push(format!(":(exclude,literal){}", p));
+        let changed_paths = self.collect_changed_file_paths(workspace, chrono::Utc::now());
+        let changed: std::collections::HashSet<_> = changed_paths.iter().map(String::as_str).collect();
+        // Only tracked diff candidates can affect git diff pathspecs. Do not pass
+        // thousands of unchanged untracked names to Git.
+        let mut candidates = git_command(workspace).args(["diff", "--name-only", "--no-renames", "--relative", "-z",
+            self.base_head.as_deref().unwrap_or("HEAD"), "--", "."]).output().ok()
+            .filter(|r| r.status.success()).map(|r| r.stdout).unwrap_or_default();
+        if candidates.last() == Some(&0) { candidates.pop(); }
+        for path in candidates.split(|b| *b == 0).filter_map(|path| std::str::from_utf8(path).ok()) {
+            if self.pre_dirty.contains_key(path) && !changed.contains(path) {
+                diff_args.push(format!(":(exclude,literal){}", path));
             }
         }
         let diff_refs: Vec<&str> = diff_args.iter().map(|s| s.as_str()).collect();
         let raw_diff = git_cmd(workspace, &diff_refs).unwrap_or_default();
 
         // 2. 补足未暂存的 untracked 新文件摘要
-        let changed_paths = self.collect_changed_file_paths(workspace, chrono::Utc::now());
 
         let mut combined_diff = String::new();
         if !raw_diff.trim().is_empty() {
@@ -389,7 +442,6 @@ impl GitBaseline {
                 let file_rel = file_rel.as_str();
                 if file_rel.is_empty()
                     || is_noise_path(file_rel)
-                    || self.unchanged_since_baseline(workspace, file_rel)
                 {
                     continue;
                 }
@@ -428,8 +480,7 @@ impl GitBaseline {
         // 3. 计算 Diff 的 SHA256 哈希
         let mut hasher = Sha256::new();
         hasher.update(trimmed.as_bytes());
-        let paths = self.collect_changed_file_paths(workspace, chrono::Utc::now());
-        Self::hash_changed_contents(&mut hasher, workspace, paths);
+        Self::hash_changed_contents(&mut hasher, workspace, changed_paths);
         let hash_hex = format!("{:x}", hasher.finalize());
 
         // 4. 控制 Diff 尺寸上限

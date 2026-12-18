@@ -251,7 +251,7 @@ fn git_leaf_guard_origin_notice_distinguishes_untouched_existing_changes() {
     let f = Fixture::new();
     let baseline = f.checkpoint.task_git_baseline.as_ref().unwrap();
     let notice = baseline.origin_notice(&f.root);
-    assert!(notice.contains("当前内容仍与起点一致"));
+    assert!(notice.contains("当前内容仍与 Git 起点一致"));
     assert!(notice.contains(baseline.base_head.as_ref().unwrap()));
     std::fs::write(
         f.root.join("config/nested/用户 设置.properties"),

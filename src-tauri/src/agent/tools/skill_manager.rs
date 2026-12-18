@@ -1,7 +1,12 @@
 use crate::agent::types::DispatchResult;
 use crate::db::DbState;
 
+#[cfg(test)]
 pub fn dispatch(db: &DbState, action: &str, params: &serde_json::Value) -> DispatchResult {
+    dispatch_in_workspace(db, action, params, None)
+}
+
+pub(crate) fn dispatch_in_workspace(db: &DbState, action: &str, params: &serde_json::Value, workspace: Option<&std::path::Path>) -> DispatchResult {
     let act = if !action.is_empty() {
         action
     } else {
@@ -12,6 +17,17 @@ pub fn dispatch(db: &DbState, action: &str, params: &serde_json::Value) -> Dispa
     };
 
     match act {
+        "resolve" => {
+            let name = params["name"].as_str().unwrap_or("").trim();
+            if name.is_empty() {
+                return DispatchResult { view: None, success: false, stdout: String::new(),
+                    stderr: "skill_manager.resolve 需要 name".into(), route: "skill_manager:resolve".into() };
+            }
+            let dirs = crate::agent::skill_context::searchable_skill_dirs(workspace);
+            let location = crate::agent::skill_context::location::resolve(db, &dirs, name);
+            DispatchResult { view: None, success: true, stdout: location.to_string(),
+                stderr: String::new(), route: "skill_manager:resolve".into() }
+        }
         "list" => {
             let conn = match db.0.lock() {
                 Ok(c) => c,
@@ -228,14 +244,8 @@ pub fn dispatch(db: &DbState, action: &str, params: &serde_json::Value) -> Dispa
                 .filter(|s| !s.is_empty());
 
             // FREE_API_SKILLS_DIR 可重定位技能根目录（测试隔离/用户自选盘位）
-            let skills_root = std::env::var("FREE_API_SKILLS_DIR")
-                .map(std::path::PathBuf::from)
-                .unwrap_or_else(|_| {
-                    dirs_next::data_dir()
-                        .unwrap_or_else(|| std::path::PathBuf::from("."))
-                        .join("free-api-chat")
-                        .join("skills")
-                });
+            let skills_root = crate::agent::path_guard::skills_root()
+                .unwrap_or_else(|| std::path::PathBuf::from("free-api-chat/skills"));
             if let Err(e) = std::fs::create_dir_all(&skills_root) {
                 return DispatchResult { view: None,
                     stdout: String::new(),
@@ -516,7 +526,7 @@ pub fn dispatch(db: &DbState, action: &str, params: &serde_json::Value) -> Dispa
         _ => DispatchResult { view: None,
             stdout: String::new(),
             stderr: format!(
-                "❌ 未知的 skill_manager 动作 action='{}'。支持的动作: list, add, install, delete",
+                "❌ 未知的 skill_manager 动作 action='{}'。支持的动作: list, resolve, add, install, delete",
                 act
             ),
             success: false,
@@ -820,6 +830,12 @@ mod tests {
         assert!(content.contains("SKILL.md"), "content: {}", content);
         assert!(content.contains("new_project.sh"), "content: {}", content);
         drop(conn);
+
+        let lookup = dispatch(&db, "resolve", &json!({"name":"watercolor_pack"}));
+        let info: serde_json::Value = serde_json::from_str(&lookup.stdout).unwrap();
+        assert_eq!(info["source"], "installed");
+        let path = skills_root.join(src.file_name().unwrap()).join("skills/watercolor_pack/SKILL.md");
+        assert_eq!(info["manual"], json!(dunce::canonicalize(path).unwrap()));
 
         // 重装 → 更新不重复（同名 upsert）
         let r2 = dispatch(&db, "install", &json!({ "url": src.to_str().unwrap() }));

@@ -158,6 +158,7 @@ pub fn recovery_policy_for(instruction: &AgentInstruction) -> RecoveryPolicy {
         // 宿主派发键/消息键绑定当前逻辑任务和步骤；重放认养已有记录，子执行器保留自身恢复规则。
         return RecoveryPolicy::Idempotent;
     }
+    if tool == "skill_manager" && action == "resolve" { return RecoveryPolicy::SafeRetry; }
     if tool == "task_store" {
         return match action.as_str() {
             "list_resources" | "get_resource" | "list_records" | "get_record"

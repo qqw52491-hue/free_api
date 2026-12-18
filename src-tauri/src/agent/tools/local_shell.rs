@@ -1277,6 +1277,13 @@ fn execute_command_blocking(
                 && exit_code == 1
                 && stderr_trimmed.is_empty()
                 && is_search_invocation(&cmd_str);
+            // && 可短路，分号与管道也不提供每段回执。不能据末段文本认定 grep 执行过。
+            let compound_search = search_no_match && last_command_segment(&cmd_str).len() != cmd_str.len();
+            let search_note = if compound_search {
+                "组合命令退出 1，末段写有检索。未采集分段退出码，前序可能失败或已经产生产物，检索也可能未执行。先核对已有输出或产物，必要时单独执行检索。"
+            } else {
+                "检索退出 1，可能无匹配。请核对范围和输出，不据此判定文件不存在。"
+            };
             // shell 解析层失败（引号不配平/EOF 等）：命令根本没跑起来，
             // 修复方向是"重写引号或改用 args 数组"，不是重试/改参数语义
             let shell_syntax_error = !success
@@ -1284,6 +1291,8 @@ fn execute_command_blocking(
                 && is_shell_parse_error(&stderr_trimmed);
             let (kind, retryable, safe_to_retry, recommended_action) = if success {
                 ("success", false, true, "inspect_output_and_verify_goal")
+            } else if compound_search {
+                ("compound_exit", false, false, "inspect_prior_output_before_retry")
             } else if search_no_match {
                 ("no_matches", false, false, "inspect_search_scope")
             } else if shell_syntax_error {
@@ -1296,7 +1305,7 @@ fn execute_command_blocking(
                 format!("ℹ️ [进程正常退出] (exit_code: 0, 耗时: {}ms)\n{}", duration_ms, PROCESS_EXIT_NOTE)
             } else if search_no_match {
                 format!(
-                    "🔍 [末段检索退出 1] 请核对检索范围及已有输出，耗时 {}ms",
+                    "🔍 {search_note} 耗时 {}ms",
                     duration_ms
                 )
             } else if shell_syntax_error {
@@ -1419,7 +1428,7 @@ fn execute_command_blocking(
                 String::new()
             } else if search_no_match {
                 format!(
-                    "末段检索退出 1，可能无匹配。请核对实际范围和前序输出，不据此判定文件不存在。\n{}",
+                    "{search_note}\n{}",
                     failure_diagnostics(&stdout_trimmed, &stderr_trimmed)
                 )
             } else if shell_syntax_error {
@@ -1431,7 +1440,7 @@ fn execute_command_blocking(
             } else {
                 let tail_text = failure_diagnostics(&stdout_trimmed, &stderr_trimmed);
                 let mut msg = format!("命令退出码: {}\n{}", exit_code, tail_text);
-                // shell 里的相对 tmp/ 不会被映射到会话产物区（只有文件工具/MCP 会）——文件找不到时点明
+                // shell 里的相对 tmp/ 不会被映射到会话产物区（文件工具会）——文件找不到时点明
                 if (tail_text.contains("No such file") || tail_text.contains("没有那个文件"))
                     && cmd_str.contains("tmp/")
                     && !cwd_tmp_is_session_tmp(cwd, &session_tmp_dir)
@@ -1528,7 +1537,7 @@ fn last_command_segment(cmd: &str) -> &str {
             None => match c {
                 '\\' => escaped = true,
                 '\'' | '"' => quote = Some(c),
-                '|' | ';' => start = i + 1,
+                '|' | ';' | '\n' => start = i + 1,
                 // 只认 &&；2>&1 / &> 里的 & 不是分隔符
                 '&' if cmd[i + 1..].starts_with('&') => start = i + 2,
                 _ => {}
@@ -2005,7 +2014,14 @@ mod tests {
         let result = dispatch(&db, "grep-miss", "exec",
             &json!({"command":"printf 'count=472\n'; grep missing /dev/null"}), Some(temp.path()));
         assert!(!result.success);
-        assert!(result.stderr.contains("count=472") && result.stderr.contains("末段检索退出 1"), "{}", result.stderr);
+        assert!(result.stderr.contains("count=472") && result.stderr.contains("组合命令退出 1"), "{}", result.stderr);
+        let short = dispatch(&db, "grep-miss", "exec",
+            &json!({"command":"false && grep -c missing /dev/null"}), Some(temp.path()));
+        assert!(!short.success && short.stderr.contains("检索也可能未执行"));
+        assert!(!short.stderr.contains("无匹配"));
+        let simple = dispatch(&db, "grep-miss", "exec",
+            &json!({"command":"grep -E 'missing|absent' /dev/null"}), Some(temp.path()));
+        assert!(!simple.success && simple.stderr.contains("可能无匹配"));
     }
 
     /// 事故同形：构建失败被 OR-list 吞掉，最后的端口探针返回 0。

@@ -1,3 +1,4 @@
+pub(crate) mod location;
 use std::collections::{hash_map::DefaultHasher, HashMap};
 use std::fs;
 use std::hash::{Hash, Hasher};
@@ -255,7 +256,11 @@ fn is_usable_skill_summary(summary: &str) -> bool {
     !normalized.is_empty() && normalized != "---"
 }
 
-fn front_matter_field<'a>(content: &'a str, key: &str) -> Option<String> {
+fn front_matter_field(content: &str, key: &str) -> Option<String> {
+    front_matter_value(content, key).map(|value| value.chars().take(160).collect())
+}
+
+fn front_matter_value<'a>(content: &'a str, key: &str) -> Option<&'a str> {
     let mut lines = content.lines().map(str::trim);
     if lines.next()? != "---" {
         return None;
@@ -269,7 +274,7 @@ fn front_matter_field<'a>(content: &'a str, key: &str) -> Option<String> {
         if let Some(value) = line.strip_prefix(prefix.as_str()) {
             let value = value.trim().trim_matches(['\"', '\'']).trim();
             if !value.is_empty() {
-                return Some(value.chars().take(160).collect());
+                return Some(value);
             }
         }
     }
@@ -568,8 +573,7 @@ pub(crate) fn load_searchable_skill_doc(
     name: &str,
     max_chars: usize,
 ) -> Option<String> {
-    db_skill_doc(db, name, max_chars)
-        .or_else(|| dirs.iter().find_map(|dir| load_skill_doc(dir, name, max_chars)))
+    location::load(db, dirs, name, max_chars)
 }
 
 /// 定位 skill 手册目录：优先已登记目录（register_app_skills_dir），
@@ -586,6 +590,7 @@ pub fn resolve_skills_dir() -> std::path::PathBuf {
 
 /// 按名称加载单个 skill 手册全文（角色白名单注入用），截断防爆。
 /// 返回 None 表示该 skill 不存在（白名单笔误时由调用方决定是否提示）。
+#[cfg(test)]
 pub fn load_skill_doc(skills_dir: &Path, name: &str, max_chars: usize) -> Option<String> {
     if name.is_empty() || name.contains(['/', '\\', ':']) || matches!(name, "." | "..") {
         return None;

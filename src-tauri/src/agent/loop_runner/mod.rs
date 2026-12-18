@@ -205,6 +205,12 @@ pub async fn run_tool_phase(
             if let Some(result) = request_metadata_result(&instruction_tool, context) {
                 return Ok(result);
             }
+            if crate::agent::child_reviewer::main_executor::needs_mcp_operation_checkpoint(inst) {
+                use crate::agent::checkpoint::{PendingToolCall, RecoveryPolicy};
+                checkpoint.prepare_tool(inst.clone(), context);
+                checkpoint.pending = Some(PendingToolCall::new(inst.clone(), RecoveryPolicy::HumanReview));
+                save_checkpoint(state.inner(), checkpoint)?;
+            }
             let pending = crate::agent::tools::view_image::PendingImageQueue::default();
             let result = crate::agent::child_reviewer::main_executor::tool(
                 &pending, state.inner(), parent_run_id, &program, inst, registry_state.inner(), interrupt_rx,

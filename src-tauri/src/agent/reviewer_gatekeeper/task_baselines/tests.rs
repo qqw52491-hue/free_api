@@ -272,6 +272,32 @@ fn initial_dirty_untracked_deletion_and_unusual_paths_are_compared() {
 }
 
 #[test]
+fn unchanged_preexisting_untracked_contents_are_not_opened_at_start_or_review() {
+    let f = Fixture::new();
+    let path = f.extra.join("unrelated-artifact.bin");
+    let file = std::fs::File::create(&path).unwrap();
+    file.set_len(64 * 1024 * 1024).unwrap();
+    file.set_times(std::fs::FileTimes::new()
+        .set_accessed(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000))).unwrap();
+    let accessed = std::fs::metadata(&path).unwrap().accessed().unwrap();
+    let baseline = GitBaseline::capture_at_run_start(&f.extra);
+    assert!(baseline.pre_dirty["unrelated-artifact.bin"].starts_with("stat:v1:"));
+    assert!(baseline.collect_git_diff(&f.extra).is_none());
+    assert_eq!(std::fs::metadata(&path).unwrap().accessed().unwrap(), accessed);
+
+    // A same-size overwrite is still selected as a changed review candidate.
+    let original = f.extra.join("existing.txt");
+    std::fs::write(&original, "old").unwrap();
+    let baseline = GitBaseline::capture_at_run_start(&f.extra);
+    // Avoid relying on filesystem subsecond resolution in the fixture.
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    std::fs::write(&original, "new").unwrap();
+    assert_eq!(baseline.collect_changed_file_paths(&f.extra, chrono::Utc::now()), vec!["existing.txt"]);
+    assert!(baseline.collect_git_diff(&f.extra).unwrap().0.contains("new"));
+    assert_eq!(std::fs::metadata(&path).unwrap().accessed().unwrap(), accessed);
+}
+
+#[test]
 fn empty_repository_detects_staged_changes_without_head() {
     let f = Fixture::new();
     let root = f.root.join("empty");
