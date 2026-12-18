@@ -83,7 +83,7 @@ const BUILTIN_TOOL_SPECS: &[BuiltinToolSpec] = &[
     },
     BuiltinToolSpec {
         name: "ask_human",
-        quick: "普通提问传 message，可附 form(kind,title,options?)。选择题用 form.options 数组，每项含 id、label。普通提问省略 params.kind",
+        quick: "普通提问传 message，可附 form(kind,title,options?)。选择题用 form.options 数组，每项含 id、label。普通提问省略 params.kind。回复编号按当次原题或选项 ID 对照",
         summary: "请求人类输入、选择或确认；form支持 single_select|multi_select|confirm|text|file_picker|custom_html",
         actions: &[
             "ask_human(message: string, kind?: plan_approval|stage_review_arbitration|final_review_takeover|manual_final_review_finding, form?: {kind, title, options?: [{id, label}]}) — 普通询问不授予审批。方案审批须明确指定 plan_approval；阶段争议可选人工仲裁，修复无需先仲裁",
@@ -93,9 +93,9 @@ const BUILTIN_TOOL_SPECS: &[BuiltinToolSpec] = &[
     },
     BuiltinToolSpec {
         name: "get_step_output",
-        quick: "按 output_id 回查工具原文，offset?、limit?，翻页沿用 next_offset",
+        quick: "按 output_id 回查工具原文（含 ask_human 问答），offset?、limit?，翻页沿用 next_offset",
         summary: "分页取回宿主已保存的工具回执；上游未返回、截断或采集失败而未保存的内容无法恢复。归档摘要是历史线索，具体事实可按 output_id 回查核实，不保证所有历史无损还原",
-        actions: &["get_step_output(output_id: string, branch_id?: string [批量回执中的原始分支 ID，选中后 offset 在分支内计数], offset?: number, limit?: number [默认 3000，最多 6000 字符], raw?: boolean) — has_more 为 true 且需要继续读取时，保持 output_id、分支及 raw 设置，用返回的 next_offset 作为下一页 offset。"],
+        actions: &["get_step_output(output_id: string, branch_id?: string [批量回执中的原始分支 ID，选中后 offset 在分支内计数], offset?: number, limit?: number [默认 3000，最多 6000 字符], raw?: boolean) — 旧版问答默认按唯一回执补原提问，raw=true 只读原回执。has_more 为 true 且需要继续读取时，保持 output_id、分支及 raw 设置，用返回的 next_offset 作为下一页 offset。"],
     },
     BuiltinToolSpec {
         name: "capability_search",
@@ -453,6 +453,8 @@ mod tests {
         }
         assert!(!menu.contains("add_platform(name: string"));
         assert!(!core.contains("完整子目标交接示例"));
+        assert!(core.contains("当次原题") && menu.contains("含 ask_human 问答"));
+        assert!(super::builtin_contract("get_step_output").unwrap().contains("旧版问答"));
         let fixed = estimate(&format!("{core}{menu}"));
         eprintln!("core={} menu={} fixed={fixed}", estimate(core), estimate(&menu));
         // 典型会话另有约 3.5K 目录和工作区信息。仅检查源码体积，不截断运行时内容。

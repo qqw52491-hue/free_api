@@ -180,10 +180,13 @@ pub(super) async fn dispatch_ask_human(
             ctx.checkpoint.git_destructive_mark_asked(&ask_msg);
         }
         ctx.checkpoint.wait_for_human(ask_msg.clone(), ctx.context);
-        if is_stage_arbitration || (is_plan_approval_kind && ctx.checkpoint.auto_plan_approval_pending) {
-            // wait_for_human clears prepared_instruction; keep the actual card so
-            // a restart can re-present the same approval with its decision semantics.
-            ctx.checkpoint.prepared_instruction = Some(inst.clone());
+        if let Some(form) = &final_form_val {
+            // wait_for_human 会清空指令。保存实际展示的卡片，以便重启后仍能还原选项。
+            let mut presented = inst.clone();
+            let mut params = inst.get_params();
+            params["form"] = form.clone();
+            presented.params = Some(params);
+            ctx.checkpoint.prepared_instruction = Some(presented);
         }
         save_checkpoint(ctx.state.inner(), ctx.checkpoint)?;
         crate::agent::advance_run_state(
@@ -208,7 +211,7 @@ pub(super) async fn dispatch_ask_human(
                 "type": "agent_paused",
                 "wait_id": &wait.id,
                 "message": ask_msg,
-                "form": final_form_val.unwrap_or(serde_json::Value::Null)
+                "form": &final_form_val
             }),
         )
         .ok();
@@ -256,7 +259,11 @@ pub(super) async fn dispatch_ask_human(
         if let Some(outcome) = &manual_review_outcome {
             ctx.context.add_host_feedback(outcome);
         }
-        ctx.context.add_error_feedback(&format!("【人类回复】{}", reply));
+        let reply_view = received_human_reply.then(|| {
+            let id = crate::agent::human_reply::exchange::Question::new(&ask_msg, final_form_val.as_ref())
+                .record(ctx.state.inner(), ctx.final_session_id, ctx.step_id, ctx.context, &inst.description, &reply);
+            json!({ "kind": "human_reply", "message_id": reply_message_id, "output_id": id })
+        });
         // 按钮是明确结构化操作；自由文本留给主模型正常下一轮理解。
         let explicit_plan = (received_human_reply && is_plan_approval_kind).then(|| parse_plan_approval_decision(&reply)).flatten();
         if let Some(approved) = explicit_plan {
@@ -285,18 +292,20 @@ pub(super) async fn dispatch_ask_human(
             AgentRunEvent::HumanReplyReceived,
         )?;
 
-        println!("▶️ [唤醒] 人类回复: {}", reply);
-
         ctx.app.emit_agent_log(
             &ctx.final_session_id,
-            format!("▶️ AI 已被唤醒，人类回复: {}", reply),
+            "▶️ AI 已结束等待人工回复。",
         )
         .ok();
 
-        // 伪造一个成功的执行结果，把人类的话当作工具输出返回给大模型
-        crate::agent::types::DispatchResult { view: reply_message_id.map(|id| json!({ "kind": "human_reply", "message_id": id })),
+        // 前端展示保留独立的回复气泡，问答已随检查点保存。
+        crate::agent::types::DispatchResult { view: reply_view,
             success: true,
-            stdout: manual_review_outcome.unwrap_or_else(|| format!("人类的回复是: {}", reply)),
+            stdout: if received_human_reply {
+                manual_review_outcome.unwrap_or_else(|| format!("人类的回复是: {}", reply))
+            } else {
+                reply
+            },
             stderr: String::new(),
             route: "ask_human_resolved".to_string(),
         }

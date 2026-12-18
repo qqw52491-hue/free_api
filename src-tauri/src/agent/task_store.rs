@@ -69,6 +69,23 @@ pub fn dispatch(
     dispatch_in_workspace(db, session_id, action, params_value, None)
 }
 
+// 读取与检索共用同一份投影，raw 模式保留原始回执和分页边界。
+fn output_for_model(
+    db: &DbState, session: &str, source: &Value, saved: String, raw: bool, branch: bool,
+) -> (String, bool, bool) {
+    if !raw {
+        if !branch && source["delegated_parent_reference"] != true {
+            if let Some(text) = crate::agent::human_reply::exchange::legacy_projection(db, session, source, &saved) {
+                return (text, true, true);
+            }
+        }
+        if let Some(text) = crate::agent::dispatcher::project_mcp_durable_output(&saved) {
+            return (text, true, false);
+        }
+    }
+    (saved, false, false)
+}
+
 pub fn dispatch_in_workspace(
     db: &DbState,
     session_id: &str,
@@ -122,14 +139,9 @@ pub fn dispatch_in_workspace(
             let branch = crate::agent::plan_tree::output::select_branch(&persisted, params_value)?;
             let selection = branch.as_ref().map(|branch| branch.selection.clone());
             let persisted = branch.map(|branch| branch.text).unwrap_or(persisted);
-            let projected = !raw_requested
-                && crate::agent::dispatcher::project_mcp_durable_output(&persisted).is_some();
-            let text = if projected {
-                crate::agent::dispatcher::project_mcp_durable_output(&persisted)
-                    .unwrap_or(persisted)
-            } else {
-                persisted
-            };
+            let (text, projected, legacy_question) = output_for_model(
+                db, session_id, &source, persisted, raw_requested, selection.is_some(),
+            );
             let offset = params_value
                 .get("offset")
                 .and_then(|v| v.as_u64())
@@ -159,7 +171,9 @@ pub fn dispatch_in_workspace(
                 "raw_output": sliced,
                 "has_more": offset.saturating_add(returned_chars) < total,
                 "projected": projected,
-                "notice": if projected {
+                "notice": if legacy_question {
+                    "旧版问答已按唯一 output_id 补入当次调用的提问参数。传 raw: true 查看仅含回复的原回执。"
+                } else if projected {
                     "该 output_id 为 MCP 证据包，默认返回模型可读投影；二进制/_meta/未投影字段在原始记录中，传 raw: true 可取回完整 JSON。若仍需证据，请先用关键词、文件路径、函数/符号或 diff hunk 缩小范围，再请求下一个最小片段。"
                 } else {
                     "工件回查按页返回。若仍需证据，请先用关键词、文件路径、函数/符号或 diff hunk 缩小范围，再请求下一个最小片段。"
@@ -192,14 +206,9 @@ pub fn dispatch_in_workspace(
             let branch = crate::agent::plan_tree::output::select_branch(&persisted, params_value)?;
             let selection = branch.as_ref().map(|branch| branch.selection.clone());
             let persisted = branch.map(|branch| branch.text).unwrap_or(persisted);
-            let projected = !raw_requested
-                && crate::agent::dispatcher::project_mcp_durable_output(&persisted).is_some();
-            let text = if projected {
-                crate::agent::dispatcher::project_mcp_durable_output(&persisted)
-                    .unwrap_or(persisted)
-            } else {
-                persisted
-            };
+            let (text, projected, legacy_question) = output_for_model(
+                db, session_id, &source, persisted, raw_requested, selection.is_some(),
+            );
 
             let lines: Vec<&str> = text.lines().collect();
             let lower_pattern = pattern.to_lowercase();
@@ -234,7 +243,9 @@ pub fn dispatch_in_workspace(
                 "effective_max_matches": max_matches,
                 "matches": matches,
                 "projected": projected,
-                "notice": if projected {
+                "notice": if legacy_question {
+                    "旧版问答已按唯一 output_id 补入当次调用的提问参数。传 raw: true 查看仅含回复的原回执。"
+                } else if projected {
                     "该 output_id 为 MCP 证据包，检索针对模型可读投影；二进制/_meta 不参与匹配，传 raw: true 可检索原始 JSON。"
                 } else {
                     "搜索结果已受预算限制。若命中过多，请使用更具体的函数名、路径、错误码或 diff hunk 再次定向检索。"

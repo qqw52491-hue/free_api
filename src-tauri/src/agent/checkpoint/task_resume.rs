@@ -125,7 +125,7 @@ impl AgentCheckpoint {
             self.resume_failed_task(context, reply);
         } else {
             if !reply.trim().is_empty() && reply != context.current_goal {
-                context.add_error_feedback(&format!("【人类回复】{}", reply));
+                context.add_host_feedback(&format!("【人类回复】{}", reply));
             }
             if self.phase == AgentPhase::WaitUser && self.pending.is_none()
                 && !self.waiting_for_gate_intervention()

@@ -255,3 +255,121 @@ fn reviewer_relation_retains_source_and_states_that_time_is_only_a_boundary() {
         .unwrap()
         .contains("not proof"));
 }
+
+#[test]
+fn human_exchange_keeps_original_numbers_long_form_reply_and_prefix() {
+    use crate::agent::human_reply::exchange::Question;
+    let (_guard, _outputs) = super::super::tests::IsolatedOutputs::new();
+    let db = db();
+    let mut ctx = SandwichContext::new("稳定系统提示".into(), "检查缓存".into());
+    ctx.add_host_feedback("早先的工具结果");
+    let before = ctx.assemble_messages();
+    let prefix_len = before
+        .iter()
+        .position(|m| m.content.as_str().unwrap().contains("早先的工具结果"))
+        .unwrap()
+        + 1;
+    let question = format!(
+        "{}\n5. npm 原始选项\n11. 不动\n回复编号即可",
+        "较长的开头".repeat(200)
+    );
+    let options: Vec<_> = (1..=11).map(|i| json!({
+        "id": i.to_string(), "label": format!("选项{i}"), "description": "详细说明".repeat(80)
+    })).collect();
+    let form = json!({"kind":"multi_select","title":"选择范围","options":options,
+                      "description":"说明".repeat(300),"html":"不进入提示","token":"不进入回执"});
+    let reply = format!("1 2 3 4 5 6 7\n{}\n末尾补充", "保留原回复".repeat(2200));
+    let id =
+        Question::new(&question, Some(&form)).record(&db, "s", 1, &mut ctx, "确认范围", &reply);
+    assert_ne!(id, "unknown_output_id");
+    let after = ctx.assemble_messages();
+    assert_eq!(json!(&before[..prefix_len]), json!(&after[..prefix_len]));
+    assert_eq!(after[prefix_len].role, "assistant");
+    let action: Value = serde_json::from_str(after[prefix_len].content.as_str().unwrap()).unwrap();
+    assert_eq!(action["params"]["message"], question);
+    assert_eq!(action["params"]["form"]["options"], form["options"]);
+    assert_eq!(action["params"]["form"]["description"], form["description"]);
+    assert!(!action.to_string().contains("不进入"));
+    assert_eq!(after[prefix_len + 1].role, "user");
+    let answer = after[prefix_len + 1].content.as_str().unwrap();
+    assert!(answer.ends_with(&reply) && answer.contains(&id));
+    assert_eq!(
+        after
+            .iter()
+            .filter(|m| m.content.as_str().unwrap().contains("末尾补充"))
+            .count(),
+        1
+    );
+    assert!(!json!(after).to_string().contains("格式或执行错误"));
+    ctx.add_host_feedback("下一轮");
+    assert_eq!(
+        json!(&after[..prefix_len + 2]),
+        json!(&ctx.assemble_messages()[..prefix_len + 2])
+    );
+    // 即使不再保留近期原文，仍可分页读回同一问答、按最初编号检索。
+    ctx.turns_history.clear();
+    let mut saved = String::new();
+    loop {
+        let page = call(
+            &db,
+            "get_step_output",
+            json!({"output_id":id,"offset":saved.chars().count()}),
+        );
+        saved.push_str(page["raw_output"].as_str().unwrap());
+        if page["has_more"] == false {
+            break;
+        }
+        assert_eq!(page["next_offset"], saved.chars().count());
+    }
+    assert!(saved.contains(&question) && saved.ends_with(&reply));
+    assert!(!saved.contains("不进入"));
+    let hits = call(
+        &db,
+        "search_step_output",
+        json!({"output_id":id,"pattern":"5. npm 原始选项"}),
+    );
+    assert_eq!(hits["total_matches"], 1);
+    assert!(
+        !task_store::dispatch(&db, "other", "get_step_output", &json!({"output_id":id})).success
+    );
+}
+
+#[test]
+fn human_exchange_legacy_projection_requires_exact_receipt_and_preserves_raw() {
+    let db = db();
+    let saved = "人类的回复是: 1 2 3 4 5 6 7";
+    for (run, id, label) in [("a", "oa", "npm"), ("b", "ob", "Codex")] {
+        put(&db, id, 1, run, 0);
+        let step = json!({"tool":"ask_human","params":{"message":format!("5. {label}")},
+                          "output_id":id,"status":"succeeded","output":saved});
+        let conn = db.0.lock().unwrap();
+        conn.execute(
+            "UPDATE agent_step_logs SET raw_output=?1 WHERE output_id=?2",
+            params![saved, id],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE agent_run_steps SET step_json=?1 WHERE run_id=?2",
+            params![step.to_string(), run],
+        )
+        .unwrap();
+    }
+    let get = |raw| call(&db, "get_output", json!({"output_id":"oa","raw":raw}));
+    assert_eq!(get(true)["raw_output"], saved);
+    let data = get(false);
+    assert_eq!(data["projected"], true);
+    assert_eq!(
+        data["raw_output"],
+        "【原提问】\n5. npm\n【人类回复】\n1 2 3 4 5 6 7"
+    );
+    assert_eq!(
+        call(
+            &db,
+            "grep_step_output",
+            json!({"output_id":"oa","pattern":"npm"})
+        )["total_matches"],
+        1
+    );
+    db.0.lock().unwrap().execute("UPDATE agent_run_steps SET step_json=json_set(step_json,'$.output_id','oa') WHERE run_id='b'",[]).unwrap();
+    assert_eq!(get(false)["raw_output"], saved);
+}

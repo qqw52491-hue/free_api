@@ -1090,29 +1090,35 @@ pub(super) async fn turn_main<'a, 'b>(
             .is_some_and(crate::agent::dispatcher::is_mcp_raw_results_view);
         let durable_output_text =
             crate::agent::dispatcher::take_tool_durable_output(&mut result, &model_output_text);
-        let output_id = crate::agent::run_trace::save_step_output_in_group(
-            state.inner(),
-            &final_session_id,
-            step_id,
-            &instruction.get_tool(),
-            &instruction.description,
-            outcome_str,
-            &durable_output_text,
-            crate::agent::work_history::WorkGroup::capture(&final_session_id, &context, step_id)
-                .as_ref(),
-        )
-        .unwrap_or_else(|e| {
-            eprintln!("⚠️ 无法保存 step_output: {}", e);
-            "unknown_output_id".to_string()
-        });
-        let observation = if instruction.parallel.is_some()
-            && matches!(result.route.as_str(), "plan_tree_success" | "plan_tree_failed" | "review:parallel")
-        {
-            &final_stdout
+        // ask_human 在解除等待、消费聊天消息时已把完整问答落盘并追加历史。
+        let output_id = if let Some(id) = crate::agent::human_reply::exchange::recorded_id(&result) {
+            id
         } else {
-            finish_observation.unwrap_or(&model_output_text)
+            let output_id = crate::agent::run_trace::save_step_output_in_group(
+                state.inner(),
+                &final_session_id,
+                step_id,
+                &instruction.get_tool(),
+                &instruction.description,
+                outcome_str,
+                &durable_output_text,
+                crate::agent::work_history::WorkGroup::capture(&final_session_id, &context, step_id)
+                    .as_ref(),
+            )
+            .unwrap_or_else(|e| {
+                eprintln!("⚠️ 无法保存 step_output: {}", e);
+                "unknown_output_id".to_string()
+            });
+            let observation = if instruction.parallel.is_some()
+                && matches!(result.route.as_str(), "plan_tree_success" | "plan_tree_failed" | "review:parallel")
+            {
+                &final_stdout
+            } else {
+                finish_observation.unwrap_or(&model_output_text)
+            };
+            context.add_step(&instruction, observation, &output_id, step_id);
+            output_id
         };
-        context.add_step(&instruction, observation, &output_id, step_id);
         let dedup = deduplicate_mcp_output(
             state.inner(),
             &final_session_id,

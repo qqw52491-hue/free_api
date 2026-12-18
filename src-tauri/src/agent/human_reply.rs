@@ -1,4 +1,5 @@
 //! 回复含义由主模型在正常下一轮判断；宿主只核对回复来源、操作范围和版本。
+pub(crate) mod exchange;
 use crate::agent::{
     checkpoint::{AgentCheckpoint, PlanPhase},
     context::SandwichContext,

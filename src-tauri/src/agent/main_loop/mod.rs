@@ -268,7 +268,7 @@ pub(crate) async fn run_agent_main_loop_in_workspace_inner(
         run_id: &run_id,
     };
     // Resolve task identity and frozen review routing before building the tool/role context.
-    let existing_checkpoint = load_checkpoint(state.inner(), &final_session_id)?;
+    let mut existing_checkpoint = load_checkpoint(state.inner(), &final_session_id)?;
     let is_resuming_existing = !crate::agent::conversation::should_start_new_turn(
         existing_checkpoint.as_ref(), task_start_mode,
     )?;
@@ -518,7 +518,7 @@ pub(crate) async fn run_agent_main_loop_in_workspace_inner(
             }
         }
     };
-    if let Some(cursor) = goal_message {
+    if let Some(cursor) = goal_message.as_ref() {
         let conn = state.0.lock().map_err(|error| error.to_string())?;
         if let Err(error) = conn.execute(
             "UPDATE agent_run_traces SET goal_message_id=?1 WHERE id=?2 AND session_id=?3",
@@ -646,6 +646,10 @@ pub(crate) async fn run_agent_main_loop_in_workspace_inner(
         }
         _ => {}
     }
+    let resumed_question = existing_checkpoint.as_mut().filter(|_| is_resuming_existing)
+        .and_then(|cp| crate::agent::human_reply::exchange::Question::resume(
+            cp, &mut context, goal_message.as_ref(),
+        ));
     let entry_history = crate::agent::conversation::history_for_entry(
         state.inner(), &final_session_id, existing_checkpoint.as_ref(),
     )?;
@@ -689,7 +693,11 @@ pub(crate) async fn run_agent_main_loop_in_workspace_inner(
             }
             // 门禁卡片的回复由下方专用恢复分支处理，避免再作为普通回复注入。
             let gate_reply = matches!(task_start_mode, Some(crate::agent::conversation::TaskStartMode::GateReply(_)));
-            cp.restore_task_for_entry(&mut context, if gate_reply { "" } else { &goal });
+            cp.restore_task_for_entry(&mut context, if gate_reply || resumed_question.is_some() { "" } else { &goal });
+            if let Some(question) = resumed_question {
+                question.record(state.inner(), &final_session_id, cp.step_id, &mut context, "恢复后的人工问答", &goal);
+                cp.refresh_context(&context);
+            }
             match cp.retire_interrupted_plan_wait(state.inner(), &run_id, &mut context) {
                 Ok(true) => {
                     let _ = app.emit_agent_log(
@@ -1429,8 +1437,15 @@ pub(crate) async fn run_agent_main_loop_in_workspace_inner(
                     .await?;
                     return Ok(());
                 }
-                None => ("人类未回复，通道异常关闭".to_string(), None),
+                None => {
+                    context.add_host_feedback("人工确认通道已关闭，未收到用户回复。");
+                    (String::new(), None)
+                },
             };
+            let exchange_id = (!reply.is_empty() || recovery_reply_id.is_some()).then(|| {
+                crate::agent::human_reply::exchange::Question::new(&reason, None)
+                    .record(state.inner(), &final_session_id, checkpoint.step_id, &mut context, "恢复后的人工确认", &reply)
+            });
             if let Some(reply_id) = recovery_reply_id {
                 let recovery_step = json!({
                     "id": checkpoint.step_id,
@@ -1443,6 +1458,7 @@ pub(crate) async fn run_agent_main_loop_in_workspace_inner(
                     "plan_title": context.active_plan_title().map(str::to_string).unwrap_or_else(|| crate::agent::context::types::clip_plan_title(&goal)),
                     "status": "succeeded",
                     "output": format!("人类的回复是: {}", reply),
+                    "output_id": exchange_id,
                     "view": { "kind": "human_reply", "message_id": reply_id },
                     "timestamp": Utc::now().timestamp_millis(),
                 });
@@ -1456,7 +1472,6 @@ pub(crate) async fn run_agent_main_loop_in_workspace_inner(
                     eprintln!("[run-trace] 无法追加恢复确认步骤: {error}");
                 }
             }
-            context.add_error_feedback(&format!("【checkpoint 恢复后的人工确认】{}", reply));
             checkpoint.begin_planning(checkpoint.step_id, &context);
             crate::agent::checkpoint::save_checkpoint_and_claim_chats(
                 state.inner(),

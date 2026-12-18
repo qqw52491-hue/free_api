@@ -745,9 +745,9 @@ mod tests {
     /// 序列化所有触碰 outputs 目录的用例：env 覆盖是进程全局的，
     /// 并行测试须排队并各自持有独立临时目录，互不扫到对方 blob。
     static OUTPUTS_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    struct IsolatedOutputs(std::path::PathBuf);
+    pub(super) struct IsolatedOutputs(std::path::PathBuf);
     impl IsolatedOutputs {
-        fn new() -> (std::sync::MutexGuard<'static, ()>, Self) {
+        pub(super) fn new() -> (std::sync::MutexGuard<'static, ()>, Self) {
             let guard = OUTPUTS_TEST_LOCK.lock().unwrap();
             let dir = std::env::temp_dir().join(format!(
                 "frc_outputs_{}_{}",

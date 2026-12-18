@@ -391,3 +391,61 @@ fn acknowledge_chat_claims_recovery_reply_atomically_on_save() {
     // 已确认且已提交：后续入口恢复不会重放该回答
     assert!(history_for_entry(&db, "s", Some(&cp)).unwrap().messages.is_empty());
 }
+
+#[test]
+fn human_exchange_restart_restores_card_once_and_keeps_unrelated_messages() {
+    use crate::agent::human_reply::exchange::Question;
+    let db = db();
+    db.0.lock().unwrap().execute_batch(
+        "CREATE TABLE agent_step_logs(output_id TEXT PRIMARY KEY,session_id TEXT,step_id INTEGER,raw_output TEXT,created_at TEXT);"
+    ).unwrap();
+    begin_turn(&db, "s", "m", "检查缓存").unwrap();
+    let ctx = enter(&db, None, "检查缓存");
+    let mut cp = checkpoint(&ctx);
+    let q = format!("{}\n5. npm", "原始提问".repeat(280));
+    cp.wait_for_human(q.clone(), &ctx);
+    let form = json!({"kind":"multi_select","title":"范围","options":[{"id":"5","label":"npm"}]});
+    cp.prepared_instruction = Some(
+        serde_json::from_value(json!({
+            "tool":"ask_human","params":{"message":q,"form":form}
+        }))
+        .unwrap(),
+    );
+    let mut cp: AgentCheckpoint = serde_json::from_value(json!(cp)).unwrap();
+    append_human_intervention(&db, "s", "未消费补充").unwrap();
+    let cursor = append_human_intervention(&db, "s", "选 5").unwrap();
+    let mut resumed = SandwichContext::new("SYS".into(), "选 5".into());
+    let question = Question::resume(&mut cp, &mut resumed, Some(&cursor)).unwrap();
+    let incoming = history_for_entry(&db, "s", Some(&cp)).unwrap();
+    resumed.turns_history = incoming.messages;
+    resumed.conversation_cursor = incoming.cursor;
+    cp.restore_task_for_entry(&mut resumed, "");
+    let id = question.record(
+        &db,
+        "s",
+        cp.step_id,
+        &mut resumed,
+        "恢复后的人工问答",
+        "选 5",
+    );
+    cp.refresh_context(&resumed);
+    assert!(resumed.pending_claim_chat_ids.contains(&cursor.id));
+    assert_eq!(exact_count(&resumed, "未消费补充"), 1);
+    let mut next = SandwichContext::new("SYS".into(), "下轮".into());
+    cp.restore_context(&mut next);
+    let messages = next.assemble_messages();
+    let text = json!(messages).to_string();
+    assert_eq!(text.matches("选 5").count(), 1);
+    assert!(!text.contains("格式或执行错误"));
+    let ask = messages.iter().find(|m| m.role == "assistant").unwrap();
+    let action: serde_json::Value = serde_json::from_str(ask.content.as_str().unwrap()).unwrap();
+    assert_eq!(action["params"], json!({"message":q,"form":form}));
+    assert!(crate::agent::run_trace::get_step_output(&db, "s", &id)
+        .unwrap()
+        .contains(&q));
+    assert!(history_for_entry(&db, "s", Some(&cp))
+        .unwrap()
+        .messages
+        .is_empty());
+    assert!(Question::resume(&mut cp, &mut next, None).is_none());
+}
