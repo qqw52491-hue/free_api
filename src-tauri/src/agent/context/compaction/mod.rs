@@ -623,6 +623,15 @@ impl SandwichContext {
         self.contract_rules_emitted = false;
         // 🌟 纪元换代：将 epoch 基线刷新为当前最新的 system_prompt，
         // 后续轮次以全新 M0 为锚点，先前在历史中追加的"规约更新事件"已被归档压缩收敛。
+        // 归档后 M0 已含最新配置，保留区中旧更新不能再覆盖新规约。
+        self.turns_history.retain(|m| {
+            let event = m.content.as_str().and_then(|s| s.strip_prefix("【系统能力/规约更新事件】\n"));
+            m.role != "user" || !event.is_some_and(|s| {
+                s.starts_with("以下为相对顶部系统规约的完整差异") ||
+                s.starts_with("已恢复本周期顶部系统规约") ||
+                s.starts_with("检测到项目规约或能力配置已发生变更")
+            })
+        });
         if let Some(prompt) = self.next_epoch_system_prompt.take() {
             self.system_prompt = prompt;
         }

@@ -528,7 +528,7 @@ pub(crate) async fn run_triage<R: tauri::Runtime>(
             "{material}\n【可选审查角色】{reviewer_list}\n【可选 Skill】\n{skill_index_text}\n请输出分流判决 JSON。",
         ),
         EntryTriage::Conversation { goal, scope_manifest, recent_context } => format!(
-        "【任务目标】\n{}\n\n【可操作文件边界 / 作用域清单】\n{}\n\n【可派发的审查角色清单】\n{}\n\n【可选 Skill 目录】（name: 触发面；仅可从中选择）\n{}\n\n【最近对话背景】（供判断「修复被否定 / 任务延续」等证据；可为空）\n{}\n\n请输出分流判决 JSON。",
+        "【任务目标】\n{}\n\n【可操作文件边界 / 作用域清单】\n{}\n\n【可派发的审查角色清单】\n{}\n\n【可选 Skill 目录】（name: 触发面；仅可从中选择）\n{}\n\n【最近对话背景】（本轮之前的聊天节选，供判断任务延续或用户纠正。以本次任务目标为准，可为空）\n{}\n\n请输出分流判决 JSON。",
         goal,
         if scope_manifest.trim().is_empty() { "（无作用域信息）" } else { scope_manifest },
         reviewer_list,

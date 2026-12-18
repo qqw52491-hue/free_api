@@ -511,7 +511,7 @@ async fn ordinary_child_branches_from_the_actual_dispatch_and_keeps_full_fallbac
         assert_eq!(request["messages"][1]["content"], format!("【任务目标】\n{full_goal}"));
         assert_eq!(request["messages"].as_array().unwrap().last().unwrap()["content"], crate::agent::utils::llm_client::FINAL_JSON_OUTPUT_ANCHOR);
     }
-    let _ = std::fs::remove_file(format!("agent_logs/{session}__triage.json"));
+    let _ = std::fs::remove_file(format!("agent_logs/{session}__triage.jsonl"));
 }
 
 #[tokio::test]
@@ -1009,7 +1009,7 @@ async fn reviewer_receives_executor_pixels_in_first_http_request_only() {
         .unwrap();
         reviewer.pending_view_images.clear();
     }
-    let log_path = std::path::PathBuf::from("agent_logs").join(format!("{session}.json"));
+    let log_path = std::path::PathBuf::from("agent_logs").join(format!("{session}.jsonl"));
     let logged = std::fs::read_to_string(&log_path).unwrap();
     std::fs::remove_file(log_path).unwrap();
     assert!(logged.contains("审查附图已省略") && !logged.contains(data));
@@ -1022,4 +1022,20 @@ async fn reviewer_receives_executor_pixels_in_first_http_request_only() {
         .any(|m| m["content"][1]["image_url"]["url"] == data));
     assert!(requests[0]["messages"].to_string().contains("step=88"));
     assert!(!requests[1].to_string().contains(data));
+}
+
+#[tokio::test]
+async fn truncated_candidate_is_not_sent_on_the_next_http_request() {
+    let f = Fixture::new(vec![
+        response(&"unfinished-command".repeat(500), Some("length")),
+        response(&read("evidence.txt"), Some("stop")),
+    ]).await;
+    f.run().await.unwrap();
+    let requests = f.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    let original = requests[0]["messages"].as_array().unwrap();
+    let repaired = requests[1]["messages"].as_array().unwrap();
+    assert!(repaired.starts_with(original));
+    assert!(!requests[1].to_string().contains("unfinished-command"));
+    assert!(requests[1].to_string().contains("output_incomplete"));
 }

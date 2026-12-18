@@ -145,26 +145,27 @@ impl DurableAgentContext {
             return;
         };
         context.epoch_system_prompt = Some(baseline.clone());
-        if baseline == &context.system_prompt {
-            return;
-        }
-        let incoming = std::mem::replace(&mut context.system_prompt, baseline.clone());
-        if incoming.trim().is_empty() {
-            return;
-        }
-        let diff = generate_prompt_diff_summary(baseline, &incoming);
-        context.next_epoch_system_prompt = Some(incoming);
-        if diff.is_empty() {
-            return;
-        }
         const HEADER: &str = "【系统能力/规约更新事件】\n";
-        let event = format!(
-            "{HEADER}检测到项目规约或能力配置已发生变更，最新变更如下：\n{diff}\n(已写入当前会话历史流，本会话自此步起遵循最新规约)"
-        );
         let last = context.turns_history.iter().rev()
             .filter(|m| m.role == "user")
             .filter_map(|m| m.content.as_str())
             .find(|s| s.starts_with(HEADER));
+        if context.system_prompt.trim().is_empty() {
+            context.system_prompt = baseline.clone();
+            return;
+        }
+        let event = if baseline == &context.system_prompt {
+            if last.is_none() { return; }
+            format!("{HEADER}已恢复本周期顶部系统规约，之前的规约更新事件已失效。")
+        } else {
+            let incoming = std::mem::replace(&mut context.system_prompt, baseline.clone());
+            let mut diff = generate_prompt_diff_summary(baseline, &incoming);
+            if diff.is_empty() {
+                diff = format!("规约顺序或格式变化，当前全文如下：\n{incoming}");
+            }
+            context.next_epoch_system_prompt = Some(incoming);
+            format!("{HEADER}以下为相对顶部系统规约的完整差异，取代此前更新事件。\n{diff}")
+        };
         if last != Some(event.as_str()) {
             context.turns_history.push(ChatMessage {
                 role: "user".into(),
@@ -320,32 +321,23 @@ pub(crate) fn generate_prompt_diff_summary(old_p: &str, new_p: &str) -> String {
         return String::new();
     }
 
-    let cap = 15;
     let mut parts = Vec::new();
 
     if !added.is_empty() {
-        let shown = added.len().min(cap);
-        let mut block = added[..shown]
+        let block = added
             .iter()
             .map(|l| format!("  + {}", l))
             .collect::<Vec<_>>()
             .join("\n");
-        if added.len() > cap {
-            block.push_str(&format!("\n  ... 及其余 {} 处新增", added.len() - cap));
-        }
         parts.push(format!("【新增/变更规约】\n{}", block));
     }
 
     if !removed.is_empty() {
-        let shown = removed.len().min(cap);
-        let mut block = removed[..shown]
+        let block = removed
             .iter()
             .map(|l| format!("  - {}", l))
             .collect::<Vec<_>>()
             .join("\n");
-        if removed.len() > cap {
-            block.push_str(&format!("\n  ... 及其余 {} 处移除", removed.len() - cap));
-        }
         parts.push(format!("【已移除规约】\n{}", block));
     }
 

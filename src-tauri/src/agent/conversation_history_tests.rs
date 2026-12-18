@@ -449,3 +449,77 @@ fn human_exchange_restart_restores_card_once_and_keeps_unrelated_messages() {
         .is_empty());
     assert!(Question::resume(&mut cp, &mut next, None).is_none());
 }
+
+#[test]
+fn triage_uses_prior_chat_rows_and_excludes_current_by_id() {
+    let db = db();
+    begin_turn(&db, "s", "m", "最早的消息").unwrap();
+    complete_turn(&db, "s", "m", "正式回答一").unwrap();
+    append_human_intervention(&db, "s", "同样的要求").unwrap();
+    complete_turn(&db, "s", "m", &"甲".repeat(900)).unwrap();
+    append_human_intervention(&db, "s", "补充").unwrap();
+    begin_turn(&db, "other", "m", "无关会话").unwrap();
+    let current = begin_turn_for_run(&db, "s", "m", "同样的要求", "run").unwrap();
+    append_human_intervention(&db, "s", "晚到消息").unwrap();
+    let history = triage_history(&db, "s", &current).unwrap();
+    assert_eq!(history,format!("assistant: 正式回答一\n---\nuser: 同样的要求\n---\nassistant: {}…（节选）\n---\nuser: 补充","甲".repeat(800)));
+    assert!(triage_history(&db, "other", &current).unwrap().is_empty());
+}
+
+#[test]
+fn changed_goal_is_labeled_once_without_rewriting_the_starting_prefix() {
+    let db = db();
+    begin_turn(&db, "s", "m", "早上好").unwrap();
+    let mut original = enter(&db, None, "早上好");
+    original.add_host_feedback("固定起点");
+    let before = original.assemble_messages();
+    let cp = checkpoint(&original);
+    complete_turn(&db, "s", "m", "早").unwrap();
+    let current = begin_turn_for_run(&db, "s", "m", "只查磁盘", "r2").unwrap();
+    let mut incoming = history_for_entry(&db, "s", Some(&cp)).unwrap();
+    incoming.mark_new_goal(&current);
+    let mut next = SandwichContext::new("SYS".into(), "只查磁盘".into());
+    next.turns_history = incoming.messages;
+    cp.data.inherit_filling_into(&mut next);
+    let after = next.assemble_messages();
+    assert_eq!(json!(&before[..3]), json!(&after[..3]));
+    assert_eq!(exact_count(&next, "【本轮用户目标】\n只查磁盘"), 1);
+    assert_eq!(json!(after).to_string().matches("只查磁盘").count(), 1);
+    assert!(json!(after)
+        .to_string()
+        .contains("顶部【任务目标】为历史起点"));
+    next.turns_history.clear();
+    assert!(json!(next.assemble_messages())
+        .to_string()
+        .contains("只查磁盘"));
+}
+
+#[test]
+fn unchanged_stage_notice_survives_resume_and_reappears_after_compaction() {
+    let mut ctx = SandwichContext::new("sys".into(), "goal".into());
+    let mut settings = crate::agent::stage_settings::StageSettings::default();
+    ctx.stage_notice = Some(settings.prompt());
+    ctx.ensure_rule_events();
+    ctx.add_host_feedback("其他提示");
+    let before = json!(ctx.turns_history);
+    let cp = checkpoint(&ctx);
+    cp.restore_context(&mut ctx);
+    ctx.ensure_rule_events();
+    assert_eq!(before, json!(ctx.turns_history));
+    for value in [Some(false), None] {
+        settings.stage_review = value;
+        ctx.stage_notice = Some(settings.prompt());
+        ctx.ensure_rule_events();
+        ctx.ensure_rule_events();
+    }
+    assert_eq!(
+        json!(ctx.turns_history)
+            .to_string()
+            .matches("宿主固定环节配置")
+            .count(),
+        3
+    );
+    ctx.turns_history.clear();
+    ctx.ensure_rule_events();
+    assert_eq!(ctx.turns_history.len(), 1);
+}

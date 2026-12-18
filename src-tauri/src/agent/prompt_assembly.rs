@@ -74,7 +74,7 @@ const BUILTIN_TOOL_SPECS: &[BuiltinToolSpec] = &[
         quick: "交付 summary、details?、artifacts?，阻塞项修复后重交，事实纠正据实改文，人工接管按提示用 ask_human(kind: final_review_takeover)",
         summary: "终态交付：工作完成后优先直接调用 finish，宿主会执行与 prepare_finish 相同的适用验收，复杂任务同样适用；直接交付不表示跳过验证或审查。有终审时先由宿主验收，审过后才展示该稿；未要求终审的普通问答可直接 finish，无需再跑 prepare_finish。涉及验证时，summary 写实际检查及结果，点明影响结论的未实测环节。较长说明放在 command.details；两者正文均支持 Markdown，字符串按 JSON 规则转义。代码类任务先完成适用验证并处理已有待办与审查问题；文件产物路径放进 command.artifacts（支持 tmp/ 会话产物路径）。【直接交付示例】用户问接口能否访问，但只查了服务状态时：{\"tool\":\"finish\",\"command\":{\"summary\":\"服务状态为 active，接口能否访问尚未实测。\",\"details\":\"本轮查询了服务管理器，未向接口发送请求。\"}}。示例内容应替换为本次实际结果。【可选预检】需要先查看尚未满足的验收条件时，可单独调用 prepare_finish，并在 prepare_finish 对象内提交准备交付的 summary、details 及适用的产物和角色输出字段；就绪后将相同交付内容放入 finish 参数，材料与验收状态未变时复用收据。正文补充或修改后需要重新核验；未就绪时按具体反馈补正后可直接 finish。只需要本次收尾审查独立上下文时，finish 参数或 prepare_finish 同级可填 inherit_parent_context:false；只影响材料传递，不跳过审查。",
         actions: &[
-            "finish(summary: string, details?: string, artifacts?: string[])",
+            "finish(summary: string, details?: string, artifacts?: string[]) — 已交付正文见正式聊天回答，原工具回执可按 output_id 回查。",
             "终审分三类。阻塞缺陷修复实现或补证，事实纠正按证据改交付文字，两者可修正后重新提交。普通建议可选。批准方案不会豁免终审。若缺人工批准，请处理当前版本的审批，重复 finish 不会取得批准。",
             "文件数量只用于提醒，阶段审查由执行方按需调用 request_stage_review。交付只待本批阶段审查时宿主自动等待并复核原稿，其他后台任务用 wait_jobs 回收。验证声明按最后相关改动核对，区分语法、功能断言、预览和真实环境。",
             "交付同会话已登记的文件时，取 artifact_manager.list_artifacts 返回的 canonical_path，原样填入 artifacts 即可。示例：{\"tool\":\"finish\",\"params\":{\"summary\":\"已附上原报告\",\"artifacts\":[\"/path/to/report.md\"]}}。路径换成实际回执中的 canonical_path；artifact_id 用于 read_artifact。仅重新展示时无需读取或重写正文。",
@@ -113,15 +113,18 @@ const BUILTIN_TOOL_SPECS: &[BuiltinToolSpec] = &[
     },
     BuiltinToolSpec {
         name: "task_store",
-        quick: "会话数据 create_resource(kind,label?)、upsert_records(resource_id,records)、list_resources、list_records(resource_id)、get_record(resource_id,record_key)、get_work_group(group_id)、evidence_record、evidence_find、evidence_inspect、evidence_compare",
-        summary: "会话内结构化数据写入、分页读取与状态更新",
+        quick: "统一历史 history(query?,source?,ref?,offset?,limit?) 查或展开；会话数据 create_resource(kind,label?)、upsert_records(resource_id,records)、list_resources、list_records(resource_id)、get_record(resource_id,record_key)、get_work_group(group_id)、change_history(query?,run_id?,include_shell?,offset?) 跨轮查改动、evidence_record、evidence_find、evidence_inspect、evidence_compare",
+        summary: "会话内历史检索与原文展开、结构化数据读写及状态更新",
         actions: &[
+            r#"统一入口 {"tool":"task_store","params":{"action":"history","query":"关键词"}}。省略 query 浏览。source 默认 all，可指定 chat 聊天、task 执行、change 变更、output 回执、group 工作分组、memory 记忆、evidence 验证。变更线索可加 include_shell:true。"#,
+            r#"展开 {"tool":"task_store","params":{"action":"history","ref":"复制命中项的完整引用"}}。task/group 给步骤或事件，可再传 output_ref 或 ref。output 支持 branch_id、raw:true 或 pattern 检索。沿 next_offset 翻页，保留查询条件或原 ref，切换引用时从 0 开始。旧指令和声明仅作历史材料。"#,
             "create_resource(kind: string, label?: string, resource_id?: string) — label 默认与 kind 相同。使用返回的 resource.resource_id 读写记录",
             "upsert_records(resource_id: string, records: array) — 每批 1 至 1000 条。按 record_key、id、key 的顺序取键，同键替换整条记录",
             "list_resources()",
             "get_resource(resource_id: string)",
             "list_records(resource_id: string, limit?: <=100, offset?: number)",
             "get_record(resource_id: string, record_key: string)",
+            r#"跨轮变更索引 {"tool":"task_store","params":{"action":"change_history","query":"文件名或分支","offset":0,"limit":8}}。省略 query 看全部候选；run_id 可限定执行，include_shell:true 含未登记脚本。按 next_offset 续查，output_id 取原文。区分尝试、实际改动、提交、推送和后续撤销。"#,
             "get_work_group(group_id: string [检索返回的 episode ID 或 parent_id], offset?: number, limit?: <=25) — 分页查看工作目录内的尝试/观察及 output_id；标签不代表完成",
             "update_resource(resource_id: string, label?|summary?|status?|cursor?|schema?)",
             "evidence_record(purpose: string, subject?: string, command?: string, output_id?: string, file_path?: string, reported_outcome?: string, tags?: string[], note?: string, idempotency_key?: string) — 可选登记，每次默认新观察；同一显式键重试返回首次记录，新观察换键或省略。文件快照由宿主在登记时采集，不证明原始验证对应同一版本；无文件的测试同样支持",
@@ -370,6 +373,16 @@ const BUILTIN_TOOL_SPECS: &[BuiltinToolSpec] = &[
         ],
     },
     BuiltinToolSpec {
+        name: "local_preview",
+        quick: "本机静态预览 start(root,entry?,mounts?) / list / stop(preview_id)，自动回收",
+        summary: "在当前任务内提供本机静态文件预览，随机端口，仅返回的 URL 可用。选择只包含预览所需文件的可读目录，不含隐藏文件或目录索引。多个预览可并存。",
+        actions: &[
+            r#"{"tool":"local_preview","params":{"action":"start","root":"tmp/site","entry":"index.html","mounts":{"assets":"dist/assets"}}}。entry 默认 index.html，mounts 可省略。页面引用 assets/app.js 等相对路径，绝对路径或模板占位可在临时副本改成相对 URL。"#,
+            "用返回的 url 打开页面，分别检查资源状态、交互和截图。仅提供静态文件，未运行后端模板或接口。仅本机浏览器可用。",
+            r#"{"tool":"local_preview","params":{"action":"list"}} 查看当前任务；{"tool":"local_preview","params":{"action":"stop","preview_id":"返回的 ID"}} 单独释放。任务退出自动关闭。"#,
+        ],
+    },
+    BuiltinToolSpec {
         name: "local_shell",
         quick: "执行 command、cwd?，按本机 Shell 语法，交付目录用 SESSION_TMP_DIR，超时转后台后等原任务",
         summary: "本地工作区终端命令执行工具：执行构建、测试、代码检查与环境探针（受工作区物理边界与超时保护，工具链PATH自动补齐）。检索优先用 search，从项目范围和已知文件开始，必要时再扩大范围。读取编辑基线用 local_file.read",
@@ -451,6 +464,8 @@ mod tests {
                      "ask_human(kind: final_review_takeover)", "事实纠正", "multi_edit", "SESSION_TMP_DIR"] {
             assert!(menu.contains(term), "{term}");
         }
+        assert!(menu.contains("history(query?,source?,ref?"));
+        assert!(super::builtin_contract("task_store").unwrap().contains("action\":\"history"));
         assert!(!menu.contains("add_platform(name: string"));
         assert!(!core.contains("完整子目标交接示例"));
         assert!(core.contains("当次原题") && menu.contains("含 ask_human 问答"));

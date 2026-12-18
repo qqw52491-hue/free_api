@@ -1935,8 +1935,8 @@ mod finish_review_regression_tests {
         let path = std::env::current_dir()
             .unwrap()
             .join("agent_logs")
-            .join(format!("{session_id}__finish-review.json"));
-        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+            .join(format!("{session_id}__finish-review.jsonl"));
+        serde_json::Value::Array(crate::agent::utils::exchange_logs::read(&path).unwrap())
     }
 
     fn rejected_alias_response() -> serde_json::Value {

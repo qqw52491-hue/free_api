@@ -517,3 +517,49 @@ async fn disabled_final_review_discloses_stage_issues_without_internal_receipts(
     assert_eq!(cp.stage_handoff().join("\n"), internal);
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn committed_delivery_keeps_receipt_and_imports_the_official_reply_once() {
+    use crate::agent::conversation::{begin_turn_for_run, history_for_entry};
+    let db = db();
+    let mut c = context();
+    c.conversation_cursor = Some(begin_turn_for_run(&db, "s", "m", "goal", "run").unwrap());
+    let mut cp = AgentCheckpoint::new("s".into(), &c);
+    cp.pending_finalization = Some(ready(&c, &cp));
+    let steps =
+        [json!({"status":"succeeded","tool":"finish","output":"done","output_id":"receipt-42"})];
+    commit_completed_run(
+        &db,
+        &mut cp,
+        &mut c,
+        "run",
+        "s",
+        std::path::Path::new("/tmp"),
+        "goal",
+        &steps,
+        "done",
+        "m",
+    )
+    .unwrap();
+    assert!(json!(cp.data.turns_history)
+        .to_string()
+        .contains("receipt-42"));
+    begin_turn_for_run(&db, "s", "m", "下一步", "run2").unwrap();
+    let mut incoming = history_for_entry(&db, "s", Some(&cp)).unwrap();
+    let mut next = SandwichContext::new("system".into(), "下一步".into());
+    next.turns_history = std::mem::take(&mut incoming.messages);
+    next.conversation_cursor = incoming.cursor;
+    cp.data.inherit_filling_into(&mut next);
+    assert_eq!(
+        json!(next.assemble_messages())
+            .to_string()
+            .matches("done")
+            .count(),
+        1
+    );
+    let cp2 = AgentCheckpoint::new("s".into(), &next);
+    assert!(history_for_entry(&db, "s", Some(&cp2))
+        .unwrap()
+        .messages
+        .is_empty());
+}

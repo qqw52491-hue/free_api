@@ -55,6 +55,14 @@ pub(crate) fn commit_completed_run(
         block.reset_review_retries();
     }
     candidate_context.block_manager.advance_to_next();
+    // 只在事务候选中追加交付引用。下一轮通过聊天游标读取一次正式正文（含披露）。
+    if let Some(step) = run_trace_steps.last().filter(|step| step["status"] == "succeeded") {
+        let mut notice = format!("【已交付】run_id: {run_id}");
+        if let Some(id) = step["output_id"].as_str().filter(|id| !id.is_empty() && *id != "unknown_output_id") {
+            notice.push_str(&format!("\noutput_id: {id}"));
+        }
+        candidate_context.add_host_feedback(&notice);
+    }
     candidate.mark_done(&candidate_context);
     // 当前收据来自本轮评估；不能再用指令里的未规范化副本覆盖已验收正文。
     let finish_payload = receipt.finish_payload.clone();

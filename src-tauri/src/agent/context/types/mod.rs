@@ -397,6 +397,9 @@ pub struct SandwichContext {
     /// 历史，尾部状态卡此后只携带首行摘要+版本指针，削减每轮全量重发。
     #[serde(default)]
     pub last_persisted_summary: Option<String>,
+    /// 当前执行器的固定环节说明。每次入口按实际配置重建，审查子执行器使用专属说明。
+    #[serde(skip)]
+    pub(crate) stage_notice: Option<String>,
     /// 写入后验证的完整规则文案是否已作为一次性历史事件注入。
     /// 事件化后尾部只投影一行待闭合状态；压缩清空历史时重置以便重发。
     #[serde(default)]
@@ -547,6 +550,7 @@ impl SandwichContext {
             zero_hit: ZeroHitTracker::default(),
             last_reported_prompt_tokens: None,
             last_persisted_summary: None,
+            stage_notice: None,
             verification_rules_emitted: false,
             contract_rules_emitted: false,
             persisted_summary_revision: 0,
@@ -1246,6 +1250,10 @@ impl SandwichContext {
         crate::agent::change_verification::are_all_paths_ui_or_doc(&all_paths)
     }
 
+    pub(crate) fn current_effects(&self) -> &[SideEffectRecord] {
+        self.side_effects.get(self.inherited_side_effects_count..).unwrap_or_default()
+    }
+
     pub fn new_affected_paths(&self) -> Vec<String> {
         if self.side_effects.len() <= self.inherited_side_effects_count {
             return Vec::new();
@@ -1385,15 +1393,31 @@ impl SandwichContext {
         self.progress_summary = trimmed.to_string();
     }
 
+    /// 只与最近一次配置比对，配置改回旧值或历史被压缩后仍须补发。
+    pub(crate) fn ensure_stage_notice(&mut self) {
+        let Some(notice) = self.stage_notice.as_deref() else { return };
+        let last = self.turns_history.iter().rev()
+            .filter(|m| m.role == "user")
+            .filter_map(|m| m.content.as_str()?.strip_prefix("【宿主反馈】\n"))
+            .find(|s| s.starts_with("【宿主固定环节配置】"));
+        if last != Some(notice) {
+            self.turns_history.push(ChatMessage {
+                role: "user".into(),
+                content: json!(format!("【宿主反馈】\n{notice}")),
+            });
+        }
+    }
+
     /// 规则文案事件化（write-once）：门禁类固定说明只在首次激活时作为
     /// 历史事件注入一次，此后进缓存前缀；尾部状态卡只投影动态状态行。
     /// 每步 LLM 调用前由 call_llm_phase reconcile——首次激活、会话恢复
     /// 缺事件、压缩排空后（标志位被重置）三种场景在同一点补齐。
     /// 未走该路径的调用方保持旧行为：尾部照常渲染完整规则文案。
     pub fn ensure_rule_events(&mut self) {
+        self.ensure_stage_notice();
         // 写入后验证：存在待闭合写入时才需要完整闭合规则
         let verification_pending = crate::agent::change_verification::change_verification_blocker(
-            self.side_effects.len(),
+            self.current_effects().len(),
             self.change_verification.as_ref(),
         )
         .is_some();

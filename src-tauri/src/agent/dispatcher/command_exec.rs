@@ -197,6 +197,9 @@ fn execute_command_in_run(
     // 核心内置工具的 action 走归一小写（模型偶发 "Read"/"Write" 首字母大写
     // 不影响内置路由）；MCP 插件路径保留 action 原样——它承载子工具原名。
     let core_action = lower_action.as_str();
+    if lower_tool == "local_preview" {
+        return crate::agent::local_preview::dispatch(session_id,run_id,workspace_root,core_action,params);
+    }
     if lower_tool.contains("switch_workspace")
         || lower_tool.contains("switchworkspace")
         || lower_tool.contains("set_workspace")

@@ -1020,6 +1020,7 @@ pub(super) async fn turn_main<'a, 'b>(
             return Err(reason);
         }
         let is_effectively_challenged = finish_challenged;
+        let is_actually_completed = is_finish && result.success && !is_effectively_challenged;
         let outcome_str = if is_effectively_challenged {
             "finish_challenged"
         } else if result.success {
@@ -1038,12 +1039,18 @@ pub(super) async fn turn_main<'a, 'b>(
         let output_id = if let Some(id) = crate::agent::human_reply::exchange::recorded_id(&result) {
             id
         } else {
+            // 检索入口的描述由模型自由填写，索引使用实际动作，避免检索回执反复命中自身。
+            let index_action = if instruction.get_tool().eq_ignore_ascii_case("task_store") && instruction.get_action().eq_ignore_ascii_case("history") {
+                "history"
+            } else {
+                &instruction.description
+            };
             let output_id = crate::agent::run_trace::save_step_output_in_group(
                 state.inner(),
                 &final_session_id,
                 step_id,
                 &instruction.get_tool(),
-                &instruction.description,
+                index_action,
                 outcome_str,
                 &durable_output_text,
                 crate::agent::work_history::WorkGroup::capture(&final_session_id, &context, step_id)
@@ -1062,7 +1069,10 @@ pub(super) async fn turn_main<'a, 'b>(
                 finish_observation.unwrap_or(&model_output_text)
             };
             let observation = crate::agent::job_engine::step_observation(&result.route, observation);
-            context.add_step(&instruction, observation, &output_id, step_id);
+            // 正式交付正文由终态事务写入聊天。提交前仍可能有中断或新协作。
+            if !is_actually_completed {
+                context.add_step(&instruction, observation, &output_id, step_id);
+            }
             output_id
         };
         let dedup = deduplicate_mcp_output(
@@ -1176,6 +1186,11 @@ pub(super) async fn turn_main<'a, 'b>(
             "plan_id": context.active_plan_id().unwrap_or_default(),
             "plan_title": context.active_plan_title().map(str::to_string).unwrap_or_else(|| crate::agent::context::types::clip_plan_title(context.effective_goal())),
             "status": outcome_str,
+            "change_records": context.side_effects.get(side_effects_before..).unwrap_or_default(),
+            "reported_change": instruction.side_effect_report.as_ref().and_then(|r| {
+                context.current_effects().iter().filter_map(|effect| effect.model_report.as_ref())
+                    .find(|saved| saved.output_id == r.output_id.trim())
+            }),
             "output": output_text.clone(),
             "output_id": output_id.clone(),
             "mcp_call_hash": dedup.call_hash.clone(),
@@ -1209,6 +1224,7 @@ pub(super) async fn turn_main<'a, 'b>(
                 crate::agent::finalization::interrupted_since(&interrupt_rx, completion_generation)
                     .then(|| "已收到停止或替换任务信号，交付未提交".to_string())
             }) {
+                context.add_step(&instruction, &model_output_text, &output_id, step_id);
                 finish_interrupted_run(
                     &app,
                     state.inner(),
@@ -1225,7 +1241,6 @@ pub(super) async fn turn_main<'a, 'b>(
                 return Ok(ControlFlow::Break(None));
             }
         }
-        let is_actually_completed = is_finish && result.success && !is_effectively_challenged;
         let mut committed_emitted_finish: Option<serde_json::Value> = None;
         if is_actually_completed {
             committed_emitted_finish = Some(
@@ -1243,6 +1258,7 @@ pub(super) async fn turn_main<'a, 'b>(
                 ) {
                     Ok(finish) => finish,
                     Err(error) if error == crate::agent::agent_mailbox::replies::PENDING_REPLY => {
+                        context.add_step(&instruction, &model_output_text, &output_id, step_id);
                         crate::agent::agent_mailbox::coordination::kick(state.inner());
                         context.add_host_feedback("交付提交前新受理的协作尚未结清；本次未结束，请等待答复并处理交接。");
                         checkpoint.complete_step(step_id, &context);

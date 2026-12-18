@@ -1393,6 +1393,7 @@ dependencies = [
  "httpdate",
  "ignore",
  "libc",
+ "mime_guess",
  "pdf-extract",
  "qrcode",
  "quick-xml 0.37.5",

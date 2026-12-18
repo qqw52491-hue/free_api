@@ -436,3 +436,27 @@ fn action_contract_fallback_tmp_exemption_rejects_escape_and_other_sessions() {
         ));
     }
 }
+
+#[test]
+fn preview_and_change_history_reach_native_dispatch() {
+    let f = Fixture::new();
+    let run = "run-preview-contract";
+    let _scope = crate::agent::local_preview::Scope::new(&f.session, run);
+    std::fs::write(f.workspace.join("index.html"), "hello").unwrap();
+    let start: AgentInstruction = serde_json::from_value(json!({
+        "tool":"local_preview", "params":{"action":"start","root":"."}
+    })).unwrap();
+    let result = run_agent_step_internal(&f.db, &f.session, &start, &f.registry,
+        Some(&f.workspace), None, Some(run), None);
+    assert!(result.success, "{} {}", result.route, result.stderr);
+    assert!(result.stdout.contains("http://127.0.0.1:"));
+    let (_, history) = f.execute(json!({"tool":"task_store","params":{"action":"change_history"}}));
+    assert!(history.success,"{}",history.stderr);
+    assert!(history.stdout.contains("events"));
+    let (inst, result) = f.execute(json!({"tool":"task_store","params":{"action":"history","query":"部署"}}));
+    assert_eq!(inst.get_action(), "history");
+    assert!(result.success, "{}", result.stderr);
+    let page: serde_json::Value = serde_json::from_str(&result.stdout).unwrap();
+    assert_eq!(page["hits"], json!([]));
+    assert_eq!(page["warnings"], json!([]));
+}

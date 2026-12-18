@@ -91,7 +91,17 @@ impl SandwichContext {
         let card_full = card_level == StateCardLevel::Full;
         let card_minimal = card_level != StateCardLevel::Off;
 
-        // (0) 活跃工具指针（任务目标已静态锚定在 M1，底部卡片仅保留动态变化的指针）
+        // M1 是冻结的起始目标，沿用原标签以兼容审查前缀。当前目标已在新增历史中时只作指引。
+        let goal = self.effective_goal();
+        let latest = history_slice.iter().rev().filter(|m| m.role == "user")
+            .find_map(|m| m.content.as_str()?.strip_prefix("【本轮用户目标】\n"));
+        if latest == Some(goal) {
+            bottom_state_card.push_str("【当前有效目标】见最近一条【本轮用户目标】。顶部【任务目标】为历史起点。\n");
+        } else if goal != self.user_goal {
+            bottom_state_card.push_str(&format!("【当前有效目标】顶部【任务目标】为历史起点。本轮按以下要求执行：\n{goal}\n"));
+        }
+
+        // (0) 活跃工具指针
         if card_full {
             if let Some(tool) = &self.active_tool {
                 bottom_state_card.push_str(&format!("【当前活跃工具】: {}\n\n", tool));
@@ -174,7 +184,7 @@ impl SandwichContext {
             }
 
             // (4) 不可逆操作安全台账
-            bottom_state_card.push_str(&AuditLedger::render_ledger(&self.side_effects));
+            bottom_state_card.push_str(&AuditLedger::render_ledger(self.current_effects()));
 
             // (4.1) 取证台账（事实投影：已读/已搜足迹 + output_id 句柄；
             // 跨压缩保留，正是脱水后最需要的「读过什么、去哪取回」索引）
@@ -213,7 +223,7 @@ impl SandwichContext {
         ));
         // (10) 仅在已有成功写入时显示；将验证闭合的下一步保持在模型当前上下文内。
         bottom_state_card.push_str(&ContextRenderer::render_change_verification(
-            self.side_effects.len(),
+            self.current_effects().len(),
             self.change_verification.as_ref(),
             self.inferred_verification_command().as_deref(),
             self.verification_rules_emitted,

@@ -45,6 +45,66 @@ pub(crate) struct EntryHistory {
     pub consumed_user_message_ids: Vec<String>,
 }
 
+/// 分流只看本次开场消息之前的真实聊天。按入库身份划界，保留同文的不同发言。
+pub(crate) fn triage_history(
+    db: &DbState,
+    session: &str,
+    current: &ConversationCursor,
+) -> Result<String, String> {
+    let conn = db.reader()?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT role, content FROM chat_messages
+         WHERE session_id=?1 AND role IN ('user','assistant') AND trim(content)<>''
+           AND rowid < (SELECT rowid FROM chat_messages WHERE session_id=?1 AND id=?2)
+         ORDER BY rowid DESC LIMIT 4",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map(params![session, current.id], |row| {
+            let role: String = row.get(0)?;
+            let text: String = row.get(1)?;
+            let mut chars = text.chars();
+            let mut excerpt: String = chars.by_ref().take(800).collect();
+            if chars.next().is_some() {
+                excerpt.push_str("…（节选）");
+            }
+            Ok(format!("{role}: {excerpt}"))
+        })
+        .map_err(|e| e.to_string())?;
+    let history = rows
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())?;
+    Ok(history
+        .into_iter()
+        .rev()
+        .collect::<Vec<_>>()
+        .join("\n---\n"))
+}
+
+impl EntryHistory {
+    /// 仅标注新导入的开场消息，不改已发送的历史。用户 ID 与用户消息按入库顺序对应。
+    pub(crate) fn mark_new_goal(&mut self, current: &ConversationCursor) {
+        let Some(index) = self
+            .consumed_user_message_ids
+            .iter()
+            .position(|id| id == &current.id)
+        else {
+            return;
+        };
+        if let Some(message) = self
+            .messages
+            .iter_mut()
+            .filter(|m| m.role == "user")
+            .nth(index)
+        {
+            if let Some(text) = message.content.as_str() {
+                message.content = json!(format!("【本轮用户目标】\n{text}"));
+            }
+        }
+    }
+}
+
 /// 只导入检查点尚未接收的消息。旧检查点没有游标时，已运行区间内的聊天
 /// 单独标记为历史参考（保留可能尚未消费的人工回答），不重新当作最新指令。
 pub(crate) fn history_for_entry(

@@ -61,7 +61,7 @@ fn normalize_search(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn match_score(rec: &Value, input: &Value) -> (i64, Vec<String>) {
+pub(crate) fn match_score(rec: &Value, input: &Value) -> (i64, Vec<String>) {
     let subject = field(input, "subject");
     let command = field(input, "command");
     let query = field(input, "query");

@@ -831,3 +831,35 @@ fn test_long_running_fuzz_never_overflows_and_watermark_gap() {
     });
     assert!(has_summary_cards, "长任务多轮压缩后必须留存结构化归档卡片");
 }
+
+#[test]
+fn prompt_revert_overrides_prior_diff_and_retains_every_change() {
+    use crate::agent::checkpoint::DurableAgentContext;
+    let old=SandwichContext::new("A".into(),"goal".into());
+    let many=(0..24).map(|i|format!("rule-{i}")).collect::<Vec<_>>().join("\n");
+    let mut changed=SandwichContext::new(many,"goal".into());
+    DurableAgentContext::capture(&old).restore_into(&mut changed);
+    assert!(changed.turns_history[0].content.as_str().unwrap().contains("rule-23"));
+    let mut back=SandwichContext::new("A".into(),"goal".into());
+    DurableAgentContext::capture(&changed).restore_into(&mut back);
+    assert_eq!(back.turns_history[0],changed.turns_history[0]);
+    assert!(back.turns_history[1].content.as_str().unwrap().contains("已恢复"));
+    let mut same=SandwichContext::new("A".into(),"goal".into());
+    DurableAgentContext::capture(&back).restore_into(&mut same);
+    assert_eq!(same.turns_history,back.turns_history);
+}
+
+#[test]
+fn historical_write_does_not_request_new_verification() {
+    let mut ctx=SandwichContext::new("sys".into(),"goal".into());
+    ctx.record_side_effect(1,"edit_file".into(),"old-write".into());
+    ctx.inherited_side_effects_count=1;
+    ctx.ensure_rule_events();
+    assert!(!ctx.verification_rules_emitted);
+    let messages=serde_json::to_string(&ctx.assemble_messages()).unwrap();
+    assert!(!messages.contains("【写入后验证参考】"));
+    ctx.record_side_effect(2,"edit_file".into(),"new-write".into());
+    ctx.ensure_rule_events();
+    assert!(ctx.verification_rules_emitted);
+    assert!(serde_json::to_string(&ctx.assemble_messages()).unwrap().contains("【写入后验证参考】"));
+}

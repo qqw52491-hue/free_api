@@ -263,6 +263,7 @@ pub(crate) async fn run_agent_main_loop_in_workspace_inner(
         None
     };
     // P5 副本生命周期：父 run 终态时自动统一回收所有子 writer 的隔离副本
+    let _previews = crate::agent::local_preview::Scope::new(&final_session_id, &run_id);
     let _child_workspaces_guard = ChildWorkspaceGuard {
         db: state.inner(),
         run_id: &run_id,
@@ -650,9 +651,14 @@ pub(crate) async fn run_agent_main_loop_in_workspace_inner(
         .and_then(|cp| crate::agent::human_reply::exchange::Question::resume(
             cp, &mut context, goal_message.as_ref(),
         ));
-    let entry_history = crate::agent::conversation::history_for_entry(
+    let mut entry_history = crate::agent::conversation::history_for_entry(
         state.inner(), &final_session_id, existing_checkpoint.as_ref(),
     )?;
+    if !is_resuming_existing && existing_checkpoint.is_some() {
+        if let Some(cursor) = &goal_message {
+            entry_history.mark_new_goal(cursor);
+        }
+    }
     let pending_live_goals: Vec<String> = if is_resuming_existing {
         entry_history.messages.iter().filter(|m| m.role == "user")
             .filter_map(|m| m.content.as_str().map(str::to_owned)).collect()
@@ -750,9 +756,12 @@ pub(crate) async fn run_agent_main_loop_in_workspace_inner(
         delivery.inject(&mut context);
     }
     let ordinary_child = delegation.is_some() && review_program.is_none();
-    context.add_host_feedback(&if review_program.is_some() {
-        "【当前审查职责】只读取证并交回审查结果；不能实施修改或再次委派。父任务流程配置见审查材料，内部防递归配置不改变父任务设置。".to_string()
-    } else { checkpoint.stages.prompt() });
+    if review_program.is_some() {
+        context.add_host_feedback("【当前审查职责】只读取证并交回审查结果；不能实施修改或再次委派。父任务流程配置见审查材料，内部防递归配置不改变父任务设置。");
+    } else {
+        context.stage_notice = Some(checkpoint.stages.prompt());
+        context.ensure_stage_notice();
+    }
     if ordinary_child {
         let depth = crate::agent::child_task::delegation_depth(&final_session_id)?;
         context.add_host_feedback(&format!("【普通任务委派层级】主 Agent 为第 0 层；当前为第 {depth} 层，上限为第 {} 层。达到上限后不可继续派普通子任务，但可自行工作、回传和使用既有正式审查。", crate::agent::child_task::MAX_DELEGATION_DEPTH));
@@ -881,21 +890,12 @@ pub(crate) async fn run_agent_main_loop_in_workspace_inner(
         let skill_index_text = crate::agent::skill_context::skill_routing_index_for_dirs(state.inner(), &skill_dirs);
         // Skill 路由输入 2：有界的最近对话背景——"上一轮宣称修复 + 本轮用户
         // 反馈无效"这类证据只有带着历史才能看见，只传末尾几条并截断防膨胀。
-        let recent_context = delegated_material.is_none().then(|| {
-            let tail: Vec<String> = context
-                .turns_history
-                .iter()
-                .rev()
-                .take(4)
-                .filter_map(|m| {
-                    m.content.as_str().map(|s| {
-                        let clipped: String = s.chars().take(800).collect();
-                        format!("{}: {}", m.role, clipped)
-                    })
-                })
-                .collect();
-            tail.into_iter().rev().collect::<Vec<_>>().join("\n---\n")
-        });
+        let recent_context = if delegated_material.is_none() {
+            goal_message.as_ref().and_then(|current| {
+                crate::agent::conversation::triage_history(state.inner(), &final_session_id, current)
+                    .map_err(|err| eprintln!("入口历史读取失败，沿用当前目标分流: {err}")).ok()
+            })
+        } else { None };
         let triage_input = match delegated_material.as_deref() {
             Some(material) => crate::agent::triage::EntryTriage::Delegation(material),
             None => crate::agent::triage::EntryTriage::Conversation {

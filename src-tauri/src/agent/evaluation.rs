@@ -309,8 +309,8 @@ pub fn build_and_persist_report(
         .transpose()?;
     let log_path = project_dir
         .join("agent_logs")
-        .join(format!("{}.json", session_id));
-    let logs = entries_since(read_log_entries(&log_path)?, cutoff, "timestamp");
+        .join(format!("{}.jsonl", session_id));
+    let logs = entries_since(super::utils::exchange_logs::read(&log_path)?, cutoff, "timestamp");
     let traces = entries_since(
         run_trace::list_session_traces(db, session_id)?,
         cutoff,
@@ -489,15 +489,6 @@ fn entries_since(
                 .is_some_and(|timestamp| timestamp >= cutoff)
         })
         .collect()
-}
-
-fn read_log_entries(path: &std::path::Path) -> Result<Vec<Value>, String> {
-    if !path.exists() {
-        return Ok(Vec::new());
-    }
-    let source = fs::read_to_string(path).map_err(|error| error.to_string())?;
-    serde_json::from_str(&source)
-        .map_err(|error| format!("无法解析评测日志 {}: {}", path.display(), error))
 }
 
 fn yes_no(value: bool) -> &'static str {

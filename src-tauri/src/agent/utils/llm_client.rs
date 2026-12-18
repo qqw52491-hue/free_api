@@ -17,7 +17,7 @@ use tokio::sync::watch;
 
 // 将格式约束放在每次模型调用的最后一条消息，避免长系统契约被模型的临时计划文本淹没。
 // 它不改变工具参数、会话工作区或任务目标，仅要求最终外层输出可被宿主解析。
-pub(crate) const FINAL_JSON_OUTPUT_ANCHOR: &str = "【本轮最终输出】现在直接输出一个合法 JSON 对象。首字符必须是 `{`；JSON 外不得添加说明文字，也不得用代码围栏包裹整个对象。summary、details 等面向用户的字符串正文可以使用 Markdown（标题、加粗、列表、代码块等）；字符串中的换行、双引号与反斜杠须按 JSON 规则转义。";
+pub(crate) const FINAL_JSON_OUTPUT_ANCHOR: &str = "【本轮最终输出】现在直接输出一个合法 JSON 对象。首字符必须是 `{`；调用工具时顶层同时写 tool 和 params，只有 params 无法执行。JSON 外不得添加说明文字，也不得用代码围栏包裹整个对象。summary、details 等面向用户的字符串正文可以使用 Markdown（标题、加粗、列表、代码块等）；字符串中的换行、双引号与反斜杠须按 JSON 规则转义。";
 const MISSING_TOOL_WITH_PARAMS: &str =
     "指令可执行性校验失败: 已收到顶层 params 对象，缺少可执行入口（tool/action）。";
 
@@ -76,6 +76,12 @@ fn parse_instruction_response(content: &str, thinking: &str, finish_reason: Opti
     }
     let candidate = extract_json_from_text(content).unwrap_or_else(|| content.to_owned());
     parse_executable_instruction(&candidate)
+}
+
+fn append_repair_candidate(messages: &mut Vec<serde_json::Value>, text: &str, reason: Option<&str>) {
+    if !matches!(reason, Some("length" | "max_tokens")) && !text.trim().is_empty() {
+        messages.push(json!({"role":"assistant","content":text}));
+    }
 }
 
 fn append_json_regeneration_feedback(api_values: &mut Vec<serde_json::Value>, parse_error: &str) {
@@ -254,18 +260,6 @@ pub fn log_llm_exchange_to_file(
     error: Option<&str>,
     finish_reason: Option<&str>,
 ) {
-    let log_dir = std::env::current_dir()
-        .map(|p| p.join("agent_logs"))
-        .unwrap_or_else(|_| std::path::PathBuf::from("agent_logs"));
-    let _ = std::fs::create_dir_all(&log_dir);
-    let log_path = log_dir.join(format!("{}.json", session_id));
-
-    let mut logs_array = if let Ok(content) = std::fs::read_to_string(&log_path) {
-        serde_json::from_str::<Vec<serde_json::Value>>(&content).unwrap_or_else(|_| vec![])
-    } else {
-        vec![]
-    };
-
     let usage_val = token_usage.map(|u| {
         serde_json::json!({
             "prompt_tokens": u.prompt_tokens,
@@ -309,21 +303,8 @@ pub fn log_llm_exchange_to_file(
             }
         }
     }
-    logs_array.push(log_data);
-
-    if let Ok(s) = serde_json::to_string_pretty(&logs_array) {
-        let _ = std::fs::write(&log_path, s);
-        // 成功归档是常规簿记，不广播——每步一行的公告渲染进对话流是纯噪音
-        // （长路径在 md 下显示为一坨链接，实测观感"卡卡"）。只有异常值得披露。
-        if let Some(err) = error {
-            println!(
-                "📁 [模型异常已记录] 步骤 #{} (尝试 {}) 报错已归档到 {}: {}",
-                step_id,
-                try_index,
-                log_path.display(),
-                err
-            );
-        }
+    if let Err(err) = super::exchange_logs::append(session_id, &log_data) {
+        eprintln!("模型交互日志写入失败: {err}");
     }
 }
 
@@ -366,7 +347,7 @@ pub(crate) fn review_request_metadata(
     }
 }
 
-/// 辅助 LLM 调用（子 Agent / 门禁审查）归档：写入 `<session>__<suffix>.json`
+/// 辅助 LLM 调用（子 Agent / 门禁审查）归档：写入 `<session>__<suffix>.jsonl`
 /// 独立文件，与主会话归档同 schema，供卡带提取（真实审查员牌）与停摆排查使用。
 ///
 /// 独立文件而非并入主会话文件的原因：归档是 read-modify-write 无锁写，
@@ -900,8 +881,8 @@ pub(crate) async fn call_llm(
                     instruction_attempts, instruction_attempt_limit, e
                 );
 
-                // 将模型上一轮的原始回复作为 assistant turn 追加，保持对话轮次完整性
-                api_values.push(json!({"role": "assistant", "content": &result.full_response}));
+                // 已截断的候选从未执行，不把残缺脚本再次送入上下文。
+                append_repair_candidate(&mut api_values, &result.full_response, result.finish_reason.as_deref());
                 // 保留完整任务历史与工具定义，追加精准纠偏提示让模型在原位上下文重新生成合规 JSON
                 append_json_regeneration_feedback(&mut api_values, &e);
                 uses_primary_prompt = false;
@@ -1448,4 +1429,19 @@ mod human_reply_protocol_tests {
             assert!(feedback.contains("\"tool\" 与 \"params\""), "{feedback}");
         }
     }
+}
+
+#[test]
+fn truncated_repair_keeps_prefix_and_omits_incomplete_candidate(){
+    let prefix=json!({"role":"user","content":"goal"});
+    for reason in ["length","max_tokens"]{
+        let mut messages=vec![prefix.clone()];
+        append_repair_candidate(&mut messages,"partial",Some(reason));
+        append_json_regeneration_feedback(&mut messages,"[output_incomplete] test");
+        assert_eq!(messages[0],prefix);
+        assert!(!messages.iter().any(|m|m["role"]=="assistant"));
+    }
+    let mut messages=vec![];
+    append_repair_candidate(&mut messages,"candidate",Some("stop"));
+    assert_eq!(messages[0]["content"],"candidate");
 }

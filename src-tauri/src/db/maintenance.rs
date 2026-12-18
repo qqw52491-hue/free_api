@@ -233,6 +233,7 @@ pub fn delete_session_completely(
     conn.execute("DELETE FROM chat_sessions WHERE id=?1", rusqlite::params![id])
         .map_err(|e| format!("删除会话主记录失败: {e}"))?;
     crate::agent::workspace_access::revoke_session(id);
+    crate::agent::utils::exchange_logs::cleanup(std::path::Path::new("agent_logs"), id);
 
     // 3.5 本会话的 step_logs 行已删除，此刻裁决 cas_blob 是否还有其它会话引用。
     // outputs 根目录沿用既有注入约定（生产=app_data_dir/free-api-chat，测试=临时目录）。

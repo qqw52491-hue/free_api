@@ -83,7 +83,9 @@ pub mod uv_runtime;
 pub mod watch_engine;
 pub mod web_search;
 pub(crate) mod work_history;
+mod change_history;
 pub mod path_guard;
+pub(crate) mod local_preview;
 pub mod retriage;
 pub mod triage;
 

@@ -1,3 +1,4 @@
+mod history;
 use crate::agent::types::DispatchResult;
 use crate::db::DbState;
 use chrono::Utc;
@@ -116,6 +117,14 @@ pub fn dispatch_in_workspace(
             .and_then(|v| v.as_str())
             == Some("raw");
     let result = (|| -> Result<Value, String> {
+        if action == "history" {
+            return history::dispatch(db, session_id, params_value);
+        }
+        if action == "change_history" {
+            let conn = db.reader()?;
+            let limit = if params_value.get("limit").is_some() { page_limit(params_value) } else { 8 };
+            return crate::agent::change_history::query(&conn, session_id, params_value, limit);
+        }
         if action == "get_work_group" {
             let conn = db.0.lock().map_err(|e| e.to_string())?;
             return crate::agent::work_history::get_group(&conn, session_id, params_value);
@@ -268,7 +277,7 @@ pub fn dispatch_in_workspace(
             "update_resource" => update_resource(&mut conn, session_id, params_value),
             "mcp_dedup_stats" => mcp_dedup_stats(&conn, session_id),
             _ => Err(format!(
-                "task_store 不支持 action='{}'。可用动作：create_resource、upsert_records、list_resources、get_resource、list_records、get_record、update_resource, get_step_output, search_step_output, get_work_group, mcp_dedup_stats, evidence_record, evidence_find, evidence_inspect, evidence_compare",
+                "task_store 不支持 action='{}'。可用动作：create_resource、upsert_records、list_resources、get_resource、list_records、get_record、update_resource, get_step_output, search_step_output, get_work_group, history, change_history, mcp_dedup_stats, evidence_record, evidence_find, evidence_inspect, evidence_compare",
                 action
             )),
         }

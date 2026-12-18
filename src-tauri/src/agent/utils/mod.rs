@@ -1,3 +1,4 @@
+pub(crate) mod exchange_logs;
 pub mod json_pipeline;
 pub(crate) mod evidence_refs;
 pub mod llm_client;
