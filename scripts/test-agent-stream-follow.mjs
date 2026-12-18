@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import { withAgentBrowser } from './agent-browser-fixture.mjs';
 
 const entry = `
-import { createApp, h, reactive } from 'vue';
+import { createApp, h, reactive, nextTick } from 'vue';
+window.flushChatRender = nextTick;
 import Chat from '/src/components/agent/AgentChatStream.vue';
 window.testChat = reactive({
     currentGoal: '', isRunning: false, completionPending: false, completionMessage: '',
@@ -35,8 +36,34 @@ await withAgentBrowser({ entry, style: css }, async ({ evaluate, waitFor }) => {
     await finish('这是终审通过后显示的长回答。');
     await waitFor('!!document.querySelector(".final-response")');
     await waitFor(bottom, 'approved long answer remains at the bottom when running turns off');
+    // The host fetches the saved run after displaying the approved reply. That
+    // swaps the entire live subtree for the saved timeline, not just its text.
+    const replacementGaps = await evaluate(`(async () => {
+        const historyRun = {
+            id: 'saved-run', goal: testChat.currentGoal, status: 'succeeded',
+            startedAt: Date.now() - 1000, completedAt: Date.now(),
+            summary: testChat.finalSummary, steps: [], artifacts: [], messages: [{
+                id: 'late-saved-message', role: 'assistant', timestamp: Date.now() - 1,
+                content: ('历史记录补齐的段落。\\n\\n').repeat(50),
+            }],
+        };
+        testChat.liveRunId = historyRun.id;
+        const samples = [];
+        function sample() {
+            const el = ${viewport};
+            samples.push(el.scrollHeight - el.clientHeight - el.scrollTop);
+        }
+        testChat.historyTurns = [historyRun];
+        await flushChatRender();
+        sample(); // Visible history exists, before the next frame correction.
+        await new Promise(resolve => requestAnimationFrame(() => { sample(); resolve(); }));
+        return samples;
+    })()`);
+    assert(replacementGaps.every(gap => gap < 4), 'live-to-history must not expose a displaced viewport: ' + replacementGaps);
+    await waitFor('!!document.querySelector("[data-tl=history-completion-saved-run]")', 'saved answer replaces its live copy');
 
-    await evaluate(`Object.assign(testChat,{finalSummary:'',completionMessage:'',currentGoal:'下一条',isRunning:true})`);
+
+    await evaluate(`Object.assign(testChat,{finalSummary:'',completionMessage:'',currentGoal:'下一条',isRunning:true,liveRunId:null})`);
     await waitFor(bottom, 'second send follows the latest turn');
     await evaluate(`${viewport}.scrollTop = 120;${waitFrames}`);
     const readingTop = await evaluate(`${viewport}.scrollTop`);
@@ -49,5 +76,5 @@ await withAgentBrowser({ entry, style: css }, async ({ evaluate, waitFor }) => {
     // Simulate intrinsic size changes after the final text was already committed.
     await evaluate(`document.querySelector('.final-response').style.minHeight = (document.querySelector('.final-response').offsetHeight + 800) + 'px';${waitFrames}`);
     await waitFor(bottom, 'late layout growth keeps the viewport following');
-    console.log('PASS: send, reviewed completion, manual reading, jump to latest and late layout growth');
+    console.log('PASS: send, reviewed completion, live-to-history handoff, manual reading and late layout growth');
 });

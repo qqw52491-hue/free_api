@@ -3506,16 +3506,19 @@ function isNearBottom(element: HTMLElement) { return element.scrollHeight - elem
 let scrollRafId: number | null = null;
 let programmaticScrollTop: number | null = null;
 let streamResizeObserver: ResizeObserver | null = null;
+function pinToLatest() {
+    const el = streamElement.value;
+    if (!props.viewActive || !followLiveTail.value || !el?.clientHeight) return;
+    const bottom = Math.max(0, el.scrollHeight - el.clientHeight);
+    if (Math.abs(el.scrollTop - bottom) <= 0.5) return;
+    el.scrollTop = bottom;
+    programmaticScrollTop = el.scrollTop;
+}
 function followLatest() {
-    // The final reply can render in the same update that stops the run, or later.
     if (props.viewActive && followLiveTail.value && streamElement.value && scrollRafId === null) {
         scrollRafId = requestAnimationFrame(() => {
             scrollRafId = null;
-            const el = streamElement.value;
-            if (!props.viewActive || !followLiveTail.value || !el?.clientHeight) return;
-            const before = el.scrollTop;
-            el.scrollTop = el.scrollHeight;
-            if (el.scrollTop !== before) programmaticScrollTop = el.scrollTop;
+            pinToLatest();
         });
     }
 }
@@ -3636,7 +3639,12 @@ onMounted(() => {
     }
     // Covers late Markdown/image layout, and viewport changes from the composer or inspector.
     if (streamElement.value && streamContentElement.value && typeof ResizeObserver !== "undefined") {
-        streamResizeObserver = new ResizeObserver(followLatest);
+        streamResizeObserver = new ResizeObserver(() => {
+            // Saved Markdown can grow after the terminal tree is already mounted.
+            // ResizeObserver runs before paint; do not defer that correction another frame.
+            if (!props.isRunning) pinToLatest();
+            else followLatest();
+        });
         streamResizeObserver.observe(streamElement.value);
         streamResizeObserver.observe(streamContentElement.value);
     }
@@ -4257,7 +4265,13 @@ watch(() => props.historyTurns, (turns) => {
         }
     }
 }, { immediate: true });
-watch(() => [timelineEntries.value.length, props.completionMessage, props.historyTurns.length], () => { followLatest(); }, { flush: "post" });
+watch(() => [timelineEntries.value.length, timelineEntries.value.at(-1)?.id,
+    props.completionMessage, props.historyTurns.length, showLiveTimeline.value], () => {
+    // Switching from the live answer to the saved turn can recreate the whole
+    // timeline. Use the new geometry in the same render, not the next frame.
+    if (!props.isRunning) pinToLatest();
+    else followLatest();
+}, { flush: "post" });
 watch(reviewLocationKey, () => { if (props.isRunning && followLiveTail.value) followLatest(); }, { flush: "post" });
 watch(() => props.isRunning, (running, wasRunning) => {
     if (running && !wasRunning) {

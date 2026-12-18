@@ -137,7 +137,7 @@ const revealWaits = new Map();
 assert(component.includes('@before-expand="pauseLiveFollow"'), 'real virtual expansion pauses following before moving the viewport');
 const navigationSource = [
     declaration('timelineNavigationRequest'),
-    ...['pauseLiveFollow', 'centerTimelineEntry', 'scrollToTimelineEntry', 'jumpToQuestion', 'isNearBottom', 'onStreamScroll', 'followLatest', 'resumeLiveFollow', 'clearStreamSelection', 'onSelectionEscape'].map(fn),
+    ...['pauseLiveFollow', 'centerTimelineEntry', 'scrollToTimelineEntry', 'jumpToQuestion', 'isNearBottom', 'onStreamScroll', 'pinToLatest', 'followLatest', 'resumeLiveFollow', 'clearStreamSelection', 'onSelectionEscape'].map(fn),
     '({pauseLiveFollow,scrollToTimelineEntry,jumpToQuestion,onStreamScroll,followLatest,resumeLiveFollow,onSelectionEscape});',
 ].join('\n');
 const navigation = vm.runInNewContext(compiled(navigationSource), {
@@ -245,13 +245,13 @@ async function verifyNavigation() {
     assert.equal(followLiveTail.value, true);
     assert.equal(typeof queuedFollow, 'function');
     queuedFollow(); queuedFollow = null;
-    assert.equal(scroller.scrollTop, 2000);
+    assert.equal(scroller.scrollTop, 1400);
     scroller.scrollHeight = 2720;
     navigation.onStreamScroll({ currentTarget: scroller });
     assert.equal(followLiveTail.value, true, 'programmatic scroll race with growing scrollHeight keeps followLiveTail true');
     assert.equal(typeof queuedFollow, 'function', 'lagging behind after programmatic scroll re-queues followLatest');
     queuedFollow(); queuedFollow = null;
-    assert.equal(scroller.scrollTop, 2720);
+    assert.equal(scroller.scrollTop, 2120);
 
     // Real user upward scroll away from programmaticScrollTop still detaches immediately.
     scroller.scrollHeight = 3500;
@@ -259,7 +259,7 @@ async function verifyNavigation() {
     navigation.followLatest();
     assert.equal(typeof queuedFollow, 'function');
     queuedFollow(); queuedFollow = null;
-    assert.equal(scroller.scrollTop, 3500);
+    assert.equal(scroller.scrollTop, 2900);
     scroller.scrollTop = 2500;
     navigation.onStreamScroll({ currentTarget: scroller });
     assert.equal(followLiveTail.value, false, 'user scrolling upward detaches followLiveTail immediately');

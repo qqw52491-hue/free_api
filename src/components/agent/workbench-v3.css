@@ -88,6 +88,20 @@
 :root[data-theme="dark"] .app-layout[data-appearance="v3"] {
     --v3-answer-prose-color: #dedede;
 }
+/* Tables and quotes carry answer content, not UI metadata. Keep their
+   geometry, semantic markup and inline syntax colors unchanged. */
+:root[data-theme="dark"] .app-layout[data-appearance="v3"] .saved-message.from-agent
+    :is(.agent-text-body, .summary-rich) .markdown-segment :is(th, td) {
+    color: var(--v3-answer-prose-color);
+}
+:root[data-theme="dark"] .app-layout[data-appearance="v3"] .saved-message.from-agent
+    :is(.agent-text-body, .summary-rich) .markdown-segment th {
+    color: var(--theme-text-primary);
+}
+:root[data-theme="dark"] .app-layout[data-appearance="v3"] .saved-message.from-agent
+    :is(.agent-text-body, .summary-rich) .markdown-segment blockquote {
+    color: #d5d5d5;
+}
 .app-layout[data-appearance="v3"] .user-message-bubble {
     padding: 10px 17px;
     font-size: max(12px, calc(var(--agent-body) - 1px));
