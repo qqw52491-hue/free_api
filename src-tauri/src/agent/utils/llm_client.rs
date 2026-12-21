@@ -940,6 +940,27 @@ mod tests {
     }
 
     #[test]
+    fn wrapped_parallel_calls_preserve_payload_and_avoid_ambiguous_batches() {
+        let calls = json!([{"tool":"remote/query","params":{"action":"read","path":"a","parallel":[1]}}]);
+        for key in ["parallel", "calls", "tool_calls", "tool_uses", "branches", "requests"] {
+            let raw = json!({"tool":"parallel","params":{(key):calls},"description":"test"});
+            let inst = parse_executable_instruction(&raw.to_string()).unwrap();
+            assert_eq!(inst.get_params()["parallel"], calls);
+            assert!(inst.tool.is_none() && inst.command.is_none());
+            assert_eq!(inst.description, "test");
+        }
+        for mut value in [
+            json!({"tool":"parallel","params":{"calls":calls,"extra":true}}),
+            json!({"tool":"parallel","params":[{"recipient_name":"a","parameters":{}}]}),
+            json!({"tool":"parallel","params":calls,"command":calls}),
+            json!({"tool":"plugin/parallel","params":{"calls":calls}}),
+        ] {
+            normalize_raw_instruction_value(&mut value);
+            assert!(value.get("parallel").is_none());
+        }
+    }
+
+    #[test]
     fn model_empty_parallel_without_an_action_is_rejected() {
         assert!(parse_executable_instruction(r#"{"parallel":[]}"#).is_err());
         let instruction = parse_executable_instruction(

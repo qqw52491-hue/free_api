@@ -48,7 +48,7 @@ pub(crate) use project_dispatch::*;
 pub(crate) use command_exec::*;
 
 // 计划树叶子以 PlanNodeObj 的工具与参数分发：无 tool 时回退到 action，
-// 执行动作来自解包后的参数而不是外层 action。分类使用同一套规则。
+// 与执行器一致，优先使用参数中的动作，缺省时沿用外层 action。
 fn plan_leaf_has_side_effect(value: &serde_json::Value) -> bool {
     let Ok(node) = serde_json::from_value::<crate::agent::plan_tree::PlanNodeObj>(value.clone()) else {
         return true;
@@ -59,7 +59,8 @@ fn plan_leaf_has_side_effect(value: &serde_json::Value) -> bool {
     if params.get("action").and_then(|v| v.as_str()).is_some_and(|v| v.starts_with('$')) {
         return true;
     }
-    let inst = AgentInstruction { tool: Some(tool), params: Some(params), ..Default::default() };
+    let action = params.get("action").and_then(|v| v.as_str()).map(str::to_owned).or(node.action);
+    let inst = AgentInstruction { tool: Some(tool), action, params: Some(params), ..Default::default() };
     is_write_or_side_effect_tool(&inst)
 }
 

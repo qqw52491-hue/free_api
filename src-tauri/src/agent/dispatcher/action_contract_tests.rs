@@ -471,3 +471,77 @@ fn preview_and_change_history_reach_native_dispatch() {
     assert_eq!(page["hits"], json!([]));
     assert_eq!(page["warnings"], json!([]));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn core_file_aliases_reach_native_validation_and_composite_dispatch() {
+    let f = Fixture::new();
+    let write =
+        json!({"tool":"core","params":{"action":"write","path":"example.txt","content":"saved"}});
+    let read = json!({"action":"read","command":{"path":"example.txt"}});
+    for (index, mut raw) in [
+        write.clone(),
+        json!({"parallel":[read.clone()]}),
+        json!({"plan_tree":[{"parallel":[read.clone()]}]}),
+        json!({"commands":[read]}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        crate::agent::utils::normalize_raw_instruction_value(&mut raw);
+        let (inst, result) = f.execute(raw);
+        assert_eq!(is_write_or_side_effect_tool(&inst), index == 0);
+        assert!(result.success, "{}", result.stderr);
+        if index > 0 {
+            assert!(result.stdout.contains("saved"));
+        }
+    }
+    let mut raw = json!({"tool":"core","params":{"action":"read","path":"../outside.txt"}});
+    crate::agent::utils::normalize_raw_instruction_value(&mut raw);
+    let (inst, reply) = f.execute(raw);
+    assert_eq!(inst.get_tool(), "local_file");
+    assert!(!reply.success);
+    assert!(
+        reply.stderr.contains("越界") || reply.stderr.contains("范围"),
+        "{}",
+        reply.stderr
+    );
+}
+
+#[test]
+fn only_unambiguous_core_envelopes_are_repaired() {
+    for (action, target) in [
+        ("register_file", "artifact_manager"),
+        ("list_artifacts", "artifact_manager"),
+        ("read", "local_file"),
+        ("edit", "local_file"),
+    ] {
+        let mut raw = json!({"tool":"core","params":{"action":action,"path":"a.txt"}});
+        crate::agent::utils::normalize_raw_instruction_value(&mut raw);
+        assert_eq!(raw["tool"], target);
+    }
+    for mut raw in [
+        json!({"tool":"remote/read","params":{"action":"write","path":"a","content":"b"}}),
+        json!({"tool":"core","action":"write","params":{"action":"read","path":"a"}}),
+        json!({"tool":"core","params":{"path":"a","content":"b"}}),
+        json!({"tool":"core","action":"read","params":{"output_id":"abc"}}),
+        json!({"tool":"core","params":{"action":"write","path":"a","content":"b"},"command":{"action":"read","path":"c"}}),
+        json!({"tool":"external/run","params":{"parallel":[{"tool":"core","params":{"action":"read","path":"a"}}]}}),
+    ] {
+        let old = raw.clone();
+        crate::agent::utils::normalize_raw_instruction_value(&mut raw);
+        assert_eq!(raw["tool"], old["tool"]);
+        assert_eq!(raw["params"], old["params"]);
+    }
+}
+
+#[test]
+fn tree_outer_write_action_is_classified_like_dispatch() {
+    let leaf = json!({"tool":"local_file","action":"write","params":{"path":"a","content":"b"}});
+    for raw in [
+        json!({"parallel":[leaf]}),
+        json!({"plan_tree":[{"parallel":[leaf]}]}),
+    ] {
+        let inst = serde_json::from_value(raw).unwrap();
+        assert!(is_write_or_side_effect_tool(&inst));
+    }
+}

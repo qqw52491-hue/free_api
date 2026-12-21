@@ -652,7 +652,9 @@ async fn parallel_review_reads_share_permissions_budget_and_branch_receipts() {
     let mut snapshot = Snapshot::load(&f.db, &f.id, "reviewer").unwrap().unwrap();
     snapshot.state["tool_steps"] = json!(budget - 1);
     snapshot.save(&f.db).unwrap();
-    let wide = serde_json::from_value(json!({"parallel":vec![read; 7]})).unwrap();
+    let mut wrapped = json!({"tool":"parallel","params":vec![read; 7]});
+    crate::agent::utils::normalize_raw_instruction_value(&mut wrapped);
+    let wide = serde_json::from_value(wrapped).unwrap();
     let result = tool(&f.db, &f.id, &program, &wide, &mut rx).await;
     assert!(result.stdout.contains("成功: 1, 失败: 6"), "{}",result.stdout);
     let nodes = crate::agent::plan_tree::output::report_results(&result.stdout).unwrap();

@@ -319,8 +319,138 @@ pub fn extract_json_from_markdown(text: &str) -> Option<String> {
     extract_json_from_text(text)
 }
 
+// Some models wrap the parallel array like an ordinary tool. Only lift a
+// single unambiguous list of native calls, never translate foreign schemas.
+fn unwrap_parallel_envelope(value: &mut serde_json::Value) {
+    use serde_json::Value;
+    let Some(map) = value.as_object_mut() else {
+        return;
+    };
+    if map.get("tool").and_then(Value::as_str) != Some("parallel")
+        || [
+            "action",
+            "parallel",
+            "plan_tree",
+            "commands",
+            "dispatches",
+            "submit_plan",
+            "prepare_finish",
+            "fail_task",
+        ]
+        .iter()
+        .any(|key| map.contains_key(*key))
+    {
+        return;
+    }
+    let mut sources = ["params", "command", "args"]
+        .into_iter()
+        .filter(|k| map.contains_key(*k));
+    let Some(key) = sources.next() else { return };
+    if sources.next().is_some() {
+        return;
+    }
+    let Some(payload) = map.get_mut(key) else {
+        return;
+    };
+    let list = match payload {
+        Value::Array(_) => payload,
+        Value::Object(fields) if fields.len() == 1 => {
+            let (name, list) = fields.iter_mut().next().unwrap();
+            if !matches!(
+                name.as_str(),
+                "parallel" | "calls" | "tool_calls" | "tool_uses" | "branches" | "requests"
+            ) {
+                return;
+            }
+            list
+        }
+        _ => return,
+    };
+    let Some(items) = list.as_array() else { return };
+    if items.is_empty()
+        || !items.iter().all(|item| {
+            item.get("tool")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty())
+                && item.get("params").is_some_and(Value::is_object)
+                && !["parallel", "commands", "plan_tree", "command", "args"]
+                    .iter()
+                    .any(|k| item.get(*k).is_some())
+        })
+    {
+        return;
+    }
+    let branches = list.take();
+    map.remove(key);
+    map.remove("tool");
+    map.insert("parallel".into(), branches);
+}
+
+// Repair only command envelopes, before validation, authorization and logging.
+// A plugin's business payload (including any nested "commands") is opaque.
+fn normalize_core_envelope(value: &mut serde_json::Value) {
+    use serde_json::Value;
+    if let Some(items) = value.as_array_mut() {
+        for item in items {
+            normalize_core_envelope(item);
+        }
+        return;
+    }
+    let Some(map) = value.as_object_mut() else {
+        return;
+    };
+    if map.get("tool").is_some_and(|t| !t.is_null() && t != "core") {
+        return;
+    }
+    let mut composite = false;
+    for key in ["parallel", "plan_tree", "commands"] {
+        if let Some(children) = map.get_mut(key).filter(|v| v.is_object() || v.is_array()) {
+            normalize_core_envelope(children);
+            composite = true;
+        }
+    }
+    if composite || map.contains_key("args") {
+        return;
+    }
+    let command = map.get("command").filter(|v| !v.is_null());
+    let params = map.get("params").filter(|v| !v.is_null());
+    if matches!((command, params), (Some(a), Some(b)) if a != b) {
+        return;
+    }
+    let Some(body) = command.or(params).and_then(Value::as_object) else {
+        return;
+    };
+    let outer = map.get("action");
+    let inner = body.get("action");
+    if matches!((outer, inner), (Some(a), Some(b)) if a != b) {
+        return;
+    }
+    // A bare params object without an entry point still requires correction.
+    if outer.is_none() && map.get("tool").and_then(Value::as_str) != Some("core") {
+        return;
+    }
+    let Some(action) = outer.or(inner).and_then(Value::as_str) else {
+        return;
+    };
+    let path = body
+        .get("path")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+    let tool = match action {
+        "read" | "write" | "edit" | "multi_edit" if path => "local_file",
+        "register_file" if path => "artifact_manager",
+        "list_artifacts" => "artifact_manager",
+        _ => return,
+    };
+    let action = action.to_owned();
+    map.insert("tool".into(), Value::from(tool));
+    map.insert("action".into(), Value::from(action));
+}
+
 /// 智能规范化大模型生成的未整理 Value 对象
 pub fn normalize_raw_instruction_value(val: &mut serde_json::Value) {
+    unwrap_parallel_envelope(val);
+    normalize_core_envelope(val);
     if let serde_json::Value::Object(map) = val {
         // 1. 如果 command 是字符串形式的 JSON，尝试解析成 Object
         if let Some(serde_json::Value::String(cmd_str)) = map.get("command") {
