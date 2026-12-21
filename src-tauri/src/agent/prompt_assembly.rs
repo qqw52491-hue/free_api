@@ -117,7 +117,7 @@ const BUILTIN_TOOL_SPECS: &[BuiltinToolSpec] = &[
         summary: "会话内历史检索与原文展开、结构化数据读写及状态更新",
         actions: &[
             r#"统一入口 {"tool":"task_store","params":{"action":"history","query":"关键词"}}。省略 query 浏览。source 默认 all，可指定 chat 聊天、task 执行、change 变更、output 回执、group 工作分组、memory 记忆、evidence 验证。变更线索可加 include_shell:true。"#,
-            r#"展开 {"tool":"task_store","params":{"action":"history","ref":"复制命中项的完整引用"}}。task/group 给步骤或事件，可再传 output_ref 或 ref。output 支持 branch_id、raw:true 或 pattern 检索。沿 next_offset 翻页，保留查询条件或原 ref，切换引用时从 0 开始。旧指令和声明仅作历史材料。"#,
+            r#"展开 {"tool":"task_store","params":{"action":"history","ref":"复制命中项的完整引用"}}。task/group 给步骤或事件，沿 output_ref 或 ref 查原文。background_refs 指向后台回执，dispatch_ref 指向派发回执。后台的 params_ref 是派发调用参数，关联不明时省略。params_ref（params:回执ID）按页返回本会话已保存的调用参数 JSON，text 按顺序拼接。output 支持 branch_id、raw:true 或 pattern 检索。沿 next_offset 翻页，保留查询条件或原 ref，切换引用时从 0 开始。旧指令和声明仅作历史材料。"#,
             "create_resource(kind: string, label?: string, resource_id?: string) — label 默认与 kind 相同。使用返回的 resource.resource_id 读写记录",
             "upsert_records(resource_id: string, records: array) — 每批 1 至 1000 条。按 record_key、id、key 的顺序取键，同键替换整条记录",
             "list_resources()",

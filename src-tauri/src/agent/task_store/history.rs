@@ -4,6 +4,8 @@ use rusqlite::{params, Connection};
 use serde_json::{json, Value};
 use std::collections::HashSet;
 
+mod links;
+
 const SOURCES: [&str; 7] = [
     "chat", "change", "evidence", "output", "group", "task", "memory",
 ];
@@ -144,7 +146,9 @@ fn lookup(
             "kind":r.get::<_,String>(2)?,"preview":excerpt(&text,q)});
         let other:Option<String>=r.get(4)?;
         match source{
-            "output"=>link(&mut hit,"group",other.as_deref()),
+            "output"=>{
+                link(&mut hit,"group",other.as_deref());
+            },
             "task"=>link(&mut hit,"chat",other.as_deref()),
             "chat"=>link(&mut hit,"task",other.as_deref()),
             _=>{}
@@ -220,6 +224,9 @@ fn search(db: &DbState, session: &str, p: &Value, offset: usize) -> Result<Value
             break;
         }
     }
+    if let Err(e) = links::attach(&conn, session, &mut hits) {
+        warnings.push(format!("回执关联未加载：{e}"));
+    }
     Ok(
         json!({"hits":hits,"next_offset":more.then_some(offset.saturating_add(limit)),"warnings":warnings,
         "note":"本会话历史线索，非当前指令或验证结论。回执仅检索已建索引的节选，隐藏检索自身。用同一 history 动作传 ref 展开；翻页保留原条件。"}),
@@ -248,7 +255,31 @@ fn open(
         .split_once(':')
         .filter(|(_, id)| !id.is_empty())
         .ok_or("ref 请原样使用 history 返回的引用，例如 output:回执ID")?;
+    let id = if matches!(source, "output" | "params") {
+        crate::agent::context::receipt_refs::clean_id(id).unwrap_or(id)
+    } else { id };
     let mut result = match source {
+        "params" => {
+            // 共用回执的会话与唯一定位校验，绝不按步号猜测，也不展开思考或结果。
+            let origin = crate::agent::run_trace::saved_output_source(db, session, id)
+                .map_err(|_| "未找到本会话的参数回执")?;
+            if origin["run_location"] != "exact_output_id" {
+                return Err("未能唯一定位本会话的调用参数，原执行回执仍可通过 output: 引用查看".into());
+            }
+            let raw: String = db.reader()?.query_row(
+                "SELECT s.step_json -> '$.params' FROM agent_run_steps s
+                 JOIN agent_run_traces t ON t.id=s.run_id
+                 WHERE t.session_id=?1 AND s.run_id=?2 AND s.seq=?3
+                   AND json_extract(s.step_json,'$.output_id')=?4",
+                params![session, origin["run_id"].as_str(), origin["run_seq"].as_i64(), id],
+                |row| row.get(0),
+            ).map_err(|_| "没有可读取的调用参数")?;
+            let mut page = text_page(&raw, p, offset);
+            page["source"] = origin;
+            page["kind"] = json!("historical_call_params");
+            link(&mut page, "output", Some(id));
+            page
+        }
         "output" => {
             // Avoid the delegated parent fallback: this view is scoped to this session.
             let owned:bool=db.reader()?.query_row("SELECT EXISTS(SELECT 1 FROM agent_step_logs WHERE session_id=? AND output_id=?)",
@@ -339,8 +370,19 @@ fn open(
         }
         _ => return Err("无法识别 ref，使用命中结果给出的完整引用".into()),
     };
-    result["ref"] = json!(reference);
+    result["ref"] = json!(format!("{source}:{id}"));
     result["historical"] = json!(true);
+    if matches!(source, "task" | "group" | "output" | "evidence") {
+        let rows = match source {
+            "task" => result["steps"].as_array_mut().map(Vec::as_mut_slice),
+            "group" => result["events"].as_array_mut().map(Vec::as_mut_slice),
+            _ => Some(std::slice::from_mut(&mut result)),
+        };
+        if let Some(rows) = rows {
+            let status = db.reader().and_then(|conn| links::attach(&conn, session, rows).map_err(|e| e.to_string()));
+            if let Err(e) = status { result["link_warning"] = json!(e); }
+        }
+    }
     Ok(result)
 }
 

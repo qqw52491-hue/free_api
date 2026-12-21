@@ -156,6 +156,7 @@ pub(super) async fn turn_main<'a, 'b>(
             );
         }
         let step_id = checkpoint.step_id;
+        context.dispatch_id = None;
 
         // 🔄 子任务交付回执消费：三条通道（自动轮询 / wait_jobs / 后台信箱）
         // 统一汇聚到 child_receipt reducer——状态变更、故障转移、退款、投影
@@ -726,6 +727,7 @@ pub(super) async fn turn_main<'a, 'b>(
         if instruction.clear_history.unwrap_or(false) {
             println!("🧹 AI 主动触发了历史清理 (clear_history: true)!");
             context.turns_history.clear();
+            context.receipt_refs = Default::default();
             context.dehydration_rearm_tokens = 0;
         }
         if let Some(note) = crate::agent::stage_review::reminder(
@@ -782,7 +784,7 @@ pub(super) async fn turn_main<'a, 'b>(
         let mut finish_challenged = false;
         let mut rejected_review = None;
         let mut rejected_plan = None;
-        let mut finish_observation = None;
+        let mut revision_feedback = false;
         let late_messages = if finish_gate_requested && result.success {
             crate::agent::channel::set_supplements_closed(&run_id, true);
             crate::agent::conversation::import_live_messages(
@@ -924,22 +926,22 @@ pub(super) async fn turn_main<'a, 'b>(
                 finish_challenged = true;
                 checkpoint.finish_challenge_count =
                     checkpoint.finish_challenge_count.saturating_add(1);
-                // 每项单独注入，保留命令/退出码/原始诊断；不是 JSON 错误，不追加格式纠正要求。
-                for blocker in &receipt.blockers {
-                    context.add_host_feedback(&format!("【交付未提交】{}", blocker));
-                }
-                output_text = format!("交付未提交：仍有 {} 项未满足的验收条件。\n{}\n请补正上列事项后重新 prepare_finish 或 finish；确实无法完成时可如实结束为未完成。",
+                output_text = format!("交付未提交：仍有 {} 项未满足的验收条件。\n{}\n请处理阻塞项或事实纠正后重新 prepare_finish 或 finish；确实无法完成时可如实结束为未完成。",
                     receipt.blockers.len(), receipt.blockers.iter().map(|b| format!("- {}", b)).collect::<Vec<_>>().join("\n"));
                 rejected_plan = evaluation.plan_rejection;
                 if matches!(receipt.review, crate::agent::finalization::ReceiptReview::Failed { .. }) {
                     // finish 派发成功只表示收到了草稿。只传递本次正式交付被打回的裁决。
                     rejected_review = evaluation.review_result;
-                    // 宿主反馈已经带回审查意见。完整回执仍用于界面和持久化。
-                    finish_observation = Some("交付未提交。审查结论及修复要求见本轮宿主反馈。");
+                    revision_feedback = true;
+                }
+                if !revision_feedback {
+                    for blocker in &receipt.blockers {
+                        context.add_host_feedback(&format!("【交付未提交】{}", blocker));
+                    }
                 }
                 if rejected_plan.is_some() {
                     context.add_host_feedback("本次交付未通过方案检查。按上面的具体原因处理当前方案，重复提交无法代替审查或人工批准。");
-                } else {
+                } else if !revision_feedback {
                     context.add_host_feedback("预检/交付使用同一检查结果；重试次数不会自动核销阻塞项。修正证据或完成验证后再提交，不必重复发送已保存的全部义务。");
                 }
                 context.record_step_outcome(false);
@@ -1067,11 +1069,13 @@ pub(super) async fn turn_main<'a, 'b>(
             {
                 &final_stdout
             } else {
-                finish_observation.unwrap_or(&model_output_text)
+                &model_output_text
             };
             let observation = crate::agent::job_engine::step_observation(&result.route, observation);
             // 正式交付正文由终态事务写入聊天。提交前仍可能有中断或新协作。
-            if !is_actually_completed {
+            if revision_feedback || is_prepare_finish {
+                context.add_revision_step(&instruction, observation, &output_id);
+            } else if !is_actually_completed {
                 context.add_step(&instruction, observation, &output_id, step_id);
             }
             output_id
@@ -1183,7 +1187,7 @@ pub(super) async fn turn_main<'a, 'b>(
             "action": instruction.get_action(),
             "declared_action": instruction.declared_action(),
             "command": instruction.get_params(),
-            "params": instruction.get_params(),
+            "params": instruction.history_params(),
             "plan_id": context.active_plan_id().unwrap_or_default(),
             "plan_title": context.active_plan_title().map(str::to_string).unwrap_or_else(|| crate::agent::context::types::clip_plan_title(context.effective_goal())),
             "status": outcome_str,

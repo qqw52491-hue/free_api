@@ -41,6 +41,8 @@ pub struct DurableAgentContext {
     pub change_verification: Option<ChangeVerification>,
     pub turns_history: Vec<ChatMessage>,
     #[serde(default)]
+    pub(crate) receipt_refs: crate::agent::context::receipt_refs::ReceiptRefs,
+    #[serde(default)]
     pub(crate) image_observations:
         BTreeMap<String, crate::agent::attachment_vision::ImageObservation>,
     #[serde(default)]
@@ -105,6 +107,7 @@ impl DurableAgentContext {
             review_contract: context.review_contract.clone(),
             change_verification: context.change_verification.clone(),
             turns_history: context.turns_history.clone(),
+            receipt_refs: context.receipt_refs.clone(),
             image_observations: context.image_observations.clone(),
             conversation_cursor: context.conversation_cursor.clone(),
             acknowledged_chat_ids: context.acknowledged_chat_ids.clone(),
@@ -193,6 +196,7 @@ impl DurableAgentContext {
         context.review_contract = self.review_contract.clone();
         context.change_verification = self.change_verification.clone();
         context.turns_history = self.turns_history.clone();
+        context.receipt_refs = self.receipt_refs.clone();
         context.image_observations = self.image_observations.clone();
         context.conversation_cursor = self.conversation_cursor.clone();
         context.acknowledged_chat_ids = self.acknowledged_chat_ids.clone();
@@ -248,6 +252,7 @@ impl DurableAgentContext {
         }
         let chat_tail = std::mem::take(&mut context.turns_history);
         context.turns_history = self.turns_history.clone();
+        context.receipt_refs = self.receipt_refs.clone();
         context.dehydration_rearm_tokens = self.dehydration_rearm_tokens;
         // 同会话新任务继承历史附件观察，身份映射到新任务；不再次发送旧原图。
         let old_prefix = format!("{}:", self.history_task_id);

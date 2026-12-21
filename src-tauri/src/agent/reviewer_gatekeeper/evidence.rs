@@ -421,6 +421,7 @@ pub(crate) fn read_review_step_output(
         .and_then(|v| v.as_str())
         .filter(|s| !s.trim().is_empty())
         .ok_or("read_step_output.output_id 缺失或不是非空字符串")?;
+    let output_id = crate::agent::context::receipt_refs::clean_id(output_id).unwrap_or(output_id);
     let number = |key: &str, default: usize| -> Result<usize, String> {
         match request.get(key) {
             None => Ok(default),

@@ -280,6 +280,11 @@ pub struct SandwichContext {
     // ════════════════════════════════════════════════════════════════════
     /// 历史对话回合流 (仅包含 action_brief 与脱水采样后的 execution feedback)
     pub turns_history: Vec<ChatMessage>,
+    #[serde(default)]
+    pub(crate) receipt_refs: crate::agent::context::receipt_refs::ReceiptRefs,
+    // Transient, never part of an LLM message. Completed links live on ledger events.
+    #[serde(skip)]
+    pub(crate) dispatch_id: Option<String>,
     /// 附件图片的宿主观察回执；原图历史不改，发送投影由此决定。
     #[serde(default)]
     pub(crate) image_observations: BTreeMap<String, crate::agent::attachment_vision::ImageObservation>,
@@ -534,6 +539,8 @@ impl SandwichContext {
             block_manager: crate::agent::target_block::BlockManager::new(),
             change_verification: None,
             turns_history: Vec::new(),
+            receipt_refs: Default::default(),
+            dispatch_id: None,
             image_observations: BTreeMap::new(),
             conversation_cursor: None,
             acknowledged_chat_ids: BTreeSet::new(),
@@ -1330,14 +1337,18 @@ impl SandwichContext {
 
     /// 仅在模型未返回合法指令时要求修正格式。
     pub fn add_error_feedback(&mut self, error_msg: &str) {
-        self.append_failure(error_msg, true);
+        self.append_failure(error_msg, true, "");
     }
 
     pub(crate) fn add_execution_failure(&mut self, error_msg: &str) {
-        self.append_failure(error_msg, false);
+        self.append_failure(error_msg, false, "");
     }
 
-    fn append_failure(&mut self, error_msg: &str, invalid_instruction: bool) {
+    pub(crate) fn add_saved_failure(&mut self, error_msg: &str, id: &str) {
+        self.append_failure(error_msg, false, id);
+    }
+
+    fn append_failure(&mut self, error_msg: &str, invalid_instruction: bool, id: &str) {
         let trimmed_msg = if error_msg.chars().count() > 3000 {
             let head: String = error_msg.chars().take(1500).collect();
             let tail: String = error_msg
@@ -1358,10 +1369,7 @@ impl SandwichContext {
         } else {
             format!("【工具执行失败】\n{trimmed_msg}")
         };
-        self.turns_history.push(ChatMessage {
-            role: "user".to_string(),
-            content: json!(text),
-        });
+        self.push_receipt(text, id);
     }
 
     /// 检查历史流或当前会话中是否已注入过同一份工具/插件手册。

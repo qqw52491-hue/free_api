@@ -301,7 +301,12 @@ impl SandwichContext {
 /// 对历史较旧的轮次进行证据化脱水，移除冗余的重型 raw stdout 和长报错堆栈。
 /// 由 compaction 的批量脱水/归档调用；日常组装绝不调用，
 /// 以保证相邻请求之间前缀字节稳定（增量前缀缓存的前提）。
+#[cfg(test)]
 pub(crate) fn dehydrate_historical_turn(msg: &ChatMessage) -> ChatMessage {
+    dehydrate_with_refs(msg, &Default::default())
+}
+
+pub(super) fn dehydrate_with_refs(msg: &ChatMessage, refs: &super::receipt_refs::ReceiptRefs) -> ChatMessage {
     if msg.role != "user" {
         return msg.clone();
     }
@@ -318,17 +323,15 @@ pub(crate) fn dehydrate_historical_turn(msg: &ChatMessage) -> ChatMessage {
         || text.starts_with("[代码阅读护栏]"))
         && text.len() > 400
     {
-        let mut output_id = "";
+        let output_id = refs.get(text).and_then(|ids| ids.first()).map(String::as_str)
+            .or_else(|| super::receipt_refs::legacy_id(text)).unwrap_or_default();
         let mut receipt_lines = Vec::new();
         let parallel = text.starts_with(super::sampling::PARALLEL_LABEL);
         let receipt_line_cap = if parallel { 5 } else { 4 };
         for line in text.lines() {
             let trimmed = line.trim();
             if trimmed.starts_with("output_id: ") {
-                // 原文中可能包含其他输出的引用，不能覆盖外壳的观察身份。
-                if output_id.is_empty() {
-                    output_id = trimmed[11..].trim();
-                }
+                continue;
             } else if (trimmed.starts_with("【计划执行结果报告】")
                 || (parallel && trimmed.starts_with("[分支 "))
                 || trimmed.starts_with("状态:")

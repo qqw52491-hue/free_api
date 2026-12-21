@@ -25,6 +25,54 @@ await withAgentBrowser({ entry, style: css }, async ({ evaluate, waitFor }) => {
     await evaluate(`${viewport}.scrollTop = 80;${waitFrames}`);
     await evaluate("Object.assign(testChat,{currentGoal:'新问题',isRunning:true})");
     await waitFor(bottom, 'send follows the new question from older history');
+    await evaluate(`window.makeSteps = n => Array.from({length:n}, (_, i) => ({
+        id: 'step-' + i, planId:'check', planTitle:'检查文档', timestamp:Date.now()+i,
+        description:'处理文档第 ' + i + ' 项', status:i===n-1 ? 'running':'succeeded',
+        tool:i%2?'local_shell':'local_file', action:i%2?'exec':'read'
+    }));${waitFrames}`);
+    const liveGaps = await evaluate(`(async () => {
+        const el = ${viewport};
+        const gap = () => el.scrollHeight - el.clientHeight - el.scrollTop;
+        const results = [];
+        for (const n of [1,8,16,23]) {
+            testChat.steps = makeSteps(n);
+            await flushChatRender();
+            results.push(gap());
+            await ${waitFrames};
+            results.push(gap());
+        }
+        testChat.steps = makeSteps(1);
+        await flushChatRender();
+        gap(); // layout shrinks and clamps scrollTop before the replacement renders
+        testChat.steps = makeSteps(24);
+        await flushChatRender();
+        await ${waitFrames};
+        results.push(gap());
+        return results;
+    })()`);
+    assert(liveGaps.every(gap => gap < 4), 'new steps and replacement must follow in the same render: ' + liveGaps);
+    await evaluate(`${viewport}.scrollTop = 120; ${waitFrames}`);
+    const duringRead = await evaluate(`${viewport}.scrollTop`);
+    await evaluate(`testChat.steps = makeSteps(26); ${waitFrames}`);
+    assert.equal(await evaluate(`${viewport}.scrollTop`), duringRead, 'new steps leave a reader in history');
+    await evaluate(`document.querySelector('.follow-latest').click(); ${waitFrames}`);
+    await waitFor(bottom, 'jump to latest while running');
+    await evaluate(`document.querySelectorAll('.toggle-btn')[1].click(); ${waitFrames}`);
+    await evaluate(`document.querySelector('.plan-row.is-running-row').click(); ${waitFrames}`);
+    const pane = 'document.querySelector(".plan-children-inner")';
+    const paneBottom = `(${pane}.scrollHeight - ${pane}.clientHeight - ${pane}.scrollTop < 4)`;
+    await waitFor(`${pane}?.scrollHeight > 400 && ${pane}.clientHeight >= 239 && ${paneBottom}`, 'expanded plan scrolls to its last step');
+    await evaluate(`testChat.steps = makeSteps(30); ${waitFrames}`);
+    await waitFor(paneBottom, 'new steps in expanded plan');
+    await evaluate(`${pane}.querySelector('.plan-children').style.paddingBottom='140px'; ${waitFrames}`);
+    assert(await evaluate(paneBottom), 'late step layout growth follows inside a fixed-height plan');
+    await evaluate(`${pane}.scrollTop = 45; ${waitFrames}`);
+    await evaluate(`testChat.steps = makeSteps(33); ${waitFrames}`);
+    assert.equal(await evaluate(`${pane}.scrollTop`), 45, 'expanded plan respects manual reading');
+    await evaluate(`document.querySelector('.resume-plan-follow-btn').click(); ${waitFrames}`);
+    await waitFor(paneBottom, 'resume expanded plan');
+    await evaluate(`document.querySelectorAll('.toggle-btn')[0].click(); ${waitFrames}`);
+    await evaluate(`testChat.steps=[];${waitFrames}`);
     await evaluate('testChat.completionPending = true');
     await waitFor('!!document.querySelector(".completion-pending-banner")');
     await waitFor(bottom, 'pending review follows newly mounted content');
@@ -76,5 +124,5 @@ await withAgentBrowser({ entry, style: css }, async ({ evaluate, waitFor }) => {
     // Simulate intrinsic size changes after the final text was already committed.
     await evaluate(`document.querySelector('.final-response').style.minHeight = (document.querySelector('.final-response').offsetHeight + 800) + 'px';${waitFrames}`);
     await waitFor(bottom, 'late layout growth keeps the viewport following');
-    console.log('PASS: send, reviewed completion, live-to-history handoff, manual reading and late layout growth');
+    console.log('PASS: send, live steps, detailed plan, reviewed completion, live-to-history handoff, manual reading and late layout growth');
 });

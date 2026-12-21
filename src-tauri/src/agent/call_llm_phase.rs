@@ -57,6 +57,7 @@ async fn run_tool_phase_guarded(
     rx: &mut mpsc::Receiver<HumanControl>,
     interrupt_rx: &mut watch::Receiver<u64>,
 ) -> Result<DispatchResult, String> {
+    context.dispatch_id = Some(uuid::Uuid::new_v4().to_string());
     // 通用委派包含完整的多步运行；每个子步骤仍受同一工具看门狗约束。
     // 不能再把整个子任务当成一条短工具调用，超时丢弃其 Future 会留下共享工作区工具。
     if inst.get_tool().eq_ignore_ascii_case("child_task") || inst.get_action().eq_ignore_ascii_case("child_task")
@@ -818,7 +819,7 @@ pub async fn run_call_llm_and_run_tool_phases(
                 "action": inst.get_action(),
                 "declared_action": inst.declared_action(),
                 "command": inst.get_params(),
-                "params": inst.get_params(),
+                "params": inst.history_params(),
                 "plan_id": plan_id,
                 "plan_title": plan_title,
                 "status": "failed",
@@ -874,7 +875,7 @@ pub async fn run_call_llm_and_run_tool_phases(
             }
 
             if repeat_failure_blocked {
-                context.add_execution_failure(&error_detail);
+                context.add_saved_failure(&error_detail, failed_output_id.as_deref().unwrap_or_default());
                 break (inst, dispatch_result);
             }
 
@@ -953,10 +954,10 @@ pub async fn run_call_llm_and_run_tool_phases(
                     max_retries
                 );
                 // 将重试超限的错误详情注入上下文，以便模型在下一步决策中反思并调整策略或进行总结交付
-                context.add_execution_failure(&format!(
+                context.add_saved_failure(&format!(
                     "{}\n\n⚠️ 注意：该工具动作连续重试 {} 次均失败，请勿再重复调用相同参数！请调整方案、使用其他工具或根据已知信息进行总结。",
                     error_detail, max_retries
-                ));
+                ), failed_output_id.as_deref().unwrap_or_default());
                 break (inst, dispatch_result);
             }
 
@@ -968,7 +969,9 @@ pub async fn run_call_llm_and_run_tool_phases(
                 ),
             )
             .map_err(|e| e.to_string())?;
-            context.add_execution_failure(&error_detail);
+            let id = failed_output_id.as_deref().unwrap_or_default();
+            context.append_history_action(&inst, id);
+            context.add_saved_failure(&error_detail, id);
 
             checkpoint.record_recoverable_error(error_detail.clone(), &context);
             save_checkpoint(state.inner(), &mut checkpoint)?;

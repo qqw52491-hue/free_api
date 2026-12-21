@@ -128,7 +128,8 @@ impl<'a> Page<'a> {
         let offset = data["offset"].as_u64()?;
         let total = data["total_chars"].as_u64()?;
         let end = offset.saturating_add(body.chars().count() as u64);
-        if data["next_offset"].as_u64()? != end || data["has_more"].as_bool()? != (end < total) {
+        let finished_history_page = data["historical"] == true && data["next_offset"].is_null() && end == total;
+        if (!finished_history_page && data["next_offset"].as_u64()? != end) || data["has_more"].as_bool()? != (end < total) {
             return None;
         }
         Some(Self {
@@ -141,7 +142,7 @@ impl<'a> Page<'a> {
 
     fn locator(&self, shown_chars: u64) -> String {
         let next = self.offset.saturating_add(shown_chars);
-        json!({
+        let mut locator = json!({
             "output_id": self.data["output_id"],
             "selection": self.data["selection"],
             "source": self.data["source"],
@@ -151,8 +152,13 @@ impl<'a> Page<'a> {
             "next_offset": next,
             "has_more": next < self.total,
             "total_chars": self.total,
-        })
-        .to_string()
+        });
+        for key in ["ref", "params_ref", "dispatch_ref", "background_refs", "task_ref", "async_id"] {
+            if let Some(value) = self.data.get(key) {
+                locator[key] = value.clone();
+            }
+        }
+        locator.to_string()
     }
 }
 
@@ -324,4 +330,24 @@ mod tests {
         assert_eq!(observation.matches("[分支 ").count(), 5);
         assert!(conservative_token_estimate(observation) > 20_000);
     }
+}
+
+#[test]
+fn history_page_shortening_keeps_original_links_and_resumable_offset() {
+    let body = "中文🧪".repeat(4000);
+    let page = json!({"historical":true,"output_id":"old","raw_output":body,"offset":0,
+        "total_chars":12000,"next_offset":null,"has_more":false,"ref":"output:old",
+        "params_ref":"params:dispatch","dispatch_ref":"output:dispatch"});
+    let projected = single_page("task_store", &page.to_string(), 900, "new").unwrap();
+    let mut lines = projected.lines();
+    assert!(lines.next().unwrap().contains("回查正文"));
+    assert_eq!(lines.next().unwrap(), "output_id: new");
+    let locator: Value = serde_json::from_str(lines.next().unwrap()).unwrap();
+    assert_eq!(locator["params_ref"], "params:dispatch");
+    assert_eq!(locator["dispatch_ref"], "output:dispatch");
+    assert_eq!(locator["ref"], "output:old");
+    assert_eq!(
+        locator["next_offset"],
+        lines.next().unwrap().chars().count()
+    );
 }

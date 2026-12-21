@@ -977,6 +977,13 @@ impl AgentInstruction {
         ))
     }
 
+    /// 顶层方案和预检没有普通工具 params，台账保留其实际载荷。
+    pub(crate) fn history_params(&self) -> serde_json::Value {
+        if let Some(request) = &self.prepare_finish { return serde_json::json!(request); }
+        if let Some(plan) = &self.submit_plan { return serde_json::json!(plan); }
+        self.get_params()
+    }
+
     pub fn get_params(&self) -> serde_json::Value {
         if let Some(ref par) = self.parallel {
             return serde_json::json!({ "parallel": par });

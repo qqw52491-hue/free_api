@@ -1600,7 +1600,7 @@ fn shell_effect_report_is_optional_source_bound_and_consumed_once_after_restore(
     ).unwrap();
     let group = crate::agent::work_history::WorkGroup {
         session_id: "session".into(), task_id: context.history_task_id.clone(),
-        plan_id: "plan".into(), title: "核对".into(), step_id: 4,
+        plan_id: "plan".into(), title: "核对".into(), step_id: 4, dispatch_id: None,
     };
     let checked = crate::agent::run_trace::save_step_output_in_group(
         &data.db, "session", 4, "local_shell", "inspect", "succeeded", "配置已加载", Some(&group),

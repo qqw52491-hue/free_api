@@ -3287,48 +3287,20 @@ function onPlanScroll(event: Event, entry: PlanEntry) {
     planFollowTailState[entry.id] = isNearBottom;
 }
 
-function scrollPlanToBottom(planId: string, smooth = false) {
-    if (!props.viewActive) return;
-    nextTick(() => {
-        if (!props.viewActive || questionNavDisposed) return;
-        requestAnimationFrame(() => {
-            if (!props.viewActive || questionNavDisposed) return;
-            const el = planInnerRefs[planId];
-            if (el) {
-                if (smooth) {
-                    el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
-                } else {
-                    el.scrollTop = el.scrollHeight;
-                }
-            }
-        });
-    });
+function pinPlanToLatest(planId: string) {
+    const el = planInnerRefs[planId];
+    if (!props.viewActive || !el?.clientHeight || planFollowTailState[planId] === false) return;
+    el.scrollTop = el.scrollHeight;
 }
 
 function resumePlanFollow(entry: PlanEntry) {
     planFollowTailState[entry.id] = true;
-    scrollPlanToBottom(entry.id, true);
+    pinPlanToLatest(entry.id);
 }
 
 function getVisiblePlanSteps(entry: PlanEntry): AgentStepItem[] {
     return entry.steps;
 }
-
-// 🌟 运行中步骤追加或流式更新时，自动保持吸底跟随
-watch(
-    () => props.steps.map(s => `${s.id}-${s.status}-${s.description || ''}`).join('|'),
-    () => {
-        if (!props.viewActive || !props.isRunning) return;
-        for (const entry of liveTimelineEntries.value) {
-            if (entry.type === 'plan' && isPlanRunning(entry) && isPlanExpanded(entry)) {
-                if (planFollowTailState[entry.id] !== false) {
-                    scrollPlanToBottom(entry.id, false);
-                }
-            }
-        }
-    },
-    { flush: 'post' }
-);
 
 function getRunningStateText(entry: PlanEntry): string {
     if (entry.isThinking) {
@@ -3497,7 +3469,6 @@ function togglePlan(plan: PlanEntry) {
     planExpandedState[plan.id] = willExpand;
     if (willExpand && (plan.status === 'running' || isPlanRunning(plan))) {
         planFollowTailState[plan.id] = true;
-        scrollPlanToBottom(plan.id, false);
     }
 }
 
@@ -3640,10 +3611,8 @@ onMounted(() => {
     // Covers late Markdown/image layout, and viewport changes from the composer or inspector.
     if (streamElement.value && streamContentElement.value && typeof ResizeObserver !== "undefined") {
         streamResizeObserver = new ResizeObserver(() => {
-            // Saved Markdown can grow after the terminal tree is already mounted.
-            // ResizeObserver runs before paint; do not defer that correction another frame.
-            if (!props.isRunning) pinToLatest();
-            else followLatest();
+            // Live steps and saved Markdown can both resize after the Vue patch.
+            pinToLatest();
         });
         streamResizeObserver.observe(streamElement.value);
         streamResizeObserver.observe(streamContentElement.value);
@@ -4062,6 +4031,23 @@ function currentTimeline(): TimelineEntry[] {
 }
 
 const liveTimelineEntries = computed<TimelineEntry[]>(currentTimeline);
+// The detailed plan has its own fixed-height viewport. Its contents can grow
+// without resizing the outer stream (thoughts, terminal output, delayed layout).
+const runningPlanId = computed(() => {
+    if (!props.viewActive || !props.isRunning || streamViewMode.value !== "detailed") return;
+    return liveTimelineEntries.value.find(entry => entry.type === "plan" && isPlanRunning(entry))?.id;
+});
+watch(() => runningPlanId.value && planInnerRefs[runningPlanId.value], (pane, _, cleanup) => {
+    const id = runningPlanId.value;
+    if (!id || !pane) return;
+    pinPlanToLatest(id);
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(() => pinPlanToLatest(id));
+    observer.observe(pane);
+    if (pane.firstElementChild) observer.observe(pane.firstElementChild, { box: "border-box" });
+    cleanup(() => observer.disconnect());
+}, { flush: "post" });
+
 const baseTimelineEntries = computed<TimelineEntry[]>(() => {
     const history = historyTimelineEntries.value;
     const live = liveTimelineEntries.value;
@@ -4265,12 +4251,15 @@ watch(() => props.historyTurns, (turns) => {
         }
     }
 }, { immediate: true });
-watch(() => [timelineEntries.value.length, timelineEntries.value.at(-1)?.id,
-    props.completionMessage, props.historyTurns.length, showLiveTimeline.value], () => {
-    // Switching from the live answer to the saved turn can recreate the whole
-    // timeline. Use the new geometry in the same render, not the next frame.
-    if (!props.isRunning) pinToLatest();
-    else followLatest();
+watch([
+    () => props.steps.length, () => props.steps.at(-1)?.id, () => props.steps.at(-1)?.status,
+    () => timelineEntries.value.length, () => timelineEntries.value.at(-1)?.id,
+    () => props.completionMessage, () => props.historyTurns.length, showLiveTimeline,
+], () => {
+    // Pin after the patch, before a scroll event from a temporarily shorter
+    // timeline can be mistaken for the reader leaving the bottom.
+    if (runningPlanId.value) pinPlanToLatest(runningPlanId.value);
+    pinToLatest();
 }, { flush: "post" });
 watch(reviewLocationKey, () => { if (props.isRunning && followLiveTail.value) followLatest(); }, { flush: "post" });
 watch(() => props.isRunning, (running, wasRunning) => {
@@ -4286,9 +4275,12 @@ watch(() => props.isRunning, (running, wasRunning) => {
             delete typewriterTexts[id];
             typewriterTargets.delete(id);
         }
+        // Live plan IDs can be reused in the next turn.
+        for (const id of Object.keys(planFollowTailState)) delete planFollowTailState[id];
         navigationLeavingBottom = false;
         followLiveTail.value = true;
-        followLatest();
+        if (runningPlanId.value) pinPlanToLatest(runningPlanId.value);
+        pinToLatest();
     }
     if (!running && wasRunning) followLatest();
 }, { flush: "post" });

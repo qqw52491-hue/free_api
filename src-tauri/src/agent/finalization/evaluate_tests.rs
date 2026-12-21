@@ -1397,3 +1397,17 @@ async fn unchanged_review_failure_reuses_receipt_and_takeover_rechecks_original_
     assert!(cp.final_review_followup(c.effective_goal()).is_none(), "验证失败不自动再次提交");
     assert_eq!(mock.requests.lock().unwrap().len(), reviewed);
 }
+
+#[test]
+fn rejected_review_includes_optional_notes_without_promoting_them() {
+    let mut result = review(true);
+    result.nit_issues.push(serde_json::from_value(json!({
+        "file":"样本口径","suggestion":"区分窗口内和当前在售"
+    })).unwrap());
+    let text = super::review_failure_report(&result, 0);
+    assert!(text.contains("真实缺陷") && text.contains("普通建议，仅供参考，不阻断交付"));
+    assert_eq!(text.matches("区分窗口内和当前在售").count(), 1);
+    assert_eq!(result.blocking_issues.len(), 1);
+    result.blocking_issues.clear();
+    assert!(super::review_acceptance(&result).is_accepted());
+}

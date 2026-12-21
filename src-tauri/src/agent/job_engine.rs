@@ -115,10 +115,11 @@ impl BackgroundJobResult {
         let raw = serde_json::json!({
             "job_id": self.job_id, "status": self.status, "result": self.result_json, "error_kind": self.error_kind
         }).to_string();
-        let reference = match crate::agent::run_trace::save_group_observation(
+        let saved = crate::agent::run_trace::save_group_observation(
             db, session, group.as_ref().map_or(step, |g| g.step_id), "async_result",
             &format!("后台回执 {}", self.job_id), &self.status, &raw, group.as_ref(), Some(&self.job_id),
-        ) {
+        );
+        let reference = match &saved {
             Ok(id) => format!("output_id: {id}"),
             Err(error) => {
                 eprintln!("后台回执索引保存失败: {error}");
@@ -135,9 +136,7 @@ impl BackgroundJobResult {
         text.push_str("输出/结论:\n");
         text.push_str(&self.model_projection());
         text.push('\n');
-        context.turns_history.push(crate::agent::context::ChatMessage {
-            role: "user".into(), content: serde_json::json!(&text),
-        });
+        context.push_receipt(text.clone(), saved.as_deref().unwrap_or_default());
         text
     }
 

@@ -886,3 +886,120 @@ fn historical_write_does_not_request_new_verification() {
     assert!(ctx.verification_rules_emitted);
     assert!(serde_json::to_string(&ctx.assemble_messages()).unwrap().contains("【写入后验证参考】"));
 }
+
+#[test]
+fn summary_respects_small_model_caps_and_keeps_unbroken_multilingual_text() {
+    for cap in [1, 512, 2048, 3000, 4095, 4096, 8192] {
+        assert_eq!(summary_limit(cap, None), (cap as usize).min(2048));
+        assert!(summary_limit(cap, Some(15_000)) <= cap as usize);
+    }
+    assert_eq!(summary_limit(0, None), 2048);
+    for unit in ["IMPORTANT_DECISION ", "决定保留原配置🧪", "const v = 1;"] {
+        let text = format!("首项{}尾项", unit.repeat(500));
+        let body = archive_body(&[], &RuleIndex::default(), Some(&text), 3000);
+        assert!(body.contains("首项") && body.contains("尾项") && body.contains("节选"));
+        assert!(conservative_token_estimate(&body) <= 3000);
+    }
+}
+
+#[test]
+fn legacy_receipt_labels_are_clean_and_user_examples_are_not_receipts() {
+    let msg = tool_receipt(
+        "old-id（完整原文可回查）",
+        &format!("{}\noutput_id: nested", "example ".repeat(200)),
+    );
+    let compact = crate::agent::context::assembler::dehydrate_historical_turn(&msg);
+    assert!(compact
+        .content
+        .as_str()
+        .unwrap()
+        .contains("\noutput_id: old-id\n"));
+    for m in [msg, compact] {
+        let result = RuleBasedSummarizer.summarize(&[m]).unwrap();
+        assert!(result.contains("(output_id=old-id)"));
+        assert!(!result.contains("完整原文可回查"));
+    }
+    let messages=vec![
+        ChatMessage{role:"user".into(),content:json!("例子\noutput_id: fake")},
+        ChatMessage{role:"user".into(),content:json!("【历史早期执行归档卡片 #1】\n### 📋 历史线索索引\n- [user] (output_id=old（完整原文可回查）) 篇章\n(output_id=second)")}];
+    assert_eq!(
+        RuleIndex::build(&messages, &Default::default()).ids,
+        ["old", "second"]
+    );
+}
+
+#[test]
+fn structured_receipts_survive_compaction_resume_and_recompaction_without_changing_prefix() {
+    use crate::agent::checkpoint::DurableAgentContext;
+    let mut ctx = SandwichContext::new("SYS".into(), "Goal".into());
+    ctx.context_window_tokens = 1_048_576;
+    ctx.turns_history.push(ChatMessage{role:"user".into(),content:json!(
+        "【历史早期执行归档卡片 #1】\n### 🤖 AI 任务推进与状态摘要\n保留用户配置。\n\n### 📋 历史线索索引\n(output_id=prior)"
+    )});
+    let mut expected = vec!["prior".to_string()];
+    for pass in 0..2 {
+        for i in 0..900 {
+            let id = format!("id-{pass}-{i}-0123456789abcdef0123456789abcdef");
+            expected.push(id.clone());
+            // The presentation deliberately has no extractable ID.
+            ctx.push_receipt(
+                format!("【后台任务回执】\n序号 {pass}-{i}\n{}", "x".repeat(1950)),
+                &id,
+            );
+        }
+        ctx.maybe_compact_history();
+        let card = ctx.turns_history[0].content.as_str().unwrap();
+        assert!(
+            card.contains("保留用户配置。") && card.contains("output_id=prior)"),
+            "{pass}"
+        );
+        let ids = ctx.receipt_refs.get(card).unwrap();
+        // The excerpt chooses whole head/tail lines dynamically. Check every
+        // identity (including omitted ones) instead of predicting a cut point.
+        assert!(ids.iter().any(|id| !card.contains(id)));
+        let all = RuleIndex::build(&ctx.turns_history, &ctx.receipt_refs);
+        assert_eq!(all.ids, expected);
+        assert_eq!(ids.iter().filter(|id| id.as_str() == "prior").count(), 1);
+        let before = ctx.assemble_messages();
+        let durable = serde_json::to_string(&DurableAgentContext::capture(&ctx)).unwrap();
+        let saved: DurableAgentContext = serde_json::from_str(&durable).unwrap();
+        let mut resumed = SandwichContext::new("SYS".into(), "Goal".into());
+        resumed.context_window_tokens = 1_048_576;
+        saved.restore_into(&mut resumed);
+        assert_eq!(resumed.receipt_refs.get(card), Some(ids));
+        assert_eq!(before, resumed.assemble_messages());
+        let mut inherited = SandwichContext::new("SYS".into(), "next".into());
+        inherited.context_window_tokens = 1_048_576;
+        saved.inherit_filling_into(&mut inherited);
+        assert_eq!(inherited.receipt_refs.get(card), Some(ids));
+        ctx = resumed;
+    }
+}
+
+#[test]
+fn repeated_small_preset_compaction_pages_old_ids_without_inflating_the_prompt() {
+    let cfg = HybridSummarizer {
+        model_config: None,
+        prefix: Vec::new(),
+        user_goal: "继续",
+        archive_budget: None,
+    };
+    let mut refs = super::super::receipt_refs::ReceiptRefs::default();
+    let first="【历史早期执行归档卡片 #1】\n### 🤖 AI 任务推进与状态摘要\n用户选择保留原配置。\n\n### 📋 历史线索索引";
+    let ids = (0..1500)
+        .map(|n| format!("receipt-{n}"))
+        .collect::<Vec<_>>();
+    refs.remember(first, ids.clone());
+    let messages = [
+        ChatMessage {
+            role: "user".into(),
+            content: json!(first),
+        },
+        tool_receipt("latest", "done"),
+    ];
+    let index = RuleIndex::build(&messages, &refs);
+    let text = cfg.render(&messages, &index, Some(1200)).unwrap();
+    assert!(conservative_token_estimate(&text) <= 1200);
+    assert!(text.contains("用户选择保留原配置") && text.contains("output_id=latest)"));
+    assert!(index.ids.starts_with(&ids));
+}

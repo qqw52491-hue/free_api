@@ -14,46 +14,12 @@ pub struct RuleBasedSummarizer;
 
 impl Summarizer for RuleBasedSummarizer {
     fn summarize(&self, messages: &[ChatMessage]) -> Result<String, String> {
-        let mut lines = Vec::new();
-        for msg in messages {
-            let content_str = match &msg.content {
-                serde_json::Value::String(s) => s.clone(),
-                other => other.to_string(),
-            };
-            let mut out_ref = String::new();
-            if let Some(pos) = content_str.find("output_id: ") {
-                let after = &content_str[pos + 11..];
-                let id = after.lines().next().unwrap_or("").trim();
-                if !id.is_empty() {
-                    out_ref = format!(" (output_id={})", id);
-                }
-            }
-            let first_line = content_str.lines().next().unwrap_or("").trim();
-            if !first_line.is_empty() {
-                // 规则降级也保留有界原文首尾；不能复制完整回执使归档反而膨胀。
-                let preview: String = if content_str.starts_with("【历史工具回执（节选）】") {
-                    let excerpt = content_str.split_once("原文节选:\n")
-                        .map(|(_, body)| body.rsplit_once("\n(")
-                            .filter(|(_, footer)| footer.starts_with("可通过 output_id=") || footer.starts_with("完整详细数据"))
-                            .map(|(excerpt, _)| excerpt).unwrap_or(body))
-                        .unwrap_or(first_line);
-                    let head: String = excerpt.chars().take(60).collect();
-                    let tail: String = excerpt.chars().rev().take(80).collect::<String>().chars().rev().collect();
-                    if excerpt.chars().count() > 140 {
-                        format!("[原文节选，结果可能不完整] {} … {}", head, tail)
-                    } else {
-                        format!("[原文节选] {}", excerpt)
-                    }
-                } else {
-                    first_line.chars().take(140).collect()
-                };
-                lines.push(format!("- [{}]{} {}", msg.role, out_ref, preview));
-            }
-        }
-        Ok(lines.join("\n"))
+        Ok(RuleIndex::build(messages, &Default::default()).text)
     }
 }
 
+mod index;
+use index::RuleIndex;
 mod archive;
 use archive::{archive_body, summary_limit};
 
@@ -62,7 +28,7 @@ const DETAILED_SUMMARY: &str = "【上下文压缩指令】为接手同一任务
 2. 实施进度和技术决策。按子任务写清已做、未做及选择原因。记录改动的相对路径、函数或接口、配置值、输入输出约定、依赖和关键边界。区分原有工作区修改、本次修改及提交、推送、部署状态。
 3. 实际核验。给出重要操作的目录、命令、关键观察、失败原因和已尝试的修法。明确哪些检查覆盖了最后一次变更，哪些只在模拟或旧版本上通过。保留关键 output_id、分支、文件行号、任务和资源 ID，引用来源不要猜。
 4. 交接。列出待办、阻塞、待用户决定事项、后台任务与审查状态，以及能直接接续的下一步和核验方法。历史结论和建议不等同于授权或验收。
-已有摘要中的仍有效事实与未解决问题也要保留。合并重复探索，不抄整段日志、工具手册、密钥或个人隐私。细节按实际需要展开，不为填满篇幅编造信息。";
+承接上次摘要的有效决定、用户纠正及未解决问题，注明已被替代的决定。宿主单独保留回执索引，无需抄整张索引。合并重复探索，不抄整段日志、工具手册、密钥或个人隐私。细节按实际需要展开，不为填满篇幅编造信息。";
 
 fn summary_messages(
     mut msgs: Vec<ChatMessage>,
@@ -197,7 +163,13 @@ pub struct HybridSummarizer<'a> {
 
 impl<'a> Summarizer for HybridSummarizer<'a> {
     fn summarize(&self, messages: &[ChatMessage]) -> Result<String, String> {
-        let rule_index = RuleBasedSummarizer.summarize(messages)?;
+        self.render(messages, &RuleIndex::build(messages, &Default::default()), None)
+    }
+}
+
+impl HybridSummarizer<'_> {
+    fn render(&self, messages: &[ChatMessage], index: &RuleIndex, rollover_space: Option<usize>) -> Result<String, String> {
+        let rule_index = &index.text;
 
         let mut llm_summary_opt: Option<String> = None;
         if let Some(cfg) = self.model_config {
@@ -226,8 +198,13 @@ impl<'a> Summarizer for HybridSummarizer<'a> {
             }
         }
 
-        if let Some(tokens) = self.archive_budget {
-            return Ok(archive_body(messages, &rule_index, llm_summary_opt.as_deref(), tokens));
+        // Repeated compaction may accumulate more references than a smaller
+        // preset can show. Only shorten the card, keep all IDs in the checkpoint.
+        let overflow = rollover_space.filter(|space| {
+            conservative_token_estimate(rule_index) > *space
+        });
+        if let Some(tokens) = self.archive_budget.or(overflow) {
+            return Ok(archive_body(messages, index, llm_summary_opt.as_deref(), tokens));
         }
 
         if let Some(llm_summary) = llm_summary_opt {
@@ -237,7 +214,8 @@ impl<'a> Summarizer for HybridSummarizer<'a> {
                 rule_index.trim()
             ))
         } else {
-            Ok(rule_index)
+            Ok(archive::previous_summary(messages).map_or_else(|| rule_index.clone(), |prev|
+                format!("{}{}{}\n\n### 📋 历史线索索引\n{rule_index}",archive::HEADING,archive::PREVIOUS,prev)))
         }
     }
 }
@@ -328,7 +306,7 @@ impl SandwichContext {
             let Some(original) = msg.content.as_str().filter(|_| msg.role == "user") else {
                 continue;
             };
-            let excerpt = crate::agent::context::assembler::dehydrate_historical_turn(msg);
+            let excerpt = super::assembler::dehydrate_with_refs(msg, &self.receipt_refs);
             let Some(shortened) = excerpt.content.as_str().filter(|text| *text != original) else {
                 continue;
             };
@@ -346,6 +324,7 @@ impl SandwichContext {
         }
         let dehydrated_count = replacements.len();
         for (index, excerpt) in replacements {
+            self.receipt_refs.replace(&self.turns_history[index], &excerpt);
             self.turns_history[index] = excerpt;
         }
         let after = self.history_estimated_tokens();
@@ -435,7 +414,9 @@ impl SandwichContext {
         }
         let dehydrate_limit = self.turns_history.len().saturating_sub(protected_from_back);
         for msg in self.turns_history.iter_mut().take(dehydrate_limit) {
-            *msg = crate::agent::context::assembler::dehydrate_historical_turn(msg);
+            let next = super::assembler::dehydrate_with_refs(msg, &self.receipt_refs);
+            self.receipt_refs.replace(msg, &next);
+            *msg = next;
         }
         let tokens_after_dehydrate = self.history_estimated_tokens();
         let stop_at = if compact_to_low {
@@ -481,9 +462,7 @@ impl SandwichContext {
             running_tokens += msg_tokens;
             // 归档卡仍携带逐条索引。长历史中这部分可达数万 tokens，需计入回落目标。
             if compact_to_low {
-                let line = RuleBasedSummarizer
-                    .summarize(std::slice::from_ref(msg))
-                    .unwrap_or_default();
+                let line = RuleIndex::build(std::slice::from_ref(msg), &self.receipt_refs).text;
                 index_tokens += conservative_token_estimate(&line);
             }
             compact_count += 1;
@@ -521,11 +500,10 @@ impl SandwichContext {
 
         // 压缩只能归档历史，不能把历史目标重新写回当前任务。
         // 保留压缩前的锚点供摘要请求使用；仅在归档边界刷新后续 M1。
-        let archive_budget = compact_to_low.then(|| {
-            // 按实际留下的整轮消息计算余额，给卡片头尾留空间。
-            budget.low_watermark_tokens.saturating_sub(self.history_estimated_tokens())
-                .saturating_sub(160).max(128)
-        });
+        // 按实际留下的整轮消息计算余额，给卡片头尾留空间。
+        let available = budget.low_watermark_tokens.saturating_sub(self.history_estimated_tokens())
+            .saturating_sub(160).max(128);
+        let archive_budget = compact_to_low.then_some(available);
 
         // ── 4. 使用双层混合总结器进行安全归档 ──
         let summarizer = HybridSummarizer {
@@ -534,13 +512,15 @@ impl SandwichContext {
             user_goal: &self.user_goal,
             archive_budget,
         };
-        let archive_text = summarizer
-            .summarize(&crate::agent::attachment_vision::project_messages(
-                self,
-                &to_compact,
-            ))
+        let projected = crate::agent::attachment_vision::project_messages(self, &to_compact);
+        let index = RuleIndex::build(&projected, &self.receipt_refs);
+        let rollover_space = (!compact_to_low && projected.iter().any(|m|
+            m.role == "user" && m.content.as_str().is_some_and(|s| s.starts_with("【历史早期执行归档卡片"))
+        )).then_some(available);
+        let archive_text = summarizer.render(&projected, &index, rollover_space)
             .unwrap_or_else(|_| "- [历史执行记录已安全落盘 SQLite]".to_string());
 
+        self.receipt_refs.forget(&to_compact);
         self.user_goal = self.effective_goal().to_string();
         if !archive_text.is_empty() {
             let existing_summary_cards = self
@@ -563,6 +543,7 @@ impl SandwichContext {
                     budget.context_window_tokens
                 )),
             };
+            self.receipt_refs.remember(compact_card.content.as_str().unwrap(), index.ids);
             // 关键优化：在现有摘要卡之后追加新卡，永不改动旧摘要卡字节，最大化 Prompt Cache 命中率！
             self.turns_history
                 .insert(existing_summary_cards, compact_card);
@@ -590,9 +571,10 @@ impl SandwichContext {
                     if text.starts_with("【历史早期执行归档") {
                         continue;
                     }
-                    if let Some(pos) = text.find("output_id: ") {
-                        let id = text[pos + 11..].lines().next().unwrap_or("").trim();
-                        if !id.is_empty() && text.len() > 300 {
+                    if text.starts_with("【执行输出") || text.starts_with("【历史工具回执（节选）】") {
+                        let id = self.receipt_refs.get(&text).and_then(|v| v.first()).map(String::as_str)
+                            .or_else(|| super::receipt_refs::legacy_id(&text));
+                        if let Some(id) = id.filter(|_| text.len() > 300) {
                             let handle = format!(
                                 "【执行输出精简句柄】\noutput_id: {}\n[结果未保留，不能据此判断成功或失败；可调用 search_step_output / get_step_output(output_id={}) 回查已保存回执；未保存的上游内容无法恢复]",
                                 id, id
@@ -605,7 +587,9 @@ impl SandwichContext {
                                 }
                                 excess = excess.saturating_sub(saved);
                             }
-                            msg.content = json!(handle);
+                            let next = ChatMessage { role: "user".into(), content: json!(handle) };
+                            self.receipt_refs.replace(msg, &next);
+                            *msg = next;
                             degraded_any = true;
                             if excess == 0 {
                                 break;

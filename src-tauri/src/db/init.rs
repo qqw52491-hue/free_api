@@ -449,6 +449,12 @@ pub fn init_db(path: &PathBuf) -> Result<Connection> {
         );
         CREATE INDEX IF NOT EXISTS idx_agent_run_steps_run
             ON agent_run_steps(run_id, seq ASC);
+        -- 仅索引回执身份与参数是否存在。按会话展开关联时无需逐页解析全部大步骤正文。
+        CREATE INDEX IF NOT EXISTS idx_agent_run_step_receipts ON agent_run_steps(
+            run_id, json_extract(step_json,'$.output_id'), json_type(step_json,'$.params'),
+            json_extract(step_json,'$.view.completed_shell_job_id'),
+            json_extract(step_json,'$.view.completed_shell_job_ids')
+        ) WHERE json_valid(step_json);
 
         -- 受管产物持久化账本：记录由 Agent 生成或登记的文件元数据，统一按 artifact_id 管理
         CREATE TABLE IF NOT EXISTS agent_artifacts (

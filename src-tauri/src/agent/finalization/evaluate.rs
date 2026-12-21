@@ -775,7 +775,7 @@ fn review_failure_report(result: &ReviewResult, retries: u32) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n");
-    format!(
+    let mut report = format!(
         "终审未通过（{} 分），本次未提交交付。\n审查评价：{}\n{}\n{}",
         result.score,
         result.summary,
@@ -787,7 +787,14 @@ fn review_failure_report(result: &ReviewResult, retries: u32) -> String {
         } else {
             "请补正上述缺陷或证据后重新预检/交付。"
         }
-    )
+    );
+    if !result.nit_issues.is_empty() {
+        report.push_str("\n【普通建议，仅供参考，不阻断交付】");
+        for nit in &result.nit_issues {
+            report.push_str(&format!("\n- [{}] {}", nit.file, nit.suggestion));
+        }
+    }
+    report
 }
 
 #[allow(clippy::too_many_arguments)]

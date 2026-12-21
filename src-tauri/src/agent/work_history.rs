@@ -14,6 +14,9 @@ pub(crate) struct WorkGroup {
     pub plan_id: String,
     pub title: String,
     pub step_id: usize,
+    /// One identity per actual dispatch, including retries of the same step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dispatch_id: Option<String>,
 }
 
 impl WorkGroup {
@@ -24,6 +27,7 @@ impl WorkGroup {
             plan_id: context.active_plan_id()?.into(),
             title: context.active_plan_title().unwrap_or("工作过程").into(),
             step_id,
+            dispatch_id: context.dispatch_id.clone(),
         })
     }
 

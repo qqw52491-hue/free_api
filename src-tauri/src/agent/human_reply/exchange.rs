@@ -2,7 +2,7 @@
 //! 单条输出采样和可变化的尾部状态卡都不能代替这份对话。
 use crate::agent::{
     checkpoint::{AgentCheckpoint, AgentPhase},
-    context::{ChatMessage, SandwichContext},
+    context::SandwichContext,
     run_trace,
     types::DispatchResult,
     work_history::WorkGroup,
@@ -121,10 +121,7 @@ impl Question {
             params["form"] = form.clone();
         }
         context.add_assistant_raw_message(&json!({"tool":"ask_human","params":params}).to_string());
-        context.turns_history.push(ChatMessage {
-            role: "user".into(),
-            content: json!(format!("【人类回复】\noutput_id: {id}\n{reply}")),
-        });
+        context.push_receipt(format!("【人类回复】\noutput_id: {id}\n{reply}"), &id);
         context.maybe_compact_history();
         id
     }

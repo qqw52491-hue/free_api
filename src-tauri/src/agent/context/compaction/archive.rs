@@ -1,11 +1,10 @@
 //! 长程模式的摘要与回执索引共用归档余额，近期原文独立保留。
-use super::{conservative_token_estimate as tokens, ChatMessage};
+use super::{conservative_token_estimate as tokens, ChatMessage, RuleIndex};
 
 pub(super) fn summary_limit(model_limit: i64, archive_budget: Option<usize>) -> usize {
     let Some(space) = archive_budget else {
-        // 其他模式保留原有摘要请求参数。
-        return if (1..4096).contains(&model_limit) {
-            4096
+        return if model_limit > 0 {
+            2048.min(model_limit as usize)
         } else {
             2048
         };
@@ -49,15 +48,10 @@ fn excerpt(text: &str, budget: usize) -> String {
     head.join("\n")
 }
 
-pub(super) fn archive_body(
-    messages: &[ChatMessage],
-    index: &str,
-    summary: Option<&str>,
-    budget: usize,
-) -> String {
-    const HEADING: &str = "### 🤖 AI 任务推进与状态摘要\n";
-    const PREVIOUS: &str = "（上次摘要，本次未生成新摘要）\n";
-    let previous = messages
+pub(super) const HEADING: &str = "### 🤖 AI 任务推进与状态摘要\n";
+pub(super) const PREVIOUS: &str = "（上次摘要，本次未生成新摘要）\n";
+pub(super) fn previous_summary(messages: &[ChatMessage]) -> Option<&str> {
+    messages
         .iter()
         .rev()
         .filter(|m| m.role == "user")
@@ -65,7 +59,60 @@ pub(super) fn archive_body(
         .filter(|s| s.starts_with("【历史早期执行归档卡片"))
         .find_map(|s| s.split_once(HEADING))
         .and_then(|(_, body)| body.split_once("\n\n### 📋"))
-        .map(|(body, _)| body.trim_start_matches(PREVIOUS));
+        .map(|(body, _)| body.trim_start_matches(PREVIOUS))
+}
+
+// Only prose may be split inside a line. Keep the separate receipt index atomic.
+fn summary_excerpt(text: &str, budget: usize) -> String {
+    if tokens(text) <= budget {
+        return text.to_owned();
+    }
+    let split = text.replace('。', "。\n");
+    let lines = excerpt(&split, budget);
+    if lines != "…（节选）" && tokens(&lines) >= budget / 2 {
+        return lines;
+    }
+    let mark = "…（节选）…";
+    let available = budget.saturating_sub(tokens(mark) + 4);
+    let take = |part: &str, limit: usize, tail: bool| {
+        let mut lo = 0;
+
+        // Binary search over characters so UTF-8 and mixed scripts stay intact.
+        let chars: Vec<_> = part
+            .char_indices()
+            .map(|(i, _)| i)
+            .chain([part.len()])
+            .collect();
+        let mut hi = chars.len() - 1;
+        let slice = |n: usize| {
+            if tail {
+                &part[chars[chars.len() - 1 - n]..]
+            } else {
+                &part[..chars[n]]
+            }
+        };
+        while lo < hi {
+            let mid = (lo + hi).div_ceil(2);
+            if tokens(slice(mid)) <= limit {
+                lo = mid
+            } else {
+                hi = mid - 1
+            }
+        }
+        slice(lo).to_owned()
+    };
+    let head = take(text, available / 3, false);
+    let tail = take(text, available - tokens(&head), true);
+    format!("{head}{mark}{tail}")
+}
+
+pub(super) fn archive_body(
+    messages: &[ChatMessage],
+    index: &RuleIndex,
+    summary: Option<&str>,
+    budget: usize,
+) -> String {
+    let previous = previous_summary(messages);
     let mut body = String::new();
     if let Some(text) = summary.or(previous) {
         body.push_str(HEADING);
@@ -74,31 +121,24 @@ pub(super) fn archive_body(
         }
         // 避免模型只写一个长段落时，按整行节选把摘要全部丢掉。
         let limit = budget * 2 / 3;
-        if tokens(text) <= limit {
-            body.push_str(text);
-        } else {
-            let paragraphs = text.replace('。', "。\n");
-            body.push_str(&excerpt(&paragraphs, limit));
-        }
+        body.push_str(&summary_excerpt(text, limit));
         body.push_str("\n\n");
     }
     // 完整索引放不下时把回执引用与描述分开，先保留可回查的 ID。
     let rest = budget.saturating_sub(tokens(&body));
-    if tokens(index) <= rest {
+    if tokens(&index.text) + tokens("### 📋 历史线索索引（按 output_id 回查）\n") <= rest
+    {
         if !body.is_empty() {
             body.push_str("### 📋 历史线索索引（按 output_id 回查）\n");
         }
-        body.push_str(index);
+        body.push_str(&index.text);
         return body;
     }
     body.push_str("### 📋 历史线索节选（按 output_id 回查）\n");
     let ids = index
-        .lines()
-        .filter_map(|line| {
-            let (_, rest) = line.strip_prefix("- [")?.split_once("] (output_id=")?;
-            let (id, _) = rest.split_once(')')?;
-            Some(format!("(output_id={id})"))
-        })
+        .ids
+        .iter()
+        .map(|id| format!("(output_id={id})"))
         .collect::<Vec<_>>()
         .join("\n");
     if !ids.is_empty() {
@@ -107,7 +147,7 @@ pub(super) fn archive_body(
     }
     let left = budget.saturating_sub(tokens(&body));
     if left > 32 {
-        body.push_str(&excerpt(index, left));
+        body.push_str(&excerpt(&index.text, left));
     }
     body
 }
@@ -127,7 +167,10 @@ mod tests {
             }];
             let body = archive_body(
                 &messages,
-                "- [user] (output_id=latest) 已重新检查",
+                &RuleIndex {
+                    text: "- [user] (output_id=latest) 已重新检查".into(),
+                    ids: vec!["latest".into()],
+                },
                 None,
                 500,
             );
@@ -144,6 +187,10 @@ mod tests {
         let index = (0..1000)
             .map(|i| format!("- [user] (output_id=ref-{i}) 测试步骤\n"))
             .collect::<String>();
+        let index = RuleIndex {
+            text: index,
+            ids: (0..1000).map(|i| format!("ref-{i}")).collect(),
+        };
         let body = archive_body(&[], &index, Some(&text), 5000);
         assert!(tokens(&body) <= 5000);
         for item in [
