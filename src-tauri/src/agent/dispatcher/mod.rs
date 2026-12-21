@@ -1,7 +1,7 @@
 use crate::agent::mcp::PluginRegistry;
 use crate::agent::mcp_catalog::invalidate_plugin;
 use crate::agent::plan_tree_dispatch::{
-    run_plan_tree_sync_with_images, validate_controlled_parallel_batch, MAX_CONTROLLED_PARALLEL_BRANCHES,
+    run_plan_tree_sync_with_images, validate_controlled_parallel_batch,
 };
 use crate::agent::retrieval;
 use crate::agent::task_store;
@@ -224,7 +224,7 @@ pub fn run_agent_step(
     registry: &PluginRegistry,
     workspace_root: Option<&std::path::Path>,
 ) -> DispatchResult {
-    run_agent_step_internal(db, session_id, instruction, registry, workspace_root, None, None, None)
+    run_agent_step_internal(db, session_id, instruction, registry, workspace_root, None, None, None, None)
 }
 
 pub(crate) fn run_agent_step_with_images(
@@ -237,10 +237,10 @@ pub(crate) fn run_agent_step_with_images(
     run_id: Option<&str>,
     shell_guard: Option<&std::sync::Arc<ShellExecutionGuard>>,
 ) -> DispatchResult {
-    run_agent_step_internal(db, session_id, instruction, registry, workspace_root, Some(pending), run_id, shell_guard)
+    run_agent_step_internal(db, session_id, instruction, registry, workspace_root, Some(pending), run_id, shell_guard, None)
 }
 
-fn run_agent_step_internal(
+pub(crate) fn run_agent_step_internal(
     db: &DbState,
     session_id: &str,
     instruction: &AgentInstruction,
@@ -249,6 +249,7 @@ fn run_agent_step_internal(
     pending: Option<&crate::agent::tools::view_image::PendingImageQueue>,
     run_id: Option<&str>,
     shell_guard: Option<&std::sync::Arc<ShellExecutionGuard>>,
+    slots: Option<Arc<tokio::sync::Semaphore>>,
 ) -> DispatchResult {
     let tool_name = instruction.get_tool();
     if let Some(Err(error)) = instruction.resolved_local_shell_params() {
@@ -274,7 +275,7 @@ fn run_agent_step_internal(
             };
         }
         println!(
-            "🌳 [PlanTree: {}] 检测到 parallel 并行指令，启动 {} 路并发执行...",
+            "🌳 [PlanTree: {}] 检测到 parallel 并行指令，调度 {} 个分支...",
             session_id,
             par_cmds.len()
         );
@@ -294,7 +295,7 @@ fn run_agent_step_internal(
                 ),
                 ..Default::default()
             });
-        return run_plan_tree_sync_with_images(db, session_id, &plan_node, registry, workspace_root, pending, run_id, shell_guard);
+        return run_plan_tree_sync_with_images(db, session_id, &plan_node, registry, workspace_root, pending, run_id, shell_guard, slots);
     }
     if let Some(ref tree_val) = instruction.plan_tree {
         if let Ok(plan_node) =
@@ -304,7 +305,7 @@ fn run_agent_step_internal(
                 "🌳 [PlanTree: {}] 检测到 plan_tree 复合树形计划，启动树形解释器...",
                 session_id
             );
-            return run_plan_tree_sync_with_images(db, session_id, &plan_node, registry, workspace_root, pending, run_id, shell_guard);
+            return run_plan_tree_sync_with_images(db, session_id, &plan_node, registry, workspace_root, pending, run_id, shell_guard, slots);
         }
     }
 

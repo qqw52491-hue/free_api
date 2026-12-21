@@ -17,8 +17,6 @@ pub(crate) struct ParsedAction {
     signature: String,
     is_read_intent: bool,
     parallel_branches: usize,
-    /// 本批适用的受控扇出上限（统一 5；非并行批为 0）
-    parallel_cap: usize,
     parallel_without_rationale: bool,
     plan_title: Option<String>,
 }
@@ -81,9 +79,6 @@ pub(crate) fn analyze(
                 metrics.parallel_batch_count += 1;
                 metrics.max_parallel_branches =
                     metrics.max_parallel_branches.max(action.parallel_branches);
-                if action.parallel_branches > action.parallel_cap {
-                    metrics.parallel_cap_exceeded_count += 1;
-                }
                 if action.parallel_without_rationale {
                     metrics.parallel_without_rationale_count += 1;
                 }
@@ -181,18 +176,6 @@ pub(crate) fn analyze(
             metrics.repeated_failed_action_count
         ));
     }
-    if metrics.parallel_without_rationale_count > 0 {
-        warnings.push(format!(
-            "检测到 {} 个并行批次未给出独立性理由；应确认每个分支的工具契约与待验证问题已经稳定。",
-            metrics.parallel_without_rationale_count
-        ));
-    }
-    if metrics.parallel_cap_exceeded_count > 0 {
-        warnings.push(format!(
-            "检测到 {} 个并行批次超过受控扇出上限（纯只读 4 / 含写入执行 2）；应复核宿主拒绝路径是否生效。",
-            metrics.parallel_cap_exceeded_count
-        ));
-    }
     (metrics, action_counts, repeated_action_signatures, warnings)
 }
 
@@ -265,17 +248,7 @@ fn count_trace_step(
 
 pub(crate) fn parse_action(raw_response: &str) -> Option<ParsedAction> {
     let value = serde_json::from_str::<Value>(raw_response).ok()?;
-    let parallel_steps = value
-        .get("parallel")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let parallel_branches = parallel_steps.len();
-    let parallel_cap = if parallel_branches > 0 {
-        crate::agent::plan_tree_dispatch::MAX_CONTROLLED_PARALLEL_BRANCHES
-    } else {
-        0
-    };
+    let parallel_branches = value.get("parallel").and_then(Value::as_array).map_or(0, Vec::len);
     let tool = value
         .get("tool")
         .and_then(Value::as_str)
@@ -333,7 +306,6 @@ pub(crate) fn parse_action(raw_response: &str) -> Option<ParsedAction> {
         signature,
         is_read_intent,
         parallel_branches,
-        parallel_cap,
         parallel_without_rationale,
         plan_title,
     })
@@ -489,10 +461,7 @@ pub(crate) fn verdict(
     }
     let has_failure = metrics.parse_error_count > 0 || metrics.tool_failure_count > 0;
     let unresolved_failure = has_failure && trace_status != "succeeded";
-    if unresolved_failure
-        || metrics.repeated_failed_action_count > 0
-        || metrics.max_parallel_branches > 6
-    {
+    if unresolved_failure || metrics.repeated_failed_action_count > 0 {
         return "needs_attention".to_string();
     }
     if has_failure || warnings.is_empty() {

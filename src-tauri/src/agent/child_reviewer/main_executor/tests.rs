@@ -652,12 +652,11 @@ async fn parallel_review_reads_share_permissions_budget_and_branch_receipts() {
     let mut snapshot = Snapshot::load(&f.db, &f.id, "reviewer").unwrap().unwrap();
     snapshot.state["tool_steps"] = json!(budget - 1);
     snapshot.save(&f.db).unwrap();
-    let oversized = vec![read.clone(); crate::agent::plan_tree_dispatch::MAX_CONTROLLED_PARALLEL_BRANCHES + 1];
-    let rejected = serde_json::from_value(json!({"parallel":oversized})).unwrap();
-    let result = tool(&f.db, &f.id, &program, &rejected, &mut rx).await;
-    assert!(result.stderr.contains("单批最多"));
-    let result = tool(&f.db, &f.id, &program, &batch, &mut rx).await;
-    assert!(result.stdout.contains("成功: 1, 失败: 1"));
+    let wide = serde_json::from_value(json!({"parallel":vec![read; 7]})).unwrap();
+    let result = tool(&f.db, &f.id, &program, &wide, &mut rx).await;
+    assert!(result.stdout.contains("成功: 1, 失败: 6"), "{}",result.stdout);
+    let nodes = crate::agent::plan_tree::output::report_results(&result.stdout).unwrap();
+    assert_eq!(nodes[6]["id"], "$6");
     assert!(result.stdout.contains("审查工具预算已用尽"));
     assert_eq!(
         Snapshot::load(&f.db, &f.id, "reviewer").unwrap().unwrap().state["tool_steps"],

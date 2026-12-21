@@ -93,7 +93,7 @@ const BUILTIN_TOOL_SPECS: &[BuiltinToolSpec] = &[
     },
     BuiltinToolSpec {
         name: "get_step_output",
-        quick: "按 output_id 回查工具原文（含 ask_human 问答），offset?、limit?，翻页沿用 next_offset",
+        quick: "按 output_id 回查工具原文（含 ask_human 问答），branch_id?、offset?、limit?，翻页沿用 next_offset",
         summary: "分页取回宿主已保存的工具回执；上游未返回、截断或采集失败而未保存的内容无法恢复。归档摘要是历史线索，具体事实可按 output_id 回查核实，不保证所有历史无损还原",
         actions: &["get_step_output(output_id: string, branch_id?: string [批量回执中的原始分支 ID，选中后 offset 在分支内计数], offset?: number, limit?: number [默认 3000，最多 6000 字符], raw?: boolean) — 旧版问答默认按唯一回执补原提问，raw=true 只读原回执。has_more 为 true 且需要继续读取时，保持 output_id、分支及 raw 设置，用返回的 next_offset 作为下一页 offset。"],
     },
@@ -107,9 +107,9 @@ const BUILTIN_TOOL_SPECS: &[BuiltinToolSpec] = &[
     },
     BuiltinToolSpec {
         name: "search",
-        quick: "检索 query，kinds 为数组，可选 history、code、all，查代码必传 path，按定位线索和 output_id 取原文",
+        quick: "检索 query，kinds 为数组，可选 history、code、all，code 或 all 必传 path，按定位线索和 output_id 取原文",
         summary: "代码与历史定位工具。可先看定位线索，用 output_id 和对应 branch_id 回查原文。需要理解完整代码结构时，建议按 file:line 使用 local_file.read 读取目标区块，仍在定位其他符号时可继续搜索",
-        actions: &["search(query: string, kinds?: history|code|all, path?: string [kinds 含 code 时必填，缺省会被拒], ...) — 单文件命中带 ±3 行；同文件自上次成功读取后第 6 次非缓存检索起附读取建议，不暂停或拒绝搜索"],
+        actions: &["search(query: string, kinds?: array[history|code|all], path?: string [kinds 含 code 或 all 时必填，缺省会被拒], ...) — 单文件命中带 ±3 行；同文件自上次成功读取后第 6 次非缓存检索起附读取建议，不暂停或拒绝搜索"],
     },
     BuiltinToolSpec {
         name: "task_store",
@@ -352,7 +352,7 @@ const BUILTIN_TOOL_SPECS: &[BuiltinToolSpec] = &[
     },
     BuiltinToolSpec {
         name: "artifact_manager",
-        quick: "产物 create_document(title,content,format)、register_file(path) 登记已有文件，tmp/ 指会话目录",
+        quick: "默认 create_document(title,content,format)，register_file(path) 登记已有文件，list_artifacts 查已登记路径，tmp/ 指会话目录",
         summary: "生成独立受管交付产物（Markdown分析报告、网页看板、数据导出）并登记持久化账本供用户预览/导出；省略 action 默认 create_document，登记已有文件须显式指定 action=register_file",
         actions: &[
             "create_document(title: string, content: string, format: md|html|json|csv|txt)",
@@ -388,7 +388,7 @@ const BUILTIN_TOOL_SPECS: &[BuiltinToolSpec] = &[
         quick: "执行 command、cwd?，按本机 Shell 语法，交付目录用 SESSION_TMP_DIR，超时转后台后等原任务",
         summary: "本地工作区终端命令执行工具：执行构建、测试、代码检查与环境探针（受工作区物理边界与超时保护，工具链PATH自动补齐）。检索优先用 search，从项目范围和已知文件开始，必要时再扩大范围。读取编辑基线用 local_file.read",
         actions: &[
-            "调用格式优先 {\"tool\":\"local_shell\",\"params\":{\"command\":\"cargo check\",\"cwd\":\".\"}}。兼容旧 command 参数对象及非空命令字符串简写；简写只整理参数形状，仍走同一权限/目录/审查检查，不自动添加 cwd；附加选项放 params，两个来源冲突时不执行并报具体字段",
+            "调用格式优先 {\"tool\":\"local_shell\",\"params\":{\"command\":\"cargo check\",\"cwd\":\".\"}}。兼容旧 command 参数对象及非空命令字符串简写；简写只整理参数形状，仍走同一权限/目录/审查检查，不自动添加 cwd；附加选项放 params，两个来源冲突时不执行并报具体字段。外层 args 对象或字符串是参数容器，数组是进程参数。旧 command 对象优先于 params，命令字符串可搭配 params 中的选项。",
             "exec(command: string, args?: string[], cwd?: string, timeout_secs?: number [默认 60s，同步等待窗口上限 300s——到点不杀，自动转后台 job 交你裁决], env?: object, background?: boolean) — 在项目工作区执行 shell 命令行（支持参数数组与自定义环境变量；使用本机命令环境中注明的解释器，args 按字面传递；SESSION_TMP_DIR 与 TMPDIR 指向会话产物目录）。预估超过 5 分钟的任务（视频渲染/大构建/批处理）传 background:true 或 timeout_secs>300 直接后台执行——立即返回 job_id，输出实时写日志文件，wait_jobs 挂起回收 / job_cancel 中止；同步命令跑满 300s 未结束也会自动转为后台任务（不杀进程），由你决定续等还是中止",
             "副作用补报：命令执行后可用 get_step_output 回查原回执，也可自行执行只读核对。随后随下一步在 JSON 顶层附 side_effect_report:{output_id, description, verification_output_id?}。output_id 指原 Shell 回执；verification_output_id 指可选的核对回执。宿主已观察到的写入自动记录，只读或证据不足可省略补报。",
             "退出码仅代表外层进程。制作产物与可选检索建议分开调用，组合命令非零先核对已有产物，避免重复执行。Python 执行测试可用 subprocess.run(..., check=True) 或汇总失败后非零退出，打印 returncode 不会传递退出码。包装脚本需保留关键检查退出码，例如 POSIX sh 下可用 sh check.sh >check.log 2>&1; rc=$?; tail -n 40 check.log; exit \"$rc\"。管道、分号、|| true、后台启动或最后的 echo/tail 可能掩盖内部失败；构建与重启建议拆成独立调用，先确认构建结果再重启。set -e 对 &&/|| 条件列表并非全覆盖。success 仅指进程退出，verification_status=not_assessed 不表示编译或业务通过；远端脚本也应传回退出码",
@@ -471,6 +471,11 @@ mod tests {
         assert!(!core.contains("完整子目标交接示例"));
         assert!(core.contains("当次原题") && menu.contains("含 ask_human 问答"));
         assert!(super::builtin_contract("get_step_output").unwrap().contains("旧版问答"));
+        let width = crate::agent::plan_tree::scheduler::MAX_CONCURRENT_TOOLS;
+        assert!(core.contains(&format!("最多同时执行 {width} 个工具")));
+        assert!(core.contains("按输入顺序统一返回") && core.contains("自动排队"));
+        assert!(core.contains(r#"{"tool":"artifact_manager","params":{"action":"register_file""#));
+        assert!(menu.contains("list_artifacts"));
         let fixed = estimate(&format!("{core}{menu}"));
         eprintln!("core={} menu={} fixed={fixed}", estimate(core), estimate(&menu));
         // 典型会话另有约 3.5K 目录和工作区信息。仅检查源码体积，不截断运行时内容。

@@ -30,3 +30,7 @@
 `{"tool":"child_task","params":{"action":"wait"}}`
 `{"tool":"child_task","params":{"action":"read_agent_result","child_run_id":"<子任务ID>","view":"steps","limit":3}}`
 `{"tool":"child_task","params":{"action":"result","child_run_id":"<子任务ID>"}}`
+
+**并行回查**
+- 用本批 output_id 和回执中的原始分支 ID 展开一项，翻页时保留二者。
+`{"tool":"get_step_output","params":{"output_id":"<本批回执ID>","branch_id":"user_service"}}`

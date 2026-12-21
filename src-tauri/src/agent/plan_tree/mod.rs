@@ -1,5 +1,6 @@
 pub mod executor;
 pub mod scope;
+pub(crate) mod scheduler;
 pub mod timeout;
 pub mod types;
 pub(crate) mod output;
@@ -8,6 +9,9 @@ pub use executor::execute_plan_tree;
 pub use scope::Scope;
 pub use timeout::default_timeout_for_tool;
 pub use types::{NodeResult, PlanExecutionReport, PlanNode, PlanNodeObj, ToolInvoker};
+
+#[cfg(test)]
+mod scheduling_tests;
 
 #[cfg(test)]
 mod tests {
@@ -124,7 +128,7 @@ mod tests {
             })
         });
 
-        // 受控上限为 2：allSettled 语义用两分支演示（成功 + 超时）
+        // allSettled 语义用两分支演示（成功 + 超时）
         let plan_json = json!({
             "parallel": [
                 { "tool": "fast_search", "args": {} },
@@ -155,44 +159,6 @@ mod tests {
         assert_eq!(report_fail.status, "completed");
         assert_eq!(report_fail.successful_steps, 1);
         assert_eq!(report_fail.failed_steps, 1);
-    }
-
-    #[tokio::test]
-    async fn test_oversized_parallel_group_hard_rejected_before_spawn() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        let invocations = Arc::new(AtomicUsize::new(0));
-        let counter = invocations.clone();
-        let invoker: ToolInvoker = Arc::new(move |tool, _args| {
-            let counter = counter.clone();
-            Box::pin(async move {
-                counter.fetch_add(1, Ordering::SeqCst);
-                Ok(json!({ "tool": tool }))
-            })
-        });
-
-        // 6 分支未知工具并行组：统一上限 5，必须在 spawn 层被整体拒绝
-        let plan_json = json!({
-            "id": "oversized",
-            "parallel": [
-                { "tool": "a", "args": {} },
-                { "tool": "b", "args": {} },
-                { "tool": "c", "args": {} },
-                { "tool": "d", "args": {} },
-                { "tool": "e", "args": {} },
-                { "tool": "f", "args": {} }
-            ]
-        });
-
-        let plan: PlanNode = serde_json::from_value(plan_json).unwrap();
-        let report = execute_plan_tree(&plan, invoker, None).await;
-
-        assert!(!report.success);
-        assert_eq!(report.status, "interrupted_by_error");
-        let summary = report.error_summary.unwrap_or_default();
-        assert!(summary.contains("最多允许 5"), "错误需指明上限: {}", summary);
-        assert!(summary.contains("未 spawn 任何子分支"));
-        assert_eq!(report.total_steps, 0);
-        assert_eq!(invocations.load(Ordering::SeqCst), 0, "一个子分支都不应被执行");
     }
 
     #[tokio::test]
@@ -230,21 +196,6 @@ mod tests {
             assert_eq!(report.successful_steps, 4);
             assert_eq!(report.failed_steps, 1);
             assert_eq!(invocations.load(Ordering::SeqCst), 5);
-            let six: Vec<_> = (0..6)
-                .map(|i| json!({"tool":tool,"args":{"index":i}}))
-                .collect();
-            let plan: PlanNode = serde_json::from_value(json!({"parallel":six})).unwrap();
-            let report = execute_plan_tree(&plan, invoker, None).await;
-            assert!(report
-                .error_summary
-                .unwrap_or_default()
-                .contains("最多允许 5"));
-            assert_eq!(report.total_steps, 0);
-            assert_eq!(
-                invocations.load(Ordering::SeqCst),
-                5,
-                "超限批次不得启动任何新分支"
-            );
         }
     }
 

@@ -6,7 +6,7 @@ use crate::agent::child_reviewer::result_as_dispatch_output;
 use crate::agent::context::resource_scope::ResourceOperation;
 use crate::agent::control::{take_pending_interrupt, HumanControl};
 use crate::agent::dispatcher::{
-    emit_tool_event, is_finish_instruction, is_write_or_side_effect_tool, run_agent_step_with_images,
+    emit_tool_event, is_finish_instruction, is_write_or_side_effect_tool, run_agent_step_internal,
 };
 use crate::agent::mcp::PluginRegistry;
 use crate::agent::run_state::{AgentRunEvent, AgentRunMachine};
@@ -140,10 +140,15 @@ pub(super) async fn dispatch_local_tool(
         );
         let execution_guard = shell_guard.clone();
         let work_group = crate::agent::work_history::current_group();
+        let queue = (inst.parallel.is_some() || inst.plan_tree.is_some()).then(|| {
+            use crate::agent::plan_tree::scheduler::{slots, QueueGuard};
+            QueueGuard(slots())
+        });
+        let slots = queue.as_ref().map(|q| q.0.clone());
         let mut tool_task = tokio::task::spawn_blocking(move || {
             println!("执行动作: {:?}", inst_c);
             crate::agent::work_history::in_blocking_group(work_group, ||
-                run_agent_step_with_images(&db, &sid, &inst_c, &registry, Some(&ws_root), &tool_images, Some(&run_id), Some(&execution_guard)))
+                run_agent_step_internal(&db, &sid, &inst_c, &registry, Some(&ws_root), Some(&tool_images), Some(&run_id), Some(&execution_guard), slots))
         });
 
         let mut dispatch_result = tokio::select! {
@@ -151,6 +156,7 @@ pub(super) async fn dispatch_local_tool(
                 res.map_err(|e| e.to_string())?
             }
             Some(control) = ctx.rx.recv() => {
+                drop(queue);
                 let interrupt_reason = match control {
                     HumanControl::Cancel => "用户请求停止当前任务。".to_string(),
                     HumanControl::ReplaceGoal(goal) => format!("用户提交了新的任务目标：{}（已中断前序工具）", goal),

@@ -1,3 +1,4 @@
+use super::scheduler;
 use crate::agent::plan_tree::scope::Scope;
 use crate::agent::plan_tree::types::{NodeResult, PlanExecutionReport, PlanNode, ToolInvoker};
 use serde_json::{json, Value};
@@ -6,6 +7,44 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+
+pub(crate) type ScheduledInvoker = Arc<
+    dyn Fn(
+            String,
+            Option<String>,
+            Value,
+            OwnedSemaphorePermit,
+        ) -> Pin<Box<dyn Future<Output = Result<Value, String>> + Send>>
+        + Send
+        + Sync,
+>;
+
+struct Execution {
+    invoke: ScheduledInvoker,
+    slots: Arc<Semaphore>,
+    total: AtomicUsize,
+    succeeded: AtomicUsize,
+    failed: AtomicUsize,
+    timed_out: AtomicUsize,
+}
+
+// Assign auto IDs in input order before starting any concurrent branch.
+// This also keeps a group's $id[index] stable across scheduling windows.
+fn number_nodes(node: &mut PlanNode, scope: &Scope) {
+    let children = match node {
+        PlanNode::Seq(children) => Some(children),
+        PlanNode::Obj(obj) => {
+            obj.id.get_or_insert_with(|| scope.next_index_id());
+            obj.parallel.as_mut()
+        }
+    };
+    if let Some(children) = children {
+        for child in children {
+            number_nodes(child, scope);
+        }
+    }
+}
 
 /// 执行计划树的主入口
 pub async fn execute_plan_tree(
@@ -13,29 +52,41 @@ pub async fn execute_plan_tree(
     invoker: ToolInvoker,
     scope: Option<Scope>,
 ) -> PlanExecutionReport {
-    let start = Instant::now();
-    let scope = scope.unwrap_or_else(Scope::new);
-    let total_steps = Arc::new(AtomicUsize::new(0));
-    let succ_steps = Arc::new(AtomicUsize::new(0));
-    let fail_steps = Arc::new(AtomicUsize::new(0));
-    let timeout_steps = Arc::new(AtomicUsize::new(0));
+    let invoke: ScheduledInvoker = Arc::new(move |tool, _action, args, permit| {
+        let task = invoker(tool, args);
+        Box::pin(async move {
+            let _permit = permit;
+            task.await
+        })
+    });
+    execute_scheduled(plan, invoke, scope, scheduler::slots()).await
+}
 
-    let res = run_node_recursive(
-        plan,
-        invoker,
-        scope.clone(),
-        total_steps.clone(),
-        succ_steps.clone(),
-        fail_steps.clone(),
-        timeout_steps.clone(),
-    )
-    .await;
+pub(crate) async fn execute_scheduled(
+    plan: &PlanNode,
+    invoke: ScheduledInvoker,
+    scope: Option<Scope>,
+    slots: Arc<Semaphore>,
+) -> PlanExecutionReport {
+    let start = Instant::now();
+    let scope = scope.unwrap_or_default();
+    let execution = Arc::new(Execution {
+        invoke,
+        slots,
+        total: AtomicUsize::new(0),
+        succeeded: AtomicUsize::new(0),
+        failed: AtomicUsize::new(0),
+        timed_out: AtomicUsize::new(0),
+    });
+    let mut plan = plan.clone();
+    number_nodes(&mut plan, &scope);
+    let res = run_node_recursive(plan, execution.clone(), scope.clone()).await;
 
     let elapsed = start.elapsed().as_millis() as u64;
-    let total = total_steps.load(Ordering::SeqCst);
-    let succ = succ_steps.load(Ordering::SeqCst);
-    let fail = fail_steps.load(Ordering::SeqCst);
-    let timed = timeout_steps.load(Ordering::SeqCst);
+    let total = execution.total.load(Ordering::SeqCst);
+    let succ = execution.succeeded.load(Ordering::SeqCst);
+    let fail = execution.failed.load(Ordering::SeqCst);
+    let timed = execution.timed_out.load(Ordering::SeqCst);
 
     match res {
         Ok(results_val) => PlanExecutionReport {
@@ -97,31 +148,19 @@ pub async fn execute_plan_tree(
     }
 }
 
-fn run_node_recursive<'a>(
-    node: &'a PlanNode,
-    invoker: ToolInvoker,
+fn run_node_recursive(
+    node: PlanNode,
+    execution: Arc<Execution>,
     scope: Scope,
-    total_steps: Arc<AtomicUsize>,
-    succ_steps: Arc<AtomicUsize>,
-    fail_steps: Arc<AtomicUsize>,
-    timeout_steps: Arc<AtomicUsize>,
-) -> Pin<Box<dyn Future<Output = Result<Value, (String, Value)>> + Send + 'a>> {
+) -> Pin<Box<dyn Future<Output = Result<Value, (String, Value)>> + Send>> {
     Box::pin(async move {
         match node {
             // ── 规则 1：串行节点组 (Seq) -> Fail-Fast ──
             PlanNode::Seq(children) => {
                 let mut results = Vec::with_capacity(children.len());
                 for child in children {
-                    let child_res = run_node_recursive(
-                        child,
-                        invoker.clone(),
-                        scope.clone(),
-                        total_steps.clone(),
-                        succ_steps.clone(),
-                        fail_steps.clone(),
-                        timeout_steps.clone(),
-                    )
-                    .await?; // Fail-Fast: 一旦 Err，立刻中断整条串行链路并退出
+                    let child_res =
+                        run_node_recursive(child, execution.clone(), scope.clone()).await?; // Fail-Fast: 一旦 Err，立刻中断整条串行链路并退出
 
                     results.push(child_res);
                 }
@@ -129,76 +168,42 @@ fn run_node_recursive<'a>(
             }
 
             // ── 规则 2：对象节点 (可能为并行组，或叶子工具) ──
-            PlanNode::Obj(obj) => {
-                // 分支 2.1：并行组 (allSettled 语义，等所有人完成，单点失败不中断其他)
-                if let Some(ref parallel_children) = obj.parallel {
-                    let assigned_id = obj.id.clone().unwrap_or_else(|| scope.next_index_id());
-
-                    // 硬拒绝第二道（spawn 层不变量）：无论入口如何绕过预校验，
-                    // 超限并行组在此直接报错，一个子分支都不 spawn。
-                    let cap = crate::agent::plan_tree_dispatch::MAX_CONTROLLED_PARALLEL_BRANCHES;
-                    if parallel_children.len() > cap {
-                        let message = format!(
-                            "并行组 [{}] 超过受控上限：本批最多允许 {} 个独立分支，当前为 {}。已拒绝执行，未 spawn 任何子分支。请收缩到至多 {} 个互不依赖、参数已确定的分支，或改为串行执行。",
-                            assigned_id,
-                            cap,
-                            parallel_children.len(),
-                            cap
-                        );
-                        fail_steps.fetch_add(1, Ordering::SeqCst);
-                        return Err((message.clone(), json!({"ok":false,"id":assigned_id,"tool":"parallel","error":message})));
-                    }
-
-                    let mut handles = Vec::with_capacity(parallel_children.len());
-                    for child in parallel_children {
-                        let invoker_c = invoker.clone();
-                        let scope_c = scope.clone();
-                        let total_c = total_steps.clone();
-                        let succ_c = succ_steps.clone();
-                        let fail_c = fail_steps.clone();
-                        let time_c = timeout_steps.clone();
-                        let child_owned = child.clone();
-
-                        handles.push(
-                            crate::task_registry::TaskRegistry::global()
+            PlanNode::Obj(mut obj) => {
+                let assigned_id = obj.id.take().expect("number_nodes assigns all IDs");
+                if let Some(children) = obj.parallel.take() {
+                    let jobs = children.into_iter().enumerate().map(|(index, child)| {
+                        let execution = execution.clone();
+                        let branch = scope.fork();
+                        let id = match &child {
+                            PlanNode::Obj(node) => node.id.clone(),
+                            PlanNode::Seq(_) => None,
+                        }
+                        .unwrap_or_else(|| format!("{assigned_id}[{index}]"));
+                        async move {
+                            let (_, handle) = crate::task_registry::TaskRegistry::global()
                                 .spawn_with_handle(
                                     crate::task_registry::TaskKind::PlanLeaf,
-                                    format!("plan-leaf:{}", assigned_id),
-                                    async move {
-                                        run_node_recursive(
-                                            &child_owned,
-                                            invoker_c,
-                                            scope_c,
-                                            total_c,
-                                            succ_c,
-                                            fail_c,
-                                            time_c,
-                                        )
-                                        .await
-                                    },
-                                )
-                                .1,
-                        );
-                    }
-
-                    // 全部等待完毕
-                    let mut parallel_results = Vec::with_capacity(handles.len());
-                    for (index, h) in handles.into_iter().enumerate() {
-                        match h.await {
-                            Ok(Ok(val)) => parallel_results.push(val),
-                            // Keep the actual failed leaf, even inside a nested sequence.
-                            Ok(Err((_, leaf))) => parallel_results.push(leaf),
-                            Err(join_err) => {
-                                fail_steps.fetch_add(1, Ordering::SeqCst);
-                                parallel_results.push(json!({
-                                    "ok": false, "tool": "parallel", "id": format!("{assigned_id}[{index}]"),
-                                    "error": format!("Task join panic: {join_err}")
-                                }));
-                            }
+                                    format!("plan-leaf:{id}"),
+                                    run_node_recursive(child, execution.clone(), branch.clone()),
+                                );
+                            let result = match handle.await {
+                                Ok(Ok(val)) => val,
+                                Ok(Err((_, leaf))) => leaf,
+                                Err(join_err) => {
+                                    execution.failed.fetch_add(1, Ordering::SeqCst);
+                                    json!({"ok":false,"tool":"parallel","id":id,"error":format!("Task join error: {join_err}")})
+                                }
+                            };
+                            (result, branch)
                         }
+                    });
+                    let completed = scheduler::ordered(jobs).await;
+                    let mut results = Vec::with_capacity(completed.len());
+                    for (result, branch) in completed {
+                        scope.merge(branch).await;
+                        results.push(result);
                     }
-
-                    let group_val = Value::Array(parallel_results);
+                    let group_val = Value::Array(results);
                     scope.set(assigned_id.clone(), group_val.clone()).await;
                     scope
                         .set(
@@ -211,11 +216,20 @@ fn run_node_recursive<'a>(
                 }
 
                 // 分支 2.2：原子叶子节点 (调用真实工具，带超时与变量替换)
-                total_steps.fetch_add(1, Ordering::SeqCst);
+                execution.total.fetch_add(1, Ordering::SeqCst);
                 let tool_name = obj.get_tool();
-                let assigned_id = obj.id.clone().unwrap_or_else(|| scope.next_index_id());
                 let timeout_dur = obj.get_timeout();
 
+                // Only leaves take permits. Groups waiting on descendants cannot
+                // exhaust the pool. Queue time is outside the leaf timeout.
+                let permit = execution.slots.clone().acquire_owned().await.map_err(|_| {
+                    execution.failed.fetch_add(1, Ordering::SeqCst);
+                    let error = "执行已中断，该分支未启动";
+                    (
+                        error.to_owned(),
+                        json!({"ok":false,"tool":tool_name,"id":assigned_id,"error":error}),
+                    )
+                })?;
                 // 解析参数中的 $id 变量引用
                 let resolved_args = match obj.get_args() {
                     Ok(raw_args) => Ok(scope.resolve_value(&raw_args).await),
@@ -223,7 +237,7 @@ fn run_node_recursive<'a>(
                 };
                 let start_step = Instant::now();
                 let invoker_future = async {
-                    (invoker)(tool_name.clone(), resolved_args?).await
+                    (execution.invoke)(tool_name.clone(), obj.action, resolved_args?, permit).await
                 };
 
                 // 超时守卫
@@ -232,7 +246,7 @@ fn run_node_recursive<'a>(
 
                 match exec_res {
                     Ok(Ok(success_data)) => {
-                        succ_steps.fetch_add(1, Ordering::SeqCst);
+                        execution.succeeded.fetch_add(1, Ordering::SeqCst);
                         let node_res = NodeResult::success(
                             Some(assigned_id.clone()),
                             Some(tool_name),
@@ -254,7 +268,7 @@ fn run_node_recursive<'a>(
                         Ok(res_json)
                     }
                     Ok(Err(tool_err)) => {
-                        fail_steps.fetch_add(1, Ordering::SeqCst);
+                        execution.failed.fetch_add(1, Ordering::SeqCst);
                         let node_res = NodeResult::failure(
                             Some(assigned_id.clone()),
                             Some(tool_name.clone()),
@@ -275,10 +289,13 @@ fn run_node_recursive<'a>(
                             .await;
 
                         // 叶子调用失败返回带有失败详情的 Err 供上层判断 (如果是串行则中断，如果是并行由 tokio::spawn 捕获)
-                        Err((format!("工具 [{}] 执行失败: {}", tool_name, tool_err), res_json))
+                        Err((
+                            format!("工具 [{}] 执行失败: {}", tool_name, tool_err),
+                            res_json,
+                        ))
                     }
                     Err(_timeout_err) => {
-                        timeout_steps.fetch_add(1, Ordering::SeqCst);
+                        execution.timed_out.fetch_add(1, Ordering::SeqCst);
                         let err_msg =
                             format!("工具 [{}] 执行超时 ({}s)", tool_name, timeout_dur.as_secs());
                         let node_res = NodeResult::failure(

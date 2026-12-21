@@ -1,3 +1,4 @@
+use futures::FutureExt;
 use super::{invoke_read_tool, ReviewProgram};
 use crate::agent::mcp::PluginRegistry;
 use crate::agent::{
@@ -30,7 +31,7 @@ pub(super) async fn run(
     }
 
     let start = Instant::now();
-    let results = futures::future::join_all(branches.iter().enumerate().map(
+    let jobs: Vec<futures::future::BoxFuture<'_, NodeResult>> = branches.iter().enumerate().map(
         |(index, branch)| async move {
             let started = Instant::now();
             let mut branch_id = format!("${index}");
@@ -72,9 +73,9 @@ pub(super) async fn run(
                     NodeResult::failure(Some(branch_id), Some(name), error, false, elapsed)
                 }
             }
-        },
-    ))
-    .await;
+        }.boxed(),
+    ).collect();
+    let results = crate::agent::plan_tree::scheduler::ordered(jobs).await;
     let successful_steps = results.iter().filter(|node| node.ok).count();
     let failed_steps = results.len() - successful_steps;
     let stderr = if failed_steps == 0 {

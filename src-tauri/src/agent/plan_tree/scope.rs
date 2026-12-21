@@ -10,14 +10,27 @@ use std::sync::Arc;
 pub struct Scope {
     pub values: Arc<tokio::sync::RwLock<HashMap<String, Value>>>,
     pub auto_counter: Arc<AtomicUsize>,
+    parent: Option<Arc<Scope>>,
 }
 
 impl Scope {
     pub fn new() -> Self {
+        Self::default()
+    }
+
+    // Parallel branches read the common prefix, but publish their own writes
+    // only when the whole group joins. Do not copy prior tool outputs per job.
+    pub(super) fn fork(&self) -> Self {
         Self {
-            values: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
-            auto_counter: Arc::new(AtomicUsize::new(0)),
+            auto_counter: self.auto_counter.clone(),
+            parent: Some(Arc::new(self.clone())),
+            ..Self::default()
         }
+    }
+
+    pub(super) async fn merge(&self, branch: Self) {
+        let mut values = branch.values.write().await;
+        self.values.write().await.extend(values.drain());
     }
 
     pub async fn set(&self, id: String, value: Value) {
@@ -50,20 +63,24 @@ impl Scope {
                     }
                     // 字符串内嵌替换 (例如 "search $search_topic in web")
                     if s.contains('$') {
-                        let map = self.values.read().await;
+                        let mut level = Some(self);
                         let mut rendered = s.clone();
-                        for (k, v) in map.iter() {
-                            let token = if k.starts_with('$') {
-                                k.clone()
-                            } else {
-                                format!("${}", k)
-                            };
-                            if rendered.contains(&token) {
-                                let replacement = match v {
-                                    Value::String(inner_s) => inner_s.clone(),
-                                    other => other.to_string(),
+                        while let Some(scope) = level {
+                            level = scope.parent.as_deref();
+                            let map = scope.values.read().await;
+                            for (k, v) in map.iter() {
+                                let token = if k.starts_with('$') {
+                                    k.clone()
+                                } else {
+                                    format!("${}", k)
                                 };
-                                rendered = rendered.replace(&token, &replacement);
+                                if rendered.contains(&token) {
+                                    let replacement = match v {
+                                        Value::String(inner_s) => inner_s.clone(),
+                                        other => other.to_string(),
+                                    };
+                                    rendered = rendered.replace(&token, &replacement);
+                                }
                             }
                         }
                         return Value::String(rendered);
@@ -92,20 +109,23 @@ impl Scope {
     /// 路径提取器：支持 $id, $id.a.b, $id[0].name, $0[1]
     async fn resolve_path(&self, expr: &str) -> Option<Value> {
         let clean = expr.trim();
-        let map = self.values.read().await;
-
         let (root_id, remainder) = split_root_and_path(clean);
-
-        // 尝试两种 root: 原样 (带$) 和去$
-        let root_val = map
-            .get(&root_id)
-            .or_else(|| map.get(root_id.trim_start_matches('$')))?;
-
-        if remainder.is_empty() {
-            return Some(root_val.clone());
+        let mut level = Some(self);
+        while let Some(scope) = level {
+            level = scope.parent.as_deref();
+            let map = scope.values.read().await;
+            if let Some(root) = map
+                .get(&root_id)
+                .or_else(|| map.get(root_id.trim_start_matches('$')))
+            {
+                return if remainder.is_empty() {
+                    Some(root.clone())
+                } else {
+                    extract_nested_value(root, &remainder)
+                };
+            }
         }
-
-        extract_nested_value(root_val, &remainder)
+        None
     }
 }
 

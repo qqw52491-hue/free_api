@@ -511,7 +511,7 @@ for line in sys.stdin:
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn five_parallel_images_are_consumed_and_six_enqueue_nothing() {
+    async fn parallel_images_are_consumed_across_scheduling_windows() {
         let (root, db, url) = fixture();
         let queue = PendingImageQueue::default();
         for count in [5, 6] {
@@ -519,15 +519,8 @@ for line in sys.stdin:
                 .map(|_| json!({"tool":"view_image","command":{"path":"a.png"}}))
                 .collect();
             let result = run(&root, &db, json!({"parallel":images}), &queue);
-            if count == 5 {
-                assert!(result.success, "{}", result.stderr);
-                assert_handoff(&queue, 5, &url);
-            } else {
-                assert!(!result.success);
-                assert_eq!(result.route, "parallel_contract_rejected");
-                assert!(result.stderr.contains("最多允许 5"));
-                assert!(queue.lock().unwrap().is_empty());
-            }
+            assert!(result.success, "{}", result.stderr);
+            assert_handoff(&queue, count, &url);
         }
         std::fs::remove_dir_all(root).unwrap();
     }

@@ -2427,7 +2427,7 @@ mod tests {
             {"tool":"local_file","params":{"action":"list","path":"."}}
         ]})).unwrap();
         let result = crate::agent::plan_tree_dispatch::run_plan_tree_sync_with_images(
-            &db, session, &tree, &registry, Some(ws), None, Some(task), None,
+            &db, session, &tree, &registry, Some(ws), None, Some(task), None, None,
         );
         assert!(result.success, "{}", result.stderr);
         assert!(result.stdout.contains("发送终止信号"), "{}", result.stdout);

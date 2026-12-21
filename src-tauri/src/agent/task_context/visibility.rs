@@ -80,7 +80,7 @@ pub(crate) fn reviewer_menu(config: &ExecutionConfig, budget: u32, verify: bool)
         menu.push_str("\n用 read_child_result(child_run_id, offset?, limit?) 查看有权访问的子执行交付；有下一页时用 next_offset 续查。");
     }
     if names.iter().any(|name| !matches!(*name, "finish" | "verify" | "current_model" | "context_usage")) {
-        menu.push_str("\n可自行将互不依赖的取证调用放进同一个 {\"parallel\":[{\"tool\":\"工具名\",\"params\":{...}},...]}；每个分支单独校验和计入取证预算。verify 和 finish 单独调用。");
+        menu.push_str("\n可自行将互不依赖的取证调用放进同一个 {\"parallel\":[{\"tool\":\"工具名\",\"params\":{...}},...]}。最多同时执行 5 个工具，超出自动排队，按输入顺序统一返回。每个分支单独校验和计入取证预算。verify 和 finish 单独调用。");
     }
     menu
 }

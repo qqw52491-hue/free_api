@@ -931,6 +931,7 @@ fn legacy_receipt_labels_are_clean_and_user_examples_are_not_receipts() {
 #[test]
 fn structured_receipts_survive_compaction_resume_and_recompaction_without_changing_prefix() {
     use crate::agent::checkpoint::DurableAgentContext;
+    const HINT: &str = "task_store（action=history）按关键词查台账";
     let mut ctx = SandwichContext::new("SYS".into(), "Goal".into());
     ctx.context_window_tokens = 1_048_576;
     ctx.turns_history.push(ChatMessage{role:"user".into(),content:json!(
@@ -949,6 +950,7 @@ fn structured_receipts_survive_compaction_resume_and_recompaction_without_changi
         }
         ctx.maybe_compact_history();
         let card = ctx.turns_history[0].content.as_str().unwrap();
+        assert_eq!(card.matches(HINT).count(), 1);
         assert!(
             card.contains("保留用户配置。") && card.contains("output_id=prior)"),
             "{pass}"
@@ -972,6 +974,11 @@ fn structured_receipts_survive_compaction_resume_and_recompaction_without_changi
         inherited.context_window_tokens = 1_048_576;
         saved.inherit_filling_into(&mut inherited);
         assert_eq!(inherited.receipt_refs.get(card), Some(ids));
+        inherited.add_host_feedback("继续下一步");
+        let next = inherited.assemble_messages();
+        assert!(next.iter().any(|m| m.content.as_str() == Some(card)));
+        assert_eq!(next.iter().filter_map(|m| m.content.as_str())
+            .map(|s| s.matches(HINT).count()).sum::<usize>(), 1);
         ctx = resumed;
     }
 }

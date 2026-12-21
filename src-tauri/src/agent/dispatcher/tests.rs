@@ -1529,19 +1529,28 @@ fn shell_params_parallel_capacity_is_independent_of_script_classification() {
     let write =
         json!({"tool":"local_shell","command":"sh","params":{"args":["-c","git reset --hard"]}});
     assert!(validate_controlled_parallel_batch(&vec![write.clone(); 5]).is_ok());
-    assert!(validate_controlled_parallel_batch(&vec![write; 6]).is_err());
+    assert!(validate_controlled_parallel_batch(&vec![write; 6]).is_ok());
     let read = json!({"tool":"local_shell","command":"sh","params":{"args":["-c","pwd"]}});
     assert!(validate_controlled_parallel_batch(&vec![read; 5]).is_ok());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn parallel_five_writes_execute_and_six_are_rejected_before_any_write() {
+async fn parallel_writes_execute_once_across_scheduling_windows() {
     let (root, db, registry) = shell_params_fixture();
-    for (count, prefix) in [(5, "allowed"), (6, "rejected")] {
-        let branches: Vec<_> = (0..count).map(|i| json!({
+    for (count, prefix) in [(5, "first"), (12, "queued")] {
+        let mut branches: Vec<_> = (0..count).map(|i| json!({
             "tool":"local_file",
             "params":{"action":"write","path":format!("{prefix}-{i}.txt"),"content":format!("branch {i}")}
         })).collect();
+        // Older local_file examples put the action beside params.
+        let last = branches.last_mut().unwrap();
+        last["action"] = last["params"].as_object_mut().unwrap().remove("action").unwrap();
+        let mut invalid = branches.clone();
+        invalid.push(json!({"tool":"child_task","params":{"action":"list"}}));
+        let rejected = serde_json::from_value(json!({"parallel":invalid})).unwrap();
+        let result = run_agent_step(&db, "preflight", &rejected, &registry, Some(&root));
+        assert!(result.stderr.contains("本批未执行"));
+        assert!(!root.join(format!("{prefix}-0.txt")).exists());
         let instruction: AgentInstruction =
             serde_json::from_value(json!({"parallel":branches})).unwrap();
         let result = run_agent_step(
@@ -1551,24 +1560,12 @@ async fn parallel_five_writes_execute_and_six_are_rejected_before_any_write() {
             &registry,
             Some(&root),
         );
-        if count == 5 {
-            assert!(result.success, "{}", result.stderr);
-            for i in 0..count {
-                assert_eq!(
-                    std::fs::read_to_string(root.join(format!("{prefix}-{i}.txt"))).unwrap(),
-                    format!("branch {i}")
-                );
-            }
-        } else {
-            assert!(!result.success);
-            assert!(
-                result.stderr.contains("最多允许 5") && result.stderr.contains("尚未执行"),
-                "{}",
-                result.stderr
-            );
-            for i in 0..count {
-                assert!(!root.join(format!("{prefix}-{i}.txt")).exists());
-            }
+        assert!(result.success, "{}", result.stderr);
+        let results = crate::agent::plan_tree::output::report_results(&result.stdout).unwrap();
+        assert_eq!(results.as_array().unwrap().len(),count);
+        for i in 0..count {
+            assert_eq!(results[i]["id"], format!("${}",i+1));
+            assert_eq!(std::fs::read_to_string(root.join(format!("{prefix}-{i}.txt"))).unwrap(),format!("branch {i}"));
         }
     }
     std::fs::remove_dir_all(root).unwrap();

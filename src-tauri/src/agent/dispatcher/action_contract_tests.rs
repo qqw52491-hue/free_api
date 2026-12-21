@@ -112,13 +112,24 @@ fn first_turn_examples_match_tool_inputs_and_task_store_receipts() {
                     crate::agent::child_worker::parse_worker_request(&params).unwrap();
                 }
             }
+            "get_step_output" => {
+                let core = include_str!("../../../prompts/core_logic.md");
+                let section = core.split("### 形态 B：").nth(1).unwrap();
+                let example = section.split("```json\n").nth(1).unwrap().split("```").next().unwrap();
+                let batch: AgentInstruction = serde_json::from_str(example).unwrap();
+                let branches = batch.parallel.unwrap();
+                validate_controlled_parallel_batch(&branches).unwrap();
+                assert_eq!(params["output_id"], "<本批回执ID>");
+                let id = params["branch_id"].as_str().unwrap();
+                assert_eq!(branches.iter().filter(|branch| branch["id"] == id).count(), 1);
+            }
             other => panic!("unexpected tool: {other}"),
         }
         actions.push(action);
     }
     assert_eq!(actions, [
         "investigate", "investigate", "create_resource", "upsert_records", "list_records",
-        "ask_human", "dispatch", "send", "ask", "wait", "read_agent_result", "result",
+        "ask_human", "dispatch", "send", "ask", "wait", "read_agent_result", "result", "get_step_output",
     ]);
     let (_, reply) = f.execute(json!({
         "tool":"task_store","params":{"action":"create_resource","kind":"notes"}
@@ -186,7 +197,7 @@ fn host_run_ownership_survives_single_batch_parallel_and_timeout_dispatch() {
         let run_id = format!("host-run-{index}");
         let inst: AgentInstruction = serde_json::from_value(value).unwrap();
         let result = run_agent_step_internal(&f.db, &f.session, &inst, &f.registry,
-            Some(&f.workspace), None, Some(&run_id), None);
+            Some(&f.workspace), None, Some(&run_id), None, None);
         assert!(result.success, "{} {}", result.route, result.stderr);
         let ids: Vec<String> = {
             let conn = f.db.0.lock().unwrap();
@@ -226,7 +237,7 @@ fn cancellation_targets_the_host_run_and_missing_context_never_starts_background
     assert_eq!(result.route, "local_shell:missing_run_context");
     for run in ["host-a", "host-b"] {
         let result = run_agent_step_internal(&f.db, &f.session, &inst, &f.registry,
-            Some(&f.workspace), None, Some(run), None);
+            Some(&f.workspace), None, Some(run), None, None);
         assert!(result.success, "{}", result.stderr);
     }
     assert_eq!(crate::agent::job_engine::cancel_all_running_jobs(&f.db, "host-a").unwrap(), 1);
@@ -447,7 +458,7 @@ fn preview_and_change_history_reach_native_dispatch() {
         "tool":"local_preview", "params":{"action":"start","root":"."}
     })).unwrap();
     let result = run_agent_step_internal(&f.db, &f.session, &start, &f.registry,
-        Some(&f.workspace), None, Some(run), None);
+        Some(&f.workspace), None, Some(run), None, None);
     assert!(result.success, "{} {}", result.route, result.stderr);
     assert!(result.stdout.contains("http://127.0.0.1:"));
     let (_, history) = f.execute(json!({"tool":"task_store","params":{"action":"change_history"}}));

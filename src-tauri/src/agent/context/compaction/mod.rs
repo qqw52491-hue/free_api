@@ -536,7 +536,9 @@ impl SandwichContext {
             let compact_card = ChatMessage {
                 role: "user".to_string(),
                 content: json!(format!(
-                    "【历史早期执行归档卡片 #{}（双层压缩：已保存工具回执可按 output_id 回查，不保证历史信息无损）】\n{}\n（已归档 {} 条历史消息，当前窗口: {} tokens）",
+                    "【历史早期执行归档卡片 #{}（摘要可能有遗漏，可按 output_id 回查）】\n\
+                     如需核对用户决定、改动、已尝试的方法或验证结果，可用 task_store（action=history）按关键词查台账、用 ref 展开原文，信息足够时可直接继续。\n\
+                     {}\n（已归档 {} 条历史消息，当前窗口: {} tokens）",
                     card_index,
                     archive_text,
                     to_compact.len(),

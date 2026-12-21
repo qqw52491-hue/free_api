@@ -2,9 +2,6 @@
 
 use crate::agent::mcp::PluginRegistry;
 use crate::agent::mcp_catalog::invalidate_plugin;
-use crate::agent::plan_tree_dispatch::{
-    run_plan_tree_sync, validate_controlled_parallel_batch, MAX_CONTROLLED_PARALLEL_BRANCHES,
-};
 use crate::agent::retrieval;
 use crate::agent::task_store;
 use crate::agent::types::{AgentInstruction, DispatchResult};

@@ -135,7 +135,7 @@ pub struct EvaluationMetrics {
     pub parallel_batch_count: usize,
     pub max_parallel_branches: usize,
     #[serde(default)]
-    pub parallel_cap_exceeded_count: usize,
+    pub parallel_cap_exceeded_count: usize, // 兼容历史报告；提交宽度不代表同时执行数。
     pub read_intent_count: usize,
     #[serde(default)]
     pub unique_read_intent_count: usize,
@@ -501,7 +501,7 @@ fn yes_no(value: bool) -> &'static str {
 
 fn render_markdown(report: &AgentEvaluationReport) -> String {
     let metrics = &report.metrics;
-    let mut document = format!("# Agent 只读回归评测报告\n\n评测会话：`{}`。生成时间：{}。运行轨迹状态：`{}`。综合判定：**{}**。\n\n## 核心指标\n\n| 指标 | 值 |\n| --- | ---: |\n| 模型调用数 | {} |\n| JSON 解析成功率 | {:.1}% |\n| JSON 解析错误 | {} |\n| 工具步骤 / 失败 | {} / {} |\n| 并行批次 / 最大分支 | {} / {} |\n| 读取意图 / 相同签名重复调用 | {} / {} |\n| Prompt Token 总量 / 峰值 | {} / {} |\n| 完成 Token 总量 | {} |\n| 缓存命中率 | {:.1}% |\n| 最大上下文使用率 | {:.1}% |\n| 最大发送上下文字符数 | {} |\n| 观测时长（秒） | {} |\n", report.session_id, report.generated_at, report.trace_status, report.verdict, metrics.llm_call_count, metrics.parse_success_rate_percent, metrics.parse_error_count, metrics.tool_step_count, metrics.tool_failure_count, metrics.parallel_batch_count, metrics.max_parallel_branches, metrics.read_intent_count, metrics.repeated_read_intent_count, metrics.total_prompt_tokens, metrics.max_prompt_tokens, metrics.total_completion_tokens, metrics.cache_hit_rate_percent, metrics.max_context_usage_percent, metrics.max_messages_char_count, metrics.observed_duration_seconds);
+    let mut document = format!("# Agent 只读回归评测报告\n\n评测会话：`{}`。生成时间：{}。运行轨迹状态：`{}`。综合判定：**{}**。\n\n## 核心指标\n\n| 指标 | 值 |\n| --- | ---: |\n| 模型调用数 | {} |\n| JSON 解析成功率 | {:.1}% |\n| JSON 解析错误 | {} |\n| 工具步骤 / 失败 | {} / {} |\n| 并行请求数 / 单次最多提交分支数 | {} / {} |\n| 读取意图 / 相同签名重复调用 | {} / {} |\n| Prompt Token 总量 / 峰值 | {} / {} |\n| 完成 Token 总量 | {} |\n| 缓存命中率 | {:.1}% |\n| 最大上下文使用率 | {:.1}% |\n| 最大发送上下文字符数 | {} |\n| 观测时长（秒） | {} |\n", report.session_id, report.generated_at, report.trace_status, report.verdict, metrics.llm_call_count, metrics.parse_success_rate_percent, metrics.parse_error_count, metrics.tool_step_count, metrics.tool_failure_count, metrics.parallel_batch_count, metrics.max_parallel_branches, metrics.read_intent_count, metrics.repeated_read_intent_count, metrics.total_prompt_tokens, metrics.max_prompt_tokens, metrics.total_completion_tokens, metrics.cache_hit_rate_percent, metrics.max_context_usage_percent, metrics.max_messages_char_count, metrics.observed_duration_seconds);
     document.push_str(&format!("\n> 口径：相同签名重复调用 = 完全相同的工具与参数被再次执行；同文件不同行窗口/字段级分段读取不计入（属合理取证）。运行时另有无进展提示（相同调用+相同输出第 3 次连续触发）。\n\n| 独特读取意图 / 相同签名重复调用 | {} / {} |\n| 重复失败调用 | {} |\n| 计划标题切换 | {} |\n| 未说明独立性的并行批次 | {} |\n| 资源作用域 outside / unknown / 重绑 | {} / {} / {} |\n", metrics.unique_read_intent_count, metrics.repeated_read_intent_count, metrics.repeated_failed_action_count, metrics.plan_title_transition_count, metrics.parallel_without_rationale_count, metrics.resource_scope_outside_count, metrics.resource_scope_unknown_count, metrics.scope_rebind_count));
     if let Some(routing) = &report.routing {
         document.push_str(&format!(
@@ -532,7 +532,7 @@ fn render_markdown(report: &AgentEvaluationReport) -> String {
     }
     document.push_str("\n## 与上一份评测的差异\n\n");
     if let Some(baseline) = &report.baseline {
-        document.push_str(&format!("基线评测：`{}`，生成于 {}。正值表示本轮较基线增加；对解析错误、工具失败、重复读取和最大并行分支而言，负值通常更好。\n\n| 指标 | 本轮相对基线变化 |\n| --- | ---: |\n| 模型调用数 | {:+} |\n| JSON 解析错误 | {:+} |\n| 工具失败 | {:+} |\n| 相同签名重复调用 | {:+} |\n| 最大并行分支 | {:+} |\n| Prompt Token 峰值 | {:+} |\n| 上下文使用率峰值 | {:+.1}% |\n", baseline.baseline_evaluation_id.as_deref().unwrap_or("unknown"), baseline.baseline_generated_at, baseline.llm_call_delta, baseline.parse_error_delta, baseline.tool_failure_delta, baseline.repeated_read_intent_delta, baseline.max_parallel_branches_delta, baseline.max_prompt_tokens_delta, baseline.max_context_usage_percent_delta));
+        document.push_str(&format!("基线评测：`{}`，生成于 {}。正值表示本轮较基线增加；对解析错误、工具失败、重复读取而言，负值通常更好。\n\n| 指标 | 本轮相对基线变化 |\n| --- | ---: |\n| 模型调用数 | {:+} |\n| JSON 解析错误 | {:+} |\n| 工具失败 | {:+} |\n| 相同签名重复调用 | {:+} |\n| 单次最多提交分支数 | {:+} |\n| Prompt Token 峰值 | {:+} |\n| 上下文使用率峰值 | {:+.1}% |\n", baseline.baseline_evaluation_id.as_deref().unwrap_or("unknown"), baseline.baseline_generated_at, baseline.llm_call_delta, baseline.parse_error_delta, baseline.tool_failure_delta, baseline.repeated_read_intent_delta, baseline.max_parallel_branches_delta, baseline.max_prompt_tokens_delta, baseline.max_context_usage_percent_delta));
     } else {
         document.push_str(
             "这是首份有效评测报告，已建立比较基线。后续通过同一入口运行评测时会自动显示变化。\n",
@@ -663,6 +663,16 @@ mod tests {
         assert_eq!(repeated.len(), 1);
         assert_eq!(metrics.unique_read_intent_count, 1);
         assert_eq!(metrics.parallel_without_rationale_count, 1);
+    }
+
+    #[test]
+    fn scheduled_branches_and_optional_reason_are_not_quality_failures() {
+        let request = json!({"parallel":vec![json!({"tool":"web_search"});12]});
+        let logs = [json!({"parse_status":"success","raw_response":request.to_string()})];
+        let (metrics, _, _, warnings) = analyze(&logs, &[]);
+        assert_eq!(metrics.max_parallel_branches, 12);
+        assert_eq!(metrics.parallel_cap_exceeded_count, 0);
+        assert_eq!(verdict(&metrics, &warnings, "succeeded"), "passes_observed_guardrails", "{warnings:?}");
     }
 
     #[test]
