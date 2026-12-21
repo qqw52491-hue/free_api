@@ -522,7 +522,7 @@ fn project_private_permissions_survive_reload_and_shared_refresh_without_leaking
     let f = Fixture::new();
     let p = super::super::create_project_row(&f.conn, "A", f.primary.to_str().unwrap()).unwrap();
     for id in [&f.session, &f.other] {
-        move_row(&f.conn, id, None, &p.id).unwrap();
+        move_row(&f.conn, id, None, Some(&p.id)).unwrap();
     }
     f.set(DirectoryAccess::ReadWrite);
     assert!(f.read(&f.session));
@@ -582,7 +582,7 @@ fn move_switches_workspace_keeps_history_and_never_resumes_previous_writes() {
         DirectoryAccess::ReadOnly,
     )
     .unwrap();
-    move_row(&f.conn, sid, None, &a.id).unwrap();
+    move_row(&f.conn, sid, None, Some(&a.id)).unwrap();
     f.set(DirectoryAccess::ReadOnly);
     f.conn.execute("INSERT INTO chat_messages(id, session_id, role, content, created_at) VALUES ('m',?1,'user','original message','now')",[sid]).unwrap();
     let cp = AgentCheckpoint::new(
@@ -591,15 +591,15 @@ fn move_switches_workspace_keeps_history_and_never_resumes_previous_writes() {
     );
     f.conn.execute("INSERT INTO agent_checkpoints(run_id,phase,snapshot_json,created_at,updated_at) VALUES (?1,'call_llm',?2,'now','now')",params![sid,serde_json::to_string(&cp).unwrap()]).unwrap();
     let guard = SessionExecutionOwner::acquire(sid, &Uuid::new_v4().to_string()).unwrap();
-    assert!(move_row(&f.conn, sid, Some(&a.id), &b.id).is_err());
+    assert!(move_row(&f.conn, sid, Some(&a.id), Some(&b.id)).is_err());
     drop(guard);
-    assert!(move_row(&f.conn, sid, Some(&a.id), "missing").is_err());
-    assert!(move_row(&f.conn, sid, None, &b.id).is_err());
+    assert!(move_row(&f.conn, sid, Some(&a.id), Some("missing")).is_err());
+    assert!(move_row(&f.conn, sid, None, Some(&b.id)).is_err());
     assert_eq!(
         config_row(&f.conn, sid).unwrap().project_id.as_ref(),
         Some(&a.id)
     );
-    move_row(&f.conn, sid, Some(&a.id), &b.id).unwrap();
+    move_row(&f.conn, sid, Some(&a.id), Some(&b.id)).unwrap();
     assert_eq!(
         project_workspace_for_session(&f.conn, sid).unwrap(),
         Some(target.clone())
@@ -651,7 +651,7 @@ fn inheritance_is_scoped_to_one_conversation_project_and_shared_grant() {
     let change = |mode| set_inheritance(&f.conn, id, &p.id, path, mode);
     let share = |access| set_project_directory_row(&f.conn, &p.id, path, access).unwrap();
     for sid in [id, &f.other] {
-        move_row(&f.conn, sid, None, &p.id).unwrap();
+        move_row(&f.conn, sid, None, Some(&p.id)).unwrap();
     }
     share(DirectoryAccess::ReadWrite);
     let access = || workspace_access::access_for_canonical(Some(id), &f.primary, &f.reference);
@@ -691,13 +691,13 @@ fn inheritance_is_scoped_to_one_conversation_project_and_shared_grant() {
     assert_eq!(access(), Some(DirectoryAccess::ReadOnly));
     change(Inheritance::ReadWrite).unwrap();
     set_project_directory_row(&f.conn, &q.id, path, DirectoryAccess::ReadOnly).unwrap();
-    move_row(&f.conn, id, Some(&p.id), &q.id).unwrap();
+    move_row(&f.conn, id, Some(&p.id), Some(&q.id)).unwrap();
     assert_eq!(
         workspace_access::access_for_canonical(Some(id), &target, &f.reference),
         Some(DirectoryAccess::ReadOnly)
     );
     assert!(change(Inheritance::ReadWrite).is_err());
-    move_row(&f.conn, id, Some(&q.id), &p.id).unwrap();
+    move_row(&f.conn, id, Some(&q.id), Some(&p.id)).unwrap();
     assert_eq!(access(), Some(DirectoryAccess::ReadOnly));
 }
 
@@ -709,7 +709,7 @@ async fn excluded_shared_directory_needs_no_write_lock_and_failed_restore_rolls_
     let p = super::super::create_project_row(&f.conn, "A", f.primary.to_str().unwrap()).unwrap();
     let path = f.reference.to_str().unwrap();
     let id = &f.session;
-    move_row(&f.conn, id, None, &p.id).unwrap();
+    move_row(&f.conn, id, None, Some(&p.id)).unwrap();
     set_project_directory_row(&f.conn, &p.id, path, DirectoryAccess::ReadOnly).unwrap();
     set_inheritance(&f.conn, id, &p.id, path, Inheritance::Exclude).unwrap();
     let _run = acquire_workspace_lock(&f.primary, id, "active", "current")
@@ -728,4 +728,86 @@ async fn excluded_shared_directory_needs_no_write_lock_and_failed_restore_rolls_
     drop(owner);
     set_inheritance(&f.conn, id, &p.id, path, Inheritance::Follow).unwrap();
     assert!(f.read(id));
+}
+
+#[test]
+fn moving_back_to_tasks_keeps_personal_grants_and_history_only() {
+    use super::super::directories::{bind_session_directories, set_project_directory_row};
+    use crate::agent::control::SessionExecutionOwner;
+    let f = Fixture::new();
+    let id = &f.session;
+    let project =
+        super::super::create_project_row(&f.conn, "A", f.primary.to_str().unwrap()).unwrap();
+    let shared = f.base.join("shared");
+    std::fs::create_dir(&shared).unwrap();
+    let path = shared.to_str().unwrap();
+    set_project_directory_row(&f.conn, &project.id, path, DirectoryAccess::ReadOnly).unwrap();
+    for sid in [id, &f.other] {
+        move_row(&f.conn, sid, None, Some(&project.id)).unwrap();
+    }
+    f.set(DirectoryAccess::ReadWrite);
+    set_inheritance(&f.conn, id, &project.id, path, Inheritance::ReadWrite).unwrap();
+    f.conn.execute("INSERT INTO chat_messages(id,session_id,role,content,created_at) VALUES ('m',?1,'user','keep','now')",[id]).unwrap();
+    let mut ctx = SandwichContext::new("system".into(), "goal".into());
+    assert!(workspace_access::sync_context(id, &f.primary, &mut ctx));
+    assert!(ctx.assemble_messages()[1]
+        .content
+        .as_str()
+        .unwrap()
+        .contains(path));
+    let detach = || move_row(&f.conn, id, Some(&project.id), None);
+    let owner = SessionExecutionOwner::acquire(id, &Uuid::new_v4().to_string()).unwrap();
+    assert!(detach().is_err());
+    drop(owner);
+    assert!(move_row(&f.conn, id, Some("stale"), None).is_err());
+    assert_eq!(
+        workspace_access::access_for_canonical(Some(id), &f.primary, &shared),
+        Some(DirectoryAccess::ReadWrite)
+    );
+    detach().unwrap();
+    let tmp = path_guard::get_session_tmp_dir(id);
+    assert!(project_workspace_for_session(&f.conn, id)
+        .unwrap()
+        .is_none());
+    assert_eq!(workspace_access::session_primary(id).as_ref(), Some(&tmp));
+    assert_eq!(
+        workspace_access::access_for_canonical(Some(id), &tmp, &shared),
+        None
+    );
+    assert_eq!(
+        workspace_access::access_for_canonical(Some(id), &tmp, &f.primary),
+        None
+    );
+    assert_eq!(
+        workspace_access::access_for_canonical(Some(&f.other), &f.primary, &shared),
+        Some(DirectoryAccess::ReadOnly)
+    );
+    workspace_access::revoke_session(id);
+    bind_session_directories(&f.conn, id, &tmp, false).unwrap();
+    assert!(workspace_access::sync_context(id, &tmp, &mut ctx));
+    assert!(!workspace_access::sync_context(id, &tmp, &mut ctx));
+    let messages = ctx.assemble_messages();
+    let manifest = messages[1].content.as_str().unwrap();
+    assert_eq!(manifest.matches("台账中的成功或拒绝").count(), 1);
+    assert!(!manifest.contains(path));
+    assert!(manifest.contains(f.reference.to_str().unwrap()));
+    assert_eq!(
+        workspace_access::access_for_canonical(Some(id), &tmp, &f.reference),
+        Some(DirectoryAccess::ReadWrite)
+    );
+    assert_eq!(
+        f.conn
+            .query_row(
+                "SELECT content FROM chat_messages WHERE session_id=?1",
+                [id],
+                |r| r.get::<_, String>(0)
+            )
+            .unwrap(),
+        "keep"
+    );
+    move_row(&f.conn, id, None, Some(&project.id)).unwrap();
+    assert_eq!(
+        workspace_access::access_for_canonical(Some(id), &f.primary, &shared),
+        Some(DirectoryAccess::ReadOnly)
+    );
 }

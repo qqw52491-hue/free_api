@@ -269,7 +269,7 @@ fn move_row(
     conn: &Connection,
     session: &str,
     previous: Option<&str>,
-    target: &str,
+    target: Option<&str>,
 ) -> Result<(), String> {
     use crate::agent::control::{is_session_starting, SessionExecutionOwner};
     let _owner = SessionExecutionOwner::acquire(session, &Uuid::new_v4().to_string())?;
@@ -280,11 +280,9 @@ fn move_row(
     ensure_session(&tx, session)?;
     let current = project_for_session(&tx, session)?;
     if current.as_ref().map(|p| p.id.as_str()) != previous {
-        return Err("对话所属项目已变化，请重新打开设置。".into());
+        return Err("对话所属项目已变化，请刷新列表后重试。".into());
     }
-    let project = get_project(&tx, target)?;
-    let primary = canonical_directory(&project.root_path)?;
-    if previous == Some(target) {
+    if previous == target {
         return Ok(());
     }
     let busy: bool = tx.query_row(
@@ -295,16 +293,40 @@ fn move_row(
     if busy {
         return Err("还有后台任务在执行，请结束后再移动对话。".into());
     }
-    let inherited = super::directories::list_project_directories_row(&tx, target)?;
+    let (primary, inherited) = match target {
+        Some(id) => (
+            canonical_directory(&get_project(&tx, id)?.root_path)?,
+            super::directories::list_project_directories_row(&tx, id)?,
+        ),
+        None => (
+            crate::agent::path_guard::get_session_tmp_dir(session),
+            vec![],
+        ),
+    };
     let personal = read_session_directories(&tx, session)?;
     tx.execute(
         "DELETE FROM agent_session_directory_overrides WHERE session_id=?1",
         [session],
     )
     .map_err(|e| e.to_string())?;
-    tx.execute("INSERT INTO agent_project_sessions(project_id,session_id,created_at) VALUES (?1,?2,?3)
-        ON CONFLICT(session_id) DO UPDATE SET project_id=excluded.project_id, created_at=excluded.created_at",
-        params![target, session, Utc::now().to_rfc3339()]).map_err(|e|e.to_string())?;
+    let now = Utc::now().to_rfc3339();
+    if let Some(id) = target {
+        tx.execute("INSERT INTO agent_project_sessions(project_id,session_id,created_at) VALUES (?1,?2,?3)
+            ON CONFLICT(session_id) DO UPDATE SET project_id=excluded.project_id, created_at=excluded.created_at",
+            params![id, session, now]).map_err(|e|e.to_string())?;
+    } else {
+        tx.execute(
+            "DELETE FROM agent_project_sessions WHERE session_id=?1",
+            [session],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    // Project history is unbounded, while Tasks lists only the most recently updated sessions.
+    tx.execute(
+        "UPDATE chat_sessions SET updated_at=?1 WHERE id=?2",
+        params![now, session],
+    )
+    .map_err(|e| e.to_string())?;
     // Keep the previous transcript and evidence, but never replay a pending
     // write, approval, or Git baseline in a different working directory.
     tx.execute("UPDATE agent_checkpoints SET snapshot_json=json_set(snapshot_json,'$.workspace_moved',json('true')),
@@ -313,7 +335,7 @@ fn move_row(
     workspace_access::bind_permissions(
         session,
         &primary,
-        Some(target.into()),
+        target.map(str::to_owned),
         inherited,
         personal,
         DirectoryOverrides::new(),
@@ -326,14 +348,14 @@ pub async fn move_agent_session_to_project(
     state: State<'_, DbState>,
     session_id: String,
     previous_project_id: Option<String>,
-    project_id: String,
+    project_id: Option<String>,
 ) -> Result<(), String> {
     let conn = state.0.lock().map_err(|e| e.to_string())?;
     move_row(
         &conn,
         &session_id,
         previous_project_id.as_deref(),
-        &project_id,
+        project_id.as_deref(),
     )
 }
 

@@ -25,6 +25,8 @@
         <!-- 一级项目节点 (样式与原有侧边栏行完全一致) -->
         <div
           class="project-row"
+          :data-session-target="project.id"
+          :data-project-name="project.name"
           :class="{ expanded: isExpanded(project.id), active: activeProjectId === project.id }"
           @click="toggleExpand(project.id)"
         >
@@ -88,6 +90,8 @@
             v-for="session in projectSessionList(project.id)"
             :key="session.id"
             class="child-leaf-row session-leaf"
+            :data-move-session="isSessionRunning(session.id) || renamingId === session.id ? undefined : session.id"
+            :data-from-project="project.id"
             :class="{
               active: activeSessionId === session.id,
               'split-visible': Boolean(visibleSessionIds?.includes(session.id) && activeSessionId !== session.id),
@@ -498,6 +502,19 @@ async function refreshProjectSessions(projectIds: Iterable<string>) {
   await Promise.all([...projectIds].filter(isExpanded).map(loadProjectSessions));
 }
 
+function sessionMoved(sessionId: string, previous?: string, target?: string) {
+  if (previous) {
+    // Invalidate even a collapsed project's in-flight list before it can restore the old row.
+    projectSessionRequests.set(previous, (projectSessionRequests.get(previous) ?? 0) + 1);
+    projectSessionsMap[previous] = (projectSessionsMap[previous] ?? []).filter(s => s.id !== sessionId);
+    if (isExpanded(previous)) void loadProjectSessions(previous);
+  }
+  if (target) {
+    if (isExpanded(target)) void loadProjectSessions(target);
+    else void toggleExpand(target);
+  }
+}
+
 function findCachedSessionProject(sessionId: string) {
   return Object.entries(projectSessionsMap).find(([, sessions]) =>
     sessions.some(session => session.id === sessionId),
@@ -662,6 +679,7 @@ async function copyResourcePreview() {
 defineExpose({
   refreshProjects,
   refreshProjectSessions,
+  sessionMoved,
   findCachedSessionProject,
   loadProjectData,
   projects,

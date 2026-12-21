@@ -220,7 +220,7 @@ const OLD_MARKER: &str = "\n\n## 附加目录权限（当前项目配置）\n";
 const MARKER: &str = "\n\n## 附加目录权限（当前对话生效）\n";
 pub(crate) fn render(session: &str, primary: &Path) -> String {
     let list = permission_listing(Some(session), primary);
-    format!("{MARKER}{}\n本表显式扩展基础目录白名单，主工作区保持可读写；附加目录使用绝对路径，最深显式目录规则优先，同路径以对话设置为准。历史路径不代表当前权限。local_file、search、view_image 按本表校验；local_shell 的 cwd 仅接受可写目录（只读参考请用文件/搜索工具）。Shell 任意脚本及外部 MCP 不属于 OS 只读沙箱，MCP 还需服务端独立授权。目录权限不替代方案 scope 或审查，也不切换主仓库的 git/diff 基线。", if list.is_empty() { "- 无" } else { &list })
+    format!("{MARKER}{}\n本表显式扩展基础目录白名单，主工作区保持可读写；附加目录使用绝对路径，最深显式目录规则优先，同路径以对话设置为准。目录权限可在执行中调整，也可能因移动对话而变化，台账中的成功或拒绝只反映当时情况，当前权限以本表为准。local_file、search、view_image 按本表校验；local_shell 的 cwd 仅接受可写目录（只读参考请用文件/搜索工具）。Shell 任意脚本及外部 MCP 不属于 OS 只读沙箱，MCP 还需服务端独立授权。目录权限不替代方案 scope 或审查，也不切换主仓库的 git/diff 基线。", if list.is_empty() { "- 无" } else { &list })
 }
 
 /// 只替换可变权限段，保留缓存前缀其余内容和现有计划/义务/审查状态。

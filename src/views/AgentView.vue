@@ -134,7 +134,7 @@
             </nav>
 
             <!-- 项目和任务共用滚动区域 -->
-            <div class="sidebar-scrollable-body">
+            <SidebarSessionDrag @move="moveSidebarSession">
                 <!-- 1. 📁 项目树形区域 (Projects 树形折叠展开) -->
                 <div class="sidebar-section projects-tree-section">
                     <ProjectSidebarTree
@@ -155,7 +155,7 @@
                 </div>
 
                 <!-- 2. 💬 独立任务与对话列表 (Tasks 扁平列表) -->
-                <div class="sidebar-section tasks-section">
+                <div class="sidebar-section tasks-section" data-session-target="">
                     <div class="section-title">
                         <span>Tasks ({{ independentTabs.length }})</span>
                         <button v-if="taskSearchQuery" type="button" class="clear-search-btn" title="清空搜索" @click="taskSearchQuery = ''">✕</button>
@@ -170,6 +170,7 @@
                             v-for="tab in independentTabs"
                             :key="tab.id"
                             class="task-row"
+                            :data-move-session="tab.running || renamingId === tab.id ? undefined : tab.id"
                             :class="{
                                 active: currentNavView === 'agent' && activeTabId === tab.id,
                                 'split-visible': currentNavView === 'agent' && effectiveSplit && isTabDisplayed(tab.id) && activeTabId !== tab.id,
@@ -223,7 +224,7 @@
                         </div>
                     </div>
                 </div>
-            </div>
+            </SidebarSessionDrag>
 
             <footer class="sidebar-footer">
                 <AppUpdateControl :collapsed="sidebarCollapsed" />
@@ -448,6 +449,7 @@
 import { useElementSize, useStorage, useWindowSize } from "@vueuse/core";
 import { navigationDefault, navigationLayout, navigationMin, splitDividerWidth, splitPaneLayout } from "../components/agent/workbenchLayout";
 import { useSessionWorkbench, type WorkbenchPane } from "../components/agent/useSessionWorkbench";
+import SidebarSessionDrag from "../components/agent/SidebarSessionDrag.vue";
 import AgentSessionTabBar, { type SessionTabBarItem } from "../components/agent/AgentSessionTabBar.vue";
 import { computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, reactive, ref, watch } from "vue";
 import { invoke } from "@tauri-apps/api/core";
@@ -1028,15 +1030,50 @@ function handleSessionPromoted(oldId: string, newId: string, title: string, proj
     projectTreeRef.value?.refreshProjects();
 }
 
-function handleSessionMoved(id: string, project: string) {
+const movingSessions = new Set<string>();
+async function moveSidebarSession(id: string, previous?: string, target?: string) {
+    if (previous === target || movingSessions.has(id)) return;
     const tab = tabs.value.find(t => t.id === id);
-    const previous = tab?.projectId;
+    if (tab?.running || channelRuns.has(id)) {
+        showToast("任务结束后可移动对话", "info");
+        return;
+    }
+    if (tab?.isDraft) {
+        // Drafts acquire their project on first save. Keep the existing editor and text.
+        tab.projectId = target;
+        projectTreeRef.value?.sessionMoved(id, previous, target);
+        if (!target) taskSearchQuery.value = "";
+        return;
+    }
+    movingSessions.add(id);
+    try {
+        await invoke("move_agent_session_to_project", {
+            sessionId: id, previousProjectId: previous ?? null, projectId: target ?? null,
+        });
+        handleSessionMoved(id, target, previous);
+    } catch (error) {
+        showToast(`移动对话失败：${String(error)}`, "warning");
+        scheduleSidebarRefresh(id);
+    } finally {
+        movingSessions.delete(id);
+    }
+}
+
+function handleSessionMoved(id: string, project?: string, previous?: string) {
+    sessionListRequest++;
+    const tab = tabs.value.find(t => t.id === id);
+    previous ??= tab?.projectId;
     if (tab) tab.projectId = project;
-    const changed = previous ? [previous, project] : [project];
-    void projectTreeRef.value?.refreshProjectSessions(changed);
-    if (selectedProjectId.value && changed.includes(selectedProjectId.value)) void projectWorkspaceRef.value?.loadProject();
+    if (!project) {
+        taskSearchQuery.value = "";
+        if (tab) tabs.value = [tab, ...tabs.value.filter(t => t !== tab)];
+    }
+    projectTreeRef.value?.sessionMoved(id, previous, project);
+    if (selectedProjectId.value && [previous, project].includes(selectedProjectId.value)) {
+        void projectWorkspaceRef.value?.loadProject();
+    }
     scheduleSidebarRefresh(id);
-    showToast("已移动对话，聊天记录已保留", "success");
+    showToast(project ? "已移动对话，聊天记录已保留" : "已移回 Tasks，聊天记录已保留", "success");
 }
 
 let sessionListRequest = 0;
@@ -1679,6 +1716,7 @@ onUnmounted(() => {
 .list-control { color: var(--theme-text-muted, #71717a); }
 
 .tasks-section {
+    min-height: 56px;
     padding-top: 8px;
     flex-shrink: 0;
     display: flex;
