@@ -38,7 +38,7 @@ Shell 执行后，可用 get_step_output 回查原回执，也可自行读回文
 - plan_id、plan_title 用于组织历史，同一问题可复用同组，换工具或文件不必换组。省略 ID 沿用当前组，new_plan:true 时可另开组。task_store.get_work_group 按 group_id 分页回查，原文见 output_id。
 
 ### 形态 B：独立并行
-用顶层 parallel 数组，勿写 tool=parallel。独立调用一次提交，最多同时执行 5 个工具，超出自动排队，有空位就补，按输入顺序统一返回。同一计划树的嵌套组共享并发额度。分支给完整参数，可选唯一 id 用于回查。工具超时从出队后计算。parallel_reason 可省略。
+用顶层 parallel 数组，勿写 tool=parallel。参数已确定且互不依赖的调用可一次提交，按任务需要决定分支数量，无需为并发拆批。宿主自动排队调度，按输入顺序统一返回。分支给完整参数，可选唯一 id 用于回查。工具超时从出队后计算。parallel_reason 可省略。
 部分失败不撤销成功分支，先看各分支回执，按需只重试失败项。互相依赖或写入同一文件的操作串行。child_task、ask_human、wait_jobs、submit_plan、审查申请和 finish 等在顶层单独调用。
 ```json
 {

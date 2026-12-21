@@ -176,8 +176,9 @@ fn review_entry_keeps_project_rules_and_uses_effective_permissions() {
     let no_budget = visibility::reviewer_menu(&config, 0, false);
     assert!(no_budget.contains("】finish, current_model, context_usage\n"));
     assert!(!no_budget.contains("{\"parallel\":"));
-    let width = crate::agent::plan_tree::scheduler::MAX_CONCURRENT_TOOLS;
-    assert!(menu.contains(&format!("最多同时执行 {width} 个工具")));
+    let parallel = menu.lines().find(|line| line.contains("{\"parallel\":")).unwrap();
+    assert!(parallel.contains("无需为并发拆批") && parallel.contains("自动排队调度"));
+    assert!(!parallel.chars().any(|c| c.is_ascii_digit()));
 }
 #[test]
 fn unused_stage_capacity_is_lent_without_losing_required_sections() {

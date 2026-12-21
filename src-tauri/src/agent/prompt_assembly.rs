@@ -95,7 +95,7 @@ const BUILTIN_TOOL_SPECS: &[BuiltinToolSpec] = &[
         name: "get_step_output",
         quick: "按 output_id 回查工具原文（含 ask_human 问答），branch_id?、offset?、limit?，翻页沿用 next_offset",
         summary: "分页取回宿主已保存的工具回执；上游未返回、截断或采集失败而未保存的内容无法恢复。归档摘要是历史线索，具体事实可按 output_id 回查核实，不保证所有历史无损还原",
-        actions: &["get_step_output(output_id: string, branch_id?: string [批量回执中的原始分支 ID，选中后 offset 在分支内计数], offset?: number, limit?: number [默认 3000，最多 6000 字符], raw?: boolean) — 旧版问答默认按唯一回执补原提问，raw=true 只读原回执。has_more 为 true 且需要继续读取时，保持 output_id、分支及 raw 设置，用返回的 next_offset 作为下一页 offset。"],
+        actions: &["get_step_output(output_id: string, branch_id?: string [并行调用按提交顺序汇总，用回执中的原始分支 ID 展开单项，选中后 offset 在分支内计数], offset?: number, limit?: number [默认 3000，最多 6000 字符], raw?: boolean) — 旧版问答默认按唯一回执补原提问，raw=true 只读原回执。has_more 为 true 且需要继续读取时，保持 output_id、分支及 raw 设置，用返回的 next_offset 作为下一页 offset。"],
     },
     BuiltinToolSpec {
         name: "capability_search",
@@ -471,8 +471,9 @@ mod tests {
         assert!(!core.contains("完整子目标交接示例"));
         assert!(core.contains("当次原题") && menu.contains("含 ask_human 问答"));
         assert!(super::builtin_contract("get_step_output").unwrap().contains("旧版问答"));
-        let width = crate::agent::plan_tree::scheduler::MAX_CONCURRENT_TOOLS;
-        assert!(core.contains(&format!("最多同时执行 {width} 个工具")));
+        let parallel = core.split("### 形态 B：").nth(1).unwrap().split("```json").next().unwrap();
+        assert!(parallel.contains("无需为并发拆批"));
+        assert!(!parallel.chars().any(|c| c.is_ascii_digit()));
         assert!(core.contains("按输入顺序统一返回") && core.contains("自动排队"));
         assert!(core.contains(r#"{"tool":"artifact_manager","params":{"action":"register_file""#));
         assert!(menu.contains("list_artifacts"));

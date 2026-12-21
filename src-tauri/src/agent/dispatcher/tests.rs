@@ -1537,7 +1537,7 @@ fn shell_params_parallel_capacity_is_independent_of_script_classification() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn parallel_writes_execute_once_across_scheduling_windows() {
     let (root, db, registry) = shell_params_fixture();
-    for (count, prefix) in [(5, "first"), (12, "queued")] {
+    for (count, prefix) in [(5, "first"), (20, "queued")] {
         let mut branches: Vec<_> = (0..count).map(|i| json!({
             "tool":"local_file",
             "params":{"action":"write","path":format!("{prefix}-{i}.txt"),"content":format!("branch {i}")}
