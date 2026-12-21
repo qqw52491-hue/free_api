@@ -325,7 +325,7 @@ pub fn ensure_allowed_path(
     } else {
         if crate::agent::workspace_access::access_for_canonical(session_id, &ws_canonical, &canonical)
             == Some(crate::agent::workspace_access::DirectoryAccess::ReadOnly) {
-            return Err(format!("❌ [目录只读] {} 处于当前项目的只读附加目录，本次操作未执行。读取请用 local_file.read/list、search 或 view_image；需要写入/作为 Shell cwd 时，请主人在项目页改为可读写。", canonical.display()));
+            return Err(format!("❌ [目录只读] {} 处于当前对话的只读附加目录，本次操作未执行。读取请用 local_file.read/list、search 或 view_image；需要写入/作为 Shell cwd 时，请用户在对话设置中调整该目录的读写权限。", canonical.display()));
         }
         let allowed_ws_display = ws_canonical.display().to_string();
         let allowed_tmp_display = session_tmp_buf

@@ -24,8 +24,8 @@
                     </div>
                     <p class="section-description">字号用于对话和执行详情。拖动分隔线可调整右栏宽度，偏好会在本机保存。</p>
                 </section>
-                <ProjectDirectoryAccess v-if="sessionId && !projectId" :session-id="sessionId" />
-                <p v-else-if="projectId" class="section-description">目录权限随项目保存，请在项目页面的“附加目录权限”中配置。</p>
+                <ProjectDirectoryAccess v-if="sessionId" :session-id="sessionId" :project-id="projectId" :is-running="isRunning"
+                    @moved="(id, project) => emit('moved', id, project)" />
                 <section class="mcp-connection-section">
                     <div class="section-heading"><h3>MCP 连接</h3><small>{{ catalogSummary }}</small></div>
                     <p class="section-description">工具目录会按插件配置缓存；刷新会验证 stdio 连接并重新发现工具。</p>
@@ -172,6 +172,7 @@ const props = withDefaults(defineProps<{
 
 const emit = defineEmits<{
     close: [];
+    moved: [sessionId: string, projectId: string];
     "update:readingMode": [value: string];
     "reset-width": [];
     "update:log-context": [value: boolean];

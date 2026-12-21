@@ -67,20 +67,40 @@ impl Drop for Fixture {
 async fn free_session_live_write_grant_reserves_directory_and_preserves_read_only_access() {
     let f = Fixture::new();
     let lock = crate::agent::workspace_lock::acquire_workspace_lock;
-    let session_guard = lock(&f.primary, &f.session, "free-run", "free conversation").await.unwrap();
-    let other_guard = lock(&f.reference, &f.other, "other-run", "reference owner").await.unwrap();
+    let session_guard = lock(&f.primary, &f.session, "free-run", "free conversation")
+        .await
+        .unwrap();
+    let other_guard = lock(&f.reference, &f.other, "other-run", "reference owner")
+        .await
+        .unwrap();
     f.set(DirectoryAccess::ReadOnly);
 
-    let error = set_row(&f.conn, &f.session, f.reference.to_str().unwrap(), DirectoryAccess::ReadWrite).unwrap_err();
+    let error = set_row(
+        &f.conn,
+        &f.session,
+        f.reference.to_str().unwrap(),
+        DirectoryAccess::ReadWrite,
+    )
+    .unwrap_err();
     assert!(error.contains("可写范围重叠"));
-    assert_eq!(read_session_directories(&f.conn, &f.session).unwrap()[0].access, DirectoryAccess::ReadOnly);
-    assert_eq!(workspace_access::directories(Some(&f.session), &f.primary)[0].access, DirectoryAccess::ReadOnly);
+    assert_eq!(
+        read_session_directories(&f.conn, &f.session).unwrap()[0].access,
+        DirectoryAccess::ReadOnly
+    );
+    assert_eq!(
+        workspace_access::directories(Some(&f.session), &f.primary)[0].access,
+        DirectoryAccess::ReadOnly
+    );
 
     drop(other_guard);
     f.set(DirectoryAccess::ReadWrite);
-    assert!(lock(&f.reference, &f.other, "other-run", "reference owner").await.is_err());
+    assert!(lock(&f.reference, &f.other, "other-run", "reference owner")
+        .await
+        .is_err());
     drop(session_guard);
-    let replacement = lock(&f.reference, &f.other, "other-run", "reference owner").await.unwrap();
+    let replacement = lock(&f.reference, &f.other, "other-run", "reference owner")
+        .await
+        .unwrap();
     drop(replacement);
 }
 
@@ -139,7 +159,7 @@ fn session_permissions_persist_and_rebind_on_resume_without_affecting_another_se
 }
 
 #[test]
-fn malformed_paths_unknown_sessions_and_project_sessions_cannot_mutate_session_permissions() {
+fn malformed_paths_and_unknown_sessions_cannot_mutate_session_permissions() {
     let f = Fixture::new();
     assert!(set_row(
         &f.conn,
@@ -175,16 +195,19 @@ fn malformed_paths_unknown_sessions_and_project_sessions_cannot_mutate_session_p
     let session =
         super::super::create_project_session_row(&f.conn, &project.id, "project session", "model")
             .unwrap();
-    assert!(config_row(&f.conn, &session.id)
-        .unwrap_err()
-        .contains("项目"));
-    assert!(set_row(
+    assert_eq!(
+        config_row(&f.conn, &session.id).unwrap().project_id,
+        Some(project.id)
+    );
+    set_row(
         &f.conn,
         &session.id,
         f.reference.to_str().unwrap(),
-        DirectoryAccess::ReadWrite
+        DirectoryAccess::ReadWrite,
     )
-    .is_err());
+    .unwrap();
+    assert!(f.read(&session.id));
+    workspace_access::revoke_session(&session.id);
     assert!(read_session_directories(&f.conn, &f.session)
         .unwrap()
         .is_empty());
@@ -318,20 +341,39 @@ fn native_directory_spelling_uses_persisted_physical_key_for_restore_and_offline
     let raw_reference = raw_base.join("reference").join(".");
     let file = f.reference.join("中文 reference.txt");
     std::fs::write(&file, "native directory evidence").unwrap();
-    let granted = set_row(&f.conn, &f.session, raw_reference.to_str().unwrap(), DirectoryAccess::ReadOnly).unwrap();
+    let granted = set_row(
+        &f.conn,
+        &f.session,
+        raw_reference.to_str().unwrap(),
+        DirectoryAccess::ReadOnly,
+    )
+    .unwrap();
     let key = granted[0].path.clone();
     assert_eq!(Path::new(&key), f.reference.canonicalize().unwrap());
     assert!(path_guard::ensure_readable_path(
         raw_reference.join("中文 reference.txt").to_str().unwrap(),
-        &raw_base.join("primary"), Some(&f.session), false,
-    ).is_ok());
+        &raw_base.join("primary"),
+        Some(&f.session),
+        false,
+    )
+    .is_ok());
     assert!(!f.read(&f.other));
     workspace_access::revoke_session(&f.session);
-    super::super::directories::bind_session_directories(&f.conn, &f.session, &f.primary, false).unwrap();
+    super::super::directories::bind_session_directories(&f.conn, &f.session, &f.primary, false)
+        .unwrap();
     assert!(f.read(&f.session));
-    assert!(path_guard::ensure_allowed_path(file.to_str().unwrap(), &f.primary, Some(&f.session), false).is_err());
+    assert!(path_guard::ensure_allowed_path(
+        file.to_str().unwrap(),
+        &f.primary,
+        Some(&f.session),
+        false
+    )
+    .is_err());
     std::fs::remove_dir_all(&f.reference).unwrap();
-    assert!(remove_row(&f.conn, &f.session, &key).unwrap().is_empty(), "目录离线时仍按保存键撤权");
+    assert!(
+        remove_row(&f.conn, &f.session, &key).unwrap().is_empty(),
+        "目录离线时仍按保存键撤权"
+    );
     std::fs::create_dir(&f.reference).unwrap();
     std::fs::write(f.reference.join("keep.txt"), "recreated").unwrap();
     assert!(!f.read(&f.session), "重建同名目录不能恢复已撤销的授权");
@@ -347,21 +389,37 @@ fn retargeting_a_grant_alias_or_its_physical_root_does_not_move_permission_after
     std::fs::create_dir(&outside).unwrap();
     std::fs::write(outside.join("keep.txt"), "ungranted data").unwrap();
     symlink(&f.reference, &alias).unwrap();
-    let granted = set_row(&f.conn, &f.session, alias.to_str().unwrap(), DirectoryAccess::ReadWrite).unwrap();
+    let granted = set_row(
+        &f.conn,
+        &f.session,
+        alias.to_str().unwrap(),
+        DirectoryAccess::ReadWrite,
+    )
+    .unwrap();
     assert_eq!(Path::new(&granted[0].path), f.reference);
     std::fs::remove_file(&alias).unwrap();
     symlink(&outside, &alias).unwrap();
     let rebind = || {
         workspace_access::revoke_session(&f.session);
-        super::super::directories::bind_session_directories(&f.conn, &f.session, &f.primary, false).unwrap();
+        super::super::directories::bind_session_directories(&f.conn, &f.session, &f.primary, false)
+            .unwrap();
     };
     rebind();
     assert!(f.read(&f.session), "原物理目录的权限保留");
-    assert!(path_guard::ensure_readable_path(alias.join("keep.txt").to_str().unwrap(), &f.primary, Some(&f.session), false).is_err());
+    assert!(path_guard::ensure_readable_path(
+        alias.join("keep.txt").to_str().unwrap(),
+        &f.primary,
+        Some(&f.session),
+        false
+    )
+    .is_err());
     std::fs::remove_dir_all(&f.reference).unwrap();
     symlink(&outside, &f.reference).unwrap();
     rebind();
-    assert!(!f.read(&f.session), "重新绑定时也不能把旧物理目录授权迁移到新链接目标");
+    assert!(
+        !f.read(&f.session),
+        "重新绑定时也不能把旧物理目录授权迁移到新链接目标"
+    );
     assert!(!workspace_access::scope_write_authorized(
         &{
             let mut context = SandwichContext::new("sys".into(), "goal".into());
@@ -456,4 +514,218 @@ fn session_file_image_and_shell_cwd_tools_use_the_shared_permission_table() {
     )
     .is_err());
     assert_eq!(std::fs::read_to_string(file).unwrap(), "keep");
+}
+
+#[test]
+fn project_private_permissions_survive_reload_and_shared_refresh_without_leaking() {
+    use super::super::directories::{bind_session_directories, set_project_directory_row};
+    let f = Fixture::new();
+    let p = super::super::create_project_row(&f.conn, "A", f.primary.to_str().unwrap()).unwrap();
+    for id in [&f.session, &f.other] {
+        move_row(&f.conn, id, None, &p.id).unwrap();
+    }
+    f.set(DirectoryAccess::ReadWrite);
+    assert!(f.read(&f.session));
+    assert!(!f.read(&f.other));
+    workspace_access::revoke_session(&f.session);
+    bind_session_directories(&f.conn, &f.session, &f.primary, true).unwrap();
+    let path = f.reference.to_str().unwrap();
+    set_project_directory_row(&f.conn, &p.id, path, DirectoryAccess::ReadOnly).unwrap();
+    let access =
+        |id: &str| workspace_access::access_for_canonical(Some(id), &f.primary, &f.reference);
+    assert_eq!(access(&f.session), Some(DirectoryAccess::ReadWrite));
+    assert_eq!(access(&f.other), Some(DirectoryAccess::ReadOnly));
+    let config = config_row(&f.conn, &f.session).unwrap();
+    assert_eq!(config.inherited[0].access, DirectoryAccess::ReadOnly);
+    assert_eq!(config.directories[0].access, DirectoryAccess::ReadWrite);
+    let reply = crate::agent::tools::project_manager::directories(&f.session, Some(&f.primary));
+    assert!(reply.success && reply.stdout.contains("read_write"));
+    remove_row(&f.conn, &f.session, path).unwrap();
+    assert_eq!(access(&f.session), Some(DirectoryAccess::ReadOnly));
+    assert!(config_row(&f.conn, &f.other)
+        .unwrap()
+        .directories
+        .is_empty());
+}
+
+#[test]
+fn move_switches_workspace_keeps_history_and_never_resumes_previous_writes() {
+    use super::super::directories::set_project_directory_row;
+    use crate::agent::{
+        checkpoint::AgentCheckpoint,
+        control::SessionExecutionOwner,
+        conversation::{should_start_new_turn, TaskStartMode},
+    };
+    let f = Fixture::new();
+    let folder = |name: &str| {
+        let path = f.base.join(name);
+        std::fs::create_dir_all(&path).unwrap();
+        path
+    };
+    let target = folder("target");
+    let old = folder("old-shared");
+    let new = folder("new-shared");
+    let a = super::super::create_project_row(&f.conn, "A", f.primary.to_str().unwrap()).unwrap();
+    let b = super::super::create_project_row(&f.conn, "B", target.to_str().unwrap()).unwrap();
+    let sid = &f.session;
+    set_project_directory_row(
+        &f.conn,
+        &a.id,
+        old.to_str().unwrap(),
+        DirectoryAccess::ReadWrite,
+    )
+    .unwrap();
+    set_project_directory_row(
+        &f.conn,
+        &b.id,
+        new.to_str().unwrap(),
+        DirectoryAccess::ReadOnly,
+    )
+    .unwrap();
+    move_row(&f.conn, sid, None, &a.id).unwrap();
+    f.set(DirectoryAccess::ReadOnly);
+    f.conn.execute("INSERT INTO chat_messages(id, session_id, role, content, created_at) VALUES ('m',?1,'user','original message','now')",[sid]).unwrap();
+    let cp = AgentCheckpoint::new(
+        sid.clone(),
+        &SandwichContext::new("system".into(), "goal".into()),
+    );
+    f.conn.execute("INSERT INTO agent_checkpoints(run_id,phase,snapshot_json,created_at,updated_at) VALUES (?1,'call_llm',?2,'now','now')",params![sid,serde_json::to_string(&cp).unwrap()]).unwrap();
+    let guard = SessionExecutionOwner::acquire(sid, &Uuid::new_v4().to_string()).unwrap();
+    assert!(move_row(&f.conn, sid, Some(&a.id), &b.id).is_err());
+    drop(guard);
+    assert!(move_row(&f.conn, sid, Some(&a.id), "missing").is_err());
+    assert!(move_row(&f.conn, sid, None, &b.id).is_err());
+    assert_eq!(
+        config_row(&f.conn, sid).unwrap().project_id.as_ref(),
+        Some(&a.id)
+    );
+    move_row(&f.conn, sid, Some(&a.id), &b.id).unwrap();
+    assert_eq!(
+        project_workspace_for_session(&f.conn, sid).unwrap(),
+        Some(target.clone())
+    );
+    assert_eq!(
+        f.conn
+            .query_row(
+                "SELECT content FROM chat_messages WHERE session_id=?1 AND id='m'",
+                [sid],
+                |r| r.get::<_, String>(0)
+            )
+            .unwrap(),
+        "original message"
+    );
+    assert!(workspace_access::directories(Some(sid), &f.primary).is_empty());
+    let access = |path: &Path| workspace_access::access_for_canonical(Some(sid), &target, path);
+    assert_eq!(access(&old), None);
+    assert_eq!(access(&new), Some(DirectoryAccess::ReadOnly));
+    assert_eq!(access(&f.reference), Some(DirectoryAccess::ReadOnly));
+    let saved: String = f
+        .conn
+        .query_row(
+            "SELECT snapshot_json FROM agent_checkpoints WHERE run_id=?1",
+            [sid],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let cp: AgentCheckpoint = serde_json::from_str(&saved).unwrap();
+    assert!(should_start_new_turn(Some(&cp), None).unwrap());
+    assert!(should_start_new_turn(Some(&cp), Some(TaskStartMode::Resume)).is_err());
+    let mut next = SandwichContext::new("new workspace".into(), "new goal".into());
+    cp.inherit_conversation_into(&mut next);
+    assert_eq!(next.system_prompt, "new workspace");
+    assert_eq!(next.epoch_system_prompt.as_deref(), Some("new workspace"));
+}
+
+#[test]
+fn inheritance_is_scoped_to_one_conversation_project_and_shared_grant() {
+    use super::super::directories::{
+        bind_session_directories, remove_project_directory_row, set_project_directory_row,
+    };
+    let f = Fixture::new();
+    let p = super::super::create_project_row(&f.conn, "A", f.primary.to_str().unwrap()).unwrap();
+    let target = f.base.join("other");
+    std::fs::create_dir(&target).unwrap();
+    let q = super::super::create_project_row(&f.conn, "B", target.to_str().unwrap()).unwrap();
+    let path = f.reference.to_str().unwrap();
+    let id = &f.session;
+    let change = |mode| set_inheritance(&f.conn, id, &p.id, path, mode);
+    let share = |access| set_project_directory_row(&f.conn, &p.id, path, access).unwrap();
+    for sid in [id, &f.other] {
+        move_row(&f.conn, sid, None, &p.id).unwrap();
+    }
+    share(DirectoryAccess::ReadWrite);
+    let access = || workspace_access::access_for_canonical(Some(id), &f.primary, &f.reference);
+    change(Inheritance::ReadOnly).unwrap();
+    assert_eq!(access(), Some(DirectoryAccess::ReadOnly));
+    assert_eq!(
+        workspace_access::access_for_canonical(Some(&f.other), &f.primary, &f.reference),
+        Some(DirectoryAccess::ReadWrite)
+    );
+    change(Inheritance::Exclude).unwrap();
+    assert!(set_row(
+        &f.conn,
+        id,
+        &format!("{path}/."),
+        DirectoryAccess::ReadWrite
+    )
+    .is_err());
+    assert!(!f.read(id) && f.read(&f.other));
+    assert!(
+        !crate::agent::tools::project_manager::directories(id, Some(&f.primary))
+            .stdout
+            .contains("reference")
+    );
+    workspace_access::revoke_session(id);
+    bind_session_directories(&f.conn, id, &f.primary, true).unwrap();
+    share(DirectoryAccess::ReadOnly);
+    assert!(!f.read(id) && f.read(&f.other));
+    change(Inheritance::Follow).unwrap();
+    assert_eq!(access(), Some(DirectoryAccess::ReadOnly));
+    change(Inheritance::ReadWrite).unwrap();
+    assert_eq!(access(), Some(DirectoryAccess::ReadWrite));
+    remove_project_directory_row(&f.conn, &p.id, path).unwrap();
+    assert!(!f.read(id));
+    assert!(config_row(&f.conn, id).unwrap().overrides.is_empty());
+    assert!(change(Inheritance::ReadWrite).is_err());
+    share(DirectoryAccess::ReadOnly);
+    assert_eq!(access(), Some(DirectoryAccess::ReadOnly));
+    change(Inheritance::ReadWrite).unwrap();
+    set_project_directory_row(&f.conn, &q.id, path, DirectoryAccess::ReadOnly).unwrap();
+    move_row(&f.conn, id, Some(&p.id), &q.id).unwrap();
+    assert_eq!(
+        workspace_access::access_for_canonical(Some(id), &target, &f.reference),
+        Some(DirectoryAccess::ReadOnly)
+    );
+    assert!(change(Inheritance::ReadWrite).is_err());
+    move_row(&f.conn, id, Some(&q.id), &p.id).unwrap();
+    assert_eq!(access(), Some(DirectoryAccess::ReadOnly));
+}
+
+#[tokio::test(start_paused = true)]
+async fn excluded_shared_directory_needs_no_write_lock_and_failed_restore_rolls_back() {
+    use super::super::directories::set_project_directory_row;
+    use crate::agent::workspace_lock::acquire_workspace_lock;
+    let f = Fixture::new();
+    let p = super::super::create_project_row(&f.conn, "A", f.primary.to_str().unwrap()).unwrap();
+    let path = f.reference.to_str().unwrap();
+    let id = &f.session;
+    move_row(&f.conn, id, None, &p.id).unwrap();
+    set_project_directory_row(&f.conn, &p.id, path, DirectoryAccess::ReadOnly).unwrap();
+    set_inheritance(&f.conn, id, &p.id, path, Inheritance::Exclude).unwrap();
+    let _run = acquire_workspace_lock(&f.primary, id, "active", "current")
+        .await
+        .unwrap();
+    let owner = acquire_workspace_lock(&f.reference, &f.other, "other", "other")
+        .await
+        .unwrap();
+    set_project_directory_row(&f.conn, &p.id, path, DirectoryAccess::ReadWrite).unwrap();
+    assert!(set_inheritance(&f.conn, id, &p.id, path, Inheritance::Follow).is_err());
+    assert_eq!(
+        config_row(&f.conn, id).unwrap().overrides.get(path),
+        Some(&None)
+    );
+    assert!(!f.read(id));
+    drop(owner);
+    set_inheritance(&f.conn, id, &p.id, path, Inheritance::Follow).unwrap();
+    assert!(f.read(id));
 }

@@ -335,6 +335,12 @@ pub fn should_start_new_turn(
     existing: Option<&AgentCheckpoint>,
     task_start_mode: Option<TaskStartMode>,
 ) -> Result<bool, String> {
+    if existing.is_some_and(|cp| cp.workspace_moved) {
+        return match task_start_mode {
+            None | Some(TaskStartMode::New) => Ok(true),
+            _ => Err("对话已移至新项目，请在当前对话中发起新任务，旧项目的操作不会自动续跑。".into()),
+        };
+    }
     match task_start_mode {
         Some(TaskStartMode::New) => Ok(true),
         Some(TaskStartMode::GateReply(version)) => match existing {

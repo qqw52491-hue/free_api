@@ -94,6 +94,7 @@ const SESSION_SCOPED_TABLES: &[(&str, SessionKey)] = &[
     ("agent_stage_marks", SessionKey::SessionId),
     ("chat_messages", SessionKey::SessionId),
     ("agent_project_sessions", SessionKey::SessionId),
+    ("agent_session_directory_overrides", SessionKey::SessionId),
     ("agent_session_directories", SessionKey::SessionId),
 ];
 

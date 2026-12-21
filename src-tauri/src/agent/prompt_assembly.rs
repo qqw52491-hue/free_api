@@ -314,10 +314,11 @@ const BUILTIN_TOOL_SPECS: &[BuiltinToolSpec] = &[
     },
     BuiltinToolSpec {
         name: "project_manager",
-        quick: "工作区白名单 list，create/delete 先获用户确认再传 confirm:true",
+        quick: "list 列出项目，directories 查当前对话生效目录，create/delete 先获用户确认再传 confirm:true",
         summary: "项目（工作区白名单）管理：create/delete 会改变可访问文件范围，必须先向用户确认再传 confirm: true",
         actions: &[
             "list()",
+            "directories() — 查询当前主工作区和合并后的附加目录权限。用户可在对话设置中单独授权、调整或取消继承共享项、移动对话。重叠路径以实际生效清单和最深规则为准。移动后以新主目录为准，旧消息中的路径不自动获得访问权。",
             "create(name: string, root_path: string, confirm: true)",
             "delete(project_id: string, confirm: true)",
             "list_resources(project_id: string)",

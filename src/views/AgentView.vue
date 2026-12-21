@@ -343,6 +343,7 @@
                             @update:running="(val) => { tab.running = val; }"
                             @update:title="(title) => { updateTabTitle(tab.id, title); }"
                             @promoted="handleSessionPromoted"
+                            @moved="handleSessionMoved"
                             @forked="handleForked"
                             @show-toast="(text, type) => showToast(text, type)"
                             :initial-draft="forkDrafts[tab.id]"
@@ -1025,6 +1026,17 @@ function handleSessionPromoted(oldId: string, newId: string, title: string, proj
         delete panelRefs[oldId];
     }
     projectTreeRef.value?.refreshProjects();
+}
+
+function handleSessionMoved(id: string, project: string) {
+    const tab = tabs.value.find(t => t.id === id);
+    const previous = tab?.projectId;
+    if (tab) tab.projectId = project;
+    const changed = previous ? [previous, project] : [project];
+    void projectTreeRef.value?.refreshProjectSessions(changed);
+    if (selectedProjectId.value && changed.includes(selectedProjectId.value)) void projectWorkspaceRef.value?.loadProject();
+    scheduleSidebarRefresh(id);
+    showToast("已移动对话，聊天记录已保留", "success");
 }
 
 let sessionListRequest = 0;

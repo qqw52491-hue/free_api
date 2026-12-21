@@ -423,6 +423,7 @@ export interface ModelRouting {
 
 export interface StageSettings { plan?: boolean; plan_review?: boolean; stage_review?: boolean; final_review?: boolean }
 export interface TaskWorkflowSnapshot {
+    workspace_moved?: boolean;
     version?: number;
     can_take_over_final_review?: boolean;
     can_disable_stage_review?: boolean;

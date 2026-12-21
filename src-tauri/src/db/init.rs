@@ -165,6 +165,15 @@ pub fn init_db(path: &PathBuf) -> Result<Connection> {
             PRIMARY KEY(session_id, canonical_path),
             FOREIGN KEY(session_id) REFERENCES chat_sessions(id) ON DELETE CASCADE
         );
+        -- 项目共享项的对话例外。NULL 表示不继承该项，独立目录授权另存。
+        CREATE TABLE IF NOT EXISTS agent_session_directory_overrides (
+            session_id TEXT NOT NULL REFERENCES agent_project_sessions(session_id) ON DELETE CASCADE,
+            project_id TEXT NOT NULL,
+            canonical_path TEXT NOT NULL,
+            access TEXT CHECK(access IN ('read_only', 'read_write')),
+            PRIMARY KEY(session_id, project_id, canonical_path),
+            FOREIGN KEY(project_id, canonical_path) REFERENCES agent_project_directories(project_id, canonical_path) ON DELETE CASCADE
+        );
         CREATE TABLE IF NOT EXISTS chat_messages (
             id TEXT PRIMARY KEY,
             session_id TEXT NOT NULL,

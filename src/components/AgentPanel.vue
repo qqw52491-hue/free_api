@@ -353,6 +353,7 @@
             :retry-attempts="session.retryAttempts.value"
             :is-running="session.isRunning.value"
             @close="settingsOpen = false"
+            @moved="handleMoved"
             @update:log-context="session.logContext.value = $event"
             @update:retry-attempts="session.retryAttempts.value = $event"
             @open-plugins="openPluginManager"
@@ -395,6 +396,7 @@ const emit = defineEmits<{
     "refresh-models": [];
     "update:running": [running: boolean];
     "update:title": [title: string];
+    "moved": [sessionId: string, projectId: string];
     "promoted": [oldId: string, newId: string, title: string, projectId?: string];
     "forked": [payload: { sessionId: string; title: string; promptSeed?: string | null }];
     "show-toast": [text: string, type?: "success" | "info" | "warning"];
@@ -465,10 +467,16 @@ const headerContextLevelClass = computed(() => {
     return "badge-safe";
 });
 
+function handleMoved(id: string, project: string) {
+    settingsOpen.value = false;
+    session.taskWorkflowSnapshot.value = null;
+    emit("moved", id, project);
+}
+
 async function openSettings() {
     try {
-        // 临时对话可以在首个任务前授权目录；只创建会话，不触发模型请求。
-        if (!props.projectId) await session.ensureSession();
+        // 目录授权需要持久会话 ID，不触发模型请求。
+        await session.ensureSession();
         settingsOpen.value = true;
     } catch (error) {
         emit("show-toast", `打开当前对话设置失败：${String(error)}`, "warning");

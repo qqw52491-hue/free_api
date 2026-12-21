@@ -41,7 +41,7 @@ pub(crate) fn set_project_directory_row(
         ON CONFLICT(project_id, canonical_path) DO UPDATE SET access=excluded.access, updated_at=excluded.updated_at",
         params![project_id, text, access.as_str(), Utc::now().to_rfc3339()]).map_err(|e| e.to_string())?;
     let sessions = crate::agent::workspace_access::project_sessions(project_id);
-    let dirs = read_with_directory_baselines(&tx, project_id, &sessions)?;
+    let (dirs, writers) = read_with_directory_baselines(&tx, project_id, &sessions, Some(&path))?;
     let publish = || {
         tx.commit().map_err(|e| e.to_string())?;
         crate::agent::workspace_access::update_project(project_id, &dirs);
@@ -49,7 +49,7 @@ pub(crate) fn set_project_directory_row(
     };
     if access == DirectoryAccess::ReadWrite {
         crate::agent::workspace_lock::publish_writable_directory(
-            sessions.iter().map(|(session, _)| session.as_str()),
+            writers.iter().map(String::as_str),
             &path,
             publish,
         )
@@ -79,20 +79,15 @@ pub(crate) fn remove_project_directory_row(
 ) -> Result<Vec<ProjectDirectory>, String> {
     get_project(conn, project_id)?;
     // 使用保存的路径作键，目录离线/被删除后也能移除授权；无需 canonicalize。
-    conn.execute(
+    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    tx.execute(
         "DELETE FROM agent_project_directories WHERE project_id=?1 AND canonical_path=?2",
         params![project_id, path],
     )
     .map_err(|e| e.to_string())?;
-    refresh_project_directories(conn, project_id)
-}
-
-fn refresh_project_directories(
-    conn: &Connection,
-    project_id: &str,
-) -> Result<Vec<ProjectDirectory>, String> {
     let sessions = crate::agent::workspace_access::project_sessions(project_id);
-    let dirs = read_with_directory_baselines(conn, project_id, &sessions)?;
+    let (dirs, _) = read_with_directory_baselines(&tx, project_id, &sessions, None)?;
+    tx.commit().map_err(|e| e.to_string())?;
     crate::agent::workspace_access::update_project(project_id, &dirs);
     Ok(dirs)
 }
@@ -101,12 +96,27 @@ fn read_with_directory_baselines(
     conn: &Connection,
     project_id: &str,
     sessions: &[(String, PathBuf)],
-) -> Result<Vec<ProjectDirectory>, String> {
+    changed: Option<&Path>,
+) -> Result<(Vec<ProjectDirectory>, Vec<String>), String> {
+    let mut writers = Vec::new();
     let dirs = list_project_directories_row(conn, project_id)?;
     for (session, primary) in sessions {
-        crate::agent::reviewer_gatekeeper::capture_new_writable_directories_on(conn, session, primary, &dirs)?;
+        let personal = super::session_directories::read_session_directories(conn, session)?;
+        let overrides = super::session_directories::read_overrides(conn, session, project_id)?;
+        let effective = crate::agent::workspace_access::effective_directories(
+            primary, &dirs, &personal, &overrides,
+        );
+        if effective
+            .iter()
+            .any(|d| Some(Path::new(&d.path)) == changed && d.access == DirectoryAccess::ReadWrite)
+        {
+            writers.push(session.clone());
+        }
+        crate::agent::reviewer_gatekeeper::capture_new_writable_directories_on(
+            conn, session, primary, &effective,
+        )?;
     }
-    Ok(dirs)
+    Ok((dirs, writers))
 }
 
 pub(crate) fn bind_session_directories(
@@ -127,12 +137,17 @@ pub(crate) fn bind_session_directories(
     } else {
         None
     };
-    if let Some(access) = access {
-        crate::agent::workspace_access::bind_session(session_id, workspace, Some(access));
-    } else {
-        let dirs = super::session_directories::read_session_directories(conn, session_id)?;
-        crate::agent::workspace_access::bind_conversation(session_id, workspace, dirs);
-    }
+    let personal = super::session_directories::read_session_directories(conn, session_id)?;
+    let (project, shared) = access
+        .map(|(id, dirs)| (Some(id), dirs))
+        .unwrap_or_default();
+    let overrides = match &project {
+        Some(id) => super::session_directories::read_overrides(conn, session_id, id)?,
+        None => Default::default(),
+    };
+    crate::agent::workspace_access::bind_permissions(
+        session_id, workspace, project, shared, personal, overrides,
+    );
     Ok(())
 }
 

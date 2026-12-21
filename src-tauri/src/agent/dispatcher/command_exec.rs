@@ -284,6 +284,9 @@ fn execute_command_in_run(
 
     // 3.10 核心原生工具 I: project_manager (项目工作区管理)
     if tool.eq_ignore_ascii_case("project_manager") {
+        if core_action == "directories" || (core_action.is_empty() && params["action"] == "directories") {
+            return crate::agent::tools::project_manager::directories(session_id, workspace_root);
+        }
         return crate::agent::tools::project_manager::dispatch(db, core_action, params);
     }
 

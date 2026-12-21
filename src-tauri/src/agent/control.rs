@@ -513,7 +513,7 @@ pub async fn get_agent_execution_snapshot(
         return Ok(AgentExecutionSnapshot { active: Some(active), waiting_checkpoint: None });
     }
     let waiting_checkpoint = crate::agent::checkpoint::load_checkpoint(state.inner(), &session_id)?
-        .filter(|cp| cp.phase == crate::agent::checkpoint::AgentPhase::WaitUser)
+        .filter(|cp| !cp.workspace_moved && cp.phase == crate::agent::checkpoint::AgentPhase::WaitUser)
         .map(crate::agent::checkpoint::AgentCheckpointSummary::from_checkpoint);
     // Admission may have changed while the checkpoint was being read.
     let active = live_execution(&session_id)?;

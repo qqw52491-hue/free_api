@@ -6,6 +6,16 @@
 use crate::agent::types::DispatchResult;
 use crate::db::DbState;
 
+pub(crate) fn directories(session: &str, workspace: Option<&std::path::Path>) -> DispatchResult {
+    let Some(primary) = workspace else {
+        return DispatchResult { view: None, stdout: String::new(), stderr: "当前执行没有工作区".into(),
+            success: false, route: "project_manager:directories".into() };
+    };
+    let dirs = crate::agent::workspace_access::directories(Some(session), primary);
+    DispatchResult { view: None, stdout: serde_json::json!({"root_path":primary,"directories":dirs}).to_string(),
+        stderr: String::new(), success: true, route: "project_manager:directories".into() }
+}
+
 pub fn dispatch(db: &DbState, action: &str, params: &serde_json::Value) -> DispatchResult {
     let act = if !action.is_empty() {
         action
@@ -25,7 +35,7 @@ pub fn dispatch(db: &DbState, action: &str, params: &serde_json::Value) -> Dispa
         _ => DispatchResult { view: None,
             stdout: String::new(),
             stderr: format!(
-                "project_manager 未知 action='{}'。可用：list() / create(name, root_path, confirm: true) / delete(project_id, confirm: true) / list_resources(project_id) / add_resource(project_id, path, label?)",
+                "project_manager 未知 action='{}'。可用：list() / directories() / create(name, root_path, confirm: true) / delete(project_id, confirm: true) / list_resources(project_id) / add_resource(project_id, path, label?)",
                 act
             ),
             success: false,

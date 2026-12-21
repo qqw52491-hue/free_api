@@ -29,9 +29,12 @@ pub struct ProjectDirectory {
     pub path: String,
     pub access: DirectoryAccess,
 }
+pub(crate) type DirectoryOverrides = std::collections::BTreeMap<String, Option<DirectoryAccess>>;
 #[derive(Clone)]
 struct SessionAccess {
     project_id: Option<String>,
+    personal: Vec<ProjectDirectory>,
+    overrides: DirectoryOverrides,
     primary: PathBuf,
     directories: Vec<ProjectDirectory>,
 }
@@ -69,31 +72,46 @@ pub(crate) fn bind_session(
     primary: &Path,
     config: Option<(String, Vec<ProjectDirectory>)>,
 ) {
-    let mut map = SESSIONS.write().unwrap_or_else(|e| e.into_inner());
-    if let Some((project_id, directories)) = config {
-        map.insert(
-            session.into(),
-            SessionAccess {
-                project_id: Some(project_id),
-                primary: primary.canonicalize().unwrap_or_else(|_| primary.into()),
-                directories,
-            },
-        );
+    if let Some((project, shared)) = config {
+        bind_permissions(session, primary, Some(project), shared, vec![], DirectoryOverrides::new());
     } else {
-        map.remove(session);
+        revoke_session(session);
     }
 }
-/// 临时对话与项目使用同一张运行时权限投影，只是配置归属不同。
-pub(crate) fn bind_conversation(session: &str, primary: &Path, directories: Vec<ProjectDirectory>) {
+
+pub(crate) fn bind_permissions(
+    session: &str, primary: &Path, project_id: Option<String>,
+    directories: Vec<ProjectDirectory>, personal: Vec<ProjectDirectory>,
+    overrides: DirectoryOverrides,
+) {
     SESSIONS.write().unwrap_or_else(|e| e.into_inner()).insert(
-        session.into(),
-        SessionAccess {
-            project_id: None,
+        session.into(), SessionAccess {
+            project_id, directories, personal, overrides,
             primary: primary.canonicalize().unwrap_or_else(|_| primary.into()),
-            directories,
         },
     );
 }
+
+pub(crate) fn bind_conversation(session: &str, primary: &Path, directories: Vec<ProjectDirectory>) {
+    bind_permissions(session, primary, None, vec![], directories, DirectoryOverrides::new());
+}
+
+pub(crate) fn effective_directories(primary: &Path, shared: &[ProjectDirectory], personal: &[ProjectDirectory], overrides: &DirectoryOverrides) -> Vec<ProjectDirectory> {
+    let mut merged = std::collections::BTreeMap::new();
+    for dir in shared {
+        let Some(access) = overrides.get(&dir.path).copied().unwrap_or(Some(dir.access)) else { continue };
+        if !Path::new(&dir.path).starts_with(primary) {
+            merged.insert(&dir.path, ProjectDirectory { path: dir.path.clone(), access });
+        }
+    }
+    for dir in personal {
+        if !Path::new(&dir.path).starts_with(primary) {
+            merged.insert(&dir.path, dir.clone());
+        }
+    }
+    merged.into_values().collect()
+}
+
 pub(crate) fn session_primary(session: &str) -> Option<PathBuf> {
     SESSIONS
         .read()
@@ -113,6 +131,7 @@ pub(crate) fn update_project(project: &str, directories: &[ProjectDirectory]) {
         .values_mut()
         .filter(|entry| entry.project_id.as_deref() == Some(project))
     {
+        entry.overrides.retain(|path, _| directories.iter().any(|d| &d.path == path));
         entry.directories = directories.to_vec();
     }
 }
@@ -142,7 +161,15 @@ pub(crate) fn directories_for_canonical_primary(
         .unwrap_or_else(|e| e.into_inner())
         .get(&authority_session(session))
         .filter(|entry| entry.primary == primary)
-        .map(|entry| entry.directories.clone())
+        .map(|entry| {
+            if entry.project_id.is_some() {
+                effective_directories(primary, &entry.directories, &entry.personal, &entry.overrides)
+            } else {
+                // Explicit non-project grants also identify the scope for delegates
+                // and review-prefix reuse, even when nested under the workspace.
+                entry.personal.clone()
+            }
+        })
         .unwrap_or_default()
 }
 pub(crate) fn is_session_bound(session: &str, primary: &Path) -> bool {
@@ -189,10 +216,11 @@ pub(crate) fn permission_listing(session: Option<&str>, primary: &Path) -> Strin
         .join("\n")
 }
 
-const MARKER: &str = "\n\n## 附加目录权限（当前项目配置）\n";
+const OLD_MARKER: &str = "\n\n## 附加目录权限（当前项目配置）\n";
+const MARKER: &str = "\n\n## 附加目录权限（当前对话生效）\n";
 pub(crate) fn render(session: &str, primary: &Path) -> String {
     let list = permission_listing(Some(session), primary);
-    format!("{MARKER}{}\n本表显式扩展基础目录白名单，主工作区保持可读写；附加目录使用绝对路径，最深显式目录规则优先。local_file、search、view_image 按本表校验；local_shell 的 cwd 仅接受可写目录（只读参考请用文件/搜索工具）。Shell 任意脚本及外部 MCP 不属于 OS 只读沙箱，MCP 还需服务端独立授权。目录权限不替代方案 scope 或审查，也不切换主仓库的 git/diff 基线。", if list.is_empty() { "- 无" } else { &list })
+    format!("{MARKER}{}\n本表显式扩展基础目录白名单，主工作区保持可读写；附加目录使用绝对路径，最深显式目录规则优先，同路径以对话设置为准。历史路径不代表当前权限。local_file、search、view_image 按本表校验；local_shell 的 cwd 仅接受可写目录（只读参考请用文件/搜索工具）。Shell 任意脚本及外部 MCP 不属于 OS 只读沙箱，MCP 还需服务端独立授权。目录权限不替代方案 scope 或审查，也不切换主仓库的 git/diff 基线。", if list.is_empty() { "- 无" } else { &list })
 }
 
 /// 只替换可变权限段，保留缓存前缀其余内容和现有计划/义务/审查状态。
@@ -241,7 +269,7 @@ pub(crate) fn sync_context(
         .project_resource_manifest
         .clone()
         .unwrap_or_default();
-    let base = old.split_once(MARKER).map(|(base, _)| base).unwrap_or(&old);
+    let base = old.split_once(MARKER).or_else(|| old.split_once(OLD_MARKER)).map(|(base, _)| base).unwrap_or(&old);
     let next = if is_session_bound(session, primary) {
         format!("{}{}", base, render(session, primary))
     } else {

@@ -603,7 +603,7 @@ pub(crate) async fn run_agent_main_loop_in_workspace_inner(
     crate::agent::workspace_access::sync_context(&final_session_id, &workspace_dir, &mut context);
     context.path_scope_pointer = Some(if is_explicit_workspace || auto_pilot {
         format!(
-            "【路径速记】项目工作区 `{}`；临时产物/草稿一律 `tmp/`；附加目录及权限见开头当前项目配置段；受控文件工具越界访问会被 path_guard 拦截。",
+            "【路径速记】项目工作区 `{}`；临时产物/草稿一律 `tmp/`；附加目录及权限见当前对话生效的目录表；受控文件工具越界访问会被 path_guard 拦截。",
             workspace_dir.display()
         )
     } else {
@@ -731,9 +731,10 @@ pub(crate) async fn run_agent_main_loop_in_workspace_inner(
         }
         Some(existing) => {
             // 同一 session 上一轮已 finish/终态后，新用户消息仍继承脱水夹心与状态索引（Claude/Codex 会话内前缀追加）。
-            existing.data.inherit_filling_into(&mut context);
+            let version = existing.version;
+            existing.inherit_conversation_into(&mut context);
             let mut fresh = AgentCheckpoint::new(final_session_id.clone(), &context);
-            fresh.version = existing.version;
+            fresh.version = version;
             fresh
         }
         None => AgentCheckpoint::new(final_session_id.clone(), &context),

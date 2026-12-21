@@ -41,6 +41,8 @@ pub struct TaskReviewRouting {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentCheckpoint {
+    #[serde(default)]
+    pub workspace_moved: bool,
     pub schema_version: u32,
     /// ⚠️ 命名历史遗留：这里存的实际是 **session_id**（检查点按会话一份，跨多次运行覆盖），
     /// 不是 agent_run_traces.id / agent_gate_fires.run_id / agent_child_runs.parent_run_id 那种“每次运行一个”的 run id。
@@ -409,6 +411,7 @@ impl AgentCheckpoint {
     pub fn new(run_id: String, context: &SandwichContext) -> Self {
         let now = Utc::now().to_rfc3339();
         Self {
+            workspace_moved: false,
             schema_version: CHECKPOINT_SCHEMA_VERSION,
             run_id,
             phase: AgentPhase::CallLlm,
@@ -514,6 +517,14 @@ impl AgentCheckpoint {
 
     pub fn refresh_context(&mut self, context: &SandwichContext) {
         self.data = DurableAgentContext::capture(context);
+    }
+
+    pub(crate) fn inherit_conversation_into(mut self, context: &mut SandwichContext) {
+        if self.workspace_moved {
+            // Preserve the transcript but start a fresh prompt prefix for the new workspace.
+            self.data.epoch_system_prompt = Some(context.system_prompt.clone());
+        }
+        self.data.inherit_filling_into(context);
     }
 
     pub fn restore_context(&self, context: &mut SandwichContext) {
@@ -1009,6 +1020,8 @@ pub(crate) fn bind_run_and_save_checkpoint(
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentCheckpointSummary {
+    #[serde(default)]
+    pub workspace_moved: bool,
     pub run_id: String,
     pub version: i64,
     pub phase: String,
@@ -1042,8 +1055,8 @@ pub async fn get_agent_checkpoint(
 
 impl AgentCheckpointSummary {
     pub(crate) fn from_checkpoint(cp: AgentCheckpoint) -> Self {
-        let can_take_over_final_review = cp.can_take_over_final_review();
-        let can_disable_stage_review = cp.can_disable_stage_review();
+        let can_take_over_final_review = !cp.workspace_moved && cp.can_take_over_final_review();
+        let can_disable_stage_review = !cp.workspace_moved && cp.can_disable_stage_review();
         let form = cp.gate_intervention_form()
             .or_else(|| (cp.phase == AgentPhase::WaitUser).then(|| cp.manual_final_review_form()).flatten())
             .or_else(|| cp.stage_arbitration.as_ref()
@@ -1059,6 +1072,7 @@ impl AgentCheckpointSummary {
                     .and_then(|p| p.instruction.get_params().get("form").cloned())
             });
         Self {
+            workspace_moved: cp.workspace_moved,
             run_id: cp.run_id,
             version: cp.version,
             phase: cp.phase.as_str().to_string(),
@@ -1077,8 +1091,8 @@ impl AgentCheckpointSummary {
                 cp.data.current_goal
             },
             last_error: cp.last_error,
-            is_waiting_human: cp.phase == AgentPhase::WaitUser,
-            form,
+            is_waiting_human: !cp.workspace_moved && cp.phase == AgentPhase::WaitUser,
+            form: if cp.workspace_moved { None } else { form },
         }
     }
 }
@@ -1119,7 +1133,7 @@ pub(crate) fn load_waiting_checkpoint(
     version: i64,
 ) -> Result<AgentCheckpoint, String> {
     load_checkpoint(db, session_id)?
-        .filter(|cp| cp.version == version && cp.phase == AgentPhase::WaitUser)
+        .filter(|cp| !cp.workspace_moved && cp.version == version && cp.phase == AgentPhase::WaitUser)
         .ok_or_else(|| "已保存的人工确认已更换，操作未执行，请重新查看任务".to_string())
 }
 

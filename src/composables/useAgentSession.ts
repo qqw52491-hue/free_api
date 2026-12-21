@@ -487,7 +487,11 @@ export function useAgentSession(sessionId: string, options?: UseAgentSessionOpti
             if (request === checkpointRequest && session === activeSessionId.value) console.warn("读取原任务流程失败", error);
         }
     }
+    watch(() => typeof options?.projectId === "function" ? options.projectId() : options?.projectId, () => {
+        if (!activeSessionId.value.startsWith("draft-")) void refreshTaskWorkflowSnapshot(activeSessionId.value);
+    });
     const canResumeTask = computed(() => {
+        if (taskWorkflowSnapshot.value?.workspace_moved) return false;
         if (isRunning.value || stopRequested.value || runState.value === "succeeded") return false;
         const latest = historyRuns.value[historyRuns.value.length - 1];
         if (!latest || (liveStepsRunId.value ?? latest.id) === confirmedDeliveryRunId.value) return false;
