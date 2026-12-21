@@ -1,7 +1,5 @@
 use crate::agent::change_verification::ChangeVerification;
-use crate::agent::context::no_progress::NoProgressTracker;
 use crate::agent::context::resource_scope::ResourceScopeContract;
-use crate::agent::context::zero_hit::ZeroHitTracker;
 use crate::agent::review_contract::ReviewContract;
 use crate::agent::task_store::TaskResourceRef;
 use crate::agent::types::{AgentInstruction, TodoItem};
@@ -16,21 +14,7 @@ pub struct ChatMessage {
     pub content: serde_json::Value, // 支持 String 或 Array (多模态)
 }
 
-/// 重复读取台账条目：同工具+同路径的内容指纹与读取次数。
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ReadLedgerEntry {
-    pub content_hash: String,
-    pub count: u32,
-    pub sample: String,
-    pub line_count: usize,
-    /// 最近一次成功读取的持久化句柄：拦截回执据此指向 output_id，
-    /// 使模型在压缩/脱水后仍能通过 task_store 定向回查而非原样重读。
-    #[serde(default)]
-    pub last_output_id: Option<String>,
-}
-
 /// 取证回执条目（展示台账）：按「形态|目标|范围」聚合的已执行取证事实。
-/// 与 read_ledger（复读拦截、压缩清零）职责不同——本表跨压缩保留：
 /// 脱水/压缩后原文离场，模型更需要「读过什么 + 按何句柄取回」的索引。
 /// 纯事实投影：不拦截、不催办、不评判证据是否足够。
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -43,8 +27,6 @@ pub struct EvidenceReceiptEntry {
     pub output_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub read_fingerprint: Option<String>,
 }
 
 /// 方案门禁状态投影：由 checkpoint 每轮规划前生成，注入底部状态卡，
@@ -381,13 +363,6 @@ pub struct SandwichContext {
     /// 入口重新组装的系统提示词，仅在真正归档历史后替换前缀，恢复时重新构建。
     #[serde(skip)]
     pub(crate) next_epoch_system_prompt: Option<String>,
-    /// 无进展重复检测：相同工具+相同参数+相同输出/失败的运行时事实（策略级提示用）。
-    #[serde(default)]
-    pub no_progress: NoProgressTracker,
-    /// 受限检索偏航提示：已声明检索工具族在同一作用域连续结构化零命中
-    /// 的运行时事实（换措辞盲搜的空洞检测，每组只提示一次）。
-    #[serde(default)]
-    pub zero_hit: ZeroHitTracker,
     /// 服务端回传的最近一次完整 Agent prompt tokens（总口径：system+goal+历史+尾部）。
     /// 它必须与同一完整请求发送时的历史估算快照成对使用；隔离 JSON 修复请求
     /// 不覆盖这组基线，避免将短修复 prompt 误用于下一次完整上下文的水位校准。
@@ -398,6 +373,9 @@ pub struct SandwichContext {
     /// 依赖固定单步余量。
     #[serde(default)]
     pub last_reported_history_estimate_tokens: Option<usize>,
+    /// 同一请求静态区与尾部的估算，校准时补入后续增长。
+    #[serde(default)]
+    pub last_reported_fixed_tokens: Option<usize>,
     /// 已事件化写入历史的进度摘要全文（write-once）：变化才追加完整版进
     /// 历史，尾部状态卡此后只携带首行摘要+版本指针，削减每轮全量重发。
     #[serde(default)]
@@ -425,11 +403,6 @@ pub struct SandwichContext {
     /// 结构化路由信号：连续失败步数（成功步清零）。供路由的难度打分与升维决策使用。
     #[serde(default)]
     pub consecutive_failures: u32,
-    /// 重复读取台账：key = "工具|路径"，记录内容哈希/次数/内容摘要。
-    /// 上下文压缩发生时清零（压缩后模型遗忘旧内容，重读重新合法）。
-    /// 注意：低水位批量脱水不清台账——句柄仍可回查，重读依旧非法。
-    #[serde(default)]
-    pub read_ledger: std::collections::BTreeMap<String, ReadLedgerEntry>,
     /// 取证台账（事实投影）：本 run 已执行的读取/列目录/检索/句柄回查，
     /// 键 = "形态|目标|范围"。跨压缩保留（压缩只动 turns_history）——
     /// 正是脱水后模型最需要的「读过什么、去哪取回」索引。
@@ -476,6 +449,9 @@ pub struct SandwichContext {
     /// 当前任务所用模型的上下文窗口（tokens）
     #[serde(default)]
     pub context_window_tokens: usize,
+    /// 同一历史可能交给不同档位，每对为该档位的 (窗口, 请求输出上限)。入口重新解析。
+    #[serde(skip)]
+    pub(crate) route_limits: Vec<(usize, usize)>,
     /// 已加载并写入历史的工具手册集合（字典序 BTreeSet 保证确定性序列化）
     #[serde(default)]
     pub fetched_tools: BTreeSet<String>,
@@ -553,8 +529,6 @@ impl SandwichContext {
             path_scope_pointer: None,
             epoch_system_prompt: None,
             next_epoch_system_prompt: None,
-            no_progress: NoProgressTracker::default(),
-            zero_hit: ZeroHitTracker::default(),
             last_reported_prompt_tokens: None,
             last_persisted_summary: None,
             stage_notice: None,
@@ -562,10 +536,10 @@ impl SandwichContext {
             contract_rules_emitted: false,
             persisted_summary_revision: 0,
             last_reported_history_estimate_tokens: None,
+            last_reported_fixed_tokens: None,
             task_resources: Vec::new(),
             last_step_failed: false,
             consecutive_failures: 0,
-            read_ledger: std::collections::BTreeMap::new(),
             evidence_ledger: BTreeMap::new(),
             current_step_id: 0,
             run_prompt_tokens: 0,
@@ -580,6 +554,7 @@ impl SandwichContext {
             active_tool_detail: String::new(),
             carry_memories: false,
             context_window_tokens: 0,
+            route_limits: Vec::new(),
             fetched_tools: BTreeSet::new(),
             budget_config: crate::agent::context::budget::ContextBudgetConfig::default(),
             compaction_model_config: None,
@@ -636,179 +611,6 @@ impl SandwichContext {
         let previous = std::mem::take(&mut self.batch_dispatch_circuit_breaker_remaining);
         (has_dispatches && previous > 0).then(||
             "【批量派发提示】历史检查点带有批量冷却记录，已清除；本次仅按当前参数、权限与并发容量校验。".into())
-    }
-
-    /// 同工具、路径、窗口的重复读取观察；返回提示时读取仍正常执行。
-    /// path 由调用方传入"路径|窗口"复合键——窗口不同即不同信息，不计复读。
-    pub fn check_repeat_read(
-        &mut self,
-        tool: &str,
-        path: &str,
-        content: &str,
-    ) -> Option<String> {
-        use sha2::{Digest, Sha256};
-        let mut hasher = Sha256::new();
-        hasher.update(content.as_bytes());
-        let hash = format!("{:x}", hasher.finalize());
-        let key = format!("{}|{}", tool.to_lowercase(), path);
-        let line_count = content.lines().count();
-        let entry = self.read_ledger.entry(key).or_insert(ReadLedgerEntry {
-            content_hash: hash.clone(),
-            count: 0,
-            sample: content.chars().take(200).collect(),
-            line_count,
-            last_output_id: None,
-        });
-        if entry.content_hash != hash {
-            // 内容已变化（改后重读合法）：重置指纹
-            *entry = ReadLedgerEntry {
-                content_hash: hash,
-                count: 1,
-                sample: content.chars().take(200).collect(),
-                line_count,
-                last_output_id: None,
-            };
-            return None;
-        }
-        entry.count = entry.count.saturating_add(1);
-        if entry.count == 3 {
-            let sample = entry.sample.clone();
-            let lines = entry.line_count;
-            let times = entry.count;
-            // 句柄优先：脱水/压缩后旧原文不再驻留上下文，必须指路持久化句柄
-            // 定向回查，否则"内容仍在此前的上下文里"会变成诱使重搜的假话。
-            let handle_hint = match entry.last_output_id.as_deref() {
-                Some(oid) => format!(
-                    "上次读取内容已持久化（output_id={}）：可用 task_store.search_step_output 按关键词定位片段，或 get_step_output 按 offset/limit 分页回查",
-                    oid
-                ),
-                None => "未记录可回查的原始输出句柄；可按当前需要读取或搜索".to_string(),
-            };
-            // 正常累加计数（不再使用哨兵值：报出"已读取 2147483647 次"既荒谬又无信息量）。
-            // 仅在首次达到阈值时提醒，后续不因相同内容持续追加提示。
-            return Some(format!(
-                "【重复读取提示】该文件同一读取区间你已连续读取 {} 次，采集内容的指纹一致（采集到 {} 行，不保证未采集范围一致）。上次读取的内容开头：\n{}\n{}；如已有内容足够可复用；需要核对或补充上下文时仍可重读，无需先修改文件。",
-                times, lines, sample, handle_hint
-            ));
-        }
-        None
-    }
-
-    /// 上下文压缩后调用：模型已遗忘旧读取内容，台账清零使重读重新合法。
-    pub fn reset_read_ledger(&mut self) {
-        self.read_ledger.clear();
-    }
-
-    /// 读取型指令的台账目标解析：识别工具形态 → 提取 path → canonicalize。
-    /// 返回 Some((tool, canonical_path)) 时宿主可对该路径执行读取台账判定；
-    /// check_repeat_read_dispatch 与 note_read_output_id 共用同一路径口径。
-    fn resolve_read_target(
-        instruction: &crate::agent::types::AgentInstruction,
-        workspace_dir: &std::path::Path,
-    ) -> Option<(String, String)> {
-        const READ_TOOLS: &[&str] = &[
-            "read_text_file", "read_file", "get_file_content", "get_code_snippet",
-        ];
-        let tool = instruction.get_tool().to_lowercase();
-        // 原生 local_file 的 read/list 纳入同一套重复读取识别——
-        // 修复口径分裂：MCP 路径能识别重复通读，原生工具路径此前完全不拦（评测实测 51 次 read 零拦截）。
-        // write/edit 不在此列（写操作由写前门禁管辖，且重复"读"判据不适用于写）。
-        let is_native_read = tool == "local_file" && {
-            let action = instruction.get_action().to_lowercase();
-            action.starts_with("read") || action.starts_with("list")
-        };
-        if !is_native_read && !READ_TOOLS.iter().any(|t| tool.contains(t)) {
-            return None;
-        }
-        let params = instruction.get_params();
-        let raw_path = params
-            .get("path")
-            .or_else(|| params.get("filePath"))
-            .or_else(|| params.get("file_path"))
-            .and_then(|v| v.as_str())?;
-        if raw_path.trim().is_empty() || raw_path.chars().count() > 1_000 {
-            return None;
-        }
-        let candidate = std::path::PathBuf::from(raw_path.trim());
-        let target = if candidate.is_relative() {
-            workspace_dir.join(candidate)
-        } else {
-            candidate
-        };
-        let Ok(canonical) = target.canonicalize() else {
-            return None;
-        };
-        if !canonical.is_file() {
-            return None;
-        }
-        Some((tool, canonical.to_string_lossy().to_string()))
-    }
-
-    /// 读取窗口参数归一化为判重令牌：start_line/end_line/offset/limit/head/tail
-    /// 任一不同即不同窗口。无窗口参数 = 整读语义（空串）。顺序精读大文件的
-    /// 不同行窗是新信息而非复读——实测同一文件 L1-150/L151-300/L301-500
-    /// 曾被"文件哈希一致"误拦，把模型逼回搜索循环。
-    fn read_window_token(params: &Value) -> String {
-        const WINDOW_KEYS: &[&str] = &[
-            "start_line", "end_line", "startLine", "endLine", "offset", "limit", "head", "tail",
-        ];
-        let mut token = String::new();
-        for k in WINDOW_KEYS {
-            if let Some(v) = params.get(*k) {
-                if !token.is_empty() {
-                    token.push(';');
-                }
-                token.push_str(k);
-                token.push('=');
-                token.push_str(&v.to_string());
-            }
-        }
-        token
-    }
-
-    /// 派发层入口：识别读取型指令，提取路径，宿主读文件后执行四条件判定。
-    /// 非读取型工具 / 路径不可解析 / 文件不可读 → None（放行，让工具自己报错）。
-    pub fn check_repeat_read_dispatch(
-        &mut self,
-        instruction: &crate::agent::types::AgentInstruction,
-        workspace_dir: &std::path::Path,
-    ) -> Option<String> {
-        let (tool, ledger_path) = Self::resolve_read_target(instruction, workspace_dir)?;
-        let canonical = std::path::PathBuf::from(&ledger_path);
-        // 上限保护：超大文件只取头部指纹段参与哈希，避免整读大文件
-        let Ok(metadata) = std::fs::metadata(&canonical) else { return None; };
-        let content = if metadata.len() > 1_000_000 {
-            use std::io::Read;
-            let mut file = std::fs::File::open(&canonical).ok()?;
-            let mut bytes = vec![0u8; 1_000_000];
-            let read_len = file.read(&mut bytes).ok()?;
-            bytes.truncate(read_len);
-            String::from_utf8_lossy(&bytes).to_string()
-        } else {
-            std::fs::read_to_string(&canonical).ok()?
-        };
-        let window = Self::read_window_token(&instruction.get_params());
-        let ledger_key = format!("{}|{}", ledger_path, window);
-        self.check_repeat_read(&tool, &ledger_key, &content)
-    }
-
-    /// 读取成功后回填持久化句柄：让拦截回执能指向 output_id 证据，
-    /// 压缩/脱水后模型仍可用 task_store 句柄回查而非重新整读。
-    pub fn note_read_output_id(
-        &mut self,
-        instruction: &crate::agent::types::AgentInstruction,
-        workspace_dir: &std::path::Path,
-        output_id: &str,
-    ) {
-        let Some((tool, ledger_path)) = Self::resolve_read_target(instruction, workspace_dir)
-        else {
-            return;
-        };
-        let window = Self::read_window_token(&instruction.get_params());
-        let key = format!("{}|{}|{}", tool, ledger_path, window);
-        if let Some(entry) = self.read_ledger.get_mut(&key) {
-            entry.last_output_id = Some(output_id.to_string());
-        }
     }
 
     /// 读取窗口参数 → 紧凑展示标签：L1-150 / head=N / tail=N / offset+limit / 整读。
@@ -920,7 +722,6 @@ impl SandwichContext {
                 last_step: step_id,
                 output_id: None,
                 branch_id: None,
-                read_fingerprint: None,
             });
         entry.count = entry.count.saturating_add(1);
         entry.last_step = step_id;
@@ -930,109 +731,7 @@ impl SandwichContext {
         if !output_id.is_empty() {
             entry.output_id = Some(output_id.to_string());
             entry.branch_id = None;
-            entry.read_fingerprint = None;
         }
-    }
-
-    /// 读重叠提示（只提示、不拦截——不同行窗仍算不同信息，window_read 判例保留）。
-    /// 新读窗与同文件已读区间重叠、且自最早重叠读之后该文件未被写入时，
-    /// 返回一行可附加到读结果的事实提示：已覆盖区间 + 最近句柄。
-    /// 纯事实投影：覆盖区间与写入时序宿主都可机械判定，不替模型决定要不要重读。
-    pub fn read_overlap_hint(
-        &self,
-        instruction: &crate::agent::types::AgentInstruction,
-    ) -> Option<String> {
-        let tool_raw = instruction.get_tool().to_lowercase();
-        if tool_raw != "local_file" {
-            return None;
-        }
-        let params = instruction.get_params();
-        let mut action = instruction.get_action().to_lowercase();
-        if action == tool_raw || action.is_empty() {
-            if let Some(act) = params.get("action").and_then(|v| v.as_str()) {
-                action = act.to_lowercase();
-            }
-        }
-        if !action.starts_with("read") && action != tool_raw {
-            return None;
-        }
-        let path = params
-            .get("path")
-            .or_else(|| params.get("filePath"))
-            .or_else(|| params.get("file_path"))
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())?;
-        let num = |k: &str| {
-            params
-                .get(k)
-                .and_then(|v| {
-                    v.as_i64()
-                        .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
-                })
-        };
-        let req_start = num("start_line").or_else(|| num("startLine"));
-        let req_end = num("end_line").or_else(|| num("endLine"));
-        let req = match (req_start, req_end) {
-            // 整读=与任何已读区间都重叠
-            (None, None) => Some((1i64, i64::MAX / 2)),
-            (Some(s), Some(e)) => Some((s, e)),
-            (Some(s), None) => Some((s, i64::MAX / 2)),
-            (None, Some(e)) => Some((1, e)),
-        }?;
-
-        let prefix = format!("read|{}|", path);
-        let mut overlapped: Vec<(i64, i64, usize, Option<&str>)> = Vec::new();
-        for (key, e) in self.evidence_ledger.iter() {
-            let Some(detail) = key.strip_prefix(&prefix) else { continue };
-            let Some(rest) = detail.strip_prefix('L') else { continue };
-            let mut it = rest.splitn(2, '-');
-            let s = it.next().and_then(|v| v.parse::<i64>().ok());
-            let en = it.next().and_then(|v| v.parse::<i64>().ok());
-            let (s, en) = match (s, en) {
-                (Some(s), Some(en)) => (s, en),
-                (Some(s), None) => (s, i64::MAX / 2),
-                _ => continue,
-            };
-            if s <= req.1 && en >= req.0 {
-                overlapped.push((s, en, e.last_step, e.output_id.as_deref()));
-            }
-        }
-        if overlapped.is_empty() {
-            return None;
-        }
-        let earliest = overlapped.iter().map(|(_, _, st, _)| *st).min().unwrap_or(0);
-        // 最早重叠读之后若该文件被写过，重读是正当的——不提示
-        let rewritten = self.side_effects.iter().any(|fx| {
-            fx.step_id > earliest && fx.affected_paths.iter().any(|p| p == path)
-        });
-        if rewritten {
-            return None;
-        }
-        overlapped.sort();
-        let ranges: Vec<String> = overlapped
-            .iter()
-            .take(4)
-            .map(|(s, e, _, _)| {
-                if *e >= i64::MAX / 2 {
-                    format!("L{}-", s)
-                } else {
-                    format!("L{}-{}", s, e)
-                }
-            })
-            .collect();
-        let latest_oid = overlapped
-            .iter()
-            .max_by_key(|(_, _, st, _)| *st)
-            .and_then(|(_, _, _, oid)| *oid);
-        let oid_str = latest_oid
-            .map(|id| format!("（原文句柄 {}，可 get_step_output 取回）", id))
-            .unwrap_or_default();
-        Some(format!(
-            "\n💡 提示：本区间与已读 {} 重叠且文件此后未被修改{}——如只为重读相同内容可跳过，漏了的具体位置请定向取相邻区间。",
-            ranges.join(", "),
-            oid_str
-        ))
     }
 
     pub fn active_plan_id(&self) -> Option<&str> {
@@ -1115,67 +814,6 @@ impl SandwichContext {
 
     fn failed_attempt_params_fingerprint(params: &serde_json::Value) -> String {
         crate::agent::context::determinism::sha256_hex(&crate::agent::context::determinism::canonical_json(params.clone()))
-    }
-
-    fn is_deterministic_tool_failure(error: &str) -> bool {
-        let normalized = error.to_ascii_lowercase();
-        let transient = [
-            "429",
-            "rate limit",
-            "timeout",
-            "timed out",
-            "network",
-            "connection",
-            "temporarily",
-        ];
-        if transient.iter().any(|needle| normalized.contains(needle)) {
-            return false;
-        }
-        [
-            "hub 参数契约",
-            "未声明参数",
-            "unknown action",
-            "未知的",
-            "required",
-            "缺少",
-            "enoent",
-            "no such file or directory",
-            "not a directory",
-            "host security rejection",
-            "relation: outside",
-        ]
-        .iter()
-        .any(|needle| normalized.contains(needle))
-    }
-
-    /// 相同参数曾返回路径/参数类错误时提示历史事实；不能由此推断当前仍会失败。
-    pub fn repeated_failure_notice(
-        &self,
-        tool: &str,
-        action: &str,
-        params: &serde_json::Value,
-    ) -> Option<String> {
-        let params_fingerprint = Self::failed_attempt_params_fingerprint(params);
-        self.failed_attempts
-            .iter()
-            .rev()
-            .find(|attempt| {
-                attempt.tool.eq_ignore_ascii_case(tool)
-                    && attempt.action.eq_ignore_ascii_case(action)
-                    && attempt.params_fingerprint == params_fingerprint
-                    && Self::is_deterministic_tool_failure(&attempt.error_summary)
-            })
-            .map(|attempt| {
-                let output_ref = attempt
-                    .output_id
-                    .as_deref()
-                    .map(|id| format!(" 详情见 output_id={}。", id))
-                    .unwrap_or_default();
-                format!(
-                    "【历史同参失败提示】{} / {} 曾以相同参数失败（Step {}）：{}。建议核对当前条件；历史错误不证明路径、权限或服务状态仍未变化，本次调用继续按当前工具规则执行。{}",
-                    tool, action, attempt.step_id, attempt.error_summary, output_ref
-                )
-            })
     }
 
     pub fn record_failed_attempt(
@@ -1344,7 +982,9 @@ impl SandwichContext {
         self.append_failure(error_msg, false, "");
     }
 
-    pub(crate) fn add_saved_failure(&mut self, error_msg: &str, id: &str) {
+    /// 仅用于本步内的中间尝试。结束本步的调用由主循环统一记录。
+    pub(crate) fn add_retry_failure(&mut self, instruction: &AgentInstruction, error_msg: &str, id: &str) {
+        self.append_history_action(instruction, id);
         self.append_failure(error_msg, false, id);
     }
 
@@ -1494,4 +1134,4 @@ impl SandwichContext {
 mod tests;
 
 #[cfg(test)]
-mod repeat_read_tests;
+mod evidence_tests;

@@ -3,7 +3,6 @@ use crate::agent::context::types::{EvidenceReceiptEntry, SandwichContext};
 use crate::agent::plan_tree::output::branch_text;
 use serde_json::{json, Value};
 use std::borrow::Cow;
-use std::collections::BTreeMap;
 
 pub(in crate::agent::context) const PARALLEL_LABEL: &str = "【执行输出 · 并行分支】";
 
@@ -12,10 +11,9 @@ pub(super) fn record_file_reads(
     nodes: &[Value],
     step_id: usize,
     output_id: &str,
-) -> BTreeMap<String, String> {
-    let mut notices = BTreeMap::new();
+) {
     if output_id.is_empty() || output_id == "unknown_output_id" {
-        return notices;
+        return;
     }
     for node in nodes {
         if node["tool"] != "local_file" || node["ok"] != true {
@@ -59,7 +57,6 @@ pub(super) fn record_file_reads(
             continue;
         }
         let key = format!("read|{path}|L{start}-{end}");
-        let fingerprint = crate::agent::context::determinism::sha256_hex(body);
         let entry = context
             .evidence_ledger
             .entry(key)
@@ -69,23 +66,12 @@ pub(super) fn record_file_reads(
                 last_step: step_id,
                 output_id: None,
                 branch_id: None,
-                read_fingerprint: None,
             });
-        if let (Some(previous), Some(branch)) = (&entry.output_id, &entry.branch_id) {
-            if previous != output_id && entry.read_fingerprint.as_deref() == Some(&fingerprint) {
-                notices.insert(id.to_owned(), format!(
-                    "第 {} 步已保存相同的读取结果（第 {start}–{end} 行）。可用 get_step_output(output_id={previous:?}, branch_id={branch:?}) 回查。",
-                    entry.last_step,
-                ));
-            }
-        }
         entry.count = entry.count.saturating_add(1);
         entry.last_step = step_id;
         entry.output_id = Some(output_id.to_owned());
         entry.branch_id = Some(id.to_owned());
-        entry.read_fingerprint = Some(fingerprint);
     }
-    notices
 }
 
 pub(super) fn share_budget(needs: &[usize], mut remaining: usize) -> Vec<usize> {
@@ -193,7 +179,6 @@ pub(super) fn parallel(
     nodes: &[Value],
     cap: usize,
     output_id: &str,
-    notices: &BTreeMap<String, String>,
     lookup_scope: &str,
 ) -> Option<String> {
     let header = format!(
@@ -215,7 +200,6 @@ pub(super) fn parallel(
         })
         .collect();
     for (index, (node, data)) in nodes.iter().zip(&page_data).enumerate() {
-        let id = node["id"].as_str().unwrap_or_default();
         let tool = node["tool"].as_str().unwrap_or("unknown");
         let target = node["data"]["query"]
             .as_str()
@@ -232,15 +216,11 @@ pub(super) fn parallel(
                     .map(|(path, _)| path)
             })
             .map(|target| target.chars().take(120).collect::<String>());
-        let mut label = format!(
+        let label = format!(
             "[分支 {}] {}",
             index + 1,
             json!({"branch_id": node["id"], "tool": tool, "ok": node["ok"], "timed_out": node["timed_out"], "target":target})
         );
-        if let Some(notice) = notices.get(id) {
-            label.push('\n');
-            label.push_str(notice);
-        }
         let page = data.as_deref().and_then(Page::parse);
         let body = if let Some(page) = &page {
             overhead +=

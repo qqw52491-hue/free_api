@@ -225,7 +225,7 @@ mod tests {
             json!({"id":"short","tool":"local_file","ok":true,"data":{"output":"other-result"}}),
         ];
         let shown =
-            super::super::receipts::parallel(&nodes, 1600, "batch", &Default::default(), "")
+            super::super::receipts::parallel(&nodes, 1600, "batch", "")
                 .unwrap();
         assert!(
             shown.contains("local_file.read")

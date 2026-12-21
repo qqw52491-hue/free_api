@@ -34,7 +34,7 @@ Shell 执行后，可用 get_step_output 回查原回执，也可自行读回文
   "params": { "action": "list_resources" }
 }
 ```
-- description 描述本步操作，finding 用于报告关键发现，finding_kind 可选 start、breakthrough、milestone、summary、warning、blocker，与 thought 互斥，无需逐轮汇报推理。目标显著变化时可更新 session_title。
+- description 简述本步操作。thought 默认留空，失败后可用 reflection 简述原因和改法。finding 用于报告关键发现，finding_kind 可选 start、breakthrough、milestone、summary、warning、blocker，与 thought 互斥，无需逐轮汇报推理。目标显著变化时可更新 session_title。
 - plan_id、plan_title 用于组织历史，同一问题可复用同组，换工具或文件不必换组。省略 ID 沿用当前组，new_plan:true 时可另开组。task_store.get_work_group 按 group_id 分页回查，原文见 output_id。
 
 ### 形态 B：独立并行

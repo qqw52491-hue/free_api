@@ -65,6 +65,9 @@ pub struct DurableAgentContext {
     pub last_reported_prompt_tokens: Option<usize>,
     #[serde(default)]
     pub last_reported_history_estimate_tokens: Option<usize>,
+    /// 同一请求静态区与尾部的估算，校准时补入后续增长。
+    #[serde(default)]
+    pub last_reported_fixed_tokens: Option<usize>,
     /// 重扫旧回执所需的本地历史估算量，随历史一起续接。
     #[serde(default)]
     pub dehydration_rearm_tokens: usize,
@@ -126,6 +129,7 @@ impl DurableAgentContext {
                 .or_else(|| Some(context.system_prompt.clone())),
             last_reported_prompt_tokens: context.last_reported_prompt_tokens,
             last_reported_history_estimate_tokens: context.last_reported_history_estimate_tokens,
+            last_reported_fixed_tokens: context.last_reported_fixed_tokens,
             dehydration_rearm_tokens: context.dehydration_rearm_tokens,
             last_persisted_summary: context.last_persisted_summary.clone(),
             persisted_summary_revision: context.persisted_summary_revision,
@@ -208,6 +212,7 @@ impl DurableAgentContext {
         context.active_tool = self.active_tool.clone();
         context.last_reported_prompt_tokens = self.last_reported_prompt_tokens;
         context.last_reported_history_estimate_tokens = self.last_reported_history_estimate_tokens;
+        context.last_reported_fixed_tokens = self.last_reported_fixed_tokens;
         context.dehydration_rearm_tokens = self.dehydration_rearm_tokens;
         context.last_persisted_summary = self.last_persisted_summary.clone();
         context.persisted_summary_revision = self.persisted_summary_revision;
@@ -228,7 +233,7 @@ impl DurableAgentContext {
         context.carry_memories = false;
         context.sync_fetched_tools_from_history();
 
-        // 🌟 核心防超窗保护：恢复后主动执行自适应 Token 预算压缩，确保历史不超模型上下文
+        // 恢复后离线压缩；已配置摘要模型时在下次发起请求前异步压缩。
         context.maybe_compact_history();
 
         if self.needs_observation_refresh {

@@ -30,13 +30,13 @@ impl ContextRenderer {
                 .map(|id| format!(" (详情见 output_id={})", id))
                 .unwrap_or_default();
             lines.push(format!(
-                "- [Step {} 避坑] 工具: {} · 操作: {} · 失败原因: {}{}",
+                "- [Step {}] 工具: {} · 操作: {} · 失败原因: {}{}",
                 a.step_id, a.tool, a.action, a.error_summary, out_ref
             ));
         }
 
         format!(
-            "【历史已试过且失败的方案 (避坑指南)】\n(⚠️系统提示：以下方案经实测不可行，绝对禁止在相同参数下重复重试！)\n{}\n\n",
+            "【历史失败记录】\n以下记录只反映当时的结果。文件、权限或服务状态可能已变化，可按当前条件决定是否用相同参数重试。\n{}\n\n",
             lines.join("\n")
         )
     }
@@ -66,7 +66,7 @@ impl ContextRenderer {
 
     pub fn render_todo_list(todos: &[TodoItem]) -> String {
         if todos.is_empty() {
-            return "【当前任务面板 (Todo List)】\n[]\n\n".to_string();
+            return String::new();
         }
         // 紧凑行式：pretty JSON 里 ~76% 是排版空白，状态卡每轮重发不划算
         let lines: Vec<String> = todos
@@ -201,15 +201,13 @@ impl ContextRenderer {
             } else {
                 ""
             };
-            if ancestor_pending {
-                return format!(
-                    "【方案门禁状态】🟢 本任务方案已放行{}（实际写入仍需等待上级方案通过）\n指引: 本任务自身的方案门已满足，但当前上级任务方案尚未通过，真实写入仍会被上级门禁暂停；待上级方案通过后即可按已批准方案执行调查、测试或实施并验证。若执行中新证据、验证失败或已批准假设被推翻，须停止沿用旧方案并重新 submit_plan，填写 revision_reason 且提交更新后的 evidence_refs；仅措辞优化、主观偏好或无新增证据不得重开。修订会撤销旧批准、重新锁定写入并消耗审查轮次。修订方案不是从零开始：须回顾上文历史里已完成的写入，在 plan_summary 中写明“已完成并保留的部分”与“需回退/重做的部分”。\n\n",
-                    waiver_hint
-                );
-            }
+            let status = if ancestor_pending {
+                "本任务方案已放行，实际写入仍需等待上级方案通过"
+            } else {
+                "门禁已放行"
+            };
             return format!(
-                "【方案门禁状态】🟢 门禁已放行{}\n指引: 按已批准方案执行调查、测试或实施并验证。若执行中新证据、验证失败或已批准假设被推翻，须停止沿用旧方案并重新 submit_plan，填写 revision_reason 且提交更新后的 evidence_refs；仅措辞优化、主观偏好或无新增证据不得重开。修订会撤销旧批准、重新锁定写入并消耗审查轮次。修订方案不是从零开始：须回顾上文历史里已完成的写入，在 plan_summary 中写明“已完成并保留的部分”与“需回退/重做的部分”。\n\n",
-                waiver_hint
+                "【方案门禁状态】🟢 {status}{waiver_hint}。若新证据推翻原方案，用 submit_plan 附 revision_reason 和更新的 evidence_refs 修订，修订会重新锁定写入。\n\n"
             );
         }
 
@@ -467,17 +465,13 @@ impl ContextRenderer {
         compact_tools: Option<&str>,
         now: chrono::DateTime<chrono::FixedOffset>,
     ) -> String {
-        let instruction = if let Some(tools) = compact_tools.filter(|s| !s.trim().is_empty()) {
-            format!(
-                "【当前可用工具快速索引】(已有具体名称和足够参数可直接调用；缺信息时用 capability_search / next_tool_hint；结果含 input_schema 时无需再查；勿猜名称)\n{}\n\n请基于上述上下文执行下一步。只能输出纯文本 JSON（禁止裹 ```），tool 名必须来自当前工具清单或本会话已加载的工具 schema。thought 字段默认留空——仅在关键转折/矛盾发现/方案切换/受阻时简要写出思考推断（支持直截了当的 Markdown 表述说清楚），严禁问候/客套/向用户汇报进度、不复述 description，常规连续执行严格静默；description 字段保持一句话进度标签；仅当上一步失败或被拦截时在 reflection 补一句原因与改法；本轮若取得阶段突破、关键结论、里程碑进展或发现风险阻碍，额外输出 finding(1~2 句结论) 与 finding_kind(start|breakthrough|milestone|summary|warning|blocker)——finding 与 thought 互斥，输出 finding 时 thought 必须为 ''，严禁同一轮两处各说一遍。",
-                tools
-            )
-        } else {
-            "请基于上述上下文执行下一步。只能输出纯文本 JSON（禁止裹 ```），tool 名必须来自上方工具菜单或本会话已加载的工具 schema；目录仅列插件且缺名称或参数时可经 capability_search / next_tool_hint 获取；已有足够信息或搜索已返回 input_schema 时可直接调用。thought 字段默认留空——仅在关键转折/矛盾发现/方案切换/受阻时简要写出思考推断（支持直截了当的 Markdown 表述说清楚），严禁问候/客套/向用户汇报进度、不复述 description，常规连续执行严格静默；description 字段保持一句话进度标签；仅当上一步失败或被拦截时在 reflection 补一句原因与改法；本轮若取得阶段突破、关键结论、里程碑进展或发现风险阻碍，额外输出 finding(1~2 句结论) 与 finding_kind(start|breakthrough|milestone|summary|warning|blocker)——finding 与 thought 互斥，输出 finding 时 thought 必须为 ''，严禁同一轮两处各说一遍。".to_string()
-        };
+        let index = compact_tools
+            .filter(|s| !s.trim().is_empty())
+            .map(|tools| format!("【当前可用工具快速索引】\n{tools}\n\n"))
+            .unwrap_or_default();
         format!(
-            "【宿主当前日期】{}（宿主本地时区 UTC{}；用于时间定位，不证明版本或发布信息）\n\n{}",
-            now.format("%Y-%m-%d"), now.format("%:z"), instruction
+            "【宿主当前日期】{}（宿主本地时区 UTC{}，用于时间定位，不证明版本或发布信息）\n\n{index}根据当前目标和最新观测决定下一步，按工具协议只输出一个 JSON 对象。",
+            now.format("%Y-%m-%d"), now.format("%:z")
         )
     }
 }
@@ -500,9 +494,15 @@ mod tests {
         // 同一瞬间，宿主处于 UTC 时日期应不同，不能硬编码用户或供应商时区。
         let utc = render("2026-10-19T16:00:00+00:00");
         assert!(utc.contains("2026-10-19") && utc.contains("UTC+00:00"));
-        assert!(after.contains("capability_search / next_tool_hint") && after.contains("已加载的工具 schema"));
+        assert!(after.contains("example: 46 个工具") && after.contains("只输出一个 JSON 对象"));
+        assert!(!after.contains("finding_kind"));
+        let plain = ContextRenderer::render_decision_instruction(None);
+        assert!(!plain.contains("快速索引") && !plain.contains("finding_kind"));
+        assert!(plain.contains("只输出一个 JSON 对象"));
         let core = include_str!("../../../prompts/core_logic.md");
         assert!(!core.contains("【宿主当前日期】"));
+        assert!(core.contains("capability_search") && core.contains("next_tool_hint"));
+        assert!(core.contains("finding_kind") && core.contains("thought"));
     }
 
     fn gate(mode: &str, phase: &str, dispatched: bool, consumed: bool) -> PlanGateProjection {
@@ -602,7 +602,7 @@ mod tests {
         assert!(out.contains("门禁已放行"));
         assert!(!out.contains("将被拦截"), "放行后不应再出现拦截警告: {out}");
         assert!(out.contains("revision_reason"), "批准后应显示有证据修订通道: {out}");
-        assert!(out.contains("无新增证据不得重开"), "应抑制无依据反复修订: {out}");
+        assert!(out.contains("submit_plan") && out.contains("evidence_refs"));
         assert!(out.contains("重新锁定写入"), "应披露修订的门禁后果: {out}");
     }
 

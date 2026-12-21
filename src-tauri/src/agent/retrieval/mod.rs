@@ -42,17 +42,14 @@ fn canonical_search_fingerprint(params_value: &Value) -> Option<String> {
 }
 
 /// 会话级检索步索引：steps 改为逐行持久化（agent_run_steps）后，
-/// 去重/同路径统计不再整载 steps_json 做 O(n) 反序列化——同步只解析
+/// 去重不再整载 steps_json 做 O(n) 反序列化——同步只解析
 /// seq ≥ next_seq 的新行（O(delta)），索引在 run 生命周期内常驻内存。
-/// 语义与原全量扫描严格等价：edit/write 使之前的缓存命中失效，
-/// 同路径统计只计成功 search 步。
+/// 语义与原全量扫描严格等价：edit/write 使之前的缓存命中失效。
 struct SessionSearchIndex {
     run_id: String,
     next_seq: i64,
     searches: Vec<IndexedSearch>,
     last_write_seq: Option<i64>,
-    path_counts: std::collections::HashMap<String, usize>,
-    unread_file_search_counts: std::collections::HashMap<String, usize>,
     last_accessed: std::time::Instant,
 }
 
@@ -65,7 +62,6 @@ struct IndexedSearch {
 }
 
 const MAX_CACHED_SESSION_INDEXES: usize = 128;
-const SAME_FILE_SEARCH_ADVISORY_THRESHOLD: usize = 6;
 
 static SEARCH_STEP_INDEX: std::sync::OnceLock<
     std::sync::Mutex<std::collections::HashMap<String, SessionSearchIndex>>,
@@ -85,25 +81,10 @@ pub fn clear_session_search_index(session_id: &str) {
 }
 
 fn index_step(idx: &mut SessionSearchIndex, seq: i64, step: &Value) {
-    // 执行回执确认读取成功即可复位；省略 action 的 local_file 日志仍可能以工具名记账。
-    if is_meaningful_file_read_step(step) {
-        if let Some(key) = step_gate_file_key(step) {
-            idx.unread_file_search_counts.remove(&key);
-        }
-        return;
-    }
     match step.get("action").and_then(Value::as_str) {
         Some("search") => {
             if step.get("status").and_then(Value::as_str) != Some("succeeded") {
                 return;
-            }
-            if let Some(path) = step_normalized_path(step) {
-                *idx.path_counts.entry(path).or_default() += 1;
-            }
-            if !is_cached_search_step(step) {
-                if let Some(key) = step_gate_file_key(step) {
-                    *idx.unread_file_search_counts.entry(key).or_default() += 1;
-                }
             }
             idx.searches.push(IndexedSearch {
                 seq,
@@ -125,7 +106,6 @@ fn index_step(idx: &mut SessionSearchIndex, seq: i64, step: &Value) {
         // INVALIDATING_ACTIONS 语义一致：cached 在写步之后清零。
         Some("edit" | "multi_edit") | Some("write") => {
             idx.last_write_seq = Some(idx.last_write_seq.map_or(seq, |w| w.max(seq)));
-            idx.unread_file_search_counts.clear();
         }
         _ => {}
     }
@@ -139,7 +119,7 @@ fn index_step(idx: &mut SessionSearchIndex, seq: i64, step: &Value) {
 fn sync_search_index(conn: &rusqlite::Connection, session_id: &str) -> bool {
     // 取最新 run 必须按 started_at 排序：id 是 UUID v4，字典序与时间无关——
     // 实测曾把索引绑到"字典序最大但更早完成"的旧 run 上，当前 run 的步永不进
-    // 索引，同参去重与同路径 signpost 双双静默失效。id DESC 仅作同刻决胜键。
+    // 索引，同参去重静默失效。id DESC 仅作同刻决胜键。
     let run_id: String = match conn
         .query_row(
             "SELECT id FROM agent_run_traces WHERE session_id=?1 ORDER BY started_at DESC, id DESC LIMIT 1",
@@ -186,8 +166,6 @@ fn sync_search_index(conn: &rusqlite::Connection, session_id: &str) -> bool {
             next_seq: 0,
             searches: Vec::new(),
             last_write_seq: None,
-            path_counts: std::collections::HashMap::new(),
-            unread_file_search_counts: std::collections::HashMap::new(),
             last_accessed: now,
         }
     });
@@ -198,8 +176,6 @@ fn sync_search_index(conn: &rusqlite::Connection, session_id: &str) -> bool {
             next_seq: 0,
             searches: Vec::new(),
             last_write_seq: None,
-            path_counts: std::collections::HashMap::new(),
-            unread_file_search_counts: std::collections::HashMap::new(),
             last_accessed: now,
         };
     }
@@ -260,15 +236,7 @@ fn indexed_find_cached_search(
     Some((candidate.step_id, out, candidate.output_id.clone()))
 }
 
-/// 索引版同路径计数；无索引（回退路径）返回 None，调用方改走整载统计。
-fn indexed_same_path_count(session_id: &str, normalized_path: &str) -> Option<usize> {
-    let map = search_step_index().lock().ok()?;
-    map.get(session_id)
-        .and_then(|idx| idx.path_counts.get(normalized_path).copied().or(Some(0)))
-}
-
 /// 载入本会话最新 run trace 的 steps_json；无快照或解析失败返回空 Vec。
-/// 精确指纹去重与同路径检索计数共用同一份快照，避免一次检索两次反序列化。
 /// 仅作为行表为空时的回退路径（旧快照、直接播种 steps_json 的测试）。
 fn load_latest_run_steps(conn: &rusqlite::Connection, session_id: &str) -> Vec<Value> {
     conn.query_row(
@@ -279,11 +247,6 @@ fn load_latest_run_steps(conn: &rusqlite::Connection, session_id: &str) -> Vec<V
     .ok()
     .and_then(|raw| serde_json::from_str::<Vec<Value>>(&raw).ok())
     .unwrap_or_default()
-}
-
-/// 检索路径归一化：去首尾空白与末尾斜杠，使 "./src" 与 "src/" 计数同口径。
-fn normalize_search_path(path: &str) -> String {
-    path.trim().trim_end_matches('/').to_string()
 }
 
 /// 在 steps 快照中定位最近一次同参成功检索（期间有 edit/write 则缓存失效）。
@@ -410,51 +373,6 @@ fn cached_search_dispatch_result(
     }
 }
 
-/// 统计本会话此前在同一路径下已完成的成功检索次数（不限 query）。
-/// 精确指纹去重只拦"完全同参复读"；"换词重搜同一目录"（实测同一路径
-/// 反复检索数十次）参数不同会绕过——供放行后注入软引导 signpost。
-/// 入参与快照路径双边归一化，调用方无需自行 trim。
-fn count_prior_same_path_searches(steps: &[Value], path: &str) -> usize {
-    let normalized_path = normalize_search_path(path);
-    if normalized_path.is_empty() {
-        return 0;
-    }
-    steps
-        .iter()
-        .filter(|s| {
-            s.get("action").and_then(Value::as_str) == Some("search")
-                && s.get("status").and_then(Value::as_str) == Some("succeeded")
-                && s.get("params")
-                    .and_then(|p| p.get("path"))
-                    .and_then(Value::as_str)
-                    .map(|p| normalize_search_path(p) == normalized_path)
-                    .unwrap_or(false)
-        })
-        .count()
-}
-
-fn step_normalized_path(step: &Value) -> Option<String> {
-    step.get("params")
-        .and_then(|p| p.get("path"))
-        .and_then(Value::as_str)
-        .map(normalize_search_path)
-        .filter(|p| !p.is_empty())
-}
-
-/// 硬闸判定键：优先取持久化 view 里的 canonical 路径（search→resolved_root，
-/// read→resolved_path），缺失时回退 params.path。raw 串 "./x" 与 "x" 同键化，
-/// 杜绝改写路径拼写绕过计数或让 read 复位落空。
-fn step_gate_file_key(step: &Value) -> Option<String> {
-    step.pointer("/view/resolved_root")
-        .or_else(|| step.pointer("/view/resolved_path"))
-        .or_else(|| step.pointer("/params/path"))
-        .and_then(Value::as_str)
-        .map(normalize_search_path)
-        .filter(|p| !p.is_empty())
-}
-
-/// 检索根解析：相对路径锚定会话工作区而非进程 CWD——与 dispatch_search
-/// 主路径同一套解析，供硬闸键与 code 分支共用。
 fn resolve_search_root(
     raw_path: &str,
     workspace_root: Option<&Path>,
@@ -464,74 +382,6 @@ fn resolve_search_root(
         (false, Some(ws)) => std::path::PathBuf::from(ws).join(raw),
         _ => std::path::PathBuf::from(raw),
     }
-}
-
-fn is_cached_search_step(step: &Value) -> bool {
-    step.get("view")
-        .and_then(|v| v.get("kind"))
-        .and_then(Value::as_str)
-        == Some("search-cache")
-        || step
-            .get("output")
-            .and_then(Value::as_str)
-            .map(|o| o.contains("【检索去重】"))
-            .unwrap_or(false)
-}
-
-fn is_meaningful_file_read_step(step: &Value) -> bool {
-    let action = step.get("action").and_then(Value::as_str).unwrap_or("");
-    let tool = step.get("tool").and_then(Value::as_str).unwrap_or("");
-    (action.eq_ignore_ascii_case("read")
-        || action.eq_ignore_ascii_case("local_file")
-        || tool.eq_ignore_ascii_case("local_file"))
-        && step.get("status").and_then(Value::as_str) == Some("succeeded")
-        && step
-            .get("view")
-            .and_then(|v| v.get("kind"))
-            .and_then(Value::as_str)
-            == Some("read")
-}
-
-fn indexed_unread_file_search_count(session_id: &str, normalized_path: &str) -> Option<usize> {
-    let map = search_step_index().lock().ok()?;
-    map.get(session_id).map(|idx| {
-        idx.unread_file_search_counts
-            .get(normalized_path)
-            .copied()
-            .unwrap_or(0)
-    })
-}
-
-fn count_unread_file_searches(steps: &[Value], gate_key: &str) -> usize {
-    let gate_key = normalize_search_path(gate_key);
-    if gate_key.is_empty() {
-        return 0;
-    }
-    let mut count = 0usize;
-    for step in steps.iter().rev() {
-        if is_meaningful_file_read_step(step)
-            && step_gate_file_key(step).as_deref() == Some(gate_key.as_str())
-        {
-            break;
-        }
-        match step.get("action").and_then(Value::as_str) {
-            Some("edit" | "multi_edit") | Some("write") => break,
-            Some("search") => {
-                if step.get("status").and_then(Value::as_str) == Some("succeeded")
-                    && !is_cached_search_step(step)
-                    && step_gate_file_key(step).as_deref() == Some(gate_key.as_str())
-                {
-                    count += 1;
-                }
-            }
-            _ => {}
-        }
-    }
-    count
-}
-
-fn search_read_advisory(path: &str, count: usize) -> String {
-    format!("读取建议：文件「{}」自上次工具确认的成功读取后已执行 {} 次非缓存检索（含本次）。本次检索已执行，后续检索不受此计数限制。若需要完整函数或模板块，可根据已有 file:line 命中使用 local_file(action=\"read\", path=\"{}\", start_line=..., end_line=...) 读取目标区块；若仍在定位不同符号，可继续搜索。", path, count, path)
 }
 
 /// 统一联邦检索调度入口
@@ -606,7 +456,8 @@ pub fn dispatch_search(
         }
     };
 
-    let limit = params.limit.unwrap_or(3).min(10);
+    const MAX_SEARCH_LIMIT: usize = 10;
+    let limit = params.limit.unwrap_or(3).min(MAX_SEARCH_LIMIT);
     let kinds = params
         .kinds
         .clone()
@@ -637,80 +488,21 @@ pub fn dispatch_search(
         }
     }
 
-    // 同文件硬闸的判定键：仅当 code 检索路径解析后确为单文件才建键
-    // （目录检索与无效路径不进闸）；canonical 化使 ./x 与绝对路径同键。
-    // 必须在去重缓存命中之前判定——已达阈值后同参复读命中缓存仍会烧轮次，
-    // 且缓存行不计数，硬闸须先于一切"成功回执"拦截。
-    let gate_file: Option<(String, String)> = if wants_code {
-        params
-            .path
-            .as_deref()
-            .map(str::trim)
-            .filter(|p| !p.is_empty())
-            .and_then(|raw_path| {
-                let root = resolve_search_root(raw_path, workspace_root);
-                root.is_file().then(|| {
-                    let canonical = root
-                        .canonicalize()
-                        .unwrap_or_else(|_| root.clone())
-                        .to_string_lossy()
-                        .to_string();
-                    (raw_path.to_string(), normalize_search_path(&canonical))
-                })
-            })
-    } else {
-        None
-    };
-
     // 会话内去重：同参成功检索直接复用（edit/write 会使其失效，见 find_cached_search）。
     // 快路径走每会话步索引（agent_run_steps 增量同步，只解析新行）；
     // 行表为空（旧快照/测试直接播种 steps_json）回退整载——两条路径语义等价。
     // conn 作用域必须收窄到此块内：reader() 在连接池缺省时降级为 db.0 同一把
     // 互斥锁，跨块存活会让下方 history 分支的 db.0.lock() 自锁死。
-    let mut unread_file_searches = 0usize;
-    let prior_steps = {
-        let conn = db.reader().ok();
-        let mut fallback_steps: Vec<Value> = Vec::new();
-        let mut indexed = false;
-        if let Some(conn) = conn.as_ref() {
-            if sync_search_index(conn, session_id) {
-                indexed = true;
-                if let Some((_, key)) = gate_file.as_ref() {
-                    unread_file_searches =
-                        indexed_unread_file_search_count(session_id, key).unwrap_or(0);
-                }
-                if let Some(fp) = canonical_search_fingerprint(params_value) {
-                    if let Some((step_id, output, out_id)) =
-                        indexed_find_cached_search(conn, session_id, &fp)
-                    {
-                        return cached_search_dispatch_result(
-                            conn, session_id, step_id, output, out_id,
-                        );
-                    }
-                }
-            }
+    if let (Ok(conn), Some(fp)) = (db.reader(), canonical_search_fingerprint(params_value)) {
+        let cached = if sync_search_index(&conn, session_id) {
+            indexed_find_cached_search(&conn, session_id, &fp)
+        } else {
+            find_cached_search(&load_latest_run_steps(&conn, session_id), &fp)
+        };
+        if let Some((step_id, output, out_id)) = cached {
+            return cached_search_dispatch_result(&conn, session_id, step_id, output, out_id);
         }
-        if !indexed {
-            let steps = conn
-                .as_ref()
-                .map(|c| load_latest_run_steps(c, session_id))
-                .unwrap_or_default();
-            if let Some((_, key)) = gate_file.as_ref() {
-                unread_file_searches = count_unread_file_searches(&steps, key);
-            }
-            if let (Some(conn), Some(fp)) =
-                (conn.as_ref(), canonical_search_fingerprint(params_value))
-            {
-                if let Some((step_id, output, out_id)) = find_cached_search(&steps, &fp) {
-                    return cached_search_dispatch_result(
-                        conn, session_id, step_id, output, out_id,
-                    );
-                }
-            }
-            fallback_steps = steps;
-        }
-        fallback_steps
-    };
+    }
 
     let mut history_ok = !wants_history;
     let mut history_truncated = false;
@@ -800,8 +592,7 @@ pub fn dispatch_search(
                             code_truncated = truncated;
                             if truncated {
                                 notes.push(format!(
-                                    "⚠️ 命中数已达 limit={} 上限被截断——当前返回的是不完整清单。若目的是找齐全部调用点/消费点/残留实例，请用更大 limit（≤20）或缩窄 path 复核，切勿按当前条数当全集。",
-                                    limit
+                                    "代码命中已按 limit={limit} 被截断。可缩小范围或调整 limit（上限 {MAX_SEARCH_LIMIT}）。"
                                 ));
                             }
                             code_ok = true;
@@ -810,49 +601,6 @@ pub fn dispatch_search(
                     }
                 }
             }
-        }
-    }
-
-    // 命中集中度引导：≥3 条 code 命中落在同一文件时，显式点名"该文件的完整
-    // 区块请用 local_file 窗口精读"——实测模型曾拿换词探测当逐行翻页器，
-    // 单文件被搜 45 次只为还原一段 12 行模板。
-    {
-        let mut file_hit_counts: std::collections::HashMap<&str, usize> =
-            std::collections::HashMap::new();
-        for h in all_hits.iter().filter(|h| h.kind == "code") {
-            let file = h
-                .id_or_path
-                .rsplit_once(':')
-                .map(|(f, _)| f)
-                .unwrap_or(h.id_or_path.as_str());
-            *file_hit_counts.entry(file).or_default() += 1;
-        }
-        if let Some((file, n)) = file_hit_counts
-            .iter()
-            .max_by_key(|(_, n)| *n)
-            .filter(|(_, n)| **n >= 3)
-        {
-            notes.push(format!(
-                "命中集中度提示：{} 条命中均位于「{}」。若需要该处完整结构（组件属性/函数体/模板块），可用 local_file(action=read, start_line/end_line) 读取目标区块；若仍在定位其他符号，可继续检索。",
-                n, file
-            ));
-        }
-    }
-
-    // 计数只用于建议，不拒绝检索，也不判断换词是否有进展。
-    if let Some((path, _)) = gate_file.as_ref() {
-        let current_count = unread_file_searches + 1;
-        if code_ok && current_count >= SAME_FILE_SEARCH_ADVISORY_THRESHOLD {
-            notes.push(search_read_advisory(path, current_count));
-        }
-    } else if let Some(path) = params.path.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
-        let prior = indexed_same_path_count(session_id, &normalize_search_path(path))
-            .unwrap_or_else(|| count_prior_same_path_searches(&prior_steps, path));
-        if prior + 1 >= SAME_FILE_SEARCH_ADVISORY_THRESHOLD {
-            notes.push(format!(
-                "检索 signpost：路径「{}」本会话此前已成功检索 {} 次（含缓存回执，本次不计入）。本次检索不受此计数限制；若已定位目标文件，可用 local_file 读取所需区块，也可继续定位其他符号。",
-                path, prior
-            ));
         }
     }
 

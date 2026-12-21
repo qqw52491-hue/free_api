@@ -21,8 +21,6 @@ use std::time::Instant;
 use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::sync::{mpsc, watch};
 
-pub(crate) const REPEATED_FAILURE_BLOCKED_ROUTE: &str = "repeated_deterministic_failure";
-
 #[derive(Debug, Clone)]
 pub struct StepExecutionOutcome {
     pub instruction: AgentInstruction,
@@ -61,22 +59,6 @@ pub(crate) fn ask_human_recent_gate_notice(
     Some(
         "【近期门禁提示】本步或上一步记录过门禁拒绝。建议向用户说明具体阻塞与已尝试动作；人工求助仍正常执行，不要求先凑一步工具调用。".to_string(),
     )
-}
-
-/// 只记录观察，返回类型不携带拒绝动作；当前工具的安全校验在后续执行路径进行。
-fn record_dispatch_advice(
-    context: &mut crate::agent::context::SandwichContext,
-    instruction: &AgentInstruction,
-    workspace_dir: &Path,
-) {
-    if let Some(notice) = context.repeated_failure_notice(
-        &instruction.get_tool(), &instruction.get_action(), &instruction.get_params(),
-    ) {
-        context.add_host_feedback(&notice);
-    }
-    if let Some(notice) = context.check_repeat_read_dispatch(instruction, workspace_dir) {
-        context.add_host_feedback(&notice);
-    }
 }
 
 /// submit_plan 编排已拆至 crate::agent::plan_submit::handle_submit_plan（此处仅 re-export）。
@@ -254,7 +236,6 @@ pub async fn run_tool_phase(
             }
         }
     }
-    record_dispatch_advice(context, inst, workspace_dir);
 
     app.emit_agent_log(
         &final_session_id,

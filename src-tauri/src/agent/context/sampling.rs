@@ -10,15 +10,13 @@ pub(super) use receipts::PARALLEL_LABEL;
 
 pub const SAMPLER_VERSION: u32 = 5;
 
-fn targeted_verification_guidance(
-    output_id: &str,
-    original_tokens: usize,
-    ingress_cap: usize,
-) -> String {
-    format!(
-        "[宿主提示：本次执行输出约 {} Tokens，超过单条上下文上限 {} Tokens，已保存为工件 output_id={} 并仅展示采样。当前片段不能证明未展示部分的细节；但无需通读全文。只有当结论确实依赖缺失内容时，才按文件路径、函数/符号、错误码、关键词或 diff hunk 定向搜索，再通过 task_store/search_step_output 或带 offset 的 get_step_output 获取最小必要片段。大范围回查会消耗工作集预算。]",
-        original_tokens, ingress_cap, output_id
-    )
+fn sampling_note(output_id: &str, ingress_cap: usize) -> String {
+    let lookup = if super::receipt_refs::clean_id(output_id).is_none() {
+        "无可用回查句柄。"
+    } else {
+        "可凭上方 output_id 用 search_step_output 检索或 get_step_output 分页回查。"
+    };
+    format!("[仅展示采样，单条上限 {ingress_cap} tokens。{lookup}]")
 }
 
 fn serialize_ordered_json(fields: &[(&str, serde_json::Value)]) -> String {
@@ -168,12 +166,12 @@ impl SandwichContext {
                     );
                     let cap = room.min(budget.max_allowed_history_tokens / 3);
                     locations::parallel(self, nodes, step_id, output_id);
-                    let notices = receipts::record_file_reads(self, nodes, step_id, output_id);
+                    receipts::record_file_reads(self, nodes, step_id, output_id);
                     let lookup_scope = output_summary.rsplit_once("\n```\n")
                         .map(|(_, suffix)| suffix)
                         .filter(|suffix| suffix.starts_with("回查本批审查回执时，请同时传入 run_id="))
                         .unwrap_or_default();
-                    receipts::parallel(nodes, cap, output_id, &notices, lookup_scope)
+                    receipts::parallel(nodes, cap, output_id, lookup_scope)
                 })
         } else {
             let tool = instruction.get_tool();
@@ -192,37 +190,24 @@ impl SandwichContext {
             let safe_cap_chars = (safe_cap_tokens / token_char_ratio).max(100.0) as usize;
             let mut head_chars = (safe_cap_chars as f64 * 0.4) as usize;
             let mut tail_chars = (safe_cap_chars as f64 * 0.6) as usize;
-            let mut sampled =
-                crate::agent::utils::sample_execution_log(output_summary, head_chars, tail_chars);
-            let mut candidate = format!(
-                "【执行输出采样 (v{})】\noutput_id: {}\nestimated_tokens: {}\ntruncated: true\n{}\n\n{}",
-                SAMPLER_VERSION,
-                output_id,
-                ingress_tokens,
-                sampled,
-                targeted_verification_guidance(output_id, ingress_tokens, ingress_cap),
-            );
-
-            while conservative_token_estimate(&candidate) > ingress_cap
-                && (head_chars > 100 || tail_chars > 150)
-            {
-                head_chars = (head_chars as f64 * 0.70) as usize;
-                tail_chars = (tail_chars as f64 * 0.70) as usize;
-                sampled = crate::agent::utils::sample_execution_log(
+            let note = sampling_note(output_id, ingress_cap);
+            loop {
+                let sampled = crate::agent::utils::sample_execution_log(
                     output_summary,
                     head_chars,
                     tail_chars,
                 );
-                candidate = format!(
-                    "【执行输出采样 (v{})】\noutput_id: {}\nestimated_tokens: {}\ntruncated: true\n{}\n\n{}",
-                    SAMPLER_VERSION,
-                    output_id,
-                    ingress_tokens,
-                    sampled,
-                    targeted_verification_guidance(output_id, ingress_tokens, ingress_cap),
+                let candidate = format!(
+                    "【执行输出采样 (v{SAMPLER_VERSION})】\noutput_id: {output_id}\nestimated_tokens: {ingress_tokens}\ntruncated: true\n{sampled}\n\n{note}"
                 );
+                if conservative_token_estimate(&candidate) <= ingress_cap
+                    || (head_chars <= 100 && tail_chars <= 150)
+                {
+                    break candidate;
+                }
+                head_chars = (head_chars as f64 * 0.70) as usize;
+                tail_chars = (tail_chars as f64 * 0.70) as usize;
             }
-            candidate
         } else {
             format!(
                 "【执行输出 (v{})】\noutput_id: {}\n{}",
@@ -330,12 +315,14 @@ mod tests {
     }
 
     #[test]
-    fn truncated_guidance_requires_targeted_evidence_not_full_replay() {
-        let guidance = targeted_verification_guidance("out-1", 10_000, 4_000);
-        assert!(guidance.contains("无需通读全文"));
-        assert!(guidance.contains("定向搜索"));
-        assert!(guidance.contains("output_id=out-1"));
-        assert!(!guidance.contains("必须首先"));
-        assert!(!guidance.contains("绝对禁止"));
+    fn sampling_note_offers_lookup_only_with_a_real_handle() {
+        let note = sampling_note("out-1", 4000);
+        assert!(note.contains("4000") && note.contains("仅展示采样"));
+        assert!(note.contains("search_step_output") && note.contains("get_step_output"));
+        for missing in ["", "unknown_output_id"] {
+            let note = sampling_note(missing, 4000);
+            assert!(note.contains("无可用回查句柄"));
+            assert!(!note.contains("已保存") && !note.contains("get_step_output"));
+        }
     }
 }

@@ -80,27 +80,20 @@ pub struct ContextBudgetConfig {
     pub compact_to_low_watermark: bool,
     /// 防爆窗安全防御余量比例（例如 0.10）
     pub safety_margin_ratio: f64,
-    /// 尾部状态卡档位（旧配置无此字段 → 默认 Full 保持原行为）
-    #[serde(default = "default_state_card_full")]
+    /// 旧配置缺少档位时与新任务一样使用精简卡。
+    #[serde(default)]
     pub state_card_level: StateCardLevel,
 }
 
-const fn default_state_card_full() -> StateCardLevel {
-    StateCardLevel::Full
-}
-
-/// 尾部状态卡渲染档位。
-/// 门禁面向段（计划/目标块/todo/契约/验证/plan_gate）任何档位都必须渲染——
-/// 不显示模型就无从闭合义务，finish 会死锁；裁剪只作用于定向辅助段
-/// （失败记录/台账/取证/记忆/遥测等弱模型防打转脚手架，强模型可省缓存 miss）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// 尾部状态卡的展示档位，独立于历史压缩策略。
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum StateCardLevel {
-    /// 只保留带未闭合义务的自愈门禁段（契约/验证/plan_gate 有待闭合才渲染），
-    /// 其余一律不渲染——防死锁的最低限度，强模型极限省 token
+    /// 极简仍保留目标变更、路径边界、契约、验证与方案状态等必要信息。
     Off,
-    /// 仅门禁面向段（计划/目标块/todo/契约/验证/plan_gate）——强模型/省钱模式
+    /// 精简增加计划、目标块、定位线索和待办。
+    #[default]
     Minimal,
-    /// 门禁段 + 全部定向辅助段——弱模型默认
+    /// 全量按需选用，另附失败记录、台账、记忆与资源等。
     Full,
 }
 
@@ -124,7 +117,7 @@ impl ContextBudgetConfig {
             recent_protected_ratio: 20.0 / 300.0,
             compact_to_low_watermark: true,
             safety_margin_ratio: 0.10,
-            state_card_level: StateCardLevel::Full,
+            state_card_level: StateCardLevel::Minimal,
         }
     }
 
@@ -177,7 +170,7 @@ pub struct ContextBudget {
 
 impl ContextBudget {
     pub const DEFAULT_WINDOW_TOKENS: usize = crate::llm::DEFAULT_MODEL_CONTEXT_WINDOW as usize;
-    pub const DEFAULT_MAX_OUTPUT_TOKENS: usize = 4_096;
+    pub const DEFAULT_MAX_OUTPUT_TOKENS: usize = crate::llm::DEFAULT_MODEL_MAX_TOKENS as usize;
     pub const DEFAULT_TAIL_STATE_TOKENS: usize = 1_000;
     pub const SINGLE_OBSERVATION_INGRESS_CAP: usize = 4_000; // 单条观测入口硬截断 4k tokens
     pub const DEFAULT_HIGH_WATERMARK_RATIO: f64 = 0.85; // 85% 高水位触发
@@ -238,6 +231,16 @@ impl ContextBudget {
         static_prefix_tokens: usize,
         config: &ContextBudgetConfig,
     ) -> Self {
+        Self::with_state(context_window, max_output, static_prefix_tokens, Self::DEFAULT_TAIL_STATE_TOKENS, config)
+    }
+
+    pub(super) fn with_state(
+        context_window: usize,
+        max_output: usize,
+        static_prefix_tokens: usize,
+        tail_state_tokens: usize,
+        config: &ContextBudgetConfig,
+    ) -> Self {
         let window = if context_window > 0 {
             context_window
         } else {
@@ -249,14 +252,13 @@ impl ContextBudget {
             Self::DEFAULT_MAX_OUTPUT_TOKENS
         };
 
-        let tail_state_tokens = Self::DEFAULT_TAIL_STATE_TOKENS;
-
         let safety_margin = (window as f64 * config.safety_margin_ratio).ceil() as usize;
-        let reserved = max_out + static_prefix_tokens + tail_state_tokens + safety_margin;
         let max_allowed_history = window
-            .saturating_sub(reserved)
-            .min(Self::active_history_cap_with_config(window, config))
-            .max(2_048);
+            .saturating_sub(max_out)
+            .saturating_sub(static_prefix_tokens)
+            .saturating_sub(tail_state_tokens)
+            .saturating_sub(safety_margin)
+            .min(Self::active_history_cap_with_config(window, config));
 
         // 长程的 15K 摘要与索引空间随历史上限缩放。其余模式维持原保护余量。
         let reserve = if config.compact_to_low_watermark { 15.0 / 300.0 } else { 0.15 };
@@ -288,6 +290,27 @@ impl ContextBudget {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn state_card_defaults_to_minimal_and_preserves_saved_choices() {
+        for config in [
+            ContextBudgetConfig::default(),
+            ContextBudgetConfig::deep_coding(),
+            ContextBudgetConfig::cost_saving(),
+            ContextBudgetConfig::ultra_fast(),
+        ] {
+            assert_eq!(config.state_card_level, StateCardLevel::Minimal);
+        }
+        let mut saved = serde_json::to_value(ContextBudgetConfig::default()).unwrap();
+        saved.as_object_mut().unwrap().remove("state_card_level");
+        let restored: ContextBudgetConfig = serde_json::from_value(saved.clone()).unwrap();
+        assert_eq!(restored.state_card_level, StateCardLevel::Minimal);
+        for level in [StateCardLevel::Off, StateCardLevel::Full] {
+            saved["state_card_level"] = serde_json::json!(level);
+            let restored: ContextBudgetConfig = serde_json::from_value(saved.clone()).unwrap();
+            assert_eq!(restored.state_card_level, level);
+        }
+    }
 
     #[test]
     fn test_estimate_tokens_chinese_and_code() {

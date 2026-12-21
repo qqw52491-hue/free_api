@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::sync::{mpsc, watch};
-use crate::agent::loop_runner::{run_tool_phase, StepExecutionOutcome, REPEATED_FAILURE_BLOCKED_ROUTE};
+use crate::agent::loop_runner::{run_tool_phase, StepExecutionOutcome};
 use crate::agent::plan_gate::check_pre_write_gatekeeper;
 
 /// run_tool 看门狗包装：与 call_llm 同款外层封顶。派发臂大多有内部自限时
@@ -384,20 +384,46 @@ pub async fn run_call_llm_and_run_tool_phases(
         // 僵死）。不设上限的等待会让会话僵尸化越过一切内部时限——实弹已两次
         // 观测到。封顶取「单请求超时×(重试+1)+裕量」，超时即按普通调用失败
         // 返回错误，让主循环以失败步继续心跳而非永久冻结。
+        let routed = crate::llm::ModelConfig::from_db(&state, &routing.model_id).ok();
         let llm_watchdog_secs = {
-            let base = 120u64.max(
-                crate::llm::ModelConfig::from_db(&state, &routing.model_id)
-                    .map(|c| c.timeout_secs)
-                    .unwrap_or(120),
-            );
+            let base = 120u64.max(routed.as_ref().map_or(120, |c| c.timeout_secs));
             base.saturating_mul(transient_llm_request_retries as u64 + 1)
                 .saturating_add(180)
         };
         let tier_name = routing.tier.to_string();
+        // 实际选中的视觉/角色档也参与本次预算，不把它的限制留给后续普通轮次。
+        let limits = routed.as_ref().map(|cfg| {
+            let output = cfg.request_output_limit(model_routing.reasoning_effort_for(&routing.tier));
+            (cfg.context_window as usize, output)
+        });
+        let mut interrupted_outcome = |duration, thinking_text: &str| {
+            let reason = take_pending_interrupt(rx)
+                .unwrap_or_else(|| "用户请求中断当前模型输出。".to_string());
+            StepExecutionOutcome {
+                instruction: AgentInstruction::default(),
+                result: DispatchResult { view: None,
+                    success: true,
+                    stdout: reason,
+                    stderr: String::new(),
+                    route: RUN_INTERRUPTED_ROUTE.to_string(),
+                },
+                token_usage: None,
+                thinking_duration_ms: duration,
+                tool_duration_ms: 0,
+                thinking_text: thinking_text.to_owned(),
+            }
+        };
+        tokio::select! {
+            biased;
+            _ = interrupt_rx.changed() => return Ok(interrupted_outcome(last_thinking_duration_ms, &last_thinking_text)),
+            _ = Box::pin(context.compact_before_request(limits)) => {}
+        }
         // 规则文案事件化：首次激活/恢复缺事件/压缩重发在同一点补齐，
         // 补齐后尾部状态卡只投影动态状态行，规则文本进可缓存前缀。
         context.ensure_rule_events();
         crate::agent::tool_manual::ensure_review_guides(context, checkpoint);
+        let budget = context.current_budget();
+        let fixed_at_request = budget.static_prefix_tokens.saturating_add(budget.tail_state_tokens);
         let llm_call = call_llm(
             &context,
             &state,
@@ -438,21 +464,7 @@ pub async fn run_call_llm_and_run_tool_phases(
         let (mut inst, token_usage, thinking_text, history_estimate_at_request, request) = match llm_call_result
         {
             Err(e) if e.message() == crate::llm::STREAM_INTERRUPTED_ERROR => {
-                let reason = take_pending_interrupt(rx)
-                    .unwrap_or_else(|| "用户请求中断当前模型输出。".to_string());
-                return Ok(StepExecutionOutcome {
-                    instruction: AgentInstruction::default(),
-                    result: DispatchResult { view: None,
-                        success: true,
-                        stdout: reason,
-                        stderr: String::new(),
-                        route: RUN_INTERRUPTED_ROUTE.to_string(),
-                    },
-                    token_usage: None,
-                    thinking_duration_ms: last_thinking_duration_ms,
-                    tool_duration_ms: 0,
-                    thinking_text: last_thinking_text.clone(),
-                });
+                return Ok(interrupted_outcome(last_thinking_duration_ms, &last_thinking_text));
             }
             Err(e) => {
                 // 指令补正已在 call_llm 内消耗完；保留类型传给主循环，
@@ -587,6 +599,7 @@ pub async fn run_call_llm_and_run_tool_phases(
             if let Some(history_tokens) = history_estimate_at_request {
                 context.last_reported_prompt_tokens = Some(token_usage.prompt_tokens as usize);
                 context.last_reported_history_estimate_tokens = Some(history_tokens);
+                context.last_reported_fixed_tokens = Some(fixed_at_request);
             }
         }
         // LLM 的结构化决策已经完整到达；在任何 UI 通知或工具调用之前提交它。
@@ -750,17 +763,6 @@ pub async fn run_call_llm_and_run_tool_phases(
             // 已保存的未审方案交给自动人工仲裁，而不是先让模型重复提交。
             break (inst, dispatch_result);
         } else {
-            let repeat_failure_blocked = dispatch_result.route == REPEATED_FAILURE_BLOCKED_ROUTE;
-            if !repeat_failure_blocked {
-                context.record_failed_attempt(
-                    step_id,
-                    inst.get_tool(),
-                    inst.get_action(),
-                    &inst.get_params(),
-                    dispatch_result.stderr.clone(),
-                    None,
-                );
-            }
             retry_count += 1;
             let mut error_detail = format!("【❌ 执行失败】: {}", dispatch_result.stderr);
             crate::agent::advance_run_state(
@@ -870,15 +872,6 @@ pub async fn run_call_llm_and_run_tool_phases(
             )
             .ok();
 
-            if let Ok(raw_json) = serde_json::to_string(&inst) {
-                context.add_assistant_raw_message(&raw_json);
-            }
-
-            if repeat_failure_blocked {
-                context.add_saved_failure(&error_detail, failed_output_id.as_deref().unwrap_or_default());
-                break (inst, dispatch_result);
-            }
-
             // 【修复：重试时的工具盲区】如果 AI 尝试使用的工具尚未在历史流中，立即为其追加说明书，防止它在 retry 时因为看不到语法而继续瞎猜报错。
             let attempted_tool = if !inst.get_tool().is_empty() {
                 inst.get_tool()
@@ -948,16 +941,9 @@ pub async fn run_call_llm_and_run_tool_phases(
                 }
             }
 
+            // 最后一次失败由主循环按普通步骤写入历史，保留实际错误和原始回执。
             if retry_count >= max_retries {
-                println!(
-                    "⚠️ [工具重试超限] 工具重试达到 {} 次上限，不再强行中断任务，将错误信息作为 Observation 返回给主 Agent 决策",
-                    max_retries
-                );
-                // 将重试超限的错误详情注入上下文，以便模型在下一步决策中反思并调整策略或进行总结交付
-                context.add_saved_failure(&format!(
-                    "{}\n\n⚠️ 注意：该工具动作连续重试 {} 次均失败，请勿再重复调用相同参数！请调整方案、使用其他工具或根据已知信息进行总结。",
-                    error_detail, max_retries
-                ), failed_output_id.as_deref().unwrap_or_default());
+                println!("本步已有 {retry_count} 次工具调用失败，本步内重试结束。");
                 break (inst, dispatch_result);
             }
 
@@ -970,8 +956,11 @@ pub async fn run_call_llm_and_run_tool_phases(
             )
             .map_err(|e| e.to_string())?;
             let id = failed_output_id.as_deref().unwrap_or_default();
-            context.append_history_action(&inst, id);
-            context.add_saved_failure(&error_detail, id);
+            context.record_failed_attempt(
+                step_id, inst.get_tool(), inst.get_action(), &inst.get_params(),
+                dispatch_result.stderr.clone(), failed_output_id.clone(),
+            );
+            context.add_retry_failure(&inst, &error_detail, id);
 
             checkpoint.record_recoverable_error(error_detail.clone(), &context);
             save_checkpoint(state.inner(), &mut checkpoint)?;

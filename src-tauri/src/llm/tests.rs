@@ -49,6 +49,7 @@
         ] {
             let config = ModelConfig::from_conn(&conn, id).unwrap();
             assert_eq!((config.max_tokens, config.context_window), (output, window));
+            assert_eq!(config.request_output_limit("auto"), output as usize);
             let body = config.build_body(&[], "auto");
             assert_eq!(body["max_tokens"], output);
             if config.is_ollama {
@@ -281,4 +282,8 @@
         }"#);
         assert_eq!(cfg.build_body(&[], "low")["max_completion_tokens"], 1024);
         assert_eq!(cfg.build_body(&[], "high")["max_completion_tokens"], 5000);
+        assert_eq!(cfg.request_output_limit("low"), 1024);
+        assert_eq!(cfg.request_output_limit("high"), 5000);
+        let custom = with_capabilities(r#"{"max_tokens_field":"custom_cap","base":{"custom_cap":24000}}"#);
+        assert_eq!(custom.request_output_limit("auto"), 24000);
     }

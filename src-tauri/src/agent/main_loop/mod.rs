@@ -612,16 +612,26 @@ pub(crate) async fn run_agent_main_loop_in_workspace_inner(
     });
     context.compact_tools_index = Some(compact_tools_index);
     // 注入当前路由模型的上下文窗口大小与压缩配置，用于历史压缩水位动态计算与双层智能归档。
-    // 双模型路由下同一段历史会分别发给推理与执行模型，预算必须按两者窗口的
-    // 较小者计算，否则执行模型会先于推理模型触碰爆窗边界。
+    // 共享历史按各自的窗口和实际档位输出分别推导，避免把两个模型的限制拼成虚构配置。
     if let Ok(cfg) = &model_cfg_res {
-        let mut effective_window = cfg.context_window as usize;
-        if !model_routing.flash.trim().is_empty() {
-            if let Ok(flash_cfg) = crate::llm::ModelConfig::from_db(&state, &model_routing.flash) {
-                effective_window = effective_window.min(flash_cfg.context_window as usize);
+        use crate::agent::router::RoutingTier;
+        let tier = if !model_routing.pro.trim().is_empty() {
+            RoutingTier::Pro
+        } else if !model_routing.flash.trim().is_empty() {
+            RoutingTier::Flash
+        } else {
+            RoutingTier::Vision
+        };
+        let limits = |model: &crate::llm::ModelConfig, tier: RoutingTier| {
+            (model.context_window as usize, model.request_output_limit(model_routing.reasoning_effort_for(&tier)))
+        };
+        context.route_limits = vec![limits(cfg, tier)];
+        if !model_routing.pro.trim().is_empty() && !model_routing.flash.trim().is_empty() {
+            if let Ok(flash) = crate::llm::ModelConfig::from_db(&state, &model_routing.flash) {
+                context.route_limits.push(limits(&flash, RoutingTier::Flash));
             }
         }
-        context.context_window_tokens = effective_window;
+        context.context_window_tokens = context.route_limits.iter().map(|r| r.0).min().unwrap_or_default();
         context.compaction_model_config = Some(cfg.clone());
     } else {
         context.context_window_tokens = crate::agent::context::budget::ContextBudget::DEFAULT_WINDOW_TOKENS;

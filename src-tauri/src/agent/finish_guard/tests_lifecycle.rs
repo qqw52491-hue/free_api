@@ -367,34 +367,4 @@ mod tests_inner {
         };
         assert!(!cred_quota_blocked, "凭据类提问必须豁免全局配额熔断，防止逼模型造假凭据！");
     }
-
-    #[test]
-    fn repeat_read_notice_reports_real_count_once() {
-        use std::io::Write;
-        let dir = std::env::temp_dir().join(format!("read-ledger-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let file = dir.join("stage.md");
-        let mut f = std::fs::File::create(&file).unwrap();
-        f.write_all("# 当前阶段 01/24\n仅修改 src/stage-01.mjs。\n".as_bytes()).unwrap();
-        drop(f);
-
-        let mut context = context::SandwichContext::new("system".to_string(), "goal".to_string());
-        let mk = |path: &str| crate::agent::types::AgentInstruction {
-            tool: Some("read_text_file".to_string()),
-            params: Some(serde_json::json!({ "path": path })),
-            ..Default::default()
-        };
-
-        // 前两次合法读取放行
-        assert!(context.check_repeat_read_dispatch(&mk("stage.md"), &dir).is_none());
-        assert!(context.check_repeat_read_dispatch(&mk("stage.md"), &dir).is_none());
-        // 第三次提示：文案必须是真实次数，不允许再出现哨兵值 2147483647
-        let block = context.check_repeat_read_dispatch(&mk("stage.md"), &dir).unwrap();
-        assert!(block.contains("已连续读取 3 次"), "文案应报真实次数: {}", block);
-        assert!(!block.contains("2147483647"), "哨兵值泄漏: {}", block);
-        // 相同内容后续不再重复提示
-        assert!(context.check_repeat_read_dispatch(&mk("stage.md"), &dir).is_none());
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
 }

@@ -978,7 +978,7 @@
                                     :key="opt.id"
                                     type="button"
                                     class="budget-menu-item"
-                                    :class="{ selected: opt.id === (modelRouting.state_card_level || 'auto') }"
+                                    :class="{ selected: opt.id === (modelRouting.state_card_level || DEFAULT_STATE_CARD_LEVEL) }"
                                     @click="selectCardLevel(opt.id)"
                                 >
                                     <div class="opt-text">
@@ -987,7 +987,7 @@
                                         </div>
                                         <small class="opt-sub">{{ opt.description }}</small>
                                     </div>
-                                    <svg v-if="opt.id === (modelRouting.state_card_level || 'auto')" class="check-icon" viewBox="0 0 24 24"><path d="M20 6 9 17l-5-5"/></svg>
+                                    <svg v-if="opt.id === (modelRouting.state_card_level || DEFAULT_STATE_CARD_LEVEL)" class="check-icon" viewBox="0 0 24 24"><path d="M20 6 9 17l-5-5"/></svg>
                                 </button>
                             </div>
                         </Teleport>
@@ -1221,6 +1221,7 @@ import AttachmentCard from "./AttachmentCard.vue";
 import AttachmentPreviewModal from "./AttachmentPreviewModal.vue";
 import {
     CONTEXT_BUDGET_MODES,
+    DEFAULT_STATE_CARD_LEVEL,
     STATE_CARD_LEVELS,
     type AgentHumanForm,
     type AgentModelOption,

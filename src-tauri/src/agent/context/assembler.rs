@@ -60,15 +60,7 @@ impl SandwichContext {
         // ════════════════════════════════════════════════════════════════
         // 若 turns_history 首条消息与 M1 静态目标完全相同，则跳过首条，避免 M1 与历史首条合并产生重复目标
         let projected_history = crate::agent::attachment_vision::project_history(self);
-        let history_slice = if let Some(first) = projected_history.first() {
-            if first.role == "user" && first.content.as_str() == Some(&self.user_goal) {
-                &projected_history[1..]
-            } else {
-                &projected_history[..]
-            }
-        } else {
-            &projected_history[..]
-        };
+        let history_slice = self.visible_history(&projected_history);
 
         // 🥩 中间夹心：纯 Append-only 线性历史，组装时绝不改写历史字节。
         // 旧轮次的重型输出由 compaction 在触发高水位时一次性脱水定型（见 compaction.rs），
@@ -76,16 +68,52 @@ impl SandwichContext {
         // 此前"每轮按保护窗口改写旧消息"的方案会让前缀缓存每轮在窗口边界断裂。
         messages.extend(history_slice.iter().cloned());
 
+        messages.extend(self.tail_messages(history_slice));
+
+        // view_image 一次性视觉注入：暂存队列随本轮请求出现一次，不落
+        // turns_history（路由层 has_pending_vision 同样认此队列，本轮即切视觉档）。
+        for (note, data_url) in &self.pending_view_images {
+            messages.push(ChatMessage {
+                role: "user".to_string(),
+                content: json!([
+                    { "type": "text", "text": note },
+                    { "type": "image_url", "image_url": { "url": data_url } }
+                ]),
+            });
+        }
+
+        // ════════════════════════════════════════════════════════════════
+        // 出口保持原始消息序列：组装层不做角色归并。
+        // 归并是 provider 适配层的职责（见 llm_client 的
+        // normalize_messages_for_provider）：OpenAI 兼容路由接受连续同角色
+        // 消息，保持原序列可让历史尾部字节跨轮稳定，前缀缓存不会被每轮
+        // 重新渲染的状态卡/决策指令打断；只有要求严格交替角色的 provider
+        // （如 Anthropic 系）才在发送前归并。
+        // ════════════════════════════════════════════════════════════════
+        messages
+    }
+
+    pub(super) fn visible_history<'a>(&self, projected_history: &'a [ChatMessage]) -> &'a [ChatMessage] {
+        if let Some(first) = projected_history.first() {
+            if first.role == "user" && first.content.as_str() == Some(&self.user_goal) {
+                &projected_history[1..]
+            } else {
+                &projected_history[..]
+            }
+        } else {
+            &projected_history[..]
+        }
+    }
+
+    /// 发送与预算共用同一份动态正文。一次性图片由视觉路径单独注入。
+    pub(super) fn tail_messages(&self, history_slice: &[ChatMessage]) -> Vec<ChatMessage> {
+        let mut messages = Vec::new();
         // ════════════════════════════════════════════════════════════════
         // 🍞 3. 底层面包（动态状态卡 + 避坑台账 + 不可逆操作 + 最新观测）
         // 变化点集中在末尾，绝对不砸前面的长缓存；且离输出端最近，强化注意力防遗忘
         // ════════════════════════════════════════════════════════════════
         let mut bottom_state_card = String::new();
-        // 状态卡三档：
-        //   Off     = 仅自愈门禁段（契约/验证/plan_gate 有待闭合时自带内容才渲染）
-        //   Minimal = +计划/目标块/todo（门禁面向段全量）
-        //   Full    = +定向辅助段（工具指针/摘要/失败记录/遥测/台账/记忆/资源）
-        // 契约与验证等未闭合义务任何档位都必须可见，否则模型无法闭合、finish 死锁。
+        // 目标变更、路径边界和审查状态等公共信息在各档位均按需显示。
         use crate::agent::context::budget::StateCardLevel;
         let card_level = self.budget_config.state_card_level;
         let card_full = card_level == StateCardLevel::Full;
@@ -114,7 +142,7 @@ impl SandwichContext {
                 (&self.plan_state.active_id, &self.plan_state.active_title)
             {
                 bottom_state_card.push_str(&format!(
-                    "【当前活动计划】id={} | title={}\n如下一步仍属于此阶段，复用相同 plan_id/plan_title；只有真正切换工作阶段才创建新计划。\n\n",
+                    "【当前活动计划】id={} | title={}\n\n",
                     id, title
                 ));
             }
@@ -274,26 +302,6 @@ impl SandwichContext {
             });
         }
 
-        // view_image 一次性视觉注入：暂存队列随本轮请求出现一次，不落
-        // turns_history（路由层 has_pending_vision 同样认此队列，本轮即切视觉档）。
-        for (note, data_url) in &self.pending_view_images {
-            messages.push(ChatMessage {
-                role: "user".to_string(),
-                content: json!([
-                    { "type": "text", "text": note },
-                    { "type": "image_url", "image_url": { "url": data_url } }
-                ]),
-            });
-        }
-
-        // ════════════════════════════════════════════════════════════════
-        // 出口保持原始消息序列：组装层不做角色归并。
-        // 归并是 provider 适配层的职责（见 llm_client 的
-        // normalize_messages_for_provider）：OpenAI 兼容路由接受连续同角色
-        // 消息，保持原序列可让历史尾部字节跨轮稳定，前缀缓存不会被每轮
-        // 重新渲染的状态卡/决策指令打断；只有要求严格交替角色的 provider
-        // （如 Anthropic 系）才在发送前归并。
-        // ════════════════════════════════════════════════════════════════
         messages
     }
 }
@@ -514,6 +522,7 @@ pub(crate) fn measure_prompt_breakdown(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agent::context::budget::StateCardLevel;
 
     /// view_image 一次性注入契约：暂存队列出现在组装尾部（image_url 形态），
     /// 但不写进 turns_history、不参与序列化——视觉载荷只在一次请求里可见。
@@ -606,6 +615,7 @@ mod tests {
             "SYSTEM_PROMPT_STATIC_CONTRACT".to_string(),
             "Initial Goal 1".to_string(),
         );
+        ctx.budget_config.state_card_level = StateCardLevel::Full;
         ctx.active_tool = Some("excel".to_string());
 
         let msgs1 = ctx.assemble_messages();
@@ -716,13 +726,15 @@ mod tests {
         let last_msg = msgs.last().unwrap().content.as_str().unwrap();
         assert!(!last_msg.contains("【当前最新环境观测 (Observation)】"));
         // 决策指令依然正常输出
-        assert!(last_msg.contains("请基于上述上下文执行下一步"));
+        assert!(last_msg.contains("只输出一个 JSON 对象"));
+        assert!(!serde_json::to_string(&msgs).unwrap().contains("【当前任务面板"));
     }
 
     #[test]
     fn progress_summary_versions_as_write_once_history_event_with_digest_tail() {
         let mut ctx = SandwichContext::new("SYS".to_string(), "Goal".to_string());
 
+        ctx.budget_config.state_card_level = StateCardLevel::Full;
         // 第一版：完整全文作为历史事件追加，版本号 1
         ctx.set_progress_summary("v1 阶段总结：完成拓扑分析。\n细节 A。\n细节 B。");
         assert_eq!(ctx.persisted_summary_revision, 1);
@@ -922,7 +934,6 @@ mod tests {
     /// 每步尾部字节差（≈每步固定 miss token）。cargo test -- --nocapture 看输出。
     #[test]
     fn state_card_level_byte_comparison() {
-        use crate::agent::context::budget::StateCardLevel;
 
         let mut ctx = SandwichContext::new("SYS".to_string(), "修复图片上传三路径落盘".to_string());
         ctx.active_tool = Some("local_file".to_string());
@@ -972,6 +983,11 @@ mod tests {
         ctx.memories.insert("k1".to_string(), "编辑器用 tauri invoke 落盘".to_string());
         ctx.progress_summary = "已定位三处上传入口，修复粘贴路径中".to_string();
 
+        let default = serde_json::to_string(&ctx.assemble_messages()).unwrap();
+        assert!(default.contains("【当前活动计划】") && default.contains("【当前任务面板 (Todo List)】"));
+        assert!(default.contains("id=plan-3 | title=修复粘贴路径落盘"));
+        assert!(!default.contains("复用相同 plan_id"));
+        assert!(!default.contains("【历史失败记录】") && !default.contains("目标文本未找到"));
         let card_len = |level: StateCardLevel| -> usize {
             let mut c = ctx.clone();
             c.budget_config.state_card_level = level;

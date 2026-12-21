@@ -205,6 +205,17 @@ impl ModelConfig {
         self.construct_request(messages, reasoning_effort).0
     }
 
+    /// 与发送路径共用档位补丁、字段重命名和厂商归一化。没有显式上限时按模型配置预留。
+    pub(crate) fn request_output_limit(&self, effort: &str) -> usize {
+        let body = self.build_body(&[], effort);
+        let profile = serde_json::from_str::<Value>(&self.provider_capabilities).unwrap_or_default();
+        let custom = capabilities::token_field(&profile, effort).and_then(|key| body.get(key));
+        [custom, body.get("max_tokens"), body.get("max_completion_tokens"),
+            body.get("max_output_tokens"), body.pointer("/options/num_predict")]
+            .into_iter().flatten().filter_map(Value::as_i64).filter(|n| *n > 0).max()
+            .unwrap_or_else(|| model_limit_or_default(self.max_tokens, DEFAULT_MODEL_MAX_TOKENS)) as usize
+    }
+
     fn construct_request(&self, messages: &[Value], reasoning_effort: &str) -> (Value, bool) {
         let local_temp = if self.temperature == 0.0 {
             0.6

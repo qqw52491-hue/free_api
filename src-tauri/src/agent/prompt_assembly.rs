@@ -109,7 +109,7 @@ const BUILTIN_TOOL_SPECS: &[BuiltinToolSpec] = &[
         name: "search",
         quick: "检索 query，kinds 为数组，可选 history、code、all，code 或 all 必传 path，按定位线索和 output_id 取原文",
         summary: "代码与历史定位工具。可先看定位线索，用 output_id 和对应 branch_id 回查原文。需要理解完整代码结构时，建议按 file:line 使用 local_file.read 读取目标区块，仍在定位其他符号时可继续搜索",
-        actions: &["search(query: string, kinds?: array[history|code|all], path?: string [kinds 含 code 或 all 时必填，缺省会被拒], ...) — 单文件命中带 ±3 行；同文件自上次成功读取后第 6 次非缓存检索起附读取建议，不暂停或拒绝搜索"],
+        actions: &["search(query: string, kinds?: array[history|code|all], path?: string [kinds 含 code 或 all 时必填，缺省会被拒], ...) — 单文件命中带 ±3 行"],
     },
     BuiltinToolSpec {
         name: "task_store",
@@ -366,7 +366,7 @@ const BUILTIN_TOOL_SPECS: &[BuiltinToolSpec] = &[
         quick: "默认 read(path,start_line?,end_line?) 建基线，write(path,content)、edit(path,target_content,replacement_content)、multi_edit(path,edits)",
         summary: "本地文件读写与精准局部替换（受双白名单保护与SHA256乐观并发锁防覆盖保护）：单处替换用 edit，同文件多处可用 multi_edit。注：tmp/ 相对路径自动路由到会话专属临时草稿目录",
         actions: &[
-            "read(path: string, start_line?: number, end_line?: number) — 读取文件并建立并发哈希基线。长回执标注实际展示行号，按需续读或按 search 的 file:line 定位。成功读取会重置该文件的检索建议计数；省略 action 默认 read",
+            "read(path: string, start_line?: number, end_line?: number) — 读取文件并建立并发哈希基线。长回执标注实际展示行号，按需续读或按 search 的 file:line 定位。省略 action 默认 read",
             "write(path: string, content: string, force?: boolean) — 全量写入文件。受当前执行模式、路径白名单与写入门禁约束（详见执行模式契约与当前开关），需要前置审查或人工审批时由宿主门禁判定",
             "edit(path: string, target_content: string, replacement_content: string, force?: boolean) — 精准局部替换。受当前执行模式、并发基线、路径白名单与写入门禁约束（详见执行模式契约与当前开关），需要前置审查或人工审批时由宿主门禁判定",
             "multi_edit(path: string, edits: [{target_content: string, replacement_content: string}], force?: boolean) — 同一文件按同一份原文匹配，每项唯一且互不重叠，空替换表示删除。全部通过后一次写入，失败整批不改。沿用 edit 权限与基线，返回原文行号",
@@ -605,12 +605,12 @@ mod tests {
     }
 
     #[test]
-    fn search_and_read_actions_document_nonblocking_advisory() {
+    fn search_and_read_actions_describe_results_and_baseline_without_counters() {
         let menu = detailed_tools_menu();
-        assert!(menu.contains("第 6 次非缓存检索"));
-        assert!(menu.contains("不暂停或拒绝搜索"));
-        assert!(menu.contains("成功读取会重置该文件的检索建议计数"));
-        assert!(!menu.contains("连续 3 次真实检索未 read"));
+        assert!(menu.contains("单文件命中带 ±3 行"));
+        assert!(menu.contains("读取文件并建立并发哈希基线"));
+        assert!(menu.contains("省略 action 默认 read"));
+        assert!(!menu.contains("非缓存检索") && !menu.contains("检索建议计数"));
     }
 
     #[test]

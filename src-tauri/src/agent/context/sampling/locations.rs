@@ -158,7 +158,6 @@ pub(super) fn record(
             last_step: step,
             output_id: None,
             branch_id: None,
-            read_fingerprint: None,
         });
     row.count = row.count.saturating_add(1);
     row.last_step = step;

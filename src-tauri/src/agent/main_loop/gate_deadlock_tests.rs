@@ -21,7 +21,7 @@
 
     #[test]
     fn real_work_and_real_failures_reset_counter() {
-        // 成功产出与"模型尝试过但失败"的工具错误都不计入——后者由失败重试/无进展兜底
+        // 成功产出与"模型尝试过但失败"的工具错误都不计入——后者由工具失败重试处理
         for route in [
             "local_file:read:success",
             "local_file:edit:target_not_found",

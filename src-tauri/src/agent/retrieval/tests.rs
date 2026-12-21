@@ -2,23 +2,6 @@
     use rusqlite::Connection;
     use std::sync::{Arc, Mutex};
 
-    #[test]
-    fn test_count_prior_same_path_searches_normalizes_and_filters() {
-        let steps = vec![
-            json!({"id": 1, "action": "search", "status": "succeeded", "params": {"path": "src/context", "query": "a"}}),
-            json!({"id": 2, "action": "search", "status": "succeeded", "params": {"path": "src/context/", "query": "b"}}),
-            json!({"id": 3, "action": "search", "status": "failed", "params": {"path": "src/context", "query": "c"}}),
-            json!({"id": 4, "action": "search", "status": "succeeded", "params": {"path": "src/other", "query": "a"}}),
-            json!({"id": 5, "action": "read", "status": "succeeded", "params": {"path": "src/context"}}),
-            json!({"id": 6, "action": "search", "status": "succeeded", "params": {"kinds": ["history"], "query": "x"}}),
-        ];
-        // 末尾斜杠归一化、failed 与非 search 步骤不计、无 path 的历史检索不计
-        assert_eq!(count_prior_same_path_searches(&steps, "src/context"), 2);
-        assert_eq!(count_prior_same_path_searches(&steps, "src/context/"), 2);
-        assert_eq!(count_prior_same_path_searches(&steps, "src/other"), 1);
-        assert_eq!(count_prior_same_path_searches(&steps, ""), 0);
-    }
-
     fn setup_test_db() -> Connection {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(
@@ -214,6 +197,25 @@
         let short = search_history(&conn, "session-cn", "网络", None, None, 10).unwrap();
         assert_eq!(short.len(), 1, "2 字短中文「网络」应通过 LIKE 降级命中");
         assert_eq!(short[0].id_or_path, "out-cn-001");
+    }
+
+    #[test]
+    fn short_history_queries_match_literal_wildcards_and_escape_character() {
+        let conn = setup_test_db();
+        for (id, tool, action, content) in [
+            ("a", "read_file", "read", "plain"),
+            ("b", "shell", "100%", "plain"),
+            ("c", "shell", "run", "done!!"),
+            ("d", "shell", "run", "x!_"),
+        ] {
+            index_step_fts(&conn, id, "s", 1, tool, action, "success", content).unwrap();
+        }
+        for (query, expected) in [("d_", "a"), ("%", "b"), ("!!", "c"), ("!_", "d")] {
+            let hits = search_history(&conn, "s", query, None, None, 10).unwrap();
+            assert_eq!(hits.len(), 1, "{query}");
+            assert_eq!(hits[0].id_or_path, expected);
+        }
+        assert_eq!(search_history(&conn, "s", "_", None, None, 10).unwrap().len(), 2);
     }
 
     #[test]
@@ -552,50 +554,26 @@
     }
 
     #[test]
-    fn test_indexed_same_path_signpost_counts() {
+    fn repeated_directory_searches_keep_real_hits_without_signposts() {
+        let (temp, _) = seed_search_file("directory-repeat", "target.rs");
+        let path = temp.0.to_str().unwrap();
         let conn = setup_index_db();
         let session = "sess-idx-signpost";
         seed_trace(&conn, session, "run-i3");
-        for (seq, id, q) in [(0, 1, "甲"), (1, 2, "乙")] {
-            insert_run_step(
-                &conn,
-                "run-i3",
-                seq,
-                &json!({
-                    "id": id, "action": "search", "status": "succeeded",
-                    "params": {"query": q, "kinds": ["history"], "path": "src/context"},
-                    "output": "{\"total_hits\":1}"
-                }),
-            );
+        for seq in 0..7 {
+            insert_succeeded_file_search(&conn, "run-i3", seq, path, &format!("prior_{seq}"));
         }
-        // 干扰项：失败检索与异路径检索不应计数
-        insert_run_step(
-            &conn,
-            "run-i3",
-            2,
-            &json!({"id": 3, "action": "search", "status": "failed",
-                    "params": {"query": "丙", "path": "src/context"}}),
-        );
-        insert_run_step(
-            &conn,
-            "run-i3",
-            3,
-            &json!({"id": 4, "action": "search", "status": "succeeded",
-                    "params": {"query": "丁", "path": "src/other"},
-                    "output": "{\"total_hits\":1}"}),
-        );
         let db = crate::db::DbState(Arc::new(Mutex::new(conn)));
-        let result = dispatch_search(
-            &db,
-            session,
-            &json!({"query": "戊", "kinds": ["history"], "path": "src/context"}),
-            None,
-        );
-        assert!(
-            !result.stdout.contains("检索 signpost"),
-            "未到第 6 次时不应提前附计数建议，实际: {}",
-            result.stdout
-        );
+        let result = dispatch_search(&db, session,
+            &json!({"query":"alpha_", "kinds":["code"], "path":path}), None);
+        assert!(result.success, "{}", result.stderr);
+        let data: Value = serde_json::from_str(&result.stdout).unwrap();
+        // 未指定 limit，五行命中仍只返回默认三条，并保留截断事实。
+        assert_eq!(data["total_hits"], 3);
+        assert_eq!(data["has_more"], true);
+        assert!(result.stdout.contains("被截断"));
+        assert!(!result.stdout.contains("检索 signpost"));
+        assert!(!result.stdout.contains("命中集中度提示"));
     }
 
     #[test]
@@ -855,7 +833,7 @@
         );
     }
 
-    fn seed_gate_file(temp_tag: &str, name: &str) -> (TempSearchDir, String) {
+    fn seed_search_file(temp_tag: &str, name: &str) -> (TempSearchDir, String) {
         let temp = TempSearchDir::new(temp_tag);
         let file = temp.0.join(name);
         std::fs::write(
@@ -863,10 +841,7 @@
             "fn alpha_one() {}\nfn alpha_two() {}\nfn alpha_three() {}\nfn alpha_four() {}\nfn alpha_five() {}\n",
         )
         .unwrap();
-        // 必须返回 canonical 路径：生产侧 resolved_root 一律 canonicalize 后
-        // 持久化，硬闸判定键同径归一；macOS 上 temp_dir 经 /var→/private/var
-        // 软链，若种子写未 canonical 的原始路径，闸键与步键对不上、硬闸静默
-        // 失效（本文件三个 gate 用例曾因此在本机全挂）。
+        // 与生产回执的 resolved_root 一致，包含临时目录为软链接的情形。
         let path = file
             .canonicalize()
             .unwrap_or_else(|_| file.clone())
@@ -897,8 +872,8 @@
     }
 
     #[test]
-    fn test_sixth_unread_file_search_is_advisory_and_keeps_results() {
-        let (_temp, file_str) = seed_gate_file("advice-six", "gate_target.rs");
+    fn sixth_file_search_keeps_results_without_advice() {
+        let (_temp, file_str) = seed_search_file("advice-six", "gate_target.rs");
         let conn = setup_index_db();
         let session = "sess-advice-six";
         seed_trace(&conn, session, "run-advice-six");
@@ -908,18 +883,17 @@
         let db = crate::db::DbState(Arc::new(Mutex::new(conn)));
         let result = dispatch_search(&db, session,
             &json!({"query":"alpha_one", "kinds":["code"], "path":file_str}), None);
-        assert!(result.success, "建议不得拒绝搜索: {}", result.stderr);
+        assert!(result.success, "检索失败: {}", result.stderr);
         assert_eq!(result.route, "retrieval");
         let data: Value = serde_json::from_str(&result.stdout).unwrap();
         assert!(data["total_hits"].as_u64().unwrap() > 0, "仍须返回真实命中");
-        assert!(result.stdout.contains("已执行 6 次非缓存检索"));
-        assert!(result.stdout.contains("本次检索已执行"));
+        assert!(!result.stdout.contains("读取建议"));
         assert!(!result.stdout.contains("检索通道已暂停"));
     }
 
     #[test]
-    fn test_meaningful_file_read_releases_search_gate() {
-        let (_temp, file_str) = seed_gate_file("gate-read", "gate_target.rs");
+    fn new_query_after_read_still_searches_file() {
+        let (_temp, file_str) = seed_search_file("gate-read", "gate_target.rs");
         let conn = setup_index_db();
         let session = "sess-gate-read";
         seed_trace(&conn, session, "run-g2");
@@ -951,8 +925,8 @@
     }
 
     #[test]
-    fn test_cached_search_hits_do_not_count_toward_gate() {
-        let (_temp, file_str) = seed_gate_file("gate-cache", "gate_target.rs");
+    fn cached_receipts_do_not_shadow_new_searches() {
+        let (_temp, file_str) = seed_search_file("gate-cache", "gate_target.rs");
         let conn = setup_index_db();
         let session = "sess-gate-cache";
         seed_trace(&conn, session, "run-g3");
@@ -987,13 +961,13 @@
             &json!({"query": "alpha_five", "kinds": ["code"], "path": file_str}),
             None,
         );
-        assert!(result.success, "去重回执不应计入建议计数: {}", result.stderr);
+        assert!(result.success, "已有缓存回执时新查询仍应执行: {}", result.stderr);
         assert_eq!(result.route, "retrieval");
     }
 
     #[test]
-    fn test_write_step_clears_unread_file_search_counts() {
-        let (_temp, file_str) = seed_gate_file("gate-write", "gate_target.rs");
+    fn write_invalidates_matching_file_search() {
+        let (_temp, file_str) = seed_search_file("gate-write", "gate_target.rs");
         let conn = setup_index_db();
         let session = "sess-gate-write";
         seed_trace(&conn, session, "run-g4");
@@ -1016,7 +990,7 @@
         let result = dispatch_search(
             &db,
             session,
-            &json!({"query": "alpha_four", "kinds": ["code"], "path": file_str}),
+            &json!({"query": "alpha_one", "kinds": ["code"], "path": file_str}),
             None,
         );
         assert!(result.success, "写步后应可正常搜索: {}", result.stderr);
@@ -1024,7 +998,7 @@
     }
 
     #[test]
-    fn test_search_gate_is_scoped_per_file_path() {
+    fn matching_query_in_another_file_is_not_a_cache_hit() {
         let temp = TempSearchDir::new("gate-scope");
         let file_a = temp.0.join("file_a.rs");
         let file_b = temp.0.join("file_b.rs");
@@ -1040,7 +1014,7 @@
         let conn = setup_index_db();
         let session = "sess-gate-scope";
         seed_trace(&conn, session, "run-g5");
-        for (seq, query) in ["alpha_one", "alpha_two", "alpha_three"]
+        for (seq, query) in ["alpha_one", "alpha_two", "alpha_four"]
             .iter()
             .enumerate()
         {
@@ -1053,13 +1027,13 @@
             &json!({"query": "alpha_four", "kinds": ["code"], "path": path_b}),
             None,
         );
-        assert!(result.success, "文件 B 的检索不应被文件 A 的计数拦截: {}", result.stderr);
+        assert!(result.success, "另一文件的缓存不能替代当前检索: {}", result.stderr);
         assert_eq!(result.route, "retrieval");
     }
 
     #[test]
-    fn test_search_advisory_fallback_scans_steps_json_without_blocking() {
-        let (_temp, file_str) = seed_gate_file("advice-fallback", "gate_target.rs");
+    fn legacy_snapshot_search_returns_hits_without_count_advice() {
+        let (_temp, file_str) = seed_search_file("advice-fallback", "gate_target.rs");
         let conn = setup_index_db();
         let session = "sess-advice-fallback";
         let steps: Vec<Value> = (0..6).map(|i| json!({
@@ -1074,12 +1048,16 @@
             &json!({"query":"alpha_one","kinds":["code"],"path":file_str}),None);
         assert!(result.success);
         assert_eq!(result.route,"retrieval");
-        assert!(result.stdout.contains("已执行 7 次非缓存检索"));
+        assert!(result.stdout.contains("alpha_one"));
+        assert!(!result.stdout.contains("读取建议"));
+        let cached = dispatch_search(&db, session,
+            &json!({"query":"prior_0","kinds":["code"],"path":file_str}),None);
+        assert!(cached.success && cached.stdout.contains("【检索去重】"));
     }
 
     #[test]
-    fn test_search_cache_remains_available_above_advisory_threshold() {
-        let (_temp, file_str) = seed_gate_file("advice-cache", "gate_target.rs");
+    fn repeated_file_search_can_reuse_cached_results() {
+        let (_temp, file_str) = seed_search_file("advice-cache", "gate_target.rs");
         let conn = setup_index_db();
         let session = "sess-advice-cache";
         seed_trace(&conn, session, "run-advice-cache");
@@ -1089,15 +1067,13 @@
         let db = crate::db::DbState(Arc::new(Mutex::new(conn)));
         let result = dispatch_search(&db,session,
             &json!({"query":"prior_0","kinds":["code"],"path":file_str}),None);
-        assert!(result.success, "建议不能挡住缓存: {}",result.stderr);
+        assert!(result.success, "应命中缓存: {}",result.stderr);
         assert!(result.stdout.contains("【检索去重】"));
     }
 
     #[test]
-    fn test_meaningful_read_resets_gate_across_path_aliases() {
-        // 回归：计数与复位都按 canonical 路径——检索用绝对路径、read 的
-        // params 写成 "/abs/./file" 别名，view.resolved_path 仍应复位计数。
-        let (_temp, file_str) = seed_gate_file("gate-alias", "gate_target.rs");
+    fn read_via_alias_preserves_search_cache() {
+        let (_temp, file_str) = seed_search_file("gate-alias", "gate_target.rs");
         let conn = setup_index_db();
         let session = "sess-gate-alias";
         seed_trace(&conn, session, "run-g8");
@@ -1123,47 +1099,19 @@
         let result = dispatch_search(
             &db,
             session,
-            &json!({"query": "alpha_four", "kinds": ["code"], "path": file_str}),
+            &json!({"query": "alpha_one", "kinds": ["code"], "path": file_str}),
             None,
         );
         assert!(
             result.success,
-            "read 的 canonical resolved_path 应复位别名路径的计数: {}",
+            "别名读取后检索失败: {}",
             result.stderr
         );
-        assert_eq!(result.route, "retrieval");
+        assert!(result.stdout.contains("【检索去重】"));
     }
-    #[test]
-    fn test_default_local_file_read_resets_index_and_fallback_count() {
-        let path = "/repo/AgentChatStream.vue";
-        let mut steps: Vec<Value> = (0..6).map(|i| json!({
-            "id":i,"action":"search","status":"succeeded",
-            "params":{"path":path,"query":format!("q{i}")},
-            "view":{"kind":"search","resolved_root":path}
-        })).collect();
-        steps.push(json!({"id":7,"tool":"local_file","action":"local_file","status":"succeeded",
-            "params":{"path":path,"start_line":440,"end_line":560},
-            "view":{"kind":"read","resolved_path":path}}));
-        assert!(is_meaningful_file_read_step(steps.last().unwrap()));
-        assert_eq!(count_unread_file_searches(&steps,path),0);
-        let mut idx = SessionSearchIndex {
-            run_id:"alias".into(),next_seq:0,searches:Vec::new(),last_write_seq:None,
-            path_counts:Default::default(),unread_file_search_counts:Default::default(),
-            last_accessed:std::time::Instant::now()
-        };
-        for (seq,step) in steps.iter().enumerate() { index_step(&mut idx,seq as i64,step); }
-        assert!(!idx.unread_file_search_counts.contains_key(path));
-        let mut failed = steps.last().unwrap().clone();
-        failed["status"] = json!("failed");
-        assert!(!is_meaningful_file_read_step(&failed));
-        let mut listed = steps.last().unwrap().clone();
-        listed["view"]["kind"] = json!("list");
-        assert!(!is_meaningful_file_read_step(&listed));
-    }
-
     #[test]
     fn test_fifth_search_has_no_count_advisory_and_later_searches_continue() {
-        let (_temp,file_str) = seed_gate_file("advice-boundary","gate_target.rs");
+        let (_temp,file_str) = seed_search_file("advice-boundary","gate_target.rs");
         let conn = setup_index_db();let session = "sess-advice-boundary";
         seed_trace(&conn,session,"run-advice-boundary");
         for seq in 0..4 {insert_succeeded_file_search(&conn,"run-advice-boundary",seq,&file_str,&format!("prior_{seq}"));}
@@ -1176,7 +1124,7 @@
             for seq in 4..9 {insert_succeeded_file_search(&conn,"run-advice-boundary",seq,&file_str,&format!("prior_{seq}"));}
         }
         let tenth = dispatch_search(&db,session,&params,None);
-        assert!(tenth.success);assert!(tenth.stdout.contains("已执行 10 次非缓存检索"));
+        assert!(tenth.success);assert_eq!(tenth.stdout, fifth.stdout);
         {
             let conn = db.0.lock().unwrap();
             insert_run_step(&conn,"run-advice-boundary",9,&json!({"tool":"local_file","action":"local_file",

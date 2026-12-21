@@ -237,7 +237,7 @@ async fn parallel_full_output_survives_persistence_pagination_and_search() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn parallel_recall_uses_visible_cursors_and_repeated_reads_point_to_saved_branches() {
+async fn parallel_recall_preserves_visible_cursors_and_latest_branch_handles() {
     use crate::agent::context::SandwichContext;
     let f = Fixture::new();
     let files = json!({"parallel":[
@@ -247,15 +247,23 @@ async fn parallel_recall_uses_visible_cursors_and_repeated_reads_point_to_saved_
     let mut first = f.execute(files.clone());
     let original = f.archive(&mut first);
     let mut ctx = SandwichContext::new("sys".into(), "goal".into());
-    ctx.context_window_tokens = 16_000;
+    ctx.route_limits = vec![(16_000, 4096)];
     let instruction = serde_json::from_value(files.clone()).unwrap();
     ctx.add_step(&instruction, &first.stdout, &original, 1);
     let mut second = f.execute(files);
     let second_id = f.archive(&mut second);
     ctx.add_step(&instruction, &second.stdout, &second_id, 2);
     let observed = ctx.turns_history.last().unwrap().content.as_str().unwrap();
-    assert!(observed.contains(&format!("output_id={original:?}, branch_id=\"whole\"")));
-    assert!(observed.contains(&format!("output_id={original:?}, branch_id=\"window\"")));
+    assert!(observed.contains(&second_id));
+    assert!(!observed.contains("已保存相同的读取结果"));
+    for branch in ["whole", "window"] {
+        assert!(observed.contains(&format!("\"branch_id\":\"{branch}\"")));
+        assert!(ctx.evidence_ledger.values().any(|entry| {
+            entry.branch_id.as_deref() == Some(branch)
+                && entry.output_id.as_ref() == Some(&second_id)
+                && entry.count == 2
+        }));
+    }
 
     let read = |offset| json!({"tool":"get_step_output","params":{
         "output_id":original,"branch_id":"whole","offset":offset,"limit":6000
@@ -265,7 +273,7 @@ async fn parallel_recall_uses_visible_cursors_and_repeated_reads_point_to_saved_
     assert!(result.success, "{}", result.stderr);
     let lookup_instruction = serde_json::from_value(lookup).unwrap();
     let mut ctx = SandwichContext::new("sys".into(), "goal".into());
-    ctx.context_window_tokens = 16_000;
+    ctx.route_limits = vec![(16_000, 4096)];
     ctx.add_step(&lookup_instruction, &result.stdout, "lookup-receipt", 3);
     let observed = ctx.turns_history.last().unwrap().content.as_str().unwrap();
     let mut pages = 0;

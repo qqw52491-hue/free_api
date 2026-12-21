@@ -161,87 +161,87 @@ pub struct HybridSummarizer<'a> {
     pub archive_budget: Option<usize>,
 }
 
-impl<'a> Summarizer for HybridSummarizer<'a> {
-    fn summarize(&self, messages: &[ChatMessage]) -> Result<String, String> {
-        self.render(messages, &RuleIndex::build(messages, &Default::default()), None)
+impl HybridSummarizer<'_> {
+    async fn semantic_summary(&self, messages: &[ChatMessage]) -> Option<String> {
+        let cfg = self.model_config?;
+        let msgs = summary_messages(
+            self.prefix.clone(), self.user_goal, messages, self.archive_budget.is_some(),
+        );
+        match generate_llm_summary(cfg, msgs, self.archive_budget).await {
+            Ok(summary) => Some(summary),
+            Err(e) => {
+                println!("⚠️ [Compaction Engine] LLM 摘要失败，降级至规则事实索引: {e}");
+                None
+            }
+        }
     }
 }
 
-impl HybridSummarizer<'_> {
-    fn render(&self, messages: &[ChatMessage], index: &RuleIndex, rollover_space: Option<usize>) -> Result<String, String> {
+struct ArchivePlan {
+    budget: ContextBudget,
+    current_tokens: usize,
+    protected_from_back: usize,
+    compact_count: usize,
+    projected: Vec<ChatMessage>,
+    available: usize,
+    archive_budget: Option<usize>,
+}
+
+impl ArchivePlan {
+    fn render(&self, index: &RuleIndex, llm_summary_opt: Option<String>) -> String {
         let rule_index = &index.text;
-
-        let mut llm_summary_opt: Option<String> = None;
-        if let Some(cfg) = self.model_config {
-            if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                let msgs = summary_messages(
-                    self.prefix.clone(), self.user_goal, messages, self.archive_budget.is_some(),
-                );
-                let llm_res = tokio::task::block_in_place(|| {
-                    handle.block_on(generate_llm_summary(cfg, msgs, self.archive_budget))
-                });
-                match llm_res {
-                    Ok(summary) => {
-                        println!(
-                            "🧠 [Compaction Engine] LLM 语义摘要生成成功 ({} 字符)",
-                            summary.chars().count()
-                        );
-                        llm_summary_opt = Some(summary);
-                    }
-                    Err(e) => {
-                        println!(
-                            "⚠️ [Compaction Engine] LLM 摘要失败，平滑降级至规则事实索引: {}",
-                            e
-                        );
-                    }
-                }
-            }
-        }
-
+        let messages = &self.projected;
+        let rollover_space = (self.archive_budget.is_none() && messages.iter().any(|m|
+            m.role == "user" && m.content.as_str().is_some_and(|s| s.starts_with("【历史早期执行归档卡片"))
+        )).then_some(self.available);
         // Repeated compaction may accumulate more references than a smaller
         // preset can show. Only shorten the card, keep all IDs in the checkpoint.
         let overflow = rollover_space.filter(|space| {
             conservative_token_estimate(rule_index) > *space
         });
         if let Some(tokens) = self.archive_budget.or(overflow) {
-            return Ok(archive_body(messages, index, llm_summary_opt.as_deref(), tokens));
+            return archive_body(messages, index, llm_summary_opt.as_deref(), tokens);
         }
 
         if let Some(llm_summary) = llm_summary_opt {
-            Ok(format!(
+            format!(
                 "### 🤖 AI 任务推进与状态摘要\n{}\n\n### 📋 历史线索索引（工具回执按 output_id 回查；摘要不是已核实事实）\n{}",
                 llm_summary.trim(),
                 rule_index.trim()
-            ))
+            )
         } else {
-            Ok(archive::previous_summary(messages).map_or_else(|| rule_index.clone(), |prev|
-                format!("{}{}{}\n\n### 📋 历史线索索引\n{rule_index}",archive::HEADING,archive::PREVIOUS,prev)))
+            archive::previous_summary(messages).map_or_else(|| rule_index.clone(), |prev|
+                format!("{}{}{}\n\n### 📋 历史线索索引\n{rule_index}",archive::HEADING,archive::PREVIOUS,prev))
         }
     }
 }
 
+fn message_tokens(messages: &[ChatMessage]) -> usize {
+    messages.iter().map(|m| match &m.content {
+        serde_json::Value::String(s) => conservative_token_estimate(s),
+        other => conservative_token_estimate(&other.to_string()),
+    }).sum()
+}
+
 impl SandwichContext {
-    /// 计算当前属于历史的有效 Token 估算量（采用悲观防御型 Token 计量）
     pub fn history_estimated_tokens(&self) -> usize {
-        crate::agent::attachment_vision::project_history(self)
-            .iter()
-            .map(|m| match &m.content {
-                serde_json::Value::String(s) => conservative_token_estimate(s),
-                other => conservative_token_estimate(&other.to_string()),
-            })
-            .sum()
+        message_tokens(self.visible_history(&crate::agent::attachment_vision::project_history(self)))
     }
 
-    /// 动态计算当前会话的安全预算（顶层 System 提示词 100% 静态锁死）
     pub fn current_budget(&self) -> ContextBudget {
-        let static_prefix_tokens = conservative_token_estimate(&self.system_prompt)
-            + conservative_token_estimate(&self.active_role_context);
-        ContextBudget::derive_with_config(
-            self.context_window_tokens,
-            ContextBudget::DEFAULT_MAX_OUTPUT_TOKENS,
-            static_prefix_tokens,
-            &self.budget_config,
-        )
+        self.budget_for_route(None)
+    }
+
+    fn budget_for_route(&self, route: Option<(usize, usize)>) -> ContextBudget {
+        let prefix = message_tokens(&self.static_messages());
+        let tail = message_tokens(&self.tail_messages(self.visible_history(&self.turns_history)));
+        let derive = |window, output| {
+            ContextBudget::with_state(window, output, prefix, tail, &self.budget_config)
+        };
+        self.route_limits.iter().copied().chain(route).map(|(window, output)| derive(window, output))
+            .min_by_key(|b| b.max_allowed_history_tokens)
+            .unwrap_or_else(|| derive(self.context_window_tokens, self.compaction_model_config
+                .as_ref().map_or(0, |cfg| cfg.request_output_limit(""))))
     }
 
     /// 历史超过预算低水位且旧回执能腾出足够空间时，批量写入节选。
@@ -258,8 +258,8 @@ impl SandwichContext {
             self.last_reported_history_estimate_tokens,
         ) {
             (Some(real_total), Some(history_at_request)) => real_total
-                .saturating_sub(budget.static_prefix_tokens)
-                .saturating_sub(budget.tail_state_tokens)
+                .saturating_sub(self.last_reported_fixed_tokens.unwrap_or_else(||
+                    budget.static_prefix_tokens.saturating_add(budget.tail_state_tokens)))
                 .saturating_add(current_tokens.saturating_sub(history_at_request)),
             _ => current_tokens,
         };
@@ -344,29 +344,53 @@ impl SandwichContext {
         // 缩短历史后，旧请求用量不再能作为高水位基线。下一次完整模型请求会重新校准。
         self.last_reported_prompt_tokens = None;
         self.last_reported_history_estimate_tokens = None;
+        self.last_reported_fixed_tokens = None;
     }
 
-    /// 低水位以上按批节选旧回执。超过高水位后优先保留近期轮次，
-    /// 长程模式继续归档到低水位附近，其他模式沿用节选后低于高水位即停止的策略。
+    /// 同步写入与恢复只做离线压缩。启用模型时统一在下一次请求前异步处理。
     pub fn maybe_compact_history(&mut self) {
+        if self.compaction_model_config.is_none() {
+            if let Some(plan) = self.prepare_archive(None) {
+                self.finish_archive(plan, None);
+            }
+        }
+    }
+
+    pub(crate) async fn compact_before_request(&mut self, route: Option<(usize, usize)>) {
+        let Some(plan) = self.prepare_archive(route) else { return };
+        let summarizer = HybridSummarizer {
+            model_config: self.compaction_model_config.as_ref(),
+            prefix: self.static_messages(),
+            user_goal: &self.user_goal,
+            archive_budget: plan.archive_budget,
+        };
+        // 等待期间保留历史。取消请求时不会留下已 drain、未写回归档卡的半成品。
+        let summary = summarizer.semantic_summary(&plan.projected).await;
+        self.finish_archive(plan, summary);
+    }
+
+    fn prepare_archive(&mut self, route: Option<(usize, usize)>) -> Option<ArchivePlan> {
         // 新附件先完成一次观察/失败落账，避免 base64 体积触发归档后无图可看。
         if crate::agent::attachment_vision::has_unobserved_images(self) {
-            return;
+            return None;
         }
-        let budget = self.current_budget();
+        let budget = self.budget_for_route(route);
         let mut current_tokens = self.history_estimated_tokens();
 
         // 真实校准（缓存友好）：本地保守估算会对中文、JSON 与代码高估，
         // 因而不应在低真实占用时提前脱水、打断稳定前缀缓存。服务端返回的
         // 完整 prompt 已含静态前缀、尾部和请求时历史；只叠加该请求之后
-        // 新追加历史的正向保守增量。缺少任一同源快照时回退到本地安全估算。
+        // 新追加历史及静态区、尾部的正向保守增量。缺少任一同源快照时回退到本地安全估算。
         let calibrated_prompt_tokens = match (
             self.last_reported_prompt_tokens
                 .filter(|tokens| *tokens > 0),
             self.last_reported_history_estimate_tokens,
         ) {
             (Some(real_total), Some(history_at_request)) => {
-                Some(real_total.saturating_add(current_tokens.saturating_sub(history_at_request)))
+                let fixed = budget.static_prefix_tokens.saturating_add(budget.tail_state_tokens);
+                let growth = fixed.saturating_sub(self.last_reported_fixed_tokens.unwrap_or(fixed));
+                Some(real_total.saturating_add(growth)
+                    .saturating_add(current_tokens.saturating_sub(history_at_request)))
             }
             _ => None,
         };
@@ -382,11 +406,8 @@ impl SandwichContext {
         // 仅省流和极速仍可批量节选；长程模式保留已发送的历史前缀。
         if !reached_high_watermark {
             self.maybe_dehydrate_low_watermark(&budget, current_tokens);
-            return;
+            return None;
         }
-        // 压缩即将改写历史：模型对旧读取内容的记忆随之失效，读取台账清零使重读重新合法
-        self.read_ledger.clear();
-
         // ── 0. 先做一次性脱水定型：把保护区之外的历史消息就地替换为证据句柄 ──
         // 高水位保护优先，直接处理旧输出，不受提前节选的批量阈值和滞后步距限制。
         let compact_to_low = self.budget_config.compact_to_low_watermark;
@@ -424,16 +445,17 @@ impl SandwichContext {
         } else {
             budget.high_watermark_tokens
         };
+        if tokens_after_dehydrate != current_tokens {
+            // 即使随后的摘要被中断，已完成的节选也不能继续使用旧用量。
+            self.invalidate_history_calibration();
+        }
         if tokens_after_dehydrate <= stop_at {
-            if tokens_after_dehydrate != current_tokens {
-                self.invalidate_history_calibration();
-            }
             self.defer_dehydration_until_history_grows(tokens_after_dehydrate);
             println!(
                 "🧊 [Dehydration] 保护区外 {} 条历史消息已一次性脱水定型（~{} → ~{} tokens），无需归档压缩",
                 dehydrate_limit, current_tokens, tokens_after_dehydrate
             );
-            return;
+            return None;
         }
         current_tokens = tokens_after_dehydrate;
 
@@ -479,7 +501,7 @@ impl SandwichContext {
         {
             if compact_to_low
                 && compact_count == dehydrate_limit
-                && back_tokens < budget.high_watermark_tokens
+                && (budget.high_watermark_tokens == 0 || back_tokens < budget.high_watermark_tokens)
             {
                 // 连续 user 消息无须配对。只在保护区从工具回执开始时留住它的调用。
                 if compact_count > 0 && self.turns_history[compact_count - 1].role == "assistant" {
@@ -490,36 +512,32 @@ impl SandwichContext {
             }
         }
 
-        if compact_count == 0 {
-            return;
+        // 耗尽预算时仅重写一张旧卡无法腾出空间，避免重复调用摘要。
+        if compact_count == 0 || (budget.high_watermark_tokens == 0
+            && compact_count == 1
+            && self.turns_history[0].role == "user"
+            && self.turns_history[0].content.as_str().is_some_and(|s| s.starts_with("【历史早期执行归档卡片")))
+        {
+            return None;
         }
 
-        // 单次 drain：O(n) 一次完成，头部一次性切除
-        let to_compact: Vec<ChatMessage> = self.turns_history.drain(0..compact_count).collect();
-        self.invalidate_history_calibration();
-
-        // 压缩只能归档历史，不能把历史目标重新写回当前任务。
-        // 保留压缩前的锚点供摘要请求使用；仅在归档边界刷新后续 M1。
-        // 按实际留下的整轮消息计算余额，给卡片头尾留空间。
-        let available = budget.low_watermark_tokens.saturating_sub(self.history_estimated_tokens())
+        let remaining = message_tokens(&projected_history[compact_count..]);
+        let available = budget.low_watermark_tokens.saturating_sub(remaining)
             .saturating_sub(160).max(128);
-        let archive_budget = compact_to_low.then_some(available);
+        let projected = projected_history.into_iter().take(compact_count).collect();
+        Some(ArchivePlan {
+            budget, current_tokens, protected_from_back, compact_count, projected, available,
+            archive_budget: compact_to_low.then_some(available),
+        })
+    }
 
-        // ── 4. 使用双层混合总结器进行安全归档 ──
-        let summarizer = HybridSummarizer {
-            model_config: self.compaction_model_config.as_ref(),
-            prefix: self.static_messages(),
-            user_goal: &self.user_goal,
-            archive_budget,
-        };
-        let projected = crate::agent::attachment_vision::project_messages(self, &to_compact);
-        let index = RuleIndex::build(&projected, &self.receipt_refs);
-        let rollover_space = (!compact_to_low && projected.iter().any(|m|
-            m.role == "user" && m.content.as_str().is_some_and(|s| s.starts_with("【历史早期执行归档卡片"))
-        )).then_some(available);
-        let archive_text = summarizer.render(&projected, &index, rollover_space)
-            .unwrap_or_else(|_| "- [历史执行记录已安全落盘 SQLite]".to_string());
-
+    fn finish_archive(&mut self, plan: ArchivePlan, summary: Option<String>) {
+        let index = RuleIndex::build(&plan.projected, &self.receipt_refs);
+        let archive_text = plan.render(&index, summary);
+        let ArchivePlan { budget, current_tokens, protected_from_back, compact_count, .. } = plan;
+        let compact_to_low = plan.archive_budget.is_some();
+        let to_compact: Vec<_> = self.turns_history.drain(..compact_count).collect();
+        self.invalidate_history_calibration();
         self.receipt_refs.forget(&to_compact);
         self.user_goal = self.effective_goal().to_string();
         if !archive_text.is_empty() {

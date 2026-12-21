@@ -17,27 +17,25 @@ fn repeated_reads_and_a_formerly_missing_file_reach_the_native_dispatcher() {
     assert!(!first.success);
     context.record_failed_attempt(1, read.get_tool(), read.get_action(), &read.get_params(),
         "ENOENT: no such file or directory".into(), Some("old-output".into()));
+    context.budget_config.state_card_level = crate::agent::context::budget::StateCardLevel::Full;
+    let prompt = serde_json::to_string(&context.assemble_messages()).unwrap();
+    assert!(prompt.contains("【历史失败记录】") && prompt.contains("old-output"));
+    assert!(prompt.contains("按当前条件决定是否用相同参数重试"));
+    assert!(!prompt.contains("绝对禁止在相同参数下重复重试"));
     // 条件变化而参数不变：历史错误不能代替本次现场判断。
     std::fs::write(workspace.join("report.txt"), "CURRENT-CONTENT").unwrap();
     for _ in 0..5 {
-        record_dispatch_advice(&mut context, &read, &workspace);
         let result = run_agent_step(&fixture.db, session, &read, &registry, Some(&workspace));
         assert!(result.success, "{}", result.stderr);
         assert!(result.stdout.contains("CURRENT-CONTENT"));
     }
-    let history = serde_json::to_string(&context.turns_history).unwrap();
-    assert!(history.contains("历史同参失败提示"));
-    assert_eq!(history.matches("重复读取提示").count(), 1, "只提示一次，读取继续执行");
-    assert!(!history.contains("如需重读请先修改文件"));
-    assert!(history.contains("无需先修改文件"));
 
-    // 当前事实边界仍成立：提示不能把越界读取或参数缺失变成成功。
+    // 实际路径权限与参数检查仍然生效。
     let outside = fixture.root.join("outside.txt");
     std::fs::write(&outside, "PRIVATE-OUTSIDE").unwrap();
     let outside_read: AgentInstruction = serde_json::from_value(json!({
         "tool":"local_file", "params":{"action":"read","path":outside}
     })).unwrap();
-    record_dispatch_advice(&mut context, &outside_read, &workspace);
     let denied = run_agent_step(&fixture.db, session, &outside_read, &registry, Some(&workspace));
     assert!(!denied.success);
     assert!(!denied.stdout.contains("PRIVATE-OUTSIDE"));

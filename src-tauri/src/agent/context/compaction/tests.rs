@@ -35,7 +35,47 @@ fn prompt_upgrade_waits_for_real_archive_across_resume_and_new_turns() {
     assert!(next.next_epoch_system_prompt.is_none());
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+fn summary_model(url: String) -> ModelConfig {
+    ModelConfig {
+        model_id: "summary".into(), platform_name: "local-test".into(),
+        base_url: url, api_key: "test".into(), model_name: "summary".into(),
+        max_tokens: 8192, temperature: 0.3, context_window: 1_000_000,
+        is_ollama: false, is_lmstudio: false, provider_capabilities: "{}".into(),
+        timeout_secs: 10, routing: Default::default(), requires_alternating_roles: 0,
+    }
+}
+
+#[tokio::test]
+async fn cancelling_summary_during_http_wait_keeps_history_for_retry() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let mut ctx = SandwichContext::new("SYS".into(), "Goal".into());
+    ctx.compaction_model_config = Some(summary_model(url));
+    for step in 0..30 {
+        ctx.turns_history.push(ChatMessage {
+            role: "assistant".into(),
+            content: json!(format!("{step} {}", "x".repeat(2000))),
+        });
+    }
+    let history = ctx.turns_history.clone();
+    let route = Some((24_000, 8192));
+    assert!(ctx.history_estimated_tokens() < ctx.current_budget().high_watermark_tokens);
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::select! {
+            _ = ctx.compact_before_request(route) => panic!("未等待摘要响应"),
+            result = listener.accept() => { result.unwrap(); }
+        }
+    }).await.unwrap();
+    assert_eq!(ctx.turns_history, history);
+    drop(listener);
+    // 端点已关闭，下一次异步请求应降级到规则归档。
+    ctx.compact_before_request(route).await;
+    assert!(ctx.turns_history.len() < history.len());
+    assert_eq!(ctx.turns_history[0].role, "user");
+    assert!(ctx.turns_history[0].content.as_str().unwrap().starts_with("【历史早期执行归档"));
+}
+
+#[tokio::test]
 async fn long_archive_uses_detailed_summary_with_stable_prefix_and_bounded_index() {
     use axum::{routing::post, Json, Router};
     use serde_json::Value;
@@ -55,13 +95,7 @@ async fn long_archive_uses_detailed_summary_with_stable_prefix_and_bounded_index
     ctx.context_window_tokens = 1_000_000;
     ctx.active_role_context = "执行角色".into();
     ctx.project_resource_manifest = Some("项目资源清单".into());
-    ctx.compaction_model_config = Some(ModelConfig {
-        model_id: "summary".into(), platform_name: "local-test".into(),
-        base_url: url, api_key: "test".into(), model_name: "summary".into(),
-        max_tokens: 8192, temperature: 0.3, context_window: 1_000_000,
-        is_ollama: false, is_lmstudio: false, provider_capabilities: "{}".into(),
-        timeout_secs: 10, routing: Default::default(), requires_alternating_roles: 0,
-    });
+    ctx.compaction_model_config = Some(summary_model(url));
     for i in 0..300 {
         ctx.turns_history.push(ChatMessage {
             role: "assistant".into(),
@@ -72,6 +106,8 @@ async fn long_archive_uses_detailed_summary_with_stable_prefix_and_bounded_index
     let recent = ctx.turns_history[556..].to_vec();
     let prefix = ctx.assemble_messages();
     ctx.maybe_compact_history();
+    assert!(rx.try_recv().is_err());
+    ctx.compact_before_request(None).await;
     let request = rx.try_recv().unwrap();
     assert!(rx.try_recv().is_err());
     server.abort();
@@ -370,8 +406,8 @@ fn test_rule_based_summarizer_never_fails() {
     assert!(summary.contains("output_id=89a7"));
 }
 
-#[test]
-fn test_hybrid_summarizer_falls_back_gracefully() {
+#[tokio::test]
+async fn test_hybrid_summarizer_falls_back_gracefully() {
     let summarizer = HybridSummarizer {
         model_config: None,
         prefix: vec![],
@@ -389,7 +425,10 @@ fn test_hybrid_summarizer_falls_back_gracefully() {
         },
     ];
 
-    let summary = summarizer.summarize(&messages).unwrap();
+    let index = RuleIndex::build(&messages, &Default::default());
+    let semantic = summarizer.semantic_summary(&messages).await;
+    assert!(semantic.is_none());
+    let summary = offline_plan(messages, 1200).render(&index, semantic);
     assert!(summary.contains("remote-hub"));
     assert!(summary.contains("output_id=c8db17f5"));
 }
@@ -397,7 +436,7 @@ fn test_hybrid_summarizer_falls_back_gracefully() {
 #[test]
 fn test_compaction_uses_current_goal_without_replaying_archived_goal() {
     let mut ctx = SandwichContext::new("SYS".to_string(), "初始目标：审计项目依赖".to_string());
-    ctx.context_window_tokens = 8000;
+    ctx.route_limits = vec![(8000, 4096)];
 
     let big = "X".repeat(400);
     for i in 0..40 {
@@ -435,7 +474,7 @@ fn test_compaction_uses_current_goal_without_replaying_archived_goal() {
 #[test]
 fn compaction_does_not_promote_summary_bullets_to_memories() {
     let mut ctx = SandwichContext::new("SYS".into(), "Goal".into());
-    ctx.context_window_tokens = 8000;
+    ctx.route_limits = vec![(8000, 4096)];
     ctx.memories.insert("explicit".into(), "明确保存的记忆".into());
     for _ in 0..60 {
         ctx.turns_history.push(ChatMessage {
@@ -468,7 +507,7 @@ fn rule_fallback_retains_observations_after_dehydration_with_a_bounded_index() {
 fn compaction_keeps_archive_references_and_legacy_goal_fallback() {
     let mut ctx = SandwichContext::new("SYS".into(), "旧检查点锚点".into());
     ctx.current_goal.clear(); // 旧 checkpoint 无 current_goal，仍回退既有锚点。
-    ctx.context_window_tokens = 8000;
+    ctx.route_limits = vec![(8000, 4096)];
     for i in 0..60 {
         ctx.turns_history.push(ChatMessage {
             role: "assistant".into(),
@@ -491,7 +530,7 @@ fn compaction_keeps_archive_references_and_legacy_goal_fallback() {
 #[test]
 fn test_compaction_drain_aligns_and_reduces_tokens() {
     let mut ctx = SandwichContext::new("SYS".to_string(), "Goal".to_string());
-    ctx.context_window_tokens = 8000;
+    ctx.route_limits = vec![(8000, 4096)];
 
     // 模拟多轮对话：大输出带 output_id（可被脱水定型）
     let big_payload = "Data content line with information.\n".repeat(40);
@@ -672,7 +711,7 @@ fn zero_usage_falls_back_to_conservative_history_estimate() {
 #[test]
 fn test_compaction_drains_when_dehydration_is_insufficient() {
     let mut ctx = SandwichContext::new("SYS".to_string(), "Goal".to_string());
-    ctx.context_window_tokens = 8000;
+    ctx.route_limits = vec![(8000, 4096)];
 
     // 不可脱水的重型纯文本（无 output_id 标记）：脱水无法缩小，
     // 必须走归档切除 + 摘要卡路径。
@@ -704,7 +743,7 @@ fn test_compaction_drains_when_dehydration_is_insufficient() {
 #[test]
 fn test_pairing_invariant_never_broken_by_compaction() {
     let mut ctx = SandwichContext::new("SYS".to_string(), "Goal".to_string());
-    ctx.context_window_tokens = 8000;
+    ctx.route_limits = vec![(8000, 4096)];
 
     for i in 1..=8 {
         ctx.turns_history.push(ChatMessage {
@@ -777,7 +816,7 @@ fn test_prompt_prefix_byte_stability_across_steps() {
 #[test]
 fn test_sample_output_token_cap_strict_invariant() {
     let mut ctx = SandwichContext::new("SYS".to_string(), "Goal".to_string());
-    ctx.context_window_tokens = 16000;
+    ctx.route_limits = vec![(16000, 4096)];
 
     let instruction = crate::agent::types::AgentInstruction {
         tool: Some("exec".to_string()),
@@ -820,7 +859,7 @@ fn test_sample_output_token_cap_strict_invariant() {
 #[test]
 fn test_long_running_fuzz_never_overflows_and_watermark_gap() {
     let mut ctx = SandwichContext::new("SYS".to_string(), "Goal".to_string());
-    ctx.context_window_tokens = 8000; // 较小窗口，测试高频压缩与边界稳定性
+    ctx.route_limits = vec![(8000, 4096)]; // 较小窗口，测试高频压缩与边界稳定性
 
     let instruction = crate::agent::types::AgentInstruction {
         tool: Some("bash".to_string()),
@@ -983,14 +1022,20 @@ fn structured_receipts_survive_compaction_resume_and_recompaction_without_changi
     }
 }
 
+fn offline_plan(projected: Vec<ChatMessage>, available: usize) -> ArchivePlan {
+    ArchivePlan {
+        budget: ContextBudget::derive(32000, 4096, 0),
+        current_tokens: message_tokens(&projected),
+        protected_from_back: 0,
+        compact_count: projected.len(),
+        projected,
+        available,
+        archive_budget: None,
+    }
+}
+
 #[test]
 fn repeated_small_preset_compaction_pages_old_ids_without_inflating_the_prompt() {
-    let cfg = HybridSummarizer {
-        model_config: None,
-        prefix: Vec::new(),
-        user_goal: "继续",
-        archive_budget: None,
-    };
     let mut refs = super::super::receipt_refs::ReceiptRefs::default();
     let first="【历史早期执行归档卡片 #1】\n### 🤖 AI 任务推进与状态摘要\n用户选择保留原配置。\n\n### 📋 历史线索索引";
     let ids = (0..1500)
@@ -1005,8 +1050,70 @@ fn repeated_small_preset_compaction_pages_old_ids_without_inflating_the_prompt()
         tool_receipt("latest", "done"),
     ];
     let index = RuleIndex::build(&messages, &refs);
-    let text = cfg.render(&messages, &index, Some(1200)).unwrap();
+    let text = offline_plan(messages.to_vec(), 1200).render(&index, None);
     assert!(conservative_token_estimate(&text) <= 1200);
     assert!(text.contains("用户选择保留原配置") && text.contains("output_id=latest)"));
     assert!(index.ids.starts_with(&ids));
+}
+
+#[test]
+fn rendered_budget_counts_goal_manifest_and_dynamic_tail_once() {
+    let goal = "核对输出".repeat(750);
+    let mut ctx = SandwichContext::new("SYS".into(), goal.clone());
+    ctx.project_resource_manifest = Some("资源目录".repeat(600));
+    ctx.active_role_context = "ROLE".into();
+    ctx.turns_history = vec![
+        ChatMessage { role: "user".into(), content: json!(goal) },
+        tool_receipt("latest", "ok"),
+    ];
+    ctx.route_limits = vec![(32_000, 4096), (40_000, 16_384)];
+    let before = ctx.current_budget();
+    ctx.path_scope_pointer = Some("路径速记".repeat(650));
+    let after = ctx.current_budget();
+    let sent = ctx.assemble_messages();
+    assert_eq!(after.static_prefix_tokens, message_tokens(&sent[..2]));
+    assert_eq!(after.tail_state_tokens, message_tokens(&sent[3..]));
+    assert!(after.tail_state_tokens > 1000);
+    assert_eq!(after.static_prefix_tokens + after.tail_state_tokens + ctx.history_estimated_tokens(),
+        message_tokens(&sent));
+    assert_eq!((after.context_window_tokens, after.max_output_tokens), (40_000, 16_384));
+    assert_eq!(after.max_allowed_history_tokens,
+        40_000 - 4000 - 16_384 - after.static_prefix_tokens - after.tail_state_tokens);
+    assert_eq!(before.max_allowed_history_tokens - after.max_allowed_history_tokens,
+        after.tail_state_tokens - before.tail_state_tokens);
+    ctx.route_limits.reverse();
+    assert_eq!(ctx.current_budget(), after);
+}
+
+#[test]
+fn exhausted_model_window_never_grants_fictitious_history_space() {
+    let default = ContextBudget::derive(8000, 0, 100);
+    assert_eq!(default.max_output_tokens, crate::llm::DEFAULT_MODEL_MAX_TOKENS as usize);
+    assert_eq!(default.max_allowed_history_tokens, 0);
+    assert_eq!(default.high_watermark_tokens, 0);
+    assert_eq!(ContextBudget::derive(8000, 4096, 2000).max_allowed_history_tokens, 104);
+    assert_eq!(ContextBudget::derive(8000, usize::MAX, 2000).max_allowed_history_tokens, 0);
+}
+
+#[test]
+fn growing_tail_after_calibrated_request_triggers_archive_after_restore() {
+    use crate::agent::checkpoint::DurableAgentContext;
+    let mut ctx = SandwichContext::new("SYS".into(), "Goal".into());
+    ctx.context_window_tokens = 32_000;
+    for _ in 0..24 {
+        ctx.turns_history.push(ChatMessage { role: "assistant".into(), content: json!("x".repeat(1000)) });
+    }
+    let initial = ctx.current_budget();
+    let fixed = initial.static_prefix_tokens + initial.tail_state_tokens;
+    ctx.last_reported_fixed_tokens = Some(fixed);
+    ctx.last_reported_prompt_tokens = Some(fixed + initial.high_watermark_tokens - 500);
+    ctx.last_reported_history_estimate_tokens = Some(ctx.history_estimated_tokens());
+    let mut resumed = SandwichContext::new("SYS".into(), "Goal".into());
+    resumed.context_window_tokens = ctx.context_window_tokens;
+    DurableAgentContext::capture(&ctx).restore_into(&mut resumed);
+    assert_eq!(resumed.last_reported_fixed_tokens, Some(fixed));
+    resumed.path_scope_pointer = Some("变化".repeat(1500));
+    resumed.maybe_compact_history();
+    assert!(resumed.turns_history[0].content.as_str().unwrap().starts_with("【历史早期执行归档"));
+    assert_eq!(resumed.last_reported_fixed_tokens, None);
 }

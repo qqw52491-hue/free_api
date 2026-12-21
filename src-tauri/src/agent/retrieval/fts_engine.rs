@@ -226,11 +226,13 @@ fn search_history_short_like(
     since_step: Option<usize>,
     limit: usize,
 ) -> Result<Vec<SearchHit>, String> {
-    let like_pattern = format!("%{}%", clean_query);
+    // 与长查询的字面子串语义一致。先转义 ESCAPE 字符自身。
+    let literal = clean_query.replace('!', "!!").replace('%', "!%").replace('_', "!_");
+    let like_pattern = format!("%{literal}%");
     let mut sql = String::from(
         "SELECT output_id, step_id, tool, action, outcome, content
          FROM agent_step_logs_fts
-         WHERE (content LIKE ?1 OR action LIKE ?1 OR tool LIKE ?1)",
+         WHERE (content LIKE ?1 ESCAPE '!' OR action LIKE ?1 ESCAPE '!' OR tool LIKE ?1 ESCAPE '!')",
     );
 
     let mut params_vec: Vec<rusqlite::types::Value> = vec![like_pattern.into()];

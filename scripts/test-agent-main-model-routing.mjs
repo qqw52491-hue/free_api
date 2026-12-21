@@ -63,6 +63,24 @@ await withAgentBrowser({ entry }, async ({ call, evaluate, waitFor }) => {
     })()`);
 
     await waitFor(`${element(chipName)}?.textContent.trim() === '已有模型'`, 'initial model defaults');
+    const budgetChip = '.agent-panel-frame .budget-chip';
+    const selectedCard = '.budget-dropdown-menu .budget-menu-header:nth-of-type(2) ~ .budget-menu-item.selected';
+    const openCards = async () => {
+        await click(budgetChip);
+        await waitFor(`!!${element(selectedCard)}`, 'selected state card');
+    };
+    assert.equal((await stored()).state_card_level, 'minimal');
+    await openCards();
+    assert.equal(await text(`${selectedCard} strong`), '精简');
+    for (const [label, level] of [['全量', 'full'], ['极简', 'off'], ['跟随模式', 'auto']]) {
+        await evaluate(`Array.from(document.querySelectorAll('.budget-dropdown-menu button')).find(b => b.querySelector('strong')?.textContent.trim() === '${label}').click()`);
+        assert.equal((await stored()).state_card_level, level);
+        await evaluate('fixture.beforeCardReload = true');
+        await call('Page.reload');
+        await waitFor(`window.fixture && !fixture.beforeCardReload && ${element(chipName)}?.textContent.trim() === '已有模型'`, 'reload card preference');
+        await openCards();
+        assert.equal(await text(`${selectedCard} strong`), label);
+    }
     await evaluate(`(() => {
         localStorage.setItem(${JSON.stringify(storageKey)}, JSON.stringify({
             pro_reasoning_effort: 'max', flash_reasoning_effort: 'none', state_card_level: 'minimal',

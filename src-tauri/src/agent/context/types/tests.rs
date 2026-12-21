@@ -54,40 +54,36 @@
         assert!(!restored_ctx.has_tool_manual("remote-hub/search_code"));
     }
     #[test]
-    fn repeated_deterministic_failure_blocks_same_parameters_but_not_transient_or_changed_calls() {
-        let mut ctx = SandwichContext::new("sys".to_string(), "goal".to_string());
-        let params = json!({"path": "/missing/project"});
-        ctx.record_failed_attempt(
-            1,
-            "remote-hub/list_directory".to_string(),
-            "list_directory".to_string(),
-            &params,
-            "ENOENT: no such file or directory".to_string(),
-            Some("out-1".to_string()),
-        );
-        assert!(ctx
-            .repeated_failure_notice("remote-hub/list_directory", "list_directory", &params)
-            .is_some());
-        assert!(ctx
-            .repeated_failure_notice(
-                "remote-hub/list_directory",
-                "list_directory",
-                &json!({"path": "/different/project"}),
-            )
-            .is_none());
-
-        let transient = json!({"query": "retry me"});
-        ctx.record_failed_attempt(
-            2,
-            "web_search".to_string(),
-            "search".to_string(),
-            &transient,
-            "HTTP 429 rate limit".to_string(),
-            None,
-        );
-        assert!(ctx
-            .repeated_failure_notice("web_search", "search", &transient)
-            .is_none());
+    fn retry_history_keeps_one_action_and_one_failure_per_attempt() {
+        let mut ctx = SandwichContext::new("sys".into(), "goal".into());
+        let batch: AgentInstruction = serde_json::from_value(json!({
+            "parallel": [
+                {"tool":"local_file","params":{"action":"read","path":"ok.rs"}},
+                {"tool":"local_file","params":{"action":"read","path":"missing.rs"}}
+            ]
+        })).unwrap();
+        let read: AgentInstruction = serde_json::from_value(json!({
+            "tool":"local_file","params":{"action":"read","path":"next.rs"}
+        })).unwrap();
+        ctx.add_retry_failure(&batch, "部分失败\noutput_id: out-1", "out-1");
+        ctx.add_retry_failure(&read, "ENOENT\noutput_id: out-2", "out-2");
+        ctx.add_step(&read, "❌ Permission denied", "out-3", 1);
+        assert_eq!(ctx.turns_history.len(), 6);
+        for (i, pair) in ctx.turns_history.chunks_exact(2).enumerate() {
+            assert_eq!(pair[0].role, "assistant");
+            let action: Value = serde_json::from_str(pair[0].content.as_str().unwrap()).unwrap();
+            if i == 0 {
+                assert_eq!(action["parallel"].as_array().unwrap().len(), 2);
+            } else {
+                assert_eq!(action["tool"], "local_file");
+            }
+            assert_eq!(pair[1].role, "user");
+            let receipt = pair[1].content.as_str().unwrap();
+            let id = format!("out-{}", i + 1);
+            assert!(receipt.contains(&id));
+            assert_eq!(ctx.receipt_refs.get(receipt).unwrap(), &[id]);
+            assert!(receipt.contains(["部分失败", "ENOENT", "Permission denied"][i]));
+        }
     }
 
     #[test]
