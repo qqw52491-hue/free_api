@@ -270,9 +270,6 @@
   html[data-theme] .app-main-content {
     transition: background-color .16s ease;
   }
-  html[data-theme] .app-sidebar {
-    transition: background-color .18s ease, width .18s ease, flex-basis .18s ease;
-  }
 
   html[data-theme] .manus-agent-shell,
   html[data-theme] .manus-chat-header,

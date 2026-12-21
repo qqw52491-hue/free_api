@@ -28,10 +28,10 @@
                 </div>
                 <button
                     v-if="!sidebarCollapsed"
-                    class="brand-toggle-btn"
+                    class="brand-toggle-btn" aria-expanded="true"
                     type="button"
                     title="收起侧栏"
-                    @click="sidebarCollapsed = true"
+                    @click="toggleSidebar"
                 >
                     <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
                         <rect x="3" y="4" width="18" height="16" rx="2"/>
@@ -40,10 +40,10 @@
                 </button>
                 <button
                     v-else
-                    class="brand-collapsed-logo"
+                    class="brand-collapsed-logo" aria-expanded="false"
                     type="button"
                     title="展开侧边栏"
-                    @click="sidebarCollapsed = false"
+                    @click="toggleSidebar"
                 >
                     <span class="brand-symbol"><svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><path d="M14 2 4 14h7l-1 8 10-12h-7z"/></svg></span>
                     <span class="expand-icon-wrap" aria-label="展开侧边栏">
@@ -57,85 +57,84 @@
                 <button
                     type="button"
                     class="nav-row new-task"
-                    :class="{ 'icon-only': sidebarCollapsed }"
                     title="新建独立对话 (输入指令后自动持久化)"
                     @click="createNewTask()"
                 >
                     <svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>
-                    <span v-if="!sidebarCollapsed">新建对话</span>
+                    <span>新建对话</span>
                 </button>
                 <button
                     type="button"
                     class="nav-row"
-                    :class="{ active: currentNavView === 'agent', 'icon-only': sidebarCollapsed }"
+                    :class="{ active: currentNavView === 'agent' }"
                     title="Agent 对话"
                     @click="currentNavView = 'agent'"
                 >
                     <svg viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="4"/><circle cx="9" cy="10" r="1.5" fill="currentColor"/><circle cx="15" cy="10" r="1.5" fill="currentColor"/><path d="M9 15h6"/></svg>
-                    <span v-if="!sidebarCollapsed">Agent</span>
+                    <span>Agent</span>
                 </button>
                 <button
                     type="button"
                     class="nav-row"
-                    :class="{ active: currentNavView === 'llm', 'icon-only': sidebarCollapsed }"
+                    :class="{ active: currentNavView === 'llm' }"
                     title="平台与模型管理 (LLM 管理)"
                     @click="currentNavView = 'llm'"
                 >
                     <svg viewBox="0 0 24 24"><path d="M12 2v4M12 18v4M4.93 4.93l2.83 2.83M16.24 16.24l2.83 2.83M2 12h4M18 12h4M4.93 19.07l2.83-2.83M16.24 7.76l2.83-2.83"/><circle cx="12" cy="12" r="4"/></svg>
-                    <span v-if="!sidebarCollapsed">LLM 管理</span>
+                    <span>LLM 管理</span>
                 </button>
                 <button
                     type="button"
                     class="nav-row"
-                    :class="{ active: currentNavView === 'roles', 'icon-only': sidebarCollapsed }"
+                    :class="{ active: currentNavView === 'roles' }"
                     title="Agent 角色工坊与专家团队"
                     @click="currentNavView = 'roles'"
                 >
                     <svg viewBox="0 0 24 24"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
-                    <span v-if="!sidebarCollapsed">Roles 角色</span>
+                    <span>Roles 角色</span>
                 </button>
-                <button type="button" class="nav-row" :class="{ active: currentNavView === 'child-workflow', 'icon-only': sidebarCollapsed }" title="子任务默认流程" @click="currentNavView = 'child-workflow'">
+                <button type="button" class="nav-row" :class="{ active: currentNavView === 'child-workflow' }" title="子任务默认流程" @click="currentNavView = 'child-workflow'">
                     <svg viewBox="0 0 24 24"><rect x="8" y="2" width="8" height="5" rx="1"/><path d="M12 7v5M5 16v-4h14v4"/><rect x="2" y="16" width="6" height="5" rx="1"/><rect x="16" y="16" width="6" height="5" rx="1"/></svg>
-                    <span v-if="!sidebarCollapsed">子任务流程</span>
+                    <span>子任务流程</span>
                 </button>
-                <button type="button" class="nav-row" :class="{ active: currentNavView === 'external-agents', 'icon-only': sidebarCollapsed }" title="外部 Agent" @click="openExternalAgents(false)">
+                <button type="button" class="nav-row" :class="{ active: currentNavView === 'external-agents' }" title="外部 Agent" @click="openExternalAgents(false)">
                     <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="14" rx="3"/><path d="m7 9 3 2-3 2m6 0h4m-9 8h8"/></svg>
-                    <span v-if="!sidebarCollapsed">外部 Agent</span>
+                    <span>外部 Agent</span>
                 </button>
                 <button
                     type="button"
                     class="nav-row"
-                    :class="{ active: currentNavView === 'plugins', 'icon-only': sidebarCollapsed }"
+                    :class="{ active: currentNavView === 'plugins' }"
                     title="能力、技能库与 MCP 插件"
                     @click="currentNavView = 'plugins'"
                 >
                     <svg viewBox="0 0 24 24"><path d="M9 2v4M15 2v4M9 18v4M15 18v4"/><rect x="5" y="6" width="14" height="12" rx="3"/></svg>
-                    <span v-if="!sidebarCollapsed">Plugins</span>
+                    <span>Plugins</span>
                 </button>
                 <button
                     type="button"
                     class="nav-row"
-                    :class="{ active: currentNavView === 'scheduled', 'icon-only': sidebarCollapsed }"
+                    :class="{ active: currentNavView === 'scheduled' }"
                     title="定时任务"
                     @click="currentNavView = 'scheduled'"
                 >
                     <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>
-                    <span v-if="!sidebarCollapsed">Scheduled</span>
+                    <span>Scheduled</span>
                 </button>
                 <button
                     type="button"
                     class="nav-row"
-                    :class="{ active: currentNavView === 'wechat', 'icon-only': sidebarCollapsed }"
+                    :class="{ active: currentNavView === 'wechat' }"
                     title="微信绑定与通道配置"
                     @click="currentNavView = 'wechat'"
                 >
                     <svg viewBox="0 0 24 24"><path d="M8.5 3C5 3 2 5.6 2 8.9c0 1.9 1 3.5 2.5 4.6l-.7 2.3 2.6-1.3c.7.2 1.4.3 2.1.3h.4A5.7 5.7 0 0 1 8.5 13c0-3.3 3-5.9 6.7-5.9h.3C14.8 4.6 11.9 3 8.5 3z"/><path d="M22 15.4c0-2.8-2.6-5-5.8-5s-5.8 2.2-5.8 5 2.6 5 5.8 5c.7 0 1.4-.1 2-.3l2.3 1.2-.6-2.1A5 5 0 0 0 22 15.4z"/></svg>
-                    <span v-if="!sidebarCollapsed">微信绑定</span>
+                    <span>微信绑定</span>
                 </button>
             </nav>
 
             <!-- 项目和任务共用滚动区域 -->
-            <div v-if="!sidebarCollapsed" class="sidebar-scrollable-body">
+            <div class="sidebar-scrollable-body">
                 <!-- 1. 📁 项目树形区域 (Projects 树形折叠展开) -->
                 <div class="sidebar-section projects-tree-section">
                     <ProjectSidebarTree
@@ -322,6 +321,7 @@
                         v-show="isTabDisplayed(tab.id)"
                         class="agent-panel-frame"
                         :class="{
+                            'is-active': activeTabId === tab.id,
                             'is-right-pane': effectiveSplit && paneSlotFor(tab.id) === 'right',
                             'is-pane-focused': effectiveSplit && paneSlotFor(tab.id) === workbench.focusedPane.value,
                         }"
@@ -478,7 +478,7 @@ const currentNavView = ref<"agent" | "project" | "llm" | "roles" | "child-workfl
 const selectedProjectId = ref<string>("");
 const externalAgentsOpenedFromProject = ref(false);
 const allModels = ref<ModelOption[]>([]);
-const sidebarCollapsed = ref(false);
+const desktopCollapsed = ref(false);
 const sidebarWidth = useStorage("agent.navigation-width", navigationDefault);
 const { width: viewportWidth } = useWindowSize();
 const sidebarDrag = ref<{ pointer: number; offset: number; width: number } | null>(null);
@@ -501,6 +501,10 @@ function endSidebarDrag(event: PointerEvent) {
 }
 
 const mobileSidebarOpen = ref(false);
+const sidebarCollapsed = computed(() => desktopCollapsed.value && viewportWidth.value > 768);
+watch(() => viewportWidth.value > 768, desktop => {
+    if (desktop) mobileSidebarOpen.value = false;
+});
 const projectNamesById = ref<Record<string, string>>({});
 function syncProjectNames(list?: AgentProject[]) {
     if (!Array.isArray(list)) return;
@@ -544,10 +548,36 @@ watch(
 );
 
 const agentWorkspaceEl = ref<HTMLElement | null>(null);
+// 只在点击时切换一次布局。阅读区按新旧中心的差值平移，不在动画中逐帧改变宽度。
+let sidebarMotion: Animation | undefined;
+async function toggleSidebar() {
+    const column = currentNavView.value === "agent" && !workbench.isSplit.value
+        && !window.matchMedia("(prefers-reduced-motion: reduce)").matches
+        ? agentWorkspaceEl.value?.querySelector<HTMLElement>(".agent-panel-frame.is-active .chat-column")
+        : null;
+    const before = column?.getBoundingClientRect();
+    sidebarMotion?.cancel();
+    sidebarMotion = undefined;
+    desktopCollapsed.value = !desktopCollapsed.value;
+    await nextTick();
+    if (!column?.isConnected || !before?.width || !column.animate) return;
+    const after = column.getBoundingClientRect();
+    const dx = (before.left + before.right - after.left - after.right) / 2;
+    if (!dx || !after.width) return;
+    const motion = column.animate(
+        [{ transform: `translateX(${dx}px)` }, { transform: "none" }],
+        { duration: 180, easing: "cubic-bezier(.2, .8, .2, 1)" },
+    );
+    sidebarMotion = motion;
+    motion.onfinish = () => {
+        if (sidebarMotion === motion) sidebarMotion = undefined;
+    };
+}
+
 const { width: agentWorkspaceWidth } = useElementSize(agentWorkspaceEl);
 const effectiveWorkspaceWidth = computed(() => {
     if (agentWorkspaceWidth.value > 0) return agentWorkspaceWidth.value;
-    const navW = sidebarCollapsed.value ? 60 : navigation.value.width;
+    const navW = sidebarCollapsed.value ? 64 : navigation.value.width;
     return Math.max(0, viewportWidth.value - navW);
 });
 const splitRatio = useStorage("agent.split-ratio", 0.5);
@@ -676,7 +706,7 @@ async function handleGlobalDrop(paths: string[]) {
         const dirItem = items.find((i) => i.is_dir);
         if (dirItem) {
             // 无论当前在哪个页面，拖入文件夹一律触发创建/导入本地项目
-            sidebarCollapsed.value = false;
+            desktopCollapsed.value = false;
             projectTreeRef.value?.promptCreateProjectWithDir(dirItem.path);
             showToast(`已识别本地项目目录: ${dirItem.name}，请确认导入`, "info");
             return;
@@ -1331,8 +1361,7 @@ onUnmounted(() => {
     min-width: 0;
     flex-direction: column;
     border-right: 1px solid rgba(var(--theme-foreground-rgb), 0.08);
-    background: var(--theme-bg-panel, #18181b);
-    transition: width 0.18s cubic-bezier(0.4, 0, 0.2, 1), flex-basis 0.18s cubic-bezier(0.4, 0, 0.2, 1);
+    --rail-width: 64px;
     z-index: 10;
 }
 
@@ -1355,8 +1384,8 @@ onUnmounted(() => {
     background: var(--theme-status-info);
 }
 .app-sidebar.collapsed {
-    width: 64px;
-    flex: 0 0 64px;
+    width: var(--rail-width);
+    flex-basis: var(--rail-width);
 }
 
 .sidebar-brand-row {
@@ -1365,7 +1394,7 @@ onUnmounted(() => {
     flex-shrink: 0;
     align-items: center;
     justify-content: space-between;
-    padding: 0 14px;
+    padding: 0 14px 0 18px;
     border-bottom: 1px solid rgba(var(--theme-foreground-rgb), 0.06);
 }
 
@@ -1465,7 +1494,7 @@ onUnmounted(() => {
     display: flex;
 }
 
-/* 导航项：舒适舒展吸顶，恢复 31px 优雅高度与自然呼吸感 */
+/* 收放共用图标、行距与左边距，避免点击时改变对齐方式。 */
 .primary-nav {
     max-height: 42%;
     overflow-y: auto;
@@ -1473,7 +1502,7 @@ onUnmounted(() => {
     display: flex;
     flex-direction: column;
     gap: 2.5px;
-    padding: 8px 8px 8px;
+    padding: 8px;
     border-bottom: 1px solid rgba(var(--theme-foreground-rgb), 0.06);
     flex-shrink: 0;
 }
@@ -1481,18 +1510,15 @@ onUnmounted(() => {
 .app-sidebar.collapsed .primary-nav {
     max-height: none;
     flex-shrink: 1;
-    padding: 10px 0;
-    align-items: center;
-    gap: 4px;
 }
 
 .nav-row {
     flex-shrink: 0;
     display: flex;
-    height: 33px; /* 优雅舒适高度，再也不局促拥挤 */
+    height: 33px;
     align-items: center;
     gap: 10px;
-    padding: 0 11px;
+    padding: 0 14px;
     border: 1px solid transparent;
     border-radius: 6px;
     color: var(--theme-text-secondary, #a1a1aa);
@@ -1501,12 +1527,12 @@ onUnmounted(() => {
     font-size: 13.5px;
     font-weight: 500;
     text-align: left;
-    transition: all 0.12s;
+    transition: background-color 0.12s, color 0.12s;
 }
 
 .nav-row svg {
-    width: 15.5px;
-    height: 15.5px;
+    width: 17px;
+    height: 17px;
     flex-shrink: 0;
     fill: none;
     stroke: currentColor;
@@ -1537,18 +1563,54 @@ onUnmounted(() => {
     background: rgba(var(--theme-foreground-rgb), 0.1);
 }
 
-.nav-row.icon-only {
-    width: 40px;
-    height: 40px;
-    padding: 0;
-    justify-content: center;
-    border-radius: 9px;
-    margin: 0 auto;
+.nav-row > span {
+    white-space: nowrap;
+    pointer-events: none;
 }
 
-.nav-row.icon-only svg {
-    width: 19px;
-    height: 19px;
+.app-sidebar.collapsed .nav-row > span {
+    opacity: 0;
+}
+
+@media (min-width: 769px) and (min-height: 540px) {
+    /* 给收起中的文字留出淡出空间，短窗口仍允许滚动导航。 */
+    .app-sidebar.collapsed .primary-nav { overflow: visible; }
+}
+
+/* 列表保持展开宽度与滚动位置。收起时立即隐藏，避免不可见的任务接收点击和键盘焦点。 */
+@media (min-width: 769px) {
+    .app-sidebar::before {
+        content: "";
+        position: absolute;
+        inset: 0 auto 0 0;
+        z-index: -1;
+        width: var(--nav-width);
+        background: var(--v3-rail, var(--theme-bg-panel, #18181b));
+        pointer-events: none;
+    }
+    .app-sidebar.collapsed::before {
+        transform: translateX(calc(var(--rail-width) - 100%));
+    }
+    .sidebar-scrollable-body {
+        width: calc(var(--nav-width) - 1px);
+    }
+    .app-sidebar.collapsed .sidebar-scrollable-body {
+        visibility: hidden;
+        opacity: 0;
+        transform: translateX(-12px);
+    }
+}
+
+@media (min-width: 769px) and (prefers-reduced-motion: no-preference) {
+    .app-sidebar::before {
+        transition: transform 180ms var(--motion-ease), background-color 180ms ease;
+    }
+    .nav-row > span, .sidebar-scrollable-body {
+        transition: opacity 120ms ease 40ms, transform 180ms var(--motion-ease);
+    }
+    .app-sidebar.collapsed .nav-row > span {
+        transition: opacity 80ms ease;
+    }
 }
 
 .sidebar-scrollable-body {
@@ -1761,7 +1823,7 @@ onUnmounted(() => {
     display: flex;
     align-items: center;
     gap: 7px;
-    padding: 12px 10px;
+    padding: 12px 16px;
     border-top: 1px solid rgba(var(--theme-foreground-rgb), 0.06);
     color: var(--theme-text-secondary, #a1a1aa);
     font-size: 12px;
@@ -1773,7 +1835,7 @@ onUnmounted(() => {
     align-items: center;
     justify-content: center;
     gap: 8px;
-    padding: 12px 0 16px;
+    padding: 12px 0;
 }
 
 /* 主内容区域 */
@@ -1893,7 +1955,7 @@ onUnmounted(() => {
         padding-bottom: var(--safe-area-bottom);
     }
     /* 手机端彻底隐藏桌面常驻侧边栏，释放 100% 屏幕宽度给工作区 */
-    .nav-divider { display: none; }
+    .nav-divider, .brand-toggle-btn { display: none; }
     .app-sidebar {
         position: fixed;
         top: 0;
@@ -1904,7 +1966,9 @@ onUnmounted(() => {
         z-index: 100;
         background: var(--theme-bg-base, #141416) !important;
         box-shadow: var(--theme-shadow, 16px 0 36px rgba(0, 0, 0, 0.7));
-        transition: transform 0.28s cubic-bezier(0.16, 1, 0.3, 1);
+    }
+    @media (prefers-reduced-motion: no-preference) {
+        .app-sidebar { transition: transform 0.28s cubic-bezier(0.16, 1, 0.3, 1); }
     }
     .app-sidebar.mobile-open {
         transform: translateX(280px);

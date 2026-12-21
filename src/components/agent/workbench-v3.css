@@ -4,7 +4,6 @@
     color: var(--theme-text-primary);
 }
 .app-layout[data-appearance="v3"] .app-sidebar {
-    background: var(--v3-rail);
     border-color: transparent;
 }
 .app-layout[data-appearance="v3"] :is(.sidebar-brand-row, .primary-nav, .projects-tree-section, .sidebar-footer) {
@@ -37,7 +36,7 @@
     font-weight: 500;
 }
 @media (min-height: 775px) {
-    .app-layout[data-appearance="v3"] .nav-row:not(.icon-only) { height: 35px; }
+    .app-layout[data-appearance="v3"] .nav-row { height: 35px; }
 }
 
 .app-layout[data-appearance="v3"] .manus-chat-header {
