@@ -104,9 +104,13 @@ impl Scenario {
     }
 
     async fn evaluate(&mut self, rx: &mut watch::Receiver<u64>) -> CompletionEvaluation {
+        self.evaluate_details(rx, "").await
+    }
+
+    async fn evaluate_details(&mut self, rx: &mut watch::Receiver<u64>, details: &str) -> CompletionEvaluation {
         let app = tauri::test::mock_app();
         let instruction: AgentInstruction = serde_json::from_value(json!({"tool":"finish",
-            "command":{"summary":"运行状态诊断报告", "files":["runtime/status.json"]}}))
+            "command":{"summary":"运行状态诊断报告", "details":details, "files":["runtime/status.json"]}}))
         .unwrap();
         evaluate_completion(
             app.handle(),
@@ -365,7 +369,7 @@ async fn rejected_findings_survive_reviewer_outage_and_reach_the_next_review() {
     scenario.checkpoint.triage_verdict = Some(mechanical_triage());
     std::fs::write(scenario.workspace.join("runtime/status.json"), "").unwrap();
     let (_tx, mut rx) = watch::channel(0);
-    let rejected = scenario.evaluate(&mut rx).await;
+    let rejected = scenario.evaluate_details(&mut rx, "全部状态正常").await;
     let findings = rejected.review_result.unwrap().blocking_issues;
     assert_eq!(findings.len(), 1);
     assert!(!rejected.receipt.is_ready());
@@ -394,12 +398,28 @@ async fn rejected_findings_survive_reviewer_outage_and_reach_the_next_review() {
         "INSERT INTO models (id,platform_id,name,display_name,created_at) VALUES ('mock','mock','test-model','mock','now')",
         [],
     ).unwrap();
-    let reviewed = scenario.evaluate(&mut rx).await;
+    {
+        let conn = scenario.mock.db.0.lock().unwrap();
+        for (id, tool) in [("new-check", "local_shell"), ("process-only", "finish")] {
+            conn.execute("INSERT INTO agent_step_logs(output_id,session_id,step_id,raw_output,created_at) VALUES (?1,?2,11,'checked',?3)",
+                rusqlite::params![id, scenario.session, Utc::now().to_rfc3339()]).unwrap();
+            crate::agent::retrieval::index_step_fts(&conn,id,&scenario.session,11,tool,"exec","succeeded","checked").unwrap();
+        }
+    }
+    let reviewed = scenario.evaluate_details(&mut rx, "仅核对状态文件").await;
+    assert!(scenario.checkpoint.rejected_draft.is_none());
     assert!(reviewed.receipt.is_ready(), "{:?}", reviewed.receipt);
     assert!(scenario.checkpoint.last_final_review_blockers.is_empty());
     let requests = scenario.mock.requests.lock().unwrap();
     assert_eq!(requests.len(), 2);
-    assert!(requests[1]["messages"].to_string().contains(&findings[0].issue));
+    let first = requests[0]["messages"].to_string();
+    let second = requests[1]["messages"].to_string();
+    assert!(!first.contains("复审与上次打回原稿的差异"));
+    for fragment in [&findings[0].issue[..], "- 全部状态正常", "+ 仅核对状态文件",
+        "新增父任务执行回执 1 条（output_id）：new-check", "指纹变化 1 项"] {
+        assert!(second.contains(fragment), "missing: {fragment}");
+    }
+    assert_eq!(requests[0]["messages"][0], requests[1]["messages"][0]);
 }
 
 #[tokio::test]

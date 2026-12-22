@@ -925,6 +925,23 @@ mod tests {
     }
 
     #[test]
+    fn core_file_calls_with_empty_batch_placeholders_keep_the_real_action() {
+        for payload in [
+            json!({"action":"read","path":"tmp/result.txt","start_line":1,"end_line":10}),
+            json!({"action":"write","path":"tmp/result.txt","content":"原样保留\n第二行"}),
+        ] {
+            for key in ["args", "params", "command"] {
+                let raw = json!({"tool":"core","parallel":[],"commands":[],"action":"",
+                    (key):payload.to_string()});
+                let inst = parse_executable_instruction(&raw.to_string()).unwrap();
+                assert_eq!(inst.get_tool(), "local_file");
+                assert_eq!(inst.get_action(), payload["action"]);
+                assert_eq!(inst.get_params(), payload);
+            }
+        }
+    }
+
+    #[test]
     fn unused_parallel_placeholders_do_not_override_model_single_step() {
         // 旧兼容继续成立；[] 和此前的空字符串、false、null 一样表示未使用。
         for placeholder in [json!([]), json!(""), json!(false), json!(null)] {

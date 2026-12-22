@@ -323,14 +323,14 @@ pub(crate) async fn evaluate_completion<R: tauri::Runtime>(
     let child_state = crate::agent::reviewer_gatekeeper::review_history_tool(
         db, run_id, "list_child_runs", &json!({"limit":1}),
     );
-    let parent_receipts=crate::agent::reviewer_gatekeeper::execution_receipt_fingerprint(db,session_id,run_started_at);
+    let parent_receipts=crate::agent::reviewer_gatekeeper::execution_receipts(db,session_id,run_started_at);
     if let Err(error)=&parent_receipts {
         notices.push(format!("父任务回执指纹读取失败：{error}；本次不复用就绪收据，已有证据及未知范围交终审核对。"));
     }
     let evidence_index_fingerprint = match (&registered_evidence, &child_state, &parent_receipts) {
         (Ok(evidence), Ok(children), Ok(receipts)) => {
             use sha2::{Digest, Sha256};
-            Some(format!("{:x}", Sha256::digest(crate::agent::context::determinism::canonical_json(json!([evidence, children, receipts])).as_bytes())))
+            Some(format!("{:x}", Sha256::digest(crate::agent::context::determinism::canonical_json(json!([evidence, children, receipts.fingerprint])).as_bytes())))
         }
         _ => None,
     };
@@ -480,9 +480,12 @@ pub(crate) async fn evaluate_completion<R: tauri::Runtime>(
         }
     }
     // 测试允许生成构建产物；冻结评审前的材料，而非执行测试前的目录快照。
-    let review_hash = task_review_snapshot(
+    let snapshot = task_review_snapshot(
         db, session_id, workspace, context, baseline, run_started_at, &delivery_paths,
-    ).0.hash;
+    ).0;
+    let review_hash = snapshot.hash;
+    let mut review_files = snapshot.files;
+    drop(snapshot.material);
     let mut receipt_hash = review_hash.clone();
     let mut material_notices = Vec::new();
     if let Some(ref mut frozen) = frozen_verification_run {
@@ -542,7 +545,12 @@ pub(crate) async fn evaluate_completion<R: tauri::Runtime>(
         let mut completed_review = None;
         // 稳定材料仍只审一次。观察到变化时补充一次现有审查，不把哈希变化判作缺陷；
         // 持续变化只披露覆盖边界，不无限追加审查或要求执行模型盲目重交。
+        let outputs = parent_receipts.ok().map(|index| index.outputs);
         for refresh in [false, true] {
+            let base_notices = notices.len();
+            if let Some(draft) = &checkpoint.rejected_draft {
+                notices.push(draft.notice(body.as_deref().unwrap_or_default(), &review_files, outputs.as_ref()));
+            }
             let FinishReviewEvaluation {
                 result,
                 snapshot: reviewed,
@@ -583,6 +591,7 @@ pub(crate) async fn evaluate_completion<R: tauri::Runtime>(
                 ),
             )
             .await;
+            notices.truncate(base_notices);
             #[cfg(test)]
             if !independent {
                 material_change_tests::change_after_mechanical_review(workspace);
@@ -607,6 +616,7 @@ pub(crate) async fn evaluate_completion<R: tauri::Runtime>(
                         serde_json::to_string(&result).unwrap_or_default()
                     ));
                     notices.push(notice);
+                    review_files = after_review.files;
                     material_notices.push(format!(
                         "终审期间材料发生变化，已按新材料重新评估是否需要独立审查。涉及路径：{}。",
                         if paths.is_empty() {
@@ -628,6 +638,7 @@ pub(crate) async fn evaluate_completion<R: tauri::Runtime>(
             } else {
                 receipt_hash = reviewed.hash;
             }
+            review_files = reviewed.files;
             completed_review = Some(result);
             break;
         }
@@ -641,6 +652,11 @@ pub(crate) async fn evaluate_completion<R: tauri::Runtime>(
             }
         } else {
             checkpoint.last_final_review_blockers.clone_from(&result.blocking_issues);
+            checkpoint.rejected_draft = (!result.is_passed()).then(|| RejectedDraft {
+                body: body.unwrap_or_default(),
+                files: review_files,
+                outputs,
+            });
         }
         // 审查服务不可用只表示本次尚未取得结论：保留未就绪收据与人工处理出口，
         // 不把通道故障升级成父任务失败。多人部分不可用已由委员会按有效结论汇总。
@@ -781,7 +797,7 @@ fn review_failure_report(result: &ReviewResult, retries: u32) -> String {
         result.summary,
         issues,
         if result.blocking_issues.iter().all(|issue| issue.correction) {
-            "请按证据纠正交付文字、报告或验证范围后重新提交。无需为原说法扩展功能。有反证可随稿提交。"
+            "请对照打回原稿，按证据局部纠正交付文字、报告或验证范围后重新提交。无依据的说法可删除或收窄，保留已核实内容，避免扩写无关细节。无需为原说法扩展功能。有反证可随稿提交。"
         } else if retries >= 3 {
             "修复或补充反证后仍可重新核验。涉及需求取舍时可请用户澄清；方案批准和重试次数均不代替终审。"
         } else {

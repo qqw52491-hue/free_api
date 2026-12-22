@@ -34,6 +34,7 @@ fn reviewer_tools(config: &ExecutionConfig, budget: u32, verify: bool) -> Vec<&'
     if budget > 0 {
         names.extend([
             "read_file",
+            "view_image",
             "list_dir",
             "grep_search",
             "git_diff",

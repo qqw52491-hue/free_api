@@ -480,6 +480,12 @@ async fn core_file_aliases_reach_native_validation_and_composite_dispatch() {
     let read = json!({"action":"read","command":{"path":"example.txt"}});
     for (index, mut raw) in [
         write.clone(),
+        json!({"tool":"core","args":{"path":"example.txt","action":"read","start_line":1,"end_line":1}}),
+        json!({"tool":"core","command":"read","params":{"path":"example.txt"}}),
+        json!({"tool":"core","action":"read","path":"example.txt"}),
+        json!({"command":r#"{"action":"read","path":"example.txt"}"#}),
+        json!({"parallel":[{"tool":"core","params":r#"{"action":"read","path":"example.txt"}"#}]}),
+        json!({"commands":[{"tool":"core","args":null,"command":r#"{"action":"read","path":"example.txt"}"#}]}),
         json!({"parallel":[read.clone()]}),
         json!({"plan_tree":[{"parallel":[read.clone()]}]}),
         json!({"commands":[read]}),
@@ -520,6 +526,9 @@ fn only_unambiguous_core_envelopes_are_repaired() {
         assert_eq!(raw["tool"], target);
     }
     for mut raw in [
+        json!({"tool":"core","args":{"action":"write","path":"a"},"params":{"action":"read","path":"b"}}),
+        json!({"tool":"core","command":"read","params":{"action":"write","path":"a"}}),
+        json!({"tool":"core","path":"a","params":{"action":"write","path":"b"}}),
         json!({"tool":"remote/read","params":{"action":"write","path":"a","content":"b"}}),
         json!({"tool":"core","action":"write","params":{"action":"read","path":"a"}}),
         json!({"tool":"core","params":{"path":"a","content":"b"}}),

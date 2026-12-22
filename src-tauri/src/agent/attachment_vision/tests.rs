@@ -78,6 +78,7 @@ impl Fixture {
             context,
             &self.routing(),
             "fixture",
+            "test-run",
             0,
             &self.data.root.join("images"),
             &mut rx,
@@ -192,6 +193,7 @@ async fn observed_attachments_restore_planning_and_survive_checkpoint_recovery()
         1,
         "同批观察不因两张图重复注入"
     );
+    assert_eq!(projected.matches("可按需用 view_image(path)").count(), 1);
     assert!(projected.contains("原始附件 a.png") && projected.contains("原始附件 b.png"));
     let mut cp = AgentCheckpoint::new("fixture".into(), &context);
     save_checkpoint(&f.data.db, &mut cp).unwrap();
@@ -352,6 +354,7 @@ async fn interrupted_observation_keeps_originals_and_has_no_completed_receipt() 
                 &mut context,
                 &routing,
                 "fixture",
+                "test-run",
                 0,
                 &directory,
                 &mut rx
@@ -402,6 +405,7 @@ async fn observations_survive_real_compaction_and_stay_scoped_to_task() {
         .map(|m| m.content.to_string())
         .collect::<Vec<_>>()
         .join("\n");
+    assert_eq!(projected.matches("可按需用 view_image(path)").count(), 1);
     assert!(projected.contains("可见按钮在输入区下方") && projected.contains("原图回看副本"));
     assert!(!history_requires_vision(&context));
     assert!(!f.prepare(&mut context).await.unwrap());
@@ -477,6 +481,7 @@ async fn history_estimate_counts_sent_projection_and_config_failure_keeps_origin
         &mut missing,
         &routing,
         "fixture",
+        "test-run",
         0,
         &f.data.root.join("images"),
         &mut rx
@@ -489,6 +494,7 @@ async fn history_estimate_counts_sent_projection_and_config_failure_keeps_origin
         &mut missing,
         &routing,
         "fixture",
+        "test-run",
         0,
         &f.data.root.join("images"),
         &mut rx
@@ -500,4 +506,86 @@ async fn history_estimate_counts_sent_projection_and_config_failure_keeps_origin
         1,
         "配置失败未实际调用，不应创建虚假调用"
     );
+}
+
+#[tokio::test]
+async fn siblings_share_only_complete_ordered_observations_and_keep_their_own_sources() {
+    use crate::agent::child_task::{TaskBinding, TaskGuard};
+    let f = Fixture::new(vec![
+        frame("半句", "length"),
+        frame("两张图的可见文字", "stop"),
+    ])
+    .await;
+    let root = uuid::Uuid::new_v4().to_string();
+    let scope = ObservationScope::enter(&root, "root-run");
+    let bind = |id: &str| {
+        TaskGuard::enter(TaskBinding {
+            parent_session: root.clone(),
+            parent_run: "root-run".into(),
+            child_session: format!("{root}-{id}"),
+            child_run: id.into(),
+        })
+    };
+    let a = bind("first");
+    let b = bind("second");
+    let observe = |id: TaskBinding, reverse: bool| {
+        let f = &f;
+        async move {
+            let mut ctx = SandwichContext::new(
+                "sys".into(),
+                format!("不外发的长目标{}", "证据".repeat(2000)),
+            );
+            let mut images = ["QUJD", "REVG"];
+            if reverse {
+                images.reverse();
+            }
+            for image in images {
+                ctx.add_image_feedback(
+                    &format!("本地路径/{}", id.child_session),
+                    &format!("data:image/png;base64,{image}"),
+                );
+            }
+            let (_tx, mut rx) = watch::channel(0);
+            let dir = f.data.root.join(&id.child_session);
+            prepare(
+                &f.data.db,
+                &mut ctx,
+                &f.routing(),
+                &id.child_session,
+                &id.child_run,
+                1,
+                &dir,
+                &mut rx,
+            )
+            .await
+            .unwrap();
+            for obs in ctx.image_observations.values() {
+                assert!(obs
+                    .references
+                    .iter()
+                    .all(|path| Path::new(path).starts_with(&dir) && Path::new(path).is_file()));
+            }
+            ctx
+        }
+    };
+    assert!(history_requires_vision(&observe(a.0.clone(), false).await));
+    let (first, second) = tokio::join!(observe(a.0.clone(), false), observe(b.0.clone(), false));
+    for ctx in [first, second] {
+        assert!(!history_requires_vision(&ctx));
+        let sent = serde_json::to_string(&project_history(&ctx)).unwrap();
+        assert_eq!(sent.matches("可按需用 view_image(path)").count(), 1);
+        assert!(sent.contains("本地路径") && sent.contains("两张图的可见文字"));
+    }
+    {
+        let requests = f.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        let sent = &requests[1]["messages"];
+        assert_eq!(sent[1]["content"].as_array().unwrap().len(), 2);
+        assert!(!sent.to_string().contains("本地路径") && !sent.to_string().contains("长目标"));
+    }
+    observe(a.0.clone(), true).await;
+    drop(scope);
+    let _next_scope = ObservationScope::enter(&root, "root-run");
+    observe(b.0.clone(), false).await;
+    assert_eq!(f.requests.lock().unwrap().len(), 4);
 }

@@ -85,6 +85,9 @@ pub(crate) async fn run_agent_main_loop_in_workspace_inner(
     delegated_context: Option<crate::agent::task_context::DelegatedContext>,
     visual: Option<crate::agent::review_visual::Delivery>,
 ) -> Result<(), String> {
+    let _image_scope = delegation.is_none().then(|| {
+        crate::agent::attachment_vision::ObservationScope::enter(&final_session_id, &run_id)
+    });
     if delegation.is_some() {
         // Children select their own execution models and personas.
         model_routing.mobile_run = None;

@@ -405,36 +405,68 @@ fn normalize_core_envelope(value: &mut serde_json::Value) {
     let mut composite = false;
     for key in ["parallel", "plan_tree", "commands"] {
         if let Some(children) = map.get_mut(key).filter(|v| v.is_object() || v.is_array()) {
+            // The instruction decoder treats [] as an unused parallel/commands field.
+            if key != "plan_tree" && children.as_array().is_some_and(Vec::is_empty) {
+                continue;
+            }
             normalize_core_envelope(children);
             composite = true;
         }
     }
-    if composite || map.contains_key("args") {
+    if composite {
         return;
     }
-    let command = map.get("command").filter(|v| !v.is_null());
-    let params = map.get("params").filter(|v| !v.is_null());
-    if matches!((command, params), (Some(a), Some(b)) if a != b) {
+    // Match the legacy command verb and all three parameter containers. Never
+    // choose between competing payloads or promote a bare params-only reply.
+    let mut verb = map.get("action").filter(|v| !v.is_null() && !v.as_str().is_some_and(|s| s.trim().is_empty()));
+    let mut body = None;
+    let mut decoded = Vec::new();
+    for key in ["args", "command", "params"] {
+        let Some(value) = map.get(key).filter(|v| !v.is_null()) else { continue };
+        if let Some(text) = value.as_str() {
+            if text.trim_start().starts_with('{') {
+                let Ok(Value::Object(obj)) = serde_json::from_str(text) else { return };
+                decoded.push((key, obj));
+            } else if key == "command" && verb.is_none_or(|v| v == value) {
+                verb = Some(value);
+            } else {
+                return;
+            }
+        } else if let Some(obj) = value.as_object() {
+            if body.is_some_and(|old| old != obj) { return; }
+            body = Some(obj);
+        } else {
+            return;
+        }
+    }
+    for (_, obj) in &decoded {
+        if body.is_some_and(|old| old != obj) { return; }
+        body = Some(obj);
+    }
+    if verb.is_none() && map.get("tool").and_then(Value::as_str) != Some("core")
+        && !map.get("command").is_some_and(|v| !v.is_null()) {
         return;
     }
-    let Some(body) = command.or(params).and_then(Value::as_object) else {
-        return;
+    let body = match body {
+        Some(obj) => {
+            if ["path", "content", "edits", "target_content", "replacement_content", "start_line", "end_line"].iter()
+                .any(|key| map.get(*key).is_some_and(|v| Some(v) != obj.get(*key))) {
+                return;
+            }
+            obj
+        }
+        None if !map.get("command").is_some_and(|v| !v.is_null()) => &*map,
+        None => return,
     };
-    let outer = map.get("action");
+    if body.get("tool").is_some_and(|name| !name.is_null() && name != "core") {
+        return;
+    }
     let inner = body.get("action");
-    if matches!((outer, inner), (Some(a), Some(b)) if a != b) {
+    if matches!((verb, inner), (Some(a), Some(b)) if a != b) {
         return;
     }
-    // A bare params object without an entry point still requires correction.
-    if outer.is_none() && map.get("tool").and_then(Value::as_str) != Some("core") {
-        return;
-    }
-    let Some(action) = outer.or(inner).and_then(Value::as_str) else {
-        return;
-    };
-    let path = body
-        .get("path")
-        .and_then(Value::as_str)
+    let Some(action) = verb.or(inner).and_then(Value::as_str) else { return };
+    let path = body.get("path").and_then(Value::as_str)
         .is_some_and(|s| !s.trim().is_empty());
     let tool = match action {
         "read" | "write" | "edit" | "multi_edit" if path => "local_file",
@@ -443,6 +475,9 @@ fn normalize_core_envelope(value: &mut serde_json::Value) {
         _ => return,
     };
     let action = action.to_owned();
+    for (key, obj) in decoded {
+        map.insert(key.into(), Value::Object(obj));
+    }
     map.insert("tool".into(), Value::from(tool));
     map.insert("action".into(), Value::from(action));
 }

@@ -953,3 +953,46 @@ fn exhausted_instruction_recovery_is_recorded_as_invalid_output() {
     let kind: String = conn.query_row("SELECT error_kind FROM agent_child_runs WHERE id=?1", [&f.id], |row| row.get(0)).unwrap();
     assert_eq!(kind, "invalid_output");
 }
+
+#[tokio::test]
+async fn reviewer_can_reopen_an_original_with_its_own_queue_and_existing_permissions() {
+    use crate::agent::tools::view_image::{transfer_pending_images, PendingImageQueue};
+    let f = Fixture::new();
+    let mut program = f.program.clone();
+    program.parent_session = format!("review-images-{}", Uuid::new_v4());
+    let mut source = SandwichContext::new("system".into(), "核对图片".into());
+    let url = "data:image/png;base64,QUJD";
+    crate::agent::attachment_vision::add_attachment_image(
+        &mut source, "test.png", url, &program.parent_session,
+    );
+    let text = source.turns_history.last().unwrap().content[0]["text"].as_str().unwrap();
+    let path = text.split("原图回看副本（view_image 的 path）：").nth(1).unwrap();
+    let request = json!({"tool":"view_image","params":{"path":path}});
+    let registry = tokio::sync::Mutex::new(crate::agent::mcp::PluginRegistry::new());
+    let pending = PendingImageQueue::default();
+    let (_tx, mut rx) = watch::channel(0);
+    let mut reviewer = SandwichContext::new("review".into(), "核验".into());
+    for raw in [request.clone(), json!({"parallel":[request.clone()]})] {
+        let inst = serde_json::from_value(raw).unwrap();
+        let result = super::tool(&pending, &f.db, &f.id, &program, &inst, &registry, &mut rx).await;
+        assert!(result.success, "{}", result.stderr);
+        assert!(!result.stdout.contains("QUJD"));
+        transfer_pending_images(&pending, &mut reviewer.pending_view_images).unwrap();
+        assert_eq!(reviewer.pending_view_images.len(), 1);
+        assert_eq!(reviewer.pending_view_images[0].1, url);
+        reviewer.pending_view_images.clear();
+    }
+    let mut config = crate::agent::execution::runtime::config(&f.db, &f.id).unwrap();
+    assert!(crate::agent::task_context::visibility::reviewer_index(&config, 30, false).contains("view_image"));
+    config.allowed_tools = Some(vec!["read_file".into()]);
+    assert!(!crate::agent::task_context::visibility::reviewer_index(&config, 30, false).contains("view_image"));
+    f.db.0.lock().unwrap().execute(
+        "UPDATE agent_child_runs SET execution_config_json=?2 WHERE id=?1",
+        params![f.id, serde_json::to_string(&config).unwrap()],
+    ).unwrap();
+    let inst = serde_json::from_value(request).unwrap();
+    let denied = super::tool(&pending, &f.db, &f.id, &program, &inst, &registry, &mut rx).await;
+    assert!(!denied.success && pending.lock().unwrap().is_empty());
+    assert_eq!(Snapshot::load(&f.db, &f.id, "reviewer").unwrap().unwrap().state["tool_steps"], 2);
+    std::fs::remove_dir_all(crate::agent::path_guard::get_session_tmp_dir(&program.parent_session)).unwrap();
+}

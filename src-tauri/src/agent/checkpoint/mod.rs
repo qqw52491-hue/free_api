@@ -94,6 +94,9 @@ pub struct AgentCheckpoint {
     /// 后续终审请求失败时，仍保留最近一次已经核实的阻塞意见。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) last_final_review_blockers: Vec<crate::agent::reviewer_gatekeeper::BlockingIssue>,
+    /// 最近一次有效打回的提交，仅用于复审差异，不能替代收据或人工授权。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) rejected_draft: Option<crate::agent::finalization::RejectedDraft>,
     /// 用户通过桌面入口接管本任务的独立终审。值为确认时间，随原任务恢复。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) manual_final_review_at: Option<String>,
@@ -434,6 +437,7 @@ impl AgentCheckpoint {
             last_reviewed_diff_hash: None,
             last_review_result: None,
             last_final_review_blockers: Vec::new(),
+            rejected_draft: None,
             manual_final_review_at: None,
             pending_manual_final_review: None,
             pending_final_review_takeover: None,

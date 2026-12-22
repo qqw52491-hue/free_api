@@ -1408,6 +1408,9 @@ fn rejected_review_includes_optional_notes_without_promoting_them() {
     assert!(text.contains("真实缺陷") && text.contains("普通建议，仅供参考，不阻断交付"));
     assert_eq!(text.matches("区分窗口内和当前在售").count(), 1);
     assert_eq!(result.blocking_issues.len(), 1);
+    result.blocking_issues[0].correction = true;
+    let correction = super::review_failure_report(&result, 0);
+    assert!(correction.contains("局部纠正") && correction.contains("删除或收窄"));
     result.blocking_issues.clear();
     assert!(super::review_acceptance(&result).is_accepted());
 }

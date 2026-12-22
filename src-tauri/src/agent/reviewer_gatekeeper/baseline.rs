@@ -67,11 +67,11 @@ fn baseline_metadata(path: &Path) -> Option<String> {
 
 pub(crate) const GIT_SNAPSHOT_MARKER: &str = "git-snapshot:";
 
-/// 仅在一次审查内保存材料与路径指纹，供变化复核定位；不新增持久化状态或门禁。
+/// 审查材料与路径指纹。被打回时仅保留路径指纹用于下次复审定位。
 pub(crate) struct ReviewMaterialSnapshot {
     pub material: String,
     pub hash: String,
-    files: std::collections::BTreeMap<String, String>,
+    pub(crate) files: std::collections::BTreeMap<String, String>,
 }
 
 impl ReviewMaterialSnapshot {

@@ -565,12 +565,21 @@ async fn invoke_read_tool(
         return mcp_tools::call(media, &client, &format!("task-{id}"), &tool, args).await;
     }
     reserve_tool_step(db, id, name, action, &params)?;
+    let pending = media.pending.clone();
     let (db, id, program, name, interrupt) = (
         db.clone(), id.to_owned(), program.clone(), name.to_owned(), interrupt.clone(),
     );
     tokio::task::spawn_blocking(move || {
         if interrupt.has_changed().unwrap_or(true) {
             return Err("审查已收到停止信号，本次取证未执行。".into());
+        }
+        if name == "view_image" {
+            // Same parent tmp/ namespace as read_file. The pixels go only to
+            // this reviewer's next request, never into the observation cache.
+            let result = crate::agent::tools::view_image::dispatch(
+                &params, Some(&program.workspace), &program.parent_session, &pending,
+            );
+            return if result.success { Ok(result.stdout) } else { Err(result.stderr) };
         }
         read_tool(&db, &id, &program, &name, params)
     }).await.map_err(|error| format!("审查取证未返回结果：{error}"))?

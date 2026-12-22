@@ -207,9 +207,14 @@ pub(crate) fn read_registered_evidence(
     serde_json::to_string(&result).map_err(|e| e.to_string())
 }
 
+pub(crate) struct ExecutionReceipts {
+    pub fingerprint: String,
+    pub outputs: std::collections::BTreeSet<String>,
+}
+
 /// Cache identity covers all execution receipts, independently of display windows.
 /// Process receipts are excluded so preparing/finishing does not invalidate itself.
-pub(crate) fn execution_receipt_fingerprint(db: &DbState, session: &str, since: chrono::DateTime<Utc>) -> Result<String,String> {
+pub(crate) fn execution_receipts(db: &DbState, session: &str, since: chrono::DateTime<Utc>) -> Result<ExecutionReceipts,String> {
     let conn=db.reader()?;
     let mut stmt=conn.prepare("SELECT l.output_id,l.created_at,f.tool,f.outcome FROM agent_step_logs l LEFT JOIN agent_step_logs_fts f ON f.output_id=l.output_id AND f.session_id=l.session_id
         WHERE l.session_id=?1 AND julianday(l.created_at)>=julianday(?2)
@@ -217,12 +222,16 @@ pub(crate) fn execution_receipt_fingerprint(db: &DbState, session: &str, since: 
         AND lower(COALESCE(f.outcome,''))!='finish_challenged' ORDER BY l.output_id").map_err(|e|e.to_string())?;
     let rows=stmt.query_map(rusqlite::params![session,since.to_rfc3339()],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<String>>(2)?,r.get::<_,Option<String>>(3)?))).map_err(|e|e.to_string())?;
     let mut hash=Sha256::new();
+    let mut outputs = std::collections::BTreeSet::new();
     for row in rows {
         let row=row.map_err(|e|e.to_string())?;
         let at=chrono::DateTime::parse_from_rfc3339(&row.1).map_err(|e|e.to_string())?;
-        if at>=since { hash.update(serde_json::to_vec(&row).map_err(|e|e.to_string())?); }
+        if at>=since {
+            hash.update(serde_json::to_vec(&row).map_err(|e|e.to_string())?);
+            outputs.insert(row.0);
+        }
     }
-    Ok(format!("{:x}",hash.finalize()))
+    Ok(ExecutionReceipts { fingerprint: format!("{:x}", hash.finalize()), outputs })
 }
 
 /// 长任务的早期 shell / pipeline 回执补充索引：最近 15 条之外，保留一小段较早的

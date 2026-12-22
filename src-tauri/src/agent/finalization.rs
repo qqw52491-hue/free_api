@@ -23,6 +23,8 @@ use std::path::Path;
 use tauri::{AppHandle, Emitter};
 use tokio::sync::watch;
 
+mod revision;
+pub(crate) use revision::RejectedDraft;
 mod evaluate;
 pub(crate) use evaluate::*;
 

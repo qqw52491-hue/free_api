@@ -103,7 +103,7 @@ pub(super) async fn resolve(
 // Each review dispatch owns its own queue and evidence, including successful
 // branches of a partially failed parallel call.
 pub(super) struct Media {
-    pending: crate::agent::tools::view_image::PendingImageQueue,
+    pub(super) pending: crate::agent::tools::view_image::PendingImageQueue,
     raw: std::sync::Mutex<Vec<Value>>,
 }
 

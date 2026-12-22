@@ -307,6 +307,7 @@ pub async fn run_call_llm_and_run_tool_phases(
         context,
         model_routing,
         final_session_id,
+        run_id,
         step_id,
         &image_directory,
         interrupt_rx,
