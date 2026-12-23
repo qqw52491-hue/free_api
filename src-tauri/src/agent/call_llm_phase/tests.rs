@@ -646,9 +646,35 @@ async fn missing_tool_repair_keeps_the_original_multiline_shell_parameters() {
         let feedback = messages.last().unwrap()["content"].as_str().unwrap();
         assert!(feedback.contains("只补齐顶层 tool"));
         assert!(feedback.contains("原样保留 params 和其余字段的值"));
-        assert!(feedback.contains("只返回补齐后的完整纯文本 JSON 对象"));
+        assert!(feedback.contains("仅返回") && feedback.contains("新的完整指令"));
         assert!(!feedback.contains("local_shell"), "工具名由模型明确选择");
     }
+}
+
+#[tokio::test]
+async fn bare_tool_repair_is_bound_to_one_complete_candidate() {
+    let first = json!({"description":"查询状态","plan_title":"测试","params":{"command":"echo '引用'\npwd","cwd":".","background":true}});
+    let f = Fixture::new(vec![response(&first.to_string(), Some("stop")), response(r#"{"tool":"local_shell"}"#, Some("stop"))]).await;
+    let (inst, _, _, _, _) = f.run().await.unwrap();
+    assert_eq!(inst.get_tool(), "local_shell");
+    assert_eq!(inst.get_params(), first["params"]);
+    assert_eq!(inst.description, "查询状态");
+    assert_eq!(f.requests.lock().unwrap().len(), 2);
+
+    // A complete replacement must never inherit the previous script or flags.
+    let f = Fixture::new(vec![
+        response(&first.to_string(), Some("stop")),
+        response(r#"{"tool":"local_shell","params":{"command":"pwd"}}"#, Some("stop")),
+    ]).await;
+    let (inst, _, _, _, _) = f.run().await.unwrap();
+    assert_eq!(inst.get_params(), json!({"command":"pwd"}));
+
+    let read = json!({"params":{"output_id":"oid","branch_id":"state"}});
+    let f = Fixture::new(vec![response(&read.to_string(), Some("stop"))]).await;
+    let (inst, _, _, _, _) = f.run().await.unwrap();
+    assert_eq!(inst.get_tool(), "get_step_output");
+    assert_eq!(inst.get_params(), read["params"]);
+    assert_eq!(f.requests.lock().unwrap().len(), 1);
 }
 
 #[tokio::test]

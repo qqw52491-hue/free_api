@@ -28,7 +28,7 @@ const DETAILED_SUMMARY: &str = "【上下文压缩指令】为接手同一任务
 2. 实施进度和技术决策。按子任务写清已做、未做及选择原因。记录改动的相对路径、函数或接口、配置值、输入输出约定、依赖和关键边界。区分原有工作区修改、本次修改及提交、推送、部署状态。
 3. 实际核验。给出重要操作的目录、命令、关键观察、失败原因和已尝试的修法。明确哪些检查覆盖了最后一次变更，哪些只在模拟或旧版本上通过。保留关键 output_id、分支、文件行号、任务和资源 ID，引用来源不要猜。
 4. 交接。列出待办、阻塞、待用户决定事项、后台任务与审查状态，以及能直接接续的下一步和核验方法。历史结论和建议不等同于授权或验收。
-承接上次摘要的有效决定、用户纠正及未解决问题，注明已被替代的决定。宿主单独保留回执索引，无需抄整张索引。合并重复探索，不抄整段日志、工具手册、密钥或个人隐私。细节按实际需要展开，不为填满篇幅编造信息。";
+承接上次摘要的有效决定、用户纠正及未解决问题，注明已被替代的决定。完整索引保存在台账。关键编号和对应事实放在一起，无需罗列编号。合并重复探索，不抄整段日志、工具手册、密钥或个人隐私。细节按实际需要展开，不为填满篇幅编造信息。";
 
 fn summary_messages(
     mut msgs: Vec<ChatMessage>,
@@ -540,7 +540,7 @@ impl SandwichContext {
         self.invalidate_history_calibration();
         self.receipt_refs.forget(&to_compact);
         self.user_goal = self.effective_goal().to_string();
-        if !archive_text.is_empty() {
+        if !archive_text.is_empty() || !index.ids.is_empty() {
             let existing_summary_cards = self
                 .turns_history
                 .iter()

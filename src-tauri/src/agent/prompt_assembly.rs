@@ -70,15 +70,24 @@ const BUILTIN_TOOL_SPECS: &[BuiltinToolSpec] = &[
         actions: &["fail_task(reason: non-empty string)"],
     },
     BuiltinToolSpec {
+        name: "finish_patch",
+        quick: "最近退稿修订(base_output_id, edits?)，照常验收",
+        summary: "只用于宿主标明可修订的最近一次终审退稿。未提供的字段沿用原稿。也可直接交完整 finish。",
+        actions: &[
+            r#"{"tool":"finish_patch","params":{"base_output_id":"退稿回执的 output_id","edits":[{"field":"details","target_content":"全部通过","replacement_content":"本机测试通过，未在线验证"}]}}"#,
+            "edits 按原文唯一且互不重叠的片段同时替换，field 为 summary 或 details。也可整段提供 summary、details 或整组替换 evidence_items、artifacts，空数组清除。仅文件变化可只传 base_output_id。",
+        ],
+    },
+    BuiltinToolSpec {
         name: "finish",
-        quick: "交付 summary、details?、evidence_items?、artifacts?，阻塞项修复后重交，事实纠正据实改文，人工接管按提示用 ask_human(kind: final_review_takeover)",
+        quick: "交付 summary、details?、evidence_items?、artifacts?，事实纠正改文，人工接管用 ask_human(kind: final_review_takeover)",
         summary: "终态交付：工作完成后优先直接调用 finish，宿主会执行与 prepare_finish 相同的适用验收，复杂任务同样适用；直接交付不表示跳过验证或审查。有终审时先由宿主验收，审过后才展示该稿；未要求终审的普通问答可直接 finish，无需再跑 prepare_finish。涉及验证时，summary 写实际检查及结果，点明影响结论的未实测环节。用户正文先给结论，不列内部回执号或工具流水；除非用户明确索要编号，不设「证据回执」清单。需要时用自然语言说明依据，原始证据留在宿主记录。较长正文放在 details，重要局限随正文展示。可选 evidence_items 单独折叠展示补充依据，按需用 output_ids 引用已有回执，不复制长日志。summary 和 details 均支持 Markdown，字符串按 JSON 规则转义。代码类任务先完成适用验证并处理已有待办与审查问题；文件产物路径放进 command.artifacts（支持 tmp/ 会话产物路径）。【直接交付示例】用户问接口能否访问，但只查了服务状态时：{\"tool\":\"finish\",\"command\":{\"summary\":\"服务状态为 active，接口能否访问尚未实测。\",\"details\":\"本轮查询了服务管理器，未向接口发送请求。\"}}。示例内容应替换为本次实际结果。【可选预检】需要先查看尚未满足的验收条件时，可单独调用 prepare_finish，并在 prepare_finish 对象内提交准备交付的 summary、details、可选 evidence_items 及适用的产物和角色输出字段；就绪后将相同交付内容放入 finish 参数，材料与验收状态未变时复用收据。正文补充或修改后需要重新核验；未就绪时按具体反馈补正后可直接 finish。只需要本次收尾审查独立上下文时，finish 参数或 prepare_finish 同级可填 inherit_parent_context:false；只影响材料传递，不跳过审查。",
         actions: &[
             "finish(summary: string, details?: string, evidence_items?: {title: string, detail: string, output_ids?: string[]}[], artifacts?: string[]) — 依据用短标题和纯文本说明，原工具回执可按 output_id 回查。",
             r#"可选依据示例：{"tool":"finish","params":{"summary":"服务正在运行，尚未验证外部访问。","evidence_items":[{"title":"服务状态","detail":"查询返回 active。","output_ids":["实际回执的 output_id"]}]}}。没有引用时省略 output_ids。"#,
             "终审分三类。阻塞缺陷修复实现或补证，事实纠正按证据局部修订原稿和相关报告，收窄或删除无依据的说法，避免无关扩写。两者可修正后重新提交。普通建议可选。批准方案不会豁免终审。若缺人工批准，请处理当前版本的审批，重复 finish 不会取得批准。",
             "文件数量只用于提醒，阶段审查由执行方按需调用 request_stage_review。交付只待本批阶段审查时宿主自动等待并复核原稿，其他后台任务用 wait_jobs 回收。验证声明按最后相关改动核对，区分语法、功能断言、预览和真实环境。",
-            "交付同会话已登记的文件时，取 artifact_manager.list_artifacts 返回的 canonical_path，原样填入 artifacts 即可。示例：{\"tool\":\"finish\",\"params\":{\"summary\":\"已附上原报告\",\"artifacts\":[\"/path/to/report.md\"]}}。路径换成实际回执中的 canonical_path；artifact_id 用于 read_artifact。仅重新展示时无需读取或重写正文。",
+            "交付时自动登记或刷新同路径文件。路径已知直接填入 artifacts，无需另查。路径未知可取 artifact_manager.list_artifacts 返回的 canonical_path。示例：{\"tool\":\"finish\",\"params\":{\"summary\":\"已附上原报告\",\"artifacts\":[\"/path/to/report.md\"]}}。路径换成实际回执中的 canonical_path；也可传同会话的对象 {\"artifact_id\":\"实际编号\"}。仅重新展示时无需读取或重写正文。",
             "终审未取得结论而用户希望接管时，调用 ask_human(kind: final_review_takeover) 展示确认卡片；普通聊天答复和自行派发的子审查不改变终审状态。收到宿主接管通知后，保留验证和已有阻塞，正常收尾。",
         ],
     },
@@ -354,11 +363,11 @@ const BUILTIN_TOOL_SPECS: &[BuiltinToolSpec] = &[
     },
     BuiltinToolSpec {
         name: "artifact_manager",
-        quick: "默认 create_document(title,content,format)，register_file(path) 登记已有文件，list_artifacts 查已登记路径，tmp/ 指会话目录",
+        quick: "默认 create_document(title,content,format)，register_file(path) 提前登记，list_artifacts 查已登记路径，tmp/ 指会话目录",
         summary: "生成独立受管交付产物（Markdown分析报告、网页看板、数据导出）并登记持久化账本供用户预览/导出；省略 action 默认 create_document，登记已有文件须显式指定 action=register_file",
         actions: &[
             "create_document(title: string, content: string, format: md|html|json|csv|txt)",
-            "register_file(path: string) — 将已生成的产物文件登记入产物账本（会话 tmp/ 目录与工作区内文件均可，tmp/ 为推荐落点；如 Excel/PDF），任务完成时自动回推给用户",
+            "register_file(path: string) — 将已生成的产物文件登记入产物账本（会话 tmp/ 目录与工作区内文件均可，tmp/ 为推荐落点；如 Excel/PDF），交付时填写 finish.artifacts 即可自动登记或刷新，无需重复登记",
             "list_artifacts() — 列出当前会话已登记的文件及 canonical_path；重新交付原件时可直接将路径传给 finish。",
             "read_artifact(artifact_id: string)",
         ],
@@ -434,7 +443,7 @@ pub(crate) fn builtin_manual(name: &str) -> Option<String> {
     let guide = match name {
         "submit_plan" => include_str!("../../prompts/guides/plan.md"),
         "request_stage_review" => include_str!("../../prompts/guides/stage.md"),
-        "finish" => include_str!("../../prompts/guides/delivery.md"),
+        "finish" | "finish_patch" => include_str!("../../prompts/guides/delivery.md"),
         "child_task" => include_str!("../../prompts/guides/delegation.md"),
         _ => "",
     };
@@ -553,6 +562,11 @@ mod tests {
         assert!(detailed_tools_menu().contains("ask_human(kind: final_review_takeover)"));
         assert!(detailed_tools_menu().contains("request_plan_review(question?"));
         assert!(detailed_tools_menu().contains("事实纠正"));
+        assert!(detailed_tools_menu().contains("finish_patch"));
+        let patch = BUILTIN_TOOL_SPECS.iter().find(|s| s.name == "finish_patch").unwrap();
+        let example: AgentInstruction = serde_json::from_str(patch.actions[0]).unwrap();
+        assert_eq!(example.get_tool(), "finish_patch");
+        assert_eq!(example.get_params()["edits"][0]["field"], "details");
         assert!(spec.summary.contains("不列内部回执号或工具流水"));
         assert!(include_str!("../../prompts/core_logic.md").contains("证据留在宿主回执和审查记录"));
         let start = spec.summary.find('{').expect("交付示例缺失");

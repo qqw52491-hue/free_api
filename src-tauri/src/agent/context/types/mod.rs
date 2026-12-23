@@ -983,8 +983,16 @@ impl SandwichContext {
     }
 
     /// 仅用于本步内的中间尝试。结束本步的调用由主循环统一记录。
-    pub(crate) fn add_retry_failure(&mut self, instruction: &AgentInstruction, error_msg: &str, id: &str) {
+    pub(crate) fn add_retry_failure(&mut self, instruction: &AgentInstruction, error_msg: &str, id: &str, step_id: usize) {
         self.append_history_action(instruction, id);
+        if instruction.parallel.is_some() && !id.is_empty() {
+            let report = error_msg.strip_prefix("【❌ 执行失败】: ").unwrap_or(error_msg);
+            if let Some(text) = self.parallel_receipt(report, id, step_id) {
+                self.push_receipt(text, id);
+                self.maybe_compact_history();
+                return;
+            }
+        }
         self.append_failure(error_msg, false, id);
     }
 

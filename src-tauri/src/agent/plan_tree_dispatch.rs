@@ -156,7 +156,7 @@ const ASYNC_CHILD_TOOLS: &[&str] = &["child_task", "child_worker", "child_writer
 
 pub(super) fn standalone_tool(tool: &str) -> bool {
     ASYNC_CHILD_TOOLS.contains(&tool)
-        || matches!(tool, "request_plan_review" | "request_stage_review" | "wait_job" | "wait_jobs" | "resume_child" | "ask_human" | "submit_plan" | "prepare_finish" | "finish" | "fail_task")
+        || matches!(tool, "request_plan_review" | "request_stage_review" | "wait_job" | "wait_jobs" | "resume_child" | "ask_human" | "submit_plan" | "prepare_finish" | "finish" | "finish_patch" | "fail_task")
 }
 
 pub(crate) fn check_no_async_child_tools<I>(tools: I) -> Result<(), String>

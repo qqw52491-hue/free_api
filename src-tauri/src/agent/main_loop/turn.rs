@@ -771,7 +771,8 @@ pub(super) async fn turn_main<'a, 'b>(
 
         // --- 记录历史 + 更新观测 ---
         let final_stdout = result.stdout.clone();
-        let mut output_text = if result.success {
+        let mut output_text = if result.success || (instruction.parallel.is_some()
+            && final_stdout == result.stderr && final_stdout.starts_with("【计划执行结果报告】")) {
             final_stdout.clone()
         } else {
             format!("❌ {}\n{}", result.stderr, final_stdout)
@@ -1045,6 +1046,8 @@ pub(super) async fn turn_main<'a, 'b>(
                 );
             }
         }
+        let archived_draft = (revision_feedback || is_prepare_finish)
+            && crate::agent::finalization::archive_rejected(&checkpoint, &mut durable_output_text);
         // ask_human 在解除等待、消费聊天消息时已把完整问答落盘并追加历史。
         let output_id = if let Some(id) = crate::agent::human_reply::exchange::recorded_id(&result) {
             id
@@ -1080,7 +1083,13 @@ pub(super) async fn turn_main<'a, 'b>(
             };
             let observation = crate::agent::job_engine::step_observation(&result.route, observation);
             // 正式交付正文由终态事务写入聊天。提交前仍可能有中断或新协作。
-            if revision_feedback || is_prepare_finish {
+            if archived_draft && output_id != "unknown_output_id" {
+                if let Some(draft) = checkpoint.rejected_draft.as_mut() {
+                    draft.output_id = Some(output_id.clone());
+                }
+                let feedback = format!("{observation}\n可用 finish_patch 局部修订本次退稿（base_output_id 取本条 output_id），或完整 finish。");
+                context.add_revision_step(&instruction, &feedback, &output_id);
+            } else if revision_feedback || is_prepare_finish {
                 context.add_revision_step(&instruction, observation, &output_id);
             } else if !is_actually_completed {
                 context.add_step(&instruction, observation, &output_id, step_id);

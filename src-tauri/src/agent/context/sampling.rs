@@ -125,6 +125,33 @@ impl SandwichContext {
         self.maybe_compact_history();
     }
 
+    // Process a partial batch with the same per-branch budgets as a successful batch.
+    // Never derive branch identity from the abbreviated directory or rerun a sibling.
+    pub(super) fn parallel_receipt(&mut self, output_summary: &str, output_id: &str, step_id: usize) -> Option<String> {
+        let output_summary = output_summary.strip_prefix("❌ ").unwrap_or(output_summary);
+        crate::agent::plan_tree::output::report_results(output_summary)
+            .and_then(|results| {
+                let nodes = results.as_array()?;
+                if nodes.iter().any(serde_json::Value::is_array) {
+                    return None;
+                }
+                let budget = self.current_budget();
+                // Budget a new batch against the active history work set.
+                // Above the high watermark, the normal compaction path can recover room.
+                let room = budget.max_allowed_history_tokens.saturating_sub(
+                    self.history_estimated_tokens().min(budget.high_watermark_tokens)
+                );
+                let cap = room.min(budget.max_allowed_history_tokens / 3);
+                locations::parallel(self, nodes, step_id, output_id);
+                receipts::record_file_reads(self, nodes, step_id, output_id);
+                let lookup_scope = output_summary.rsplit_once("\n```\n")
+                    .map(|(_, suffix)| suffix)
+                    .filter(|suffix| suffix.starts_with("回查本批审查回执时，请同时传入 run_id="))
+                    .unwrap_or_default();
+                receipts::parallel(nodes, cap, output_id, lookup_scope)
+            })
+    }
+
     /// 写入工具执行结果（Append-only 线性历史追加，最大化 Prompt Cache 命中率）。
     ///
     /// 设计原则：
@@ -152,27 +179,7 @@ impl SandwichContext {
         };
 
         let projected = if instruction.parallel.is_some() {
-            crate::agent::plan_tree::output::report_results(output_summary)
-                .and_then(|results| {
-                    let nodes = results.as_array()?;
-                    if nodes.iter().any(serde_json::Value::is_array) {
-                        return None;
-                    }
-                    let budget = self.current_budget();
-                    // Budget a new batch against the active history work set.
-                    // Above the high watermark, the normal compaction path can recover room.
-                    let room = budget.max_allowed_history_tokens.saturating_sub(
-                        self.history_estimated_tokens().min(budget.high_watermark_tokens)
-                    );
-                    let cap = room.min(budget.max_allowed_history_tokens / 3);
-                    locations::parallel(self, nodes, step_id, output_id);
-                    receipts::record_file_reads(self, nodes, step_id, output_id);
-                    let lookup_scope = output_summary.rsplit_once("\n```\n")
-                        .map(|(_, suffix)| suffix)
-                        .filter(|suffix| suffix.starts_with("回查本批审查回执时，请同时传入 run_id="))
-                        .unwrap_or_default();
-                    receipts::parallel(nodes, cap, output_id, lookup_scope)
-                })
+            self.parallel_receipt(output_summary, output_id, step_id)
         } else {
             let tool = instruction.get_tool();
             let header = format!("【执行输出 · 节选】\noutput_id: {output_id}\n");
@@ -226,6 +233,35 @@ mod tests {
 
     fn instr(v: serde_json::Value) -> AgentInstruction {
         serde_json::from_value(v).unwrap()
+    }
+
+    #[test]
+    fn partial_parallel_retry_keeps_middle_success_errors_and_branch_links() {
+        let mut ctx = SandwichContext::new("sys".into(), "goal".into());
+        ctx.add_host_feedback("prefix");
+        let before = ctx.turns_history.clone();
+        let batch = instr(json!({"parallel":[
+            {"tool":"local_shell","args":{"command":"a"}},
+            {"tool":"local_shell","args":{"command":"b"}},
+            {"tool":"local_shell","args":{"command":"c"}}
+        ]}));
+        let report = crate::agent::plan_tree::PlanExecutionReport {
+            success:false, total_steps:3, successful_steps:2, failed_steps:1, timed_out_steps:0,
+            elapsed_total_ms:1, status:"interrupted_by_error".into(), error_summary:Some("failed".into()),
+            results:json!([
+                {"id":"a","tool":"local_shell","ok":true,"data":{"output":"a".repeat(3500)}},
+                {"id":"middle","tool":"local_shell","ok":true,"data":{"output":"中间成功的结果"}},
+                {"id":"failed","tool":"local_shell","ok":false,"error":"缺少文件","data":{"output":"z".repeat(3500)}}
+            ]),
+        }.to_llm_feedback();
+        ctx.add_retry_failure(&batch, &format!("【❌ 执行失败】: {report}\noutput_id: batch"), "batch", 42);
+        assert!(ctx.turns_history.starts_with(&before));
+        let text = ctx.turns_history.last().unwrap().content.as_str().unwrap();
+        for needle in ["output_id: batch", "中间成功的结果", "缺少文件", r#""branch_id":"middle""#, r#""ok":false"#] {
+            assert_eq!(text.matches(needle).count(), 1, "{needle}");
+        }
+        let branch = crate::agent::plan_tree::output::select_branch(&report,&json!({"branch_id":"middle"})).unwrap().unwrap();
+        assert_eq!(branch.text, "中间成功的结果");
     }
 
     #[test]

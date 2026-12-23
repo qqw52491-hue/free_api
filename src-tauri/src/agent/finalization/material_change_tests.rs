@@ -108,10 +108,14 @@ impl Scenario {
     }
 
     async fn evaluate_details(&mut self, rx: &mut watch::Receiver<u64>, details: &str) -> CompletionEvaluation {
-        let app = tauri::test::mock_app();
         let instruction: AgentInstruction = serde_json::from_value(json!({"tool":"finish",
             "command":{"summary":"运行状态诊断报告", "details":details, "files":["runtime/status.json"]}}))
         .unwrap();
+        self.evaluate_instruction(rx, &instruction).await
+    }
+
+    async fn evaluate_instruction(&mut self, rx: &mut watch::Receiver<u64>, instruction: &AgentInstruction) -> CompletionEvaluation {
+        let app = tauri::test::mock_app();
         evaluate_completion(
             app.handle(),
             &self.mock.db,
@@ -125,13 +129,66 @@ impl Scenario {
             self.start,
             &self.routing,
             rx,
-            &instruction,
+            instruction,
             CompletionMode::Finish,
             false,
             false,
         )
         .await
     }
+}
+
+#[tokio::test]
+async fn finish_patch_rehydrates_only_the_current_session_draft_and_rechecks_it() {
+    use crate::agent::checkpoint::{load_checkpoint, save_checkpoint};
+    let mut s = Scenario::new(vec![reject_changed_material(), pass()], false, None).await;
+    let (_tx, mut rx) = watch::channel(0);
+    let original: AgentInstruction = serde_json::from_value(json!({"tool":"finish","params":{
+        "summary":"原稿摘要","details":"错误说法，同名，同名。","artifacts":["runtime/status.json"],
+        "evidence_items":[{"title":"状态","detail":"仅查状态文件"}]
+    }})).unwrap();
+    let rejected = s.evaluate_instruction(&mut rx, &original).await;
+    assert!(!rejected.receipt.is_ready());
+    s.checkpoint.pending_finalization = Some(rejected.receipt);
+    let mut text = String::from("退回原因");
+    assert!(archive_rejected(&s.checkpoint, &mut text));
+    let id = crate::agent::run_trace::save_step_output_with_meta(
+        &s.mock.db, &s.session, 10, "finish", "提交", "finish_challenged", &text,
+    ).unwrap();
+    s.checkpoint.rejected_draft.as_mut().unwrap().output_id = Some(id.clone());
+    // Pending evaluation can be cleared by edits before a resubmission.
+    s.checkpoint.pending_finalization = None;
+    let run = s.checkpoint.run_id.clone();
+    save_checkpoint(&s.mock.db, &mut s.checkpoint).unwrap();
+    s.checkpoint = load_checkpoint(&s.mock.db, &run).unwrap().unwrap();
+    let make = |base: &str, anchor: &str| -> AgentInstruction {
+        serde_json::from_value(json!({"tool":"finish_patch","params":{"base_output_id":base,
+            "summary":"新摘要","edits":[{"field":"details","target_content":anchor,"replacement_content":"已核实"}]
+        }})).unwrap()
+    };
+    for (session, base, anchor) in [
+        ("another", id.as_str(), "错误说法"),
+        (s.session.as_str(), "older", "错误说法"),
+        (&s.session, &id, "同名"),
+        (&s.session, &id, "缺失")
+    ] {
+        let mut bad = make(base, anchor);
+        let before = bad.get_params();
+        assert!(expand_finish_patch(&s.mock.db, session, &s.checkpoint, &mut bad).is_err());
+        assert_eq!(bad.get_tool(), "finish_patch");
+        assert_eq!(bad.get_params(), before);
+    }
+    let mut patch = make(&id, "错误说法");
+    expand_finish_patch(&s.mock.db, &s.session, &s.checkpoint, &mut patch).unwrap();
+    assert_eq!(patch.get_action(), "finish");
+    let mut expected = delivery_payload(&original);
+    expected["summary"] = json!("新摘要");
+    expected["details"] = json!("已核实，同名，同名。");
+    assert_eq!(delivery_payload(&patch), expected);
+    let accepted = s.evaluate_instruction(&mut rx, &patch).await;
+    assert!(accepted.receipt.is_ready(), "{:?}", accepted.receipt);
+    assert!(matches!(accepted.receipt.review, ReceiptReview::Passed { .. }));
+    assert!(s.checkpoint.rejected_draft.is_none());
 }
 
 #[tokio::test]

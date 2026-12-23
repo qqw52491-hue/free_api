@@ -25,6 +25,7 @@ impl RuleIndex {
         let mut seen = HashSet::new();
         let mut ids = Vec::new();
         let mut lines = Vec::new();
+        let mut action = None;
         for msg in messages {
             let raw;
             let text = match msg.content.as_str() {
@@ -39,6 +40,15 @@ impl RuleIndex {
                 continue;
             }
             let mut label = String::new();
+            let previous_action = action.take();
+            if msg.role == "assistant" {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(text) {
+                    action = v["description"]
+                        .as_str()
+                        .or_else(|| v["tool"].as_str())
+                        .map(|s| s.chars().take(80).collect::<String>());
+                }
+            }
             if msg.role == "user" {
                 let saved = refs.get(text);
                 if text.starts_with("【历史早期执行归档卡片") {
@@ -60,7 +70,8 @@ impl RuleIndex {
                     for id in old {
                         if seen.insert(id.to_owned()) {
                             ids.push(id.to_owned());
-                            lines.push(format!("(output_id={id})"));
+                            // Previous IDs remain in ReceiptRefs. Re-emitting them without
+                            // labels consumes the new archive budget on every rollover.
                         }
                     }
                     continue;
@@ -104,9 +115,27 @@ impl RuleIndex {
                     format!("[原文节选] {excerpt}")
                 }
             } else {
-                first.chars().take(140).collect()
+                let detail = text
+                    .lines()
+                    .skip(1)
+                    .map(str::trim)
+                    .find(|s| !s.is_empty() && !s.starts_with("output_id:"));
+                if !label.is_empty() && first.starts_with('【') && first.ends_with('】') {
+                    format!("{first} {}", detail.unwrap_or_default())
+                        .chars()
+                        .take(140)
+                        .collect()
+                } else {
+                    first.chars().take(140).collect()
+                }
             };
-            lines.push(format!("- [{}]{} {}", msg.role, label, preview));
+            // Keep an ID and its description on one line so excerpting cannot separate them.
+            let preview = preview.replace(['\n', '\r'], " ");
+            let hint = previous_action
+                .filter(|_| !label.is_empty())
+                .map(|s| format!("调用说明 {} · ", s.replace(['\n', '\r'], " ")))
+                .unwrap_or_default();
+            lines.push(format!("- [{}]{} {hint}{}", msg.role, label, preview));
         }
         Self {
             text: lines.join("\n"),

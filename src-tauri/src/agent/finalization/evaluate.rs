@@ -657,6 +657,7 @@ pub(crate) async fn evaluate_completion<R: tauri::Runtime>(
         } else {
             checkpoint.last_final_review_blockers.clone_from(&result.blocking_issues);
             checkpoint.rejected_draft = (!result.is_passed()).then(|| RejectedDraft {
+                output_id: None,
                 body: body.unwrap_or_default(),
                 files: review_files,
                 outputs,

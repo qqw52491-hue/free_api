@@ -61,7 +61,7 @@ pub(crate) fn instruction_recovery_feedback(error: &str) -> String {
     } else if error.contains("{\"tool\":\"finish\"") {
         format!("上一轮指令未通过协议校验，本次响应未执行（{}）。请直接返回包含合法 \"tool\" 与 \"params\" 的完整 JSON 对象。", error)
     } else if error == MISSING_TOOL_WITH_PARAMS {
-        "上一轮 JSON 已有顶层 params，但缺少工具名，指令未执行。以原 JSON 为底稿，只补齐顶层 tool，名称从当前工具菜单或已加载的工具 schema 中选择。原样保留 params 和其余字段的值，包括命令、脚本和工作目录。只返回补齐后的完整纯文本 JSON 对象。".to_owned()
+        "上一轮 JSON 已有顶层 params，但缺少工具名，指令未执行。请返回包含 tool 和 params 的完整正确指令。".to_owned()
     } else {
         format!("上一轮指令未通过协议校验，本次响应未执行（{}）。请按系统契约返回一个完整、可执行的 JSON 指令。", error)
     }
@@ -76,6 +76,30 @@ fn parse_instruction_response(content: &str, thinking: &str, finish_reason: Opti
     }
     let candidate = extract_json_from_text(content).unwrap_or_else(|| content.to_owned());
     parse_executable_instruction(&candidate)
+}
+
+/// Only the immediately preceding complete, unambiguous envelope is eligible.
+/// Neither history nor a partial script can supply the missing instruction.
+fn repairable_envelope(raw: &str) -> Option<serde_json::Value> {
+    let v: serde_json::Value = serde_json::from_str(raw).ok()?;
+    let map = v.as_object()?;
+    if !v["params"].is_object() || v["params"].get("tool").is_some()
+        || ["tool", "action", "args", "command", "commands", "parallel", "plan_tree"]
+            .iter().any(|k| map.contains_key(*k))
+    {
+        return None;
+    }
+    Some(v)
+}
+
+fn attach_repair_tool(mut original: serde_json::Value, reply: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(reply).ok()?;
+    let tool = v.get("tool")?.as_str()?.trim();
+    if v.as_object()?.len() != 1 || tool.is_empty() {
+        return None;
+    }
+    original["tool"] = json!(tool);
+    Some(original.to_string())
 }
 
 fn append_repair_candidate(messages: &mut Vec<serde_json::Value>, text: &str, reason: Option<&str>) {
@@ -132,6 +156,18 @@ fn parse_executable_instruction(final_json_str: &str) -> Result<AgentInstruction
     let json_to_parse = repair_json(final_json_str).unwrap_or_else(|| final_json_str.to_string());
     let mut value: serde_json::Value = serde_json::from_str(&json_to_parse)
         .map_err(|error| format!("基础 JSON 语法错误: {}", error))?;
+    // Only a scoped ledger read has this exact shape. Keep permission and
+    // session checks in the normal dispatcher; never infer shell execution.
+    if value.get("tool").is_none() && value.get("action").is_none()
+        && value.as_object().is_some_and(|m| m.keys().all(|k| matches!(k.as_str(),
+            "params" | "description" | "plan_title" | "plan_id" | "thought" | "reflection")))
+        && value["params"].as_object().is_some_and(|p| {
+            ["output_id", "branch_id"].iter().all(|k| p.get(*k).and_then(|v| v.as_str()).is_some_and(|s| !s.trim().is_empty()))
+                && p.keys().all(|k| matches!(k.as_str(), "output_id" | "branch_id" | "offset" | "limit"))
+        })
+    {
+        value["tool"] = json!("get_step_output");
+    }
     normalize_raw_instruction_value(&mut value);
     normalize_completion_state_updates(&mut value);
     validate_instruction_todo_ids(&mut value)?;
@@ -475,6 +511,7 @@ pub(crate) async fn call_llm(
     let mut failures = Vec::with_capacity(MAX_GENERATION_ATTEMPTS);
     // 隔离 JSON 修复的短 prompt 不能覆盖完整 Agent 上下文的校准基线。
     let mut uses_primary_prompt = true;
+    let mut repair_candidate = None;
 
     loop {
         current_try += 1;
@@ -650,8 +687,10 @@ pub(crate) async fn call_llm(
 
         // 只执行正式回复；思考文本独立归档，不能冒充工具指令。
         let final_json_str = &result.full_response;
+        let restored = repair_candidate.take()
+            .and_then(|original| attach_repair_tool(original, final_json_str));
         let parse_result = parse_instruction_response(
-            final_json_str, &result.thinking_text, result.finish_reason.as_deref(),
+            restored.as_deref().unwrap_or(final_json_str), &result.thinking_text, result.finish_reason.as_deref(),
         );
 
         match parse_result {
@@ -720,6 +759,7 @@ pub(crate) async fn call_llm(
                 {
                     Err(reason)
                 } else if crate::agent::dispatcher::is_finish_instruction(&inst)
+                        || inst.get_tool() == "finish_patch"
                         || dispatch_inst.prepare_finish.is_some()
                         || (plan_submission && !inherited_prefix)
                         || (!inherited_prefix && (!inst.todo_update.is_empty() || inst.review_contract_update.is_some()))
@@ -884,7 +924,14 @@ pub(crate) async fn call_llm(
                 // 已截断的候选从未执行，不把残缺脚本再次送入上下文。
                 append_repair_candidate(&mut api_values, &result.full_response, result.finish_reason.as_deref());
                 // 保留完整任务历史与工具定义，追加精准纠偏提示让模型在原位上下文重新生成合规 JSON
-                append_json_regeneration_feedback(&mut api_values, &e);
+                if e == MISSING_TOOL_WITH_PARAMS {
+                    repair_candidate = repairable_envelope(final_json_str);
+                }
+                if repair_candidate.is_some() {
+                    api_values.push(json!({"role":"user","content":r#"上条指令缺少工具名，尚未执行。只补齐顶层 tool 时可仅返回 {"tool":"实际工具名"}，宿主会原样保留 params 和其余字段的值。若要修改参数或改做其他操作，直接返回新的完整指令。"#}));
+                } else {
+                    append_json_regeneration_feedback(&mut api_values, &e);
+                }
                 uses_primary_prompt = false;
             }
         }

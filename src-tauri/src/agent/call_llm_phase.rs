@@ -41,6 +41,22 @@ fn tool_watchdog_secs() -> u64 {
         .unwrap_or(480)
 }
 
+fn archive_failed_attempt(
+    db: &DbState,
+    session: &str,
+    context: &crate::agent::context::SandwichContext,
+    step_id: usize,
+    inst: &AgentInstruction,
+    result: &mut DispatchResult,
+    detail: &str,
+) -> Option<String> {
+    let durable = crate::agent::dispatcher::take_tool_durable_output(result, detail);
+    crate::agent::run_trace::save_step_output_in_group(
+        db, session, step_id, &inst.get_tool(), &inst.description, "failed", &durable,
+        crate::agent::work_history::WorkGroup::capture(session, context, step_id).as_ref(),
+    ).map_err(|e| eprintln!("无法保存失败尝试的原始输出: {e}")).ok()
+}
+
 async fn run_tool_phase_guarded(
     app: &AppHandle,
     state: &State<'_, DbState>,
@@ -230,6 +246,9 @@ pub async fn run_call_llm_and_run_tool_phases(
         if crate::agent::child_reviewer::main_executor::load(state.inner(),run_id)?.is_some() {
             inst=crate::agent::child_reviewer::main_executor::restrict_instruction(inst);
         }
+        let patch_error = crate::agent::finalization::expand_finish_patch(
+            state.inner(), final_session_id, checkpoint, &mut inst,
+        ).err();
         crate::agent::advance_run_state(
             &app,
             &final_session_id,
@@ -240,23 +259,29 @@ pub async fn run_call_llm_and_run_tool_phases(
             },
         )?;
         let tool_start = Instant::now();
-        let dispatch_result = run_tool_phase_guarded(
-            app,
-            state,
-            registry_state,
-            model_routing,
-            run_id,
-            workspace_dir,
-            final_session_id,
-            step_id,
-            &inst,
-            context,
-            checkpoint,
-            run_machine,
-            rx,
-            interrupt_rx,
-        )
-        .await?;
+        let dispatch_result = if let Some(message) = patch_error {
+            crate::agent::tools::input_validation::rejection(
+                format!("finish_patch 未提交，{message}。可改用完整 finish。"),
+            )
+        } else {
+    run_tool_phase_guarded(
+                app,
+                state,
+                registry_state,
+                model_routing,
+                run_id,
+                workspace_dir,
+                final_session_id,
+                step_id,
+                &inst,
+                context,
+                checkpoint,
+                run_machine,
+                rx,
+                interrupt_rx,
+            )
+            .await?
+        };
         let tool_duration_ms = tool_start.elapsed().as_millis() as u64;
         if dispatch_result.success || inst.get_action() == "finish" {
             return Ok(StepExecutionOutcome {
@@ -279,7 +304,23 @@ pub async fn run_call_llm_and_run_tool_phases(
                 reason: error_detail.clone(),
             },
         )?;
-        context.add_execution_failure(&error_detail);
+        if inst.parallel.is_some() {
+            let mut result = dispatch_result;
+            let id = archive_failed_attempt(
+                state.inner(), final_session_id, context, step_id, &inst, &mut result, &error_detail,
+            );
+            context.record_failed_attempt(
+                step_id, inst.get_tool(), inst.get_action(), &inst.get_params(), result.stderr.clone(), id.clone(),
+            );
+            let feedback = if result.stdout.starts_with("【计划执行结果报告】") {
+                &result.stdout
+            } else {
+                &error_detail
+            };
+            context.add_retry_failure(&inst, feedback, id.as_deref().unwrap_or_default(), step_id);
+        } else {
+            context.add_execution_failure(&error_detail);
+        }
         checkpoint.record_recoverable_error(error_detail, context);
         save_checkpoint(state.inner(), checkpoint)?;
         crate::agent::advance_run_state(
@@ -554,6 +595,9 @@ pub async fn run_call_llm_and_run_tool_phases(
         if crate::agent::child_reviewer::main_executor::load(state.inner(),run_id)?.is_some() {
             inst=crate::agent::child_reviewer::main_executor::restrict_instruction(inst);
         }
+        let patch_error = crate::agent::finalization::expand_finish_patch(
+            state.inner(), final_session_id, checkpoint, &mut inst,
+        ).err();
         inst.description = inst.description.trim().to_string();
         if inst.description.is_empty() {
             inst.description = "执行下一步操作".to_string();
@@ -723,23 +767,29 @@ pub async fn run_call_llm_and_run_tool_phases(
         .map_err(|e| e.to_string())?;
 
         let tool_start = Instant::now();
-        let dispatch_result = run_tool_phase_guarded(
-            app,
-            state,
-            registry_state,
-            model_routing,
-            run_id,
-            workspace_dir,
-            final_session_id,
-            step_id,
-            &inst,
-            &mut *context,
-            &mut *checkpoint,
-            &mut *run_machine,
-            rx,
-            interrupt_rx,
-        )
-        .await?;
+        let dispatch_result = if let Some(message) = patch_error {
+            crate::agent::tools::input_validation::rejection(
+                format!("finish_patch 未提交，{message}。可改用完整 finish。"),
+            )
+        } else {
+    run_tool_phase_guarded(
+                app,
+                state,
+                registry_state,
+                model_routing,
+                run_id,
+                workspace_dir,
+                final_session_id,
+                step_id,
+                &inst,
+                &mut *context,
+                &mut *checkpoint,
+                &mut *run_machine,
+                rx,
+                interrupt_rx,
+            )
+            .await?
+        };
         last_tool_duration_ms = tool_start.elapsed().as_millis() as u64;
 
         // 安全边界三：工具已返回，保留结果但不让旧回合继续规划。
@@ -779,17 +829,9 @@ pub async fn run_call_llm_and_run_tool_phases(
             // Retry feedback stays bounded, but a partial failure must retain successful
             // siblings and raw MCP evidence before the next model request is made.
             let mut archival_result = dispatch_result.clone();
-            let durable_output = crate::agent::dispatcher::take_tool_durable_output(&mut archival_result, &error_detail);
-            let failed_output_id = crate::agent::run_trace::save_step_output_in_group(
-                state.inner(),
-                final_session_id,
-                step_id,
-                &inst.get_tool(),
-                &inst.description,
-                "failed",
-                &durable_output,
-                crate::agent::work_history::WorkGroup::capture(final_session_id, context, step_id).as_ref(),
-            ).map_err(|e| eprintln!("无法保存失败尝试的原始输出: {e}")).ok();
+            let failed_output_id = archive_failed_attempt(
+                state.inner(), final_session_id, context, step_id, &inst, &mut archival_result, &error_detail,
+            );
             if let Some(id) = &failed_output_id {
                 error_detail.push_str(&format!("\noutput_id: {id}\n完整执行回执已保存，可用 search_step_output 或 get_step_output 按需回查已执行的分支结果。"));
             }
@@ -961,7 +1003,12 @@ pub async fn run_call_llm_and_run_tool_phases(
                 step_id, inst.get_tool(), inst.get_action(), &inst.get_params(),
                 dispatch_result.stderr.clone(), failed_output_id.clone(),
             );
-            context.add_retry_failure(&inst, &error_detail, id);
+            let feedback = if inst.parallel.is_some() && dispatch_result.stdout.starts_with("【计划执行结果报告】") {
+                &dispatch_result.stdout
+            } else {
+                &error_detail
+            };
+            context.add_retry_failure(&inst, feedback, id, step_id);
 
             checkpoint.record_recoverable_error(error_detail.clone(), &context);
             save_checkpoint(state.inner(), &mut checkpoint)?;

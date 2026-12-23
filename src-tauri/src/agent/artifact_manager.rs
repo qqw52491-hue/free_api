@@ -1,7 +1,7 @@
 use crate::agent::types::DispatchResult;
 use crate::db::DbState;
 use chrono::Utc;
-use rusqlite::params;
+use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::io::Write;
@@ -320,8 +320,8 @@ pub fn register_workspace_artifact(
 
     let (mime_type, kind) = infer_mime_and_kind(&ext);
     let size_bytes = std::fs::metadata(&canonical)
-        .map(|m| m.len() as i64)
-        .unwrap_or(0);
+        .map_err(|e| format!("读取产物元数据失败: {e}"))?
+        .len() as i64;
     let now = Utc::now().to_rfc3339();
     let artifact_id = format!(
         "art_{}",
@@ -353,13 +353,14 @@ pub fn register_workspace_artifact(
             params![session_id, record.canonical_path],
             |row| row.get(0),
         )
-        .ok();
+        .optional()
+        .map_err(|e| format!("查询已有产物失败: {e}"))?;
 
     if let Some(eid) = existing_id {
         conn.execute(
-            "UPDATE agent_artifacts SET run_id = ?1, size_bytes = ?2, updated_at = ?3 WHERE id = ?4",
+            "UPDATE agent_artifacts SET run_id = ?1, size_bytes = ?2, updated_at = ?3, sha256 = NULL WHERE id = ?4",
             params![record.run_id, record.size_bytes, record.updated_at, eid],
-        ).ok();
+        ).map_err(|e| format!("刷新产物失败: {e}"))?;
         drop(conn);
         return get_artifact_record(db, &eid);
     }
@@ -389,6 +390,20 @@ pub fn register_workspace_artifact(
     .map_err(|e| format!("登记工作区产物失败: {}", e))?;
 
     Ok(record)
+}
+
+/// Review and delivery resolve the same declared path. Path authorization stays at the caller.
+pub(crate) fn delivery_path(db: &DbState, session: &str, item: &serde_json::Value) -> Option<String> {
+    if let Some(path) = item.as_str().or_else(|| {
+        ["canonical_path", "local_path", "path", "file_path"].into_iter()
+            .filter_map(|key| item.get(key)?.as_str())
+            .find(|path| !path.trim().is_empty())
+    }) {
+        return (!path.trim().is_empty()).then(|| path.to_owned());
+    }
+    let id = item.get("artifact_id").or_else(|| item.get("id"))?.as_str()?;
+    let record = get_artifact_record(db, id).ok()?;
+    (record.session_id == session && record.status == "ready").then_some(record.canonical_path)
 }
 
 /// 查询会话下的所有有效产物记录
@@ -834,6 +849,18 @@ mod tests {
         assert_eq!(record.1, "xlsx");
         assert_eq!(record.2, "workspace_write");
         assert_eq!(record.3 as u64, std::fs::metadata(&file).unwrap().len());
+        let first = list_session_artifacts(&db, "sess-1").unwrap().pop().unwrap();
+        let item = serde_json::json!({"artifact_id":first.id});
+        assert!(delivery_path(&db, "other", &item).is_none());
+        std::fs::write(&file, b"revised").unwrap();
+        for item in [item, serde_json::json!({"file_path":file}), serde_json::json!({"local_path":file})] {
+            let path = delivery_path(&db, "sess-1", &item).unwrap();
+            let updated = register_workspace_artifact(&db, "sess-1", Some("run-2"), &path).unwrap();
+            assert_eq!(updated.id, first.id);
+            assert_eq!(updated.size_bytes, 7);
+            assert_eq!(updated.run_id.as_deref(), Some("run-2"));
+        }
+        assert_eq!(list_session_artifacts(&db, "sess-1").unwrap().len(), 1);
         std::fs::remove_dir_all(&dir).ok();
     }
 

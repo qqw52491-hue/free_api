@@ -6,6 +6,9 @@ use std::collections::{BTreeMap, BTreeSet};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct RejectedDraft {
     pub(super) body: String,
+    /// Only the last rejected submission can be edited. Its full arguments live in the ledger.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) output_id: Option<String>,
     pub(super) files: BTreeMap<String, String>,
     pub(super) outputs: Option<BTreeSet<String>>,
 }

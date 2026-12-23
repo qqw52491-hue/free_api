@@ -24,6 +24,8 @@ use tauri::{AppHandle, Emitter};
 use tokio::sync::watch;
 
 mod revision;
+mod patch;
+pub(crate) use patch::{archive_rejected, expand_finish_patch};
 pub(crate) use revision::RejectedDraft;
 mod evaluate;
 pub(crate) use evaluate::*;

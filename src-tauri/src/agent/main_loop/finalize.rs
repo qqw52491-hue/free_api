@@ -122,16 +122,7 @@ pub(crate) fn commit_completed_run(
             if let Some(arr) = artifacts_val.as_array_mut() {
                 let mut resolved_artifacts = Vec::new();
                 for item in arr.iter() {
-                    let raw_candidate = match item {
-                        serde_json::Value::String(s) => Some(s.clone()),
-                        serde_json::Value::Object(obj) => obj
-                            .get("canonical_path")
-                            .or_else(|| obj.get("local_path"))
-                            .or_else(|| obj.get("path"))
-                            .and_then(|v| v.as_str())
-                            .map(|s| s.to_string()),
-                        _ => None,
-                    };
+                    let raw_candidate = crate::agent::artifact_manager::delivery_path(db, final_session_id, item);
                     if let Some(path_str) = raw_candidate {
                         let resolved = crate::agent::path_guard::ensure_readable_path(
                             &path_str, workspace_dir, Some(final_session_id), false,
@@ -165,6 +156,9 @@ pub(crate) fn commit_completed_run(
                             resolved_artifacts.push(item.clone());
                         }
                     } else {
+                        if item.get("artifact_id").is_some() || item.get("id").is_some() {
+                            artifact_disclosures.push("本会话无法解析交付产物编号，未刷新该条目。".into());
+                        }
                         resolved_artifacts.push(item.clone());
                     }
                 }

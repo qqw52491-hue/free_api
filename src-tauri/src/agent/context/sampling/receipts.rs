@@ -190,7 +190,7 @@ pub(super) fn parallel(
     let page_data: Vec<_> = nodes
         .iter()
         .map(|node| {
-            if !node["tool"].as_str().is_some_and(is_page_tool) {
+            if node["ok"] == false || node["timed_out"] == true || !node["tool"].as_str().is_some_and(is_page_tool) {
                 return None;
             }
             if let Some(text) = node["data"]["output"].as_str() {

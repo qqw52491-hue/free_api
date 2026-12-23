@@ -25,24 +25,8 @@ pub(crate) fn delivery_file_paths(
             .map(|v| v.iter().collect())
             .unwrap_or_else(|| vec![value]);
         for value in values {
-            if let Some(path) = value.as_str().or_else(|| {
-                ["canonical_path", "path", "file_path"]
-                    .iter()
-                    .find_map(|key| value.get(key).and_then(|v| v.as_str()))
-            }) {
-                if !path.trim().is_empty() {
-                    paths.insert(path.to_string());
-                }
-            } else if let Some(id) = value
-                .get("artifact_id")
-                .or_else(|| value.get("id"))
-                .and_then(|v| v.as_str())
-            {
-                if let Ok(record) = crate::agent::artifact_manager::get_artifact_record(db, id) {
-                    if record.session_id == session {
-                        paths.insert(record.canonical_path);
-                    }
-                }
+            if let Some(path) = crate::agent::artifact_manager::delivery_path(db, session, value) {
+                paths.insert(path);
             }
         }
     }

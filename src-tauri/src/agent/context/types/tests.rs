@@ -65,8 +65,8 @@
         let read: AgentInstruction = serde_json::from_value(json!({
             "tool":"local_file","params":{"action":"read","path":"next.rs"}
         })).unwrap();
-        ctx.add_retry_failure(&batch, "部分失败\noutput_id: out-1", "out-1");
-        ctx.add_retry_failure(&read, "ENOENT\noutput_id: out-2", "out-2");
+        ctx.add_retry_failure(&batch, "部分失败\noutput_id: out-1", "out-1", 1);
+        ctx.add_retry_failure(&read, "ENOENT\noutput_id: out-2", "out-2", 1);
         ctx.add_step(&read, "❌ Permission denied", "out-3", 1);
         assert_eq!(ctx.turns_history.len(), 6);
         for (i, pair) in ctx.turns_history.chunks_exact(2).enumerate() {

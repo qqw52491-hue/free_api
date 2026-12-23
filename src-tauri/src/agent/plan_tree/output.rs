@@ -31,8 +31,10 @@ fn leaves<'a>(value: &'a Value, found: &mut Vec<&'a Value>) {
 }
 
 pub(crate) fn branch_text(node: &Value) -> (Cow<'_, str>, &'static str) {
-    if let Some(output) = node.get("data").and_then(|v| v.get("output")).and_then(Value::as_str) {
-        return (Cow::Borrowed(output), "data.output");
+    if node["ok"] != false && node["timed_out"] != true {
+        if let Some(output) = node.get("data").and_then(|v| v.get("output")).and_then(Value::as_str) {
+            return (Cow::Borrowed(output), "data.output");
+        }
     }
     // JSON 数据、失败和超时保留完整节点结构，不把 error 误投影为成功正文。
     (Cow::Owned(serde_json::to_string_pretty(node).unwrap_or_else(|_| node.to_string())), "node")

@@ -991,9 +991,11 @@ fn structured_receipts_survive_compaction_resume_and_recompaction_without_changi
         let card = ctx.turns_history[0].content.as_str().unwrap();
         assert_eq!(card.matches(HINT).count(), 1);
         assert!(
-            card.contains("保留用户配置。") && card.contains("output_id=prior)"),
+            card.contains("保留用户配置。") && !card.lines().any(|l| l.starts_with("(output_id=") && l.ends_with(')')),
             "{pass}"
         );
+        assert!(!card.contains("output_id=prior)"));
+        assert!(card.contains("【后台任务回执】"));
         let ids = ctx.receipt_refs.get(card).unwrap();
         // The excerpt chooses whole head/tail lines dynamically. Check every
         // identity (including omitted ones) instead of predicting a cut point.
@@ -1054,6 +1056,8 @@ fn repeated_small_preset_compaction_pages_old_ids_without_inflating_the_prompt()
     assert!(conservative_token_estimate(&text) <= 1200);
     assert!(text.contains("用户选择保留原配置") && text.contains("output_id=latest)"));
     assert!(index.ids.starts_with(&ids));
+    assert!(!text.contains("receipt-"));
+    assert_eq!(text.matches("output_id=latest)").count(), 1);
 }
 
 #[test]

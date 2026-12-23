@@ -9,13 +9,26 @@
 use crate::agent::path_guard::{ensure_allowed_path, ensure_readable_path};
 use crate::agent::types::DispatchResult;
 use crate::db::DbState;
-use serde_json::json;
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 
 mod edits;
+
+/// Use the same original-range, unique-anchor semantics as multi_edit, without file I/O.
+pub(crate) fn revise_text(original: &str, edits: &[Value], field: &str) -> Result<String, String> {
+    if edits.iter().any(|edit| {
+        !edit["target_content"].as_str().is_some_and(|s| !s.is_empty())
+            || !edit["replacement_content"].is_string()
+    }) {
+        return Err(format!("{field} 修订需要非空 target_content 和字符串 replacement_content"));
+    }
+    let changes = edits::plan(original, edits, field)
+        .map_err(|err| err.stderr.replacen("文件", "交付字段", 1))?;
+    Ok(edits::apply(original, &changes))
+}
 
 const MAX_READ_BYTES: usize = 2 * 1024 * 1024; // 2MB 单次读取上限
 

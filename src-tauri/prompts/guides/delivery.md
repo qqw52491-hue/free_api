@@ -4,3 +4,6 @@
 
 - summary 和 details 都是可见正文，保留关键理由、重要局限和用户要求的报告。补充依据可按主题放入 evidence_items，每项用 title 和 detail 写简短纯文本，output_ids 可引用一条或多条实际工具回执。附录默认收起，终审能看到完整条目并按权限回查。无需为普通回答凑条目或重复粘贴原始日志。修订时同步更正相关依据。
 - 先答用户当前问题。文件范围、分支、提交、推送、兼容性和前后行为对比按回执支持的范围描述。只需纠正事实时，检查摘要和详情中同一说法是否一致，避免在更正稿中引入无关推断。
+
+- 宿主标明可修订时，取最近退稿回执的 output_id 作为 base_output_id，例如 `{"tool":"finish_patch","params":{"base_output_id":"实际编号","edits":[{"field":"summary","target_content":"线上已验证","replacement_content":"仅验证了本地预览"}]}}`。每项在原稿 summary 或 details 中唯一匹配，互不重叠，一起生效。也可直接替换整段文字，同一字段选一种方式。遗漏字段继承，evidence_items、artifacts 按数组整体替换，传 [] 清除。仅文件变化可只传编号。宿主还原全文再走 finish，无法定位时可重交完整稿。
+- 交付文件直接填 artifacts，如 `["tmp/report.csv"]`，也可用同会话的 `{"artifact_id":"实际编号"}` 条目。交付时自动登记或刷新，无需因文件改动重复登记。

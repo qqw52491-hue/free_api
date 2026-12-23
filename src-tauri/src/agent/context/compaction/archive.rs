@@ -26,7 +26,13 @@ fn excerpt(text: &str, budget: usize) -> String {
     let mut available = budget.saturating_sub(tokens(marker) + 2);
     let mut lines = text.lines().peekable();
     let mut head = Vec::new();
-    let reserved_tail = available * 2 / 3;
+    // Leave space for a pair of early receipt links in a small index, still
+    // reserving at least a third for recent results. Prose keeps its usual split.
+    let mut reserved_tail = available * 2 / 3;
+    if text.starts_with("(output_id=") {
+        let pair = text.lines().take(2).map(|l| tokens(l) + 1).sum::<usize>();
+        reserved_tail = reserved_tail.min(available.saturating_sub(pair).max(available / 3));
+    }
     while let Some(line) = lines.peek() {
         let cost = tokens(line) + 1;
         if cost > available.saturating_sub(reserved_tail) {
@@ -124,30 +130,42 @@ pub(super) fn archive_body(
         body.push_str(&summary_excerpt(text, limit));
         body.push_str("\n\n");
     }
-    // 完整索引放不下时把回执引用与描述分开，先保留可回查的 ID。
+    // 完整引用随检查点保存。仅展示一次有描述的线索，不再先铺一份裸编号清单。
     let rest = budget.saturating_sub(tokens(&body));
-    if tokens(&index.text) + tokens("### 📋 历史线索索引（按 output_id 回查）\n") <= rest
-    {
+    let heading = "### 📋 历史线索索引（按 output_id 回查）\n";
+    if tokens(&index.text) + tokens(heading) <= rest {
         if !body.is_empty() {
-            body.push_str("### 📋 历史线索索引（按 output_id 回查）\n");
+            body.push_str(heading);
         }
         body.push_str(&index.text);
-        return body;
-    }
-    body.push_str("### 📋 历史线索节选（按 output_id 回查）\n");
-    let ids = index
-        .ids
-        .iter()
-        .map(|id| format!("(output_id={id})"))
-        .collect::<Vec<_>>()
-        .join("\n");
-    if !ids.is_empty() {
-        body.push_str(&excerpt(&ids, budget.saturating_sub(tokens(&body))));
-        body.push('\n');
-    }
-    let left = budget.saturating_sub(tokens(&body));
-    if left > 32 {
-        body.push_str(&excerpt(&index.text, left));
+    } else {
+        body.push_str("### 📋 历史线索节选（按 output_id 回查）\n");
+        let room = budget.saturating_sub(tokens(&body));
+        // Keep early and recent pointers useful even on small-window routes.
+        // Shorten descriptions, never split a reference or print IDs a second time.
+        let mut rows = Vec::new();
+        let mut lines = index.text.lines().peekable();
+        while let Some(line) = lines.next() {
+            if let Some((id, description)) = line
+                .strip_prefix("- [user] (output_id=")
+                .and_then(|row| row.split_once(") "))
+            {
+                let label = format!("(output_id={id}) ");
+                let allowance = (room / 4).saturating_sub(tokens(&label) + 2);
+                let detail = description
+                    .chars()
+                    .take(allowance.max(1))
+                    .collect::<String>();
+                rows.push(format!("{label}{detail}"));
+            } else {
+                let paired = line.starts_with("- [assistant] ")
+                    && lines.peek().is_some_and(|next| next.starts_with("- [user] (output_id="));
+                if !paired {
+                    rows.push(line.to_owned());
+                }
+            }
+        }
+        body.push_str(&excerpt(&rows.join("\n"), room));
     }
     body
 }
