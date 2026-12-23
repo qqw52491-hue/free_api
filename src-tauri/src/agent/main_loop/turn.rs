@@ -1036,8 +1036,15 @@ pub(super) async fn turn_main<'a, 'b>(
             .view
             .as_ref()
             .is_some_and(crate::agent::dispatcher::is_mcp_raw_results_view);
-        let durable_output_text =
+        let mut durable_output_text =
             crate::agent::dispatcher::take_tool_durable_output(&mut result, &model_output_text);
+        if is_actually_completed {
+            if let Some(receipt) = &checkpoint.pending_finalization {
+                crate::agent::finalization::append_delivery_evidence(
+                    &mut durable_output_text, &receipt.finish_payload,
+                );
+            }
+        }
         // ask_human 在解除等待、消费聊天消息时已把完整问答落盘并追加历史。
         let output_id = if let Some(id) = crate::agent::human_reply::exchange::recorded_id(&result) {
             id

@@ -367,7 +367,7 @@ pub fn validate_output(db: &DbState, id: &str, payload: &Value) -> Result<(), St
             serde_json::from_str(&raw).map_err(|e| format!("登记的交付契约损坏：{e}"))?;
         let mut extensions = payload.clone();
         if let Some(object) = extensions.as_object_mut() {
-            for key in ["summary", "details", "artifacts"] {
+            for key in ["summary", "details", "artifacts", "evidence_items"] {
                 if !schema.fields.iter().any(|field| field.name == key) {
                     object.remove(key);
                 }

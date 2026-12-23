@@ -1397,6 +1397,18 @@ function createTurnNode(id) {
   return { element, goal, steps, result };
 }
 
+function renderDeliveryEvidence(items) {
+  if (!Array.isArray(items)) return "";
+  const text = value => typeof value === "string" ? value.trim() : "";
+  const rows = items.flatMap(item => {
+    const title = text(item?.title);
+    const detail = text(item?.detail) || text(item);
+    if (!title && !detail) return [];
+    return [`<div>${title ? `<strong>${esc(title)}</strong>` : ""}${esc(detail)}</div>`];
+  });
+  return rows.length ? `<details class="result-evidence"><summary>查看依据 · ${rows.length} 项</summary>${rows.join("")}</details>` : "";
+}
+
 function renderTimeline(flow, active, dirLabel, fullDirPath) {
   const timeline = $("timeline");
   let rendered = renderedTimelines.get(S.view);
@@ -1453,13 +1465,19 @@ function renderTimeline(flow, active, dirLabel, fullDirPath) {
 
     const isLatest = index === flow.traces.length - 1;
     const failed = trace.status === "failed";
-    const result = (isLatest && active) ? "" :
-      (trace.completion?.summary || (isLatest && failed ? flow.run?.error : "") || "");
-    if (node.resultText !== result || node.failed !== failed) {
+    const completion = isLatest && active ? null : trace.completion;
+    const summary = completion?.summary || "";
+    const details = typeof completion?.details === "string" ? completion.details : "";
+    const result = [summary, details !== summary ? details : ""].filter(Boolean).join("\n\n")
+      || (isLatest && failed && !active ? flow.run?.error : "") || "";
+    const receipt = trace.status === "succeeded" && completion?.finalization_receipt;
+    const items = receipt && receipt === completion.delivery_facts?.receipt ? completion.evidence_items : null;
+    if (node.resultText !== result || node.failed !== failed || node.evidenceReceipt !== receipt) {
       node.resultText = result;
+      node.evidenceReceipt = receipt;
       node.failed = failed;
       node.result.innerHTML = result
-        ? `<div class="result-card ${failed ? "fail" : ""}"><div class="rlabel">${failed ? "✕ 失败原因" : "✓ 执行结果"}</div>${formatMarkdown(result)}</div>`
+        ? `<div class="result-card ${failed ? "fail" : ""}"><div class="rlabel">${failed ? "✕ 失败原因" : "✓ 执行结果"}</div>${formatMarkdown(result)}${renderDeliveryEvidence(items)}</div>`
         : "";
     }
   }

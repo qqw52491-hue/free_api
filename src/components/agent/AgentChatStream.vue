@@ -1366,6 +1366,9 @@
                     >
                         <RichContentRenderer :content="getCompletionDisplayText(entry)" :compact-html="true" :streaming="isStreamingCompletion(entry)" @open-preview="$emit('open-preview', $event)" />
                     </div>
+                    <AgentDeliveryEvidence v-if="!entry.failed && entry.facts?.evidenceItems?.length"
+                        :key="entry.id + entry.facts.receipt" :items="entry.facts.evidenceItems"
+                        :steps="entry.evidenceSteps" @select-step="activatePreviewedStep" />
                     <AgentDeliveryFacts v-if="!workerPosition || entry.facts" :key="entry.id" :steps="entry.evidenceSteps"
                         :facts="entry.failed ? undefined : entry.facts" :failed="entry.failed"
                         @select-step="activatePreviewedStep" />
@@ -1435,6 +1438,7 @@ import RichContentRenderer from "../charts/RichContentRenderer.vue";
 import AgentHumanInterventionCard from "./AgentHumanInterventionCard.vue";
 import AgentOutcomeNotice from "./AgentOutcomeNotice.vue";
 import { toolViewComponents } from "./views";
+import AgentDeliveryEvidence from "./AgentDeliveryEvidence.vue";
 import AgentDeliveryFacts from "./AgentDeliveryFacts.vue";
 import ArtifactList from "../artifacts/ArtifactList.vue";
 import FileIcon from "./FileIcon.vue";

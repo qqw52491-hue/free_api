@@ -86,6 +86,10 @@ pub(crate) fn acceptance_fingerprint(
         "details": finish_payload.get("details"),
         "delivery_files": (["artifacts", "files", "created_files", "paths"].map(|key| finish_payload.get(key))),
     });
+    // 无附录的旧交付沿用原指纹。
+    if let Some(items) = finish_payload.get("evidence_items") {
+        raw["evidence_items"] = items.clone();
+    }
     // 仅使带阶段问题的旧收据失效，避免恢复时直接复用含内部审查材料的披露。
     if !stage_findings.is_empty() {
         raw["stage_disclosure_version"] = json!(1);
@@ -196,7 +200,7 @@ pub(crate) async fn evaluate_completion<R: tauri::Runtime>(
             },review_result:None, plan_rejection:None,
         };
     }
-    let body = delivery_body(&request_payload);
+    let body = review_submission(&request_payload);
     let delivery_paths = crate::agent::reviewer_gatekeeper::delivery_file_paths(db, session_id, &request_payload);
     let (mut blockers, mut notices, diff_context) = collect_checks(
         db,

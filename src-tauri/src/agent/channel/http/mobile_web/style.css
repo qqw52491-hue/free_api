@@ -1239,6 +1239,10 @@ input:focus, textarea:focus, select:focus { border-color: var(--accent-light); }
   line-height: 1.45;
   color: #d1fae5;
 }
+.result-evidence { margin-top: 8px; overflow-wrap: anywhere; }
+.result-evidence summary { cursor: pointer; color: var(--dim); }
+.result-evidence > div { margin: 6px 0; padding-left: 10px; border-left: 2px solid #8885; white-space: pre-wrap; }
+.result-evidence strong { display: block; }
 .result-card.fail {
   background: rgba(239, 68, 68, 0.07);
   border-color: rgba(239, 68, 68, 0.3);

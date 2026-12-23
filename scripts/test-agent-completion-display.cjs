@@ -66,13 +66,24 @@ async function start() {
 function draft(text, done = false) { progress({type:'summary_stream', content:text, done}); }
 async function main() {
     const receipt = {receipt:'r1', review:{status:'passed',model_id:'none'}, verification:{status:'verified'}, notices:[]};
-    const committed = {summary:'done', finalization_receipt:'r1', delivery_facts:receipt};
+    const committed = {summary:'done', details:'重要局限仍然可见', finalization_receipt:'r1', delivery_facts:receipt,
+        evidence_items:[{title:'来源', detail:'折叠内容',output_ids:['a','a','b']}, null, {}, '无引用的补充说明']};
     const history = await session('succeeded', {traces:[
         {id:'old',goal:'one',status:'succeeded',started_at:'2026-10-01T01:00:00Z',steps:[],completion:committed},
         {id:'new',goal:'two',status:'succeeded',started_at:'2026-10-01T02:00:00Z',steps:[],completion:{...committed,finalization_receipt:'r2'}},
     ]});
     assert.equal(history.historyTurns.value.find(t => t.id === 'old').deliveryFacts.receipt,'r1');
     assert.equal(history.historyTurns.value.find(t => t.id === 'new').deliveryFacts,undefined);
+    const saved = history.historyTurns.value.find(t => t.id === 'old');
+    assert.equal(saved.summary,'done\n\n重要局限仍然可见');
+    const live = await start();
+    progress({type:'complete',success:true,finish:committed});
+    assert.equal(live.finalSummary.value,saved.summary);
+    for (const facts of [live.deliveryFacts.value, saved.deliveryFacts]) {
+        assert.equal(facts.evidenceItems.length,2);
+        assert.equal(facts.evidenceItems[0].detail,'折叠内容');
+        assert.equal(facts.evidenceItems[0].outputIds.join(','),'a,b');
+    }
     const legacy = await start();
     progress({type:'complete',success:true,output:JSON.stringify(committed)});
     assert.equal(legacy.deliveryFacts.value,undefined);

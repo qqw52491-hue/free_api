@@ -86,6 +86,14 @@ assert.doesNotMatch(first.children[1].innerHTML, /example\.ts/, '折叠步骤不
 assert.match(first.children[1].innerHTML, /data-step-id="8"/, '仍展示默认展开阶段');
 assert.equal(last.children[2].innerHTML, '', '活动轮次不显示旧的最终结果');
 
+assert.doesNotMatch(first.children[2].innerHTML, /result-evidence/);
+traces[0].completion = {summary:"结论", details:"外部访问未测", finalization_receipt:"receipt",
+    delivery_facts:{receipt:"receipt"}, evidence_items:[{title:"状态",detail:"<img src=x>active",output_ids:["hidden-id"]}]};
+paint();
+assert.match(first.children[2].innerHTML, /结论.*外部访问未测.*<details class="result-evidence"><summary>查看依据 · 1 项/s);
+assert.match(first.children[2].innerHTML, /&lt;img src=x&gt;active/);
+assert.doesNotMatch(first.children[2].innerHTML, /hidden-id|<img/);
+const firstResultWrites = first.children[2].writes;
 calls.markdown = calls.steps = 0;
 const timelineWrites = timeline.writes;
 const firstStepWrites = first.children[1].writes;
@@ -100,6 +108,7 @@ assert.equal(timeline.children[0], first);
 assert.equal(timeline.children[1], second);
 assert.equal(timeline.children.at(-1), last);
 assert.equal(first.children[1].writes, firstStepWrites);
+assert.equal(first.children[2].writes, firstResultWrites, '更新其他轮次时保留折叠状态');
 assert.match(last.children[1].innerHTML, /活动步骤 11/);
 
 run(`S.expandedTurns.set('run-0', { plans: new Map([['plan-first', true]]),

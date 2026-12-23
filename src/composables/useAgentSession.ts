@@ -20,7 +20,17 @@ function committedFacts(output: Record<string, unknown> | null): DeliveryFacts |
         || !Array.isArray(facts.notices) || !facts.notices.every(note => typeof note === "string")
         || (facts.host && (!Array.isArray(facts.host.checks) || !Number.isInteger(facts.host.step)
             || !facts.host.checks.every(check => typeof check?.id === "string" && typeof check.exit === "string")))) return;
-    return facts;
+    const items = output?.evidence_items;
+    if (!Array.isArray(items)) return facts;
+    const text = (value: unknown) => typeof value === "string" ? value.trim() : "";
+    const evidenceItems = items.flatMap(item => {
+        const title = text(item?.title);
+        const detail = text(item?.detail) || text(item);
+        if (!title && !detail) return [];
+        const ids: unknown[] = Array.isArray(item?.output_ids) ? item.output_ids : [item?.output_id];
+        return [{ title, detail, outputIds: [...new Set(ids.map(text).filter(Boolean))] }];
+    });
+    return { ...facts, evidenceItems };
 }
 
 export interface AgentHistoryTurn {

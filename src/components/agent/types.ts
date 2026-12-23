@@ -564,7 +564,15 @@ export interface AgentTeamReceipt {
 
 export type StageState = "pending" | "running" | "collapsed" | "manual_expanded";
 
+export interface DeliveryEvidenceItem {
+    title: string;
+    detail: string;
+    outputIds: string[];
+}
+
 export interface DeliveryFacts {
+    /** Optional author-provided appendix, separate from host verification. */
+    evidenceItems?: DeliveryEvidenceItem[];
     receipt: string;
     handoff: boolean;
     verification: { status: string; evidence?: string; reason?: string };

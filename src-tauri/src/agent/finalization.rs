@@ -100,6 +100,21 @@ pub(crate) fn delivery_body(payload: &Value) -> Option<String> {
     Some(body)
 }
 
+/// 仅显式提交的附录进入终审与原有步骤台账。正文、聊天历史和用户通知仍用 delivery_body。
+/// 原样保留引用，由既有回查工具校验归属；引用本身不代表核验通过。
+pub(crate) fn append_delivery_evidence(text: &mut String, payload: &Value) {
+    if let Some(items) = payload.get("evidence_items").filter(|v| v.as_array().is_some_and(|a| !a.is_empty())) {
+        text.push_str("\n\n【交付依据附录（执行方提供，界面默认折叠）】\n");
+        text.push_str(&items.to_string());
+    }
+}
+
+fn review_submission(payload: &Value) -> Option<String> {
+    let mut text = delivery_body(payload).unwrap_or_default();
+    append_delivery_evidence(&mut text, payload);
+    (!text.is_empty()).then_some(text)
+}
+
 /// 收据中的验证结论。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "status", rename_all = "snake_case")]

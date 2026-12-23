@@ -24,7 +24,7 @@ fn complete_delivery_body_preserves_markdown_and_versions_both_fields() {
 }
 
 #[tokio::test]
-async fn changed_details_reach_real_review_and_cannot_reuse_prepare_receipt() {
+async fn changed_details_and_evidence_reach_review_and_only_unchanged_submission_reuses_receipt() {
     use crate::agent::child_reviewer::retirement_tests::MockReviewer;
     let pass = json!({"verdict":"passed","score":90,"blocking_issues":[],"nit_issues":[],"summary":"ok"});
     let mock = MockReviewer::new(vec![pass]).await;
@@ -43,26 +43,48 @@ async fn changed_details_reach_real_review_and_cannot_reuse_prepare_receipt() {
     let (_tx, mut rx) = watch::channel(0);
     let session = format!("details-review-{}", uuid::Uuid::new_v4());
     let start = Utc::now() - chrono::Duration::seconds(1);
-    for (index, details) in ["# 原结论\n\n发现问题 A", "# 新结论\n\n问题 A 已解决", "# 新结论\n\n问题 A 已解决"].into_iter().enumerate() {
-        let instruction: AgentInstruction = serde_json::from_value(if index == 0 {
-            json!({"prepare_finish":{"summary":"检查完成","details":details}})
-        } else if index == 1 {
-            json!({"tool":"finish","command":"","params":{"summary":"检查完成","details":details}})
+    let old = "# 原结论\n\n发现问题 A";
+    let new = "# 新结论\n\n问题 A 已解决，外部访问未测";
+    let tail = format!("{}附录末尾", "依据".repeat(3500));
+    for (index, (details, source)) in [(old, "first"), (new, "first"), (new, "second"), (new, "second")].into_iter().enumerate() {
+        let payload = json!({"summary":"检查完成","details":details,"evidence_items":[
+            {"title":"检查结果","detail":"查询成功","output_ids":[source,"other"]},
+            {"title":"补充说明","detail":tail}
+        ]});
+        let instruction: AgentInstruction = serde_json::from_value(if index == 0 || index == 2 {
+            json!({"prepare_finish":payload})
         } else {
-            json!({"tool":"finish","params":{"summary":"检查完成","details":details}})
+            json!({"tool":"finish","command":"","params":payload})
         }).unwrap();
+        let mode = if instruction.prepare_finish.is_some() { CompletionMode::Prepare } else { CompletionMode::Finish };
         let evaluation = evaluate_completion(app.handle(), &mock.db, &mut c, &mut cp,
             "details-run", &session, 10+index, &workspace, &baseline, start, &routing, &mut rx,
-            &instruction, if index==0 { CompletionMode::Prepare } else { CompletionMode::Finish }, false, false).await;
+            &instruction, mode, false, false).await;
         assert!(evaluation.receipt.is_ready(), "{:?}", evaluation.receipt);
-        assert_eq!(evaluation.receipt.finish_payload["details"], details);
+        assert_eq!(evaluation.receipt.finish_payload, payload);
+        let visible = format!("检查完成\n\n{details}");
+        assert_eq!(delivery_body(&payload), Some(visible.clone()));
+        let mut archived = visible;
+        append_delivery_evidence(&mut archived, &payload);
+        assert!(archived.contains(&tail));
+        if index == 3 {
+            use crate::agent::run_trace::{save_step_output_with_meta, get_step_output};
+            let id = save_step_output_with_meta(&mock.db, &session, 13, "finish", "交付", "succeeded", &archived).unwrap();
+            assert_eq!(get_step_output(&mock.db, &session, &id).unwrap(), archived);
+            assert!(get_step_output(&mock.db, "another-session", &id).is_err());
+        }
+        if index == 2 {
+            assert_ne!(cp.pending_finalization.as_ref().unwrap().acceptance_fingerprint, evaluation.receipt.acceptance_fingerprint);
+        }
         cp.pending_finalization = Some(evaluation.receipt);
-        assert_eq!(mock.requests.lock().unwrap().len(), if index==0 {1} else {2});
+        assert_eq!(mock.requests.lock().unwrap().len(), (index+1).min(3));
     }
     let requests = mock.requests.lock().unwrap();
-    for (request, text) in requests.iter().zip(["# 原结论\n\n发现问题 A", "# 新结论\n\n问题 A 已解决"]) {
+    for (request, (text, id)) in requests.iter().zip([(old, "first"), (new, "first"), (new, "second")]) {
         let messages = request["messages"].as_array().unwrap();
-        assert!(messages.iter().any(|m| m["content"].as_str().is_some_and(|s| s.contains(&format!("检查完成\n\n{text}")))));
+        assert!(messages.iter().any(|m| m["content"].as_str().is_some_and(|s|
+            s.contains(&format!("检查完成\n\n{text}")) && s.contains(&tail)
+                && s.contains(&format!(r#""output_ids":["{id}","other"]"#)))));
     }
 }
 fn checkpoint(c: &SandwichContext) -> AgentCheckpoint {

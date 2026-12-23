@@ -132,7 +132,7 @@ pub(crate) fn validate(
     }
     let mut raw = payload.clone();
     if let Some(object) = raw.as_object_mut() {
-        for key in ["summary", "details", "artifacts"] {
+        for key in ["summary", "details", "artifacts", "evidence_items"] {
             if !program
                 .schema
                 .as_ref()
