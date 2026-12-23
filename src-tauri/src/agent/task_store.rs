@@ -70,6 +70,25 @@ pub fn dispatch(
     dispatch_in_workspace(db, session_id, action, params_value, None)
 }
 
+/// Only the registered immediate parent is a fallback for ordinary delegated tasks.
+pub(crate) fn readable_output(
+    db: &DbState, session_id: &str, output_id: &str,
+) -> Result<(String, Value), String> {
+    let (persisted, source_session) = match crate::agent::run_trace::get_step_output(db, session_id, output_id) {
+        Ok(raw) => (raw, session_id.to_owned()),
+        Err(error) => match crate::agent::child_task::parent_session(session_id) {
+            Some(parent) => (crate::agent::run_trace::get_step_output(db, &parent, output_id)?, parent),
+            None => return Err(error),
+        },
+    };
+    let mut source = crate::agent::run_trace::saved_output_source(db, &source_session, output_id)?;
+    if source_session != session_id {
+        source["delegated_parent_reference"] = json!(true);
+        source["session_id"] = json!(source_session);
+    }
+    Ok((persisted, source))
+}
+
 // 读取与检索共用同一份投影，raw 模式保留原始回执和分页边界。
 fn output_for_model(
     db: &DbState, session: &str, source: &Value, saved: String, raw: bool, branch: bool,
@@ -134,18 +153,7 @@ pub fn dispatch_in_workspace(
                 .or_else(|| optional_string(params_value, "id"))
                 .map(|s| crate::agent::context::receipt_refs::clean_id(&s).unwrap_or(&s).to_owned())
                 .ok_or_else(|| "task_store 参数缺少 'output_id'。\n💡 正确示例: {\"action\": \"get_step_output\", \"params\": {\"output_id\": \"out-xxx\"}}".to_string())?;
-            let (persisted, source_session) = match crate::agent::run_trace::get_step_output(db, session_id, &output_id) {
-                Ok(raw) => (raw, session_id.to_owned()),
-                Err(error) => match crate::agent::child_task::parent_session(session_id) {
-                    Some(parent) => (crate::agent::run_trace::get_step_output(db, &parent, &output_id)?, parent),
-                    None => return Err(error),
-                },
-            };
-            let mut source = crate::agent::run_trace::saved_output_source(db, &source_session, &output_id)?;
-            if source_session != session_id {
-                source["delegated_parent_reference"] = json!(true);
-                source["session_id"] = json!(source_session);
-            }
+            let (persisted, source) = readable_output(db, session_id, &output_id)?;
             let branch = crate::agent::plan_tree::output::select_branch(&persisted, params_value)?;
             let selection = branch.as_ref().map(|branch| branch.selection.clone());
             let persisted = branch.map(|branch| branch.text).unwrap_or(persisted);
@@ -184,7 +192,7 @@ pub fn dispatch_in_workspace(
                 "notice": if legacy_question {
                     "旧版问答已按唯一 output_id 补入当次调用的提问参数。传 raw: true 查看仅含回复的原回执。"
                 } else if projected {
-                    "该 output_id 为 MCP 证据包，默认返回模型可读投影；二进制/_meta/未投影字段在原始记录中，传 raw: true 可取回完整 JSON。若仍需证据，请先用关键词、文件路径、函数/符号或 diff hunk 缩小范围，再请求下一个最小片段。"
+                    "该 output_id 为 MCP 证据包，内嵌图片可用 view_image(output_id) 回看。默认返回模型可读投影；二进制/_meta/未投影字段在原始记录中，传 raw: true 可取回完整 JSON。若仍需证据，请先用关键词、文件路径、函数/符号或 diff hunk 缩小范围，再请求下一个最小片段。"
                 } else {
                     "工件回查按页返回。若仍需证据，请先用关键词、文件路径、函数/符号或 diff hunk 缩小范围，再请求下一个最小片段。"
                 }

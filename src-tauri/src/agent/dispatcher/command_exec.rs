@@ -77,7 +77,7 @@ pub(crate) fn execute_command_with_images(
     if tool.eq_ignore_ascii_case("view_image") || action.eq_ignore_ascii_case("view_image") {
         if let Some(id)=run_id {if let Err(error)=crate::agent::execution::runtime::authorize_call(db,id,"view_image",action,params) {return crate::agent::tools::input_validation::rejection(error);}}
         if let Some(pending) = pending {
-            return crate::agent::tools::view_image::dispatch(params, workspace_root, session_id, pending);
+            return crate::agent::tools::view_image::dispatch(db, params, workspace_root, session_id, pending);
         }
     }
     execute_command_in_run(db, session_id, tool, action, params, registry, workspace_root, run_id, shell_guard, pending)

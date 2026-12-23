@@ -16,6 +16,7 @@ pub(super) async fn dispatch_view_image(
 ) -> Result<ArmOutcome, String> {
     let pending = crate::agent::tools::view_image::PendingImageQueue::default();
     let result = crate::agent::tools::view_image::dispatch(
+        ctx.state.inner(),
         &inst.get_params(),
         Some(ctx.workspace_dir),
         ctx.final_session_id,

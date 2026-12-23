@@ -284,6 +284,7 @@ async fn original_copy_can_be_viewed_explicitly_without_pinning_later_calls() {
     assert_eq!(std::fs::read(&path).unwrap(), b"ABC");
     let pending = crate::agent::tools::view_image::PendingImageQueue::default();
     let result = crate::agent::tools::view_image::dispatch(
+        &f.data.db,
         &json!({"path":path}),
         Some(&f.data.root),
         "fixture",

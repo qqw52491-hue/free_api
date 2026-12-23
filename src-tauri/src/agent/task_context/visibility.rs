@@ -68,6 +68,10 @@ pub(crate) fn reviewer_index(config: &ExecutionConfig, budget: u32, verify: bool
 pub(crate) fn reviewer_menu(config: &ExecutionConfig, budget: u32, verify: bool) -> String {
     let names = reviewer_tools(config, budget, verify);
     let mut menu = format!("\n【当前 Reviewer 内置工具（配置上限与只读适配器的交集）】{}\n内置工具不提供实施或委派能力；MCP 以另列的父任务授权为准，调用仍由宿主检查权限和预算。", names.join(", "));
+    if names.contains(&"view_image") {
+        menu.push_str(r#"
+可按需用 {"tool":"view_image","params":{"output_id":"原回执编号","image_indices":[0,2]}} 回看 MCP 内嵌图。按保存顺序从 0 编号，单张用 image_index，省略编号看全部。默认查父任务，后代回执带 run_id。历史图片仅下一轮可见，不能证明当前画面。"#);
+    }
     if names.contains(&"list_task_tree") {
         menu.push_str("\n需要了解其他分支时，用 {\"tool\":\"list_task_tree\",\"params\":{\"offset\":0,\"limit\":30}} 读取同树成员简报。has_more 为 true 时把 next_offset 传为 offset。详细证据仍按本次审查范围授权。");
     }

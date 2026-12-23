@@ -574,10 +574,16 @@ async fn invoke_read_tool(
             return Err("审查已收到停止信号，本次取证未执行。".into());
         }
         if name == "view_image" {
+            if params.get("output_id").is_some() {
+                let parent = mcp_tools::parent_run(&db, &id)?;
+                return crate::agent::tools::view_image::history::review(
+                    &db, &program.parent_session, Some(&parent), &params, program.evidence_since, &pending,
+                );
+            }
             // Same parent tmp/ namespace as read_file. The pixels go only to
             // this reviewer's next request, never into the observation cache.
             let result = crate::agent::tools::view_image::dispatch(
-                &params, Some(&program.workspace), &program.parent_session, &pending,
+                &db, &params, Some(&program.workspace), &program.parent_session, &pending,
             );
             return if result.success { Ok(result.stdout) } else { Err(result.stderr) };
         }

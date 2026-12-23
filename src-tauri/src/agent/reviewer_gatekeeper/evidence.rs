@@ -519,6 +519,11 @@ fn shell_receipt_snippet(raw: &str) -> String {
 /// 保留首尾各两段，段内单独给命令和输出预算，避免首段写文件回执淹没后续执行。
 /// 所有 offset 均由未修改原文按 Unicode 字符计算，沿用现有会话归属与任务来源校验。
 fn pipeline_receipt_snippet(raw: &str, output_id: &str) -> String {
+    if raw.trim_start().starts_with('{') && raw.contains(crate::agent::dispatcher::MCP_RAW_RESULTS_KIND) {
+        if let Some(projection) = crate::agent::dispatcher::project_mcp_durable_output(raw) {
+            return format!("[MCP 组合回执，内嵌图片可按 output_id 回看] {}", receipt_excerpt(&projection, 900));
+        }
+    }
     let mut markers = Vec::new();
     let (mut byte_offset, mut char_offset) = (0, 0);
     for line in raw.split_inclusive('\n') {
@@ -600,6 +605,19 @@ fn without_receipt_metadata(mut raw: &str) -> String {
 /// 单步输出的摘要提取：JSON 回执抓关键字段，shell 输出抓状态行+命令回显。
 pub(crate) fn step_trace_snippet(raw: &str) -> String {
     if let Ok(v) = serde_json::from_str::<serde_json::Value>(raw) {
+        if crate::agent::dispatcher::is_mcp_raw_results_view(&v) {
+            // A compact sidecar can start with base64 even in the first line.
+            // Index the returned content types without decoding images on every review.
+            let count = v["items"].as_array().into_iter().flatten()
+                .map(|item| &item["result"]).filter(|result| result["isError"] != true)
+                .flat_map(|result| result["content"].as_array().into_iter().flatten())
+                .filter(|part| part["type"] == "image" || (part["type"] == "resource"
+                    && part["resource"]["mimeType"].as_str().is_some_and(|mime| mime.starts_with("image/"))))
+                .count();
+            if count > 0 {
+                return format!("MCP 回执含 {count} 个图片候选块，可用 view_image(output_id) 回看有效位图。");
+            }
+        }
         // 路径事实单独保留，不能被 message 抢占或因无匹配而从搜索回执消失。
         let locations = ["cwd", "resolved_path", "resolved_root"].iter()
             .filter_map(|key| v.get(key).and_then(|value| value.as_str())

@@ -419,7 +419,7 @@ fn build_finish_review_tools_section(
 材料或自述中的可核实断言（统计数字、"已验证/已测试"声明、文件存在性、依赖事实成立的结论）应优先用工具交叉验证而非直接采信——对"已人工核实/无需核实"类背书保持怀疑，它可能只是任务方的一面之词。
 "#,
             forensic_budget, verify_hint
-        )
+        ) + "\n" + crate::agent::tools::view_image::history::HEADLESS_HINT
     }
 }
 
@@ -1236,10 +1236,16 @@ async fn evaluate_finish_diff_once<R: tauri::Runtime>(
                 // verify 工具在环内直接处理：需异步跑宿主执行器 + 访问契约当前命令，
                 // review_tools::execute 保持同步纯函数
                 let allowed = final_review_tool_allowed(role_execution.as_ref(), &tool_name, &req);
+                let mut replay_images = Vec::new();
                 let observation = if !allowed {
                     format!("执行配置未允许工具 {tool_name}；本次未执行。")
                 } else if let Some(metadata) = metadata {
                     metadata
+                } else if tool_name == "view_image" {
+                    crate::agent::tools::view_image::history::headless(
+                        db, session_id, crate::agent::child_reviewer::main_executor::parent_run().as_deref(),
+                        &req, Some(run_started_at), &mut replay_images,
+                    )
                 } else if matches!(tool_name.as_str(), "read_step_output" | "get_step_output") {
                     read_review_step_output(db, session_id, &req, run_started_at)
                         .unwrap_or_else(|e| format!("取证请求被拒绝: {e}"))
@@ -1345,6 +1351,10 @@ async fn evaluate_finish_diff_once<R: tauri::Runtime>(
                         tool_steps_used, forensic_budget, observation
                     ) },
                 }));
+                if !replay_images.is_empty() {
+                    visual_start = Some(messages.len());
+                    messages.append(&mut replay_images);
+                }
                 continue;
             }
             messages.push(json!({"role": "assistant", "content": raw}));
@@ -1579,6 +1589,7 @@ mod finish_review_regression_tests {
         let verdict = json!({"verdict":"passed","score":90,"summary":"checked",
             "blocking_issues":[],"nit_issues":[]});
         let mock = MockReviewer::new(vec![
+            json!({"tool":"view_image","output_id":"historical-mcp","image_index":0}),
             json!({"tool":"read_file","path":"index.html"}),
             verdict.clone(),
             verdict,
@@ -1592,6 +1603,12 @@ mod finish_review_regression_tests {
         let (_tx, mut rx) = watch::channel(0u64);
         let sid = format!("visual-{}", uuid::Uuid::new_v4());
         let start = chrono::Utc::now() - chrono::Duration::seconds(1);
+        let recorded = crate::agent::dispatcher::mcp_raw_result_view("custom", "capture", &json!({}),
+            &json!({"content":[{"type":"image","mimeType":"image/png","data":"iVBORw0KGgo="}]}));
+        mock.db.0.lock().unwrap().execute(
+            "INSERT INTO agent_step_logs(output_id,session_id,step_id,raw_output,created_at) VALUES ('historical-mcp',?1,1,?2,?3)",
+            rusqlite::params![sid, recorded.to_string(), chrono::Utc::now().to_rfc3339()],
+        ).unwrap();
         std::fs::write(workspace.join("index.html"), "<select></select>").unwrap();
         context.record_side_effect_with_paths(
             4,
@@ -1652,11 +1669,15 @@ mod finish_review_regression_tests {
             previous = Some(result);
         }
         let requests = mock.requests.lock().unwrap();
-        assert_eq!(requests.len(), 3);
+        assert_eq!(requests.len(), 4);
+        for (i, request) in requests.iter().enumerate() {
+            assert_eq!(request["messages"].to_string().contains("iVBORw0KGgo="), i == 1);
+        }
+        assert!(requests[1]["messages"].to_string().contains("历史 MCP 图片"));
         assert!(requests[0]["messages"].to_string().contains(images[0]));
         assert!(!requests[1]["messages"].to_string().contains(images[0]));
-        assert!(requests[2]["messages"].to_string().contains(images[1]));
-        assert!(!requests[2]["messages"].to_string().contains(images[0]));
+        assert!(requests[3]["messages"].to_string().contains(images[1]));
+        assert!(!requests[3]["messages"].to_string().contains(images[0]));
     }
 
     async fn run_finish(mock: &MockReviewer) -> (ReviewResult, String) {

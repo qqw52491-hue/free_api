@@ -996,3 +996,45 @@ async fn reviewer_can_reopen_an_original_with_its_own_queue_and_existing_permiss
     assert_eq!(Snapshot::load(&f.db, &f.id, "reviewer").unwrap().unwrap().state["tool_steps"], 2);
     std::fs::remove_dir_all(crate::agent::path_guard::get_session_tmp_dir(&program.parent_session)).unwrap();
 }
+
+#[tokio::test]
+async fn reviewer_replays_only_authorized_mcp_receipts_with_original_time() {
+    use crate::agent::tools::view_image::PendingImageQueue;
+    let f = Fixture::new();
+    let mut program = f.program.clone();
+    let raw = crate::agent::dispatcher::mcp_raw_result_view("custom", "plot", &json!({}),
+        &json!({"content":[{"type":"image","mimeType":"image/png","data":"iVBORw0KGgo="}]})).to_string();
+    let save = |session:&str| crate::agent::run_trace::save_step_output_with_meta(
+        &f.db, session, 7,"custom/plot","plot","succeeded",&raw).unwrap();
+    let parent = save("owner");
+    let child = save("task-my-child");
+    let other = save("external-session");
+    let now = chrono::Utc::now();
+    program.evidence_since = Some(now + chrono::Duration::seconds(2));
+    {
+        let conn = f.db.0.lock().unwrap();
+        for (run,session) in [("my-child","task-my-child"),("external","external-session")] {
+            conn.execute("INSERT INTO agent_run_traces(id,session_id,goal,status,steps_json,started_at,updated_at) VALUES (?1,?2,'goal','running','[]',?3,?3)", params![run, session, now.to_rfc3339()]).unwrap();
+        }
+        conn.execute("INSERT INTO agent_child_runs(id,parent_run_id,parent_session_id,workspace_root,model_id,status,started_at,kind) VALUES ('my-child','parent-run','owner',?1,'mock','succeeded',?2,'task')",
+            params![f.root.to_string_lossy(),now.to_rfc3339()]).unwrap();
+    }
+    let pending=PendingImageQueue::default();
+    let registry=tokio::sync::Mutex::new(crate::agent::mcp::PluginRegistry::new());
+    let (_tx,mut rx)=watch::channel(0);
+    for (input,ok) in [
+        (json!({"tool":"view_image","params":{"output_id":parent}}),true),
+        (json!({"parallel":[{"tool":"view_image","params":{"run_id":"my-child","output_id":child,"image_index":0}}]}),true),
+        (json!({"tool":"view_image","params":{"output_id":other}}),false),
+        (json!({"tool":"view_image","params":{"run_id":"external","output_id":other}}),false),
+    ] {
+        let inst = serde_json::from_value(input).unwrap();
+        let result=super::tool(&pending,&f.db,&f.id,&program,&inst,&registry,&mut rx).await;
+        assert_eq!(result.success,ok,"{}",result.stderr);
+        if ok { assert!(result.stdout.contains("historical_reference")); }
+        assert!(!result.stdout.contains("iVBORw0KGgo="));
+        let mut images=pending.lock().unwrap();
+        assert_eq!(images.len(),usize::from(ok));
+        images.clear();
+    }
+}

@@ -91,6 +91,7 @@ fn reviewer_thinking_cap(value: Option<&str>) -> usize {
 /// Mutable review state travels through the shared turn driver. The stream sink
 /// retains activity accounting; contract and evidence rules remain profile hooks.
 struct ReviewCursor<F> {
+    replay_images: Vec<Value>,
     snapshot: crate::agent::execution::runtime::Snapshot,
     messages: Vec<Value>,
     tool_steps_used: u32,
@@ -195,7 +196,7 @@ fn build_child_reviewer_system_prompt(
             format!(
                 "【只读取证工具（预算 {} 步，用尽后必须收敛）】当证据包不足以核实某个疑点时，输出且仅输出一个 JSON 对象请求取证：{{\"tool\":\"read_file\",\"path\":\"src/foo.rs\"}} / {{\"tool\":\"read_file\",\"path\":\"tmp/产物.xlsx\"}}（tmp/ 前缀对 read_file/list_dir/grep_search 有效，直达会话产物区；办公/数据文件自动返回内容预览；read_file 大文件用 \"start_line\":221 翻页，单次最多 220 行）/ {{\"tool\":\"grep_search\",\"pattern\":\"函数名\",\"path\":\"src/\"}}（不区分大小写的字面量搜索；path 可指定文件/目录或 tmp/ 路径，附加目录用绝对路径；省略时覆盖工作区与会话产物区；返回 search_complete、has_more 与未读项，has_more=null 表示是否还有匹配未知） / {{\"tool\":\"git_diff\"}}（仅任务起点以来的改动；不在变更材料里、却在 git status/diff 可见的文件属用户自己的改动，不得据此下缺陷） / {{\"tool\":\"git_log\",\"n\":10}} / {{\"tool\":\"list_dir\",\"path\":\"src/\"}} / {{\"tool\":\"run_command\",\"command\":\"cat src/foo.rs\"}}（只读，按取证目录说明选择命令，读取会话产物优先用 read_file 的 tmp/ 路径）/ {{\"tool\":\"python\",\"code\":\"import os,openpyxl; wb=openpyxl.load_workbook(os.environ['SESSION_TMP']+'/xx.xlsx'); ...\"}}（只读 python：文件写删/进程派生/网络访问均被宿主护栏拦截；宿主家目录不可读，系统区与当前允许根内文件可读；SESSION_TMP 未设置说明本会话无产物区）。宿主会返回取证结果供你继续研判。规则：先取证再下结论，finding 的 location 必须是可复核的真实路径:行号，禁止臆测；方案中关于代码现状的可核实断言（函数/字段存在性、路由覆盖、『已存在/已实现/已验证』类声明）应优先用工具交叉验证而非直接采信——断言与实测事实冲突本身即构成 finding；所有取证请求完成后输出最终审查 JSON（含 findings 键）。",
                 reviewer_tool_steps
-            )
+            ) + "\n" + crate::agent::tools::view_image::history::HEADLESS_HINT
         }
     } else if uses_main_executor {
         "不得调用任何取证工具：只评估证据包内的事实，证据不足时在 missing_evidence 说明，直接用 {\"tool\":\"finish\",\"params\":{...}} 提交审查结果。".to_string()
@@ -600,6 +601,7 @@ pub(crate) async fn spawn_child_reviewer_with_plan_reuse(
         }
     };
     interrupt_rx = registration.interrupt();
+    let parent_run = parent_run_id.to_owned();
     tokio::spawn(async move {
         let _registration = registration;
         let started_at = std::time::Instant::now();
@@ -718,10 +720,11 @@ pub(crate) async fn spawn_child_reviewer_with_plan_reuse(
         let param_role = &param_role;
         let param_role_label = &param_role_label;
         let db_clone = &db_clone;
+        let parent_run = parent_run.as_str();
         let allowed_refs = if ad_hoc { &[][..] } else { allowed_refs.as_slice() };
         let Some((messages, duration_ms, completion_tokens, prompt_tokens, mut result_val)) =
-            crate::agent::execution::run(ReviewCursor { snapshot, messages, tool_steps_used, non_compliant_strikes, budget_warned, llm_call_index, timeout_retried, cur_timeout_secs, coverage_fix_attempts, cur_effort, think_overflows, on_stream_event, interrupt_rx },
-                move |ReviewCursor { mut snapshot, mut messages, mut tool_steps_used, mut non_compliant_strikes, mut budget_warned, mut llm_call_index, mut timeout_retried, mut cur_timeout_secs, mut coverage_fix_attempts, mut cur_effort, mut think_overflows, mut on_stream_event, mut interrupt_rx }| async move {
+            crate::agent::execution::run(ReviewCursor { replay_images: Vec::new(), snapshot, messages, tool_steps_used, non_compliant_strikes, budget_warned, llm_call_index, timeout_retried, cur_timeout_secs, coverage_fix_attempts, cur_effort, think_overflows, on_stream_event, interrupt_rx },
+                move |ReviewCursor { mut replay_images, mut snapshot, mut messages, mut tool_steps_used, mut non_compliant_strikes, mut budget_warned, mut llm_call_index, mut timeout_retried, mut cur_timeout_secs, mut coverage_fix_attempts, mut cur_effort, mut think_overflows, mut on_stream_event, mut interrupt_rx }| async move {
             snapshot.phase="ready".into();
             snapshot.state=json!({"dispatch_input":snapshot.state.get("dispatch_input"),"messages":messages,"tool_steps_used":tool_steps_used,"llm_call_index":llm_call_index,"non_compliant_strikes":non_compliant_strikes,"budget_warned":budget_warned,"timeout_retried":timeout_retried,"cur_timeout_secs":cur_timeout_secs,"coverage_fix_attempts":coverage_fix_attempts,"cur_effort":cur_effort,"think_overflows":think_overflows});
             if let Err(error)=snapshot.save(db_clone) {crate::agent::execution::runtime::fail_checkpoint(db_clone,child_run_id_clone,error);return Ok(std::ops::ControlFlow::Break(None));}
@@ -747,12 +750,16 @@ pub(crate) async fn spawn_child_reviewer_with_plan_reuse(
                     }),
                 );
             }
+            let text_end = messages.len();
+            messages.append(&mut replay_images);
             let stream_result = crate::agent::review_stream::stream_review(
                 &config.clone().for_session(&format!("task-{child_run_id_clone}")), &messages, &cur_effort, &mut interrupt_rx,
                 None, cur_timeout_secs, &mut on_stream_event,
             ).await;
+            replay_images = messages.split_off(text_end);
             let stream_result = match stream_result {
                 Ok(result) => {
+                    replay_images.clear();
                     timeout_retried = false;
                     cur_timeout_secs = child_timeout_secs(&config.model_name);
                     result
@@ -946,6 +953,9 @@ pub(crate) async fn spawn_child_reviewer_with_plan_reuse(
                     };
                     let observation = match crate::agent::execution::runtime::authorize(db_clone,child_run_id_clone,&tool_name) {
                         Err(error)=>error,
+                        Ok(()) if tool_name == "view_image" => crate::agent::tools::view_image::history::headless(
+                            db_clone, session_id_clone, Some(parent_run), &req, None, &mut replay_images,
+                        ),
                         Ok(())=>match metadata.or(baseline_diff) {
                         Some(text) => text,
                         None => match crate::agent::review_tools::execute(
@@ -1027,7 +1037,7 @@ pub(crate) async fn spawn_child_reviewer_with_plan_reuse(
                 std::ops::ControlFlow::Continue(())
             };
             Ok::<_, std::convert::Infallible>(match flow {
-                std::ops::ControlFlow::Continue(()) => std::ops::ControlFlow::Continue(ReviewCursor { snapshot, messages, tool_steps_used, non_compliant_strikes, budget_warned, llm_call_index, timeout_retried, cur_timeout_secs, coverage_fix_attempts, cur_effort, think_overflows, on_stream_event, interrupt_rx }),
+                std::ops::ControlFlow::Continue(()) => std::ops::ControlFlow::Continue(ReviewCursor { replay_images, snapshot, messages, tool_steps_used, non_compliant_strikes, budget_warned, llm_call_index, timeout_retried, cur_timeout_secs, coverage_fix_attempts, cur_effort, think_overflows, on_stream_event, interrupt_rx }),
                 std::ops::ControlFlow::Break((duration, completion, prompt, result)) =>
                     std::ops::ControlFlow::Break(Some((messages, duration, completion, prompt, result))),
             })

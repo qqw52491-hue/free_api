@@ -5,6 +5,8 @@ use serde_json::Value;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
+pub(crate) mod history;
+
 pub(crate) type PendingImageQueue = Arc<Mutex<Vec<(String, String)>>>;
 
 /// 单张图片文件大小上限（base64 后约 ×1.34，留足提供商侧余量）。
@@ -84,6 +86,7 @@ pub(crate) fn resolve_and_encode_image(
 }
 
 pub(crate) fn dispatch(
+    db: &crate::db::DbState,
     params: &Value,
     workspace: Option<&Path>,
     session_id: &str,
@@ -96,6 +99,15 @@ pub(crate) fn dispatch(
         success: false,
         route: route.to_string(),
     };
+    if params.get("output_id").is_some() {
+        return match history::replay(params, pending, |id| crate::agent::task_store::readable_output(db, session_id, id)) {
+            Ok(stdout) => DispatchResult {
+                view: None, stdout, stderr: String::new(), success: true,
+                route: "view_image:history".into(),
+            },
+            Err(error) => fail(format!("图片未入队：{error}"), "view_image:history_error"),
+        };
+    }
     let raw_path = params
         .get("path")
         .or_else(|| params.get("file"))
@@ -105,7 +117,7 @@ pub(crate) fn dispatch(
         .trim();
     if raw_path.is_empty() {
         return fail(
-            "❌ 缺少必填参数 path（图片文件路径）".to_string(),
+            "❌ 请提供本地图片 path 或原 MCP 回执 output_id".to_string(),
             "view_image:missing",
         );
     }
@@ -172,36 +184,8 @@ pub(crate) fn enqueue_mcp_images(
 ) {
     let mut notice = String::new();
     let mut count = 0;
-    for (index, block) in result["content"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .enumerate()
-    {
-        let (media, key) = match block["type"].as_str() {
-            Some("image") => (block, "data"),
-            Some("resource_link")
-                if block["mimeType"]
-                    .as_str()
-                    .is_some_and(|s| s.starts_with("image/")) =>
-            {
-                notice.push_str(&format!(
-                    "第 {} 个内容块仅含图片链接，未读取链接。",
-                    index + 1
-                ));
-                continue;
-            }
-            Some("resource")
-                if block["resource"]["mimeType"]
-                    .as_str()
-                    .is_some_and(|s| s.starts_with("image/")) =>
-            {
-                (&block["resource"], "blob")
-            }
-            _ => continue,
-        };
-        let n = index + 1;
-        let outcome = inline_bitmap(media, key).and_then(|url| {
+    for (n, decoded) in inline_blocks(result) {
+        let outcome = decoded.and_then(|url| {
             pending.lock().map_err(|_| "图片暂存队列不可用")?.push((
                 format!("【MCP 图片】{service}/{tool} 返回的第 {n} 个内容块"),
                 url,
@@ -215,7 +199,7 @@ pub(crate) fn enqueue_mcp_images(
     }
     if count > 0 {
         notice.push_str(&format!(
-            "{count} 张 MCP 图片已排入下一次模型调用，仅当轮可见。最近一批图片可随阶段审查或终审首轮发送。"
+            "{count} 张 MCP 图片已排入下一次模型调用，仅当轮可见。最近一批图片可随阶段审查或终审首轮发送。需回看时可用 view_image 和本步骤 output_id。"
         ));
     }
     if count == 0 && result["content"].as_array().is_some_and(|blocks| blocks.iter().any(image_reference)) {
@@ -225,6 +209,20 @@ pub(crate) fn enqueue_mcp_images(
     if !notice.is_empty() {
         text.insert_str(0, &format!("[宿主] {notice}\n"));
     }
+}
+
+// Both live dispatch and replay use the same supported block types and validation.
+fn inline_blocks(result: &Value) -> impl Iterator<Item = (usize, Result<String, &'static str>)> + '_ {
+    result["content"].as_array().into_iter().flatten().enumerate().filter_map(|(index, block)| {
+        let image = |v: &Value| v["mimeType"].as_str().is_some_and(|mime| mime.starts_with("image/"));
+        let decoded = match block["type"].as_str() {
+            Some("image") => inline_bitmap(block, "data"),
+            Some("resource") if image(&block["resource"]) => inline_bitmap(&block["resource"], "blob"),
+            Some("resource_link") if image(block) => Err("仅含图片链接，未读取链接"),
+            _ => return None,
+        };
+        Some((index + 1, decoded))
+    })
 }
 
 fn inline_bitmap(media: &Value, key: &str) -> Result<String, &'static str> {
@@ -427,6 +425,87 @@ for line in sys.stdin:
         }).await.unwrap();
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn replay_selects_valid_blocks_across_saved_mcp_calls_without_rerunning_them() {
+        use crate::agent::{dispatcher, run_trace};
+        let (root, db, url) = fixture();
+        let b64 = url.split_once(',').unwrap().1;
+        let jpeg = "/9j/4AAQ";
+        let view = json!({"kind":"mcp_raw_results","items":[
+            {"plugin":"remote","tool":"desktop","arguments":{"private":"do not expose"},"result":{"content":[
+                {"type":"text","text":"unrelated".repeat(500)},
+                {"type":"image","mimeType":"image/png","data":b64},
+                {"type":"image","mimeType":"image/png","data":"broken"},
+                {"type":"resource_link","mimeType":"image/png","uri":"file:///outside.png"}]}},
+            {"plugin":"another","tool":"chart","result":{"content":[
+                {"type":"resource","resource":{"mimeType":"image/jpeg","blob":jpeg}}]}},
+            {"plugin":"bad","tool":"other","result":{"isError":true,"content":[
+                {"type":"image","mimeType":"image/png","data":b64}]}}
+        ]});
+        let mut output = DispatchResult { view:Some(view), success:false,
+            route:"plan_tree_parallel".into(), stdout:"partial".into(),stderr:"failed sibling".into() };
+        let raw = dispatcher::take_tool_durable_output(&mut output, "fallback");
+        let save = |session:&str,raw:&str| run_trace::save_step_output_with_meta(
+            &db,session,12,"parallel","parallel","failed",raw).unwrap();
+        let id = save("image-dispatch",&raw);
+        let foreign = save("unrelated",&raw);
+        let text = save("image-dispatch",r#"{"content":[{"type":"image","data":"fake"}]}"#);
+        let queue = PendingImageQueue::default();
+        let call = |params| run(&root,&db,json!({"tool":"view_image","params":params}),&queue);
+        let all = call(json!({"output_id":id}));
+        assert!(all.success,"{}",all.stderr);
+        assert!(all.stdout.contains("created_at") && all.stdout.contains("base64 无效"));
+        assert!(!all.stdout.contains(b64) && !all.stdout.contains("do not expose"));
+        {
+            let mut images = queue.lock().unwrap();
+            assert_eq!(images.len(),2);
+            assert_eq!(images[0].1,url);
+            assert!(images[1].1.ends_with(jpeg) && images[1].0.contains("another/chart"));
+            assert!(images[0].0.contains(&id) && images[0].0.contains("image_index=0"));
+            images.clear();
+        }
+        for params in [
+            json!({"output_id":foreign}),json!({"output_id":text}),
+            json!({"output_id":id,"image_indices":[0,2]}),
+            json!({"output_id":id,"image_index":-1}),
+            json!({"output_id":id,"image_indices":[]}),
+            json!({"output_id":id,"image_index":1,"image_indices":[0]}),
+            json!({"output_id":id,"path":"a.png"}),
+        ] {
+            assert!(!call(params).success);
+            assert!(queue.lock().unwrap().is_empty());
+        }
+        {
+            use crate::agent::child_task::{TaskBinding, TaskGuard};
+            let child = format!("delegate-{}", uuid::Uuid::new_v4());
+            let _guard = TaskGuard::enter(TaskBinding { parent_session:"image-dispatch".into(),
+                parent_run:"parent".into(),child_session: child.clone(),child_run:child.clone() });
+            let replay = dispatch(&db,&json!({"output_id":id,"image_index":0}),None,&child,&queue);
+            assert!(replay.success && replay.stdout.contains("delegated_parent_reference"));
+            assert_handoff(&queue,1,&url);
+        }
+        let subset = call(json!({"output_id":id,"image_indices":[1,0,1]}));
+        assert!(subset.success);
+        {
+            let mut images = queue.lock().unwrap();
+            assert_eq!(images.len(),2);
+            assert!(images[0].1.ends_with(jpeg));
+            assert_eq!(images[1].1,url);
+            images.clear();
+        }
+        for raw in [
+            json!({"tool":"view_image","params":{"output_id":id,"image_index":0}}),
+            json!({"commands":[{"tool":"view_image","params":{"output_id":id,"image_index":0}}]}),
+            json!({"parallel":[{"tool":"view_image","params":{"output_id":id,"image_index":0}}]}),
+        ] {
+            let result = run(&root,&db,raw,&queue);
+            assert!(result.success,"{}",result.stderr);
+            assert_handoff(&queue,1,&url);
+        }
+        assert_eq!(run_trace::get_step_output(&db,"image-dispatch",&id).unwrap(),raw);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn mcp_link_and_text_do_not_read_server_paths() {
         let (root, _, _) = fixture();
@@ -527,7 +606,7 @@ for line in sys.stdin:
 
     #[test]
     fn image_path_format_size_failures_and_queues_stay_isolated() {
-        let (root, _, url) = fixture();
+        let (root, db, url) = fixture();
         let queue = PendingImageQueue::default();
         let other_queue = PendingImageQueue::default();
         std::fs::write(root.join("vector.svg"), "<svg/>").unwrap();
@@ -542,7 +621,7 @@ for line in sys.stdin:
             (json!({"path":"big.png"}), "view_image:too_large"),
             (json!({"path":"/etc/hosts"}), "view_image:path_denied"),
         ] {
-            let result = dispatch(&params, Some(&root), "image-dispatch", &queue);
+            let result = dispatch(&db, &params, Some(&root), "image-dispatch", &queue);
             assert_eq!(result.route, route);
             if route == "view_image:path_denied" {
                 assert!(
@@ -554,6 +633,7 @@ for line in sys.stdin:
         }
         assert!(
             dispatch(
+                &db,
                 &json!({"path":"a.png"}),
                 Some(&root),
                 "image-dispatch",
