@@ -73,7 +73,8 @@
                 class="canvas-scroll-content"
                 @scroll.passive="$emit('scroll', $event)"
             >
-                <RichContentRenderer :content="combinedPreviewContent" />
+                <RichContentRenderer :content="combinedPreviewContent" :artifact-id="source?.artifactId"
+                    :data-document-path="source?.localPath" />
             </div>
             <div v-else class="detail-placeholder">
                 <div class="placeholder-glyph">🌐</div>
@@ -93,7 +94,7 @@ import type { AgentArtifactInput } from "../../types/artifact";
 const props = withDefaults(
     defineProps<{
         tabKey: string;
-        content?: string;
+        content?: import("../../types/artifact").PreviewContent;
         finalSummary?: string;
         finalArtifacts?: AgentArtifactInput[];
         currentGoal?: string;
@@ -116,8 +117,10 @@ defineEmits<{
 const scrollEl = ref<HTMLElement>();
 defineExpose({ scrollEl });
 
+const source = computed(() => typeof props.content === "object" ? props.content : undefined);
 const combinedPreviewContent = computed(() => {
-    if (props.content?.trim()) return props.content;
+    if (source.value) return source.value.text;
+    if (typeof props.content === "string" && props.content.trim()) return props.content;
     const parts: string[] = [];
     if (props.finalSummary) parts.push(props.finalSummary);
     if (props.finalArtifacts && props.finalArtifacts.length) {
@@ -131,6 +134,7 @@ const combinedPreviewContent = computed(() => {
 
 const pureHtmlCode = computed(() => {
     const text = combinedPreviewContent.value;
+    if (/^\.?(md|markdown)$/i.test(source.value?.format || "")) return "";
     const match = text.match(/```html[\s\r\n]+([\s\S]*?)```/i);
     if (match) return match[1].trim();
     if (/<(?:!doctype|html|body|div|button|canvas|svg|form)/i.test(text)) {

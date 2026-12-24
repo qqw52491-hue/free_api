@@ -212,6 +212,7 @@ export interface WriteToolView {
 
 export interface TerminalToolView {
     kind: "terminal";
+    outcome?: string;
     exit_scope?: "shell_process";
     verification_status?: "not_assessed";
     status_note?: string;
@@ -232,6 +233,15 @@ export interface HumanReplyToolView {
 export type ToolView = SearchToolView | SearchCacheToolView | ReadToolView | DiffToolView | WriteToolView | TerminalToolView | HumanReplyToolView | ({ kind: string } & Record<string, unknown>);
 
 export interface AgentStepItem {
+    historyOutput?: {
+        sessionId: string;
+        runId: string;
+        seq: number;
+        outputId: string;
+        loading?: boolean;
+        error?: string;
+        value?: string;
+    };
     id: string;
     outputId?: string;
     stepId: number;

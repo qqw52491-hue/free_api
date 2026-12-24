@@ -985,6 +985,25 @@ pub(crate) fn save_checkpoint_and_claim_chats(
     Ok(())
 }
 
+/// Normal steps and in-step retries both deliver the synchronous result to history.
+/// Acknowledge only those results, in the same transaction as their feedback.
+pub(crate) fn save_tool_feedback(
+    db: &DbState,
+    checkpoint: &mut AgentCheckpoint,
+    run: &str,
+    context: &mut crate::agent::context::SandwichContext,
+    result: &crate::agent::types::DispatchResult,
+) -> Result<(), String> {
+    let mut jobs = Vec::new();
+    crate::agent::dispatcher::collect_shell_result_id(&mut jobs, result);
+    if jobs.is_empty() {
+        return save_checkpoint_and_claim_chats(db, checkpoint, run, context);
+    }
+    jobs.sort_unstable();
+    jobs.dedup();
+    save_checkpoint_and_claim_chats_and_jobs(db, checkpoint, run, context, &jobs)
+}
+
 pub(crate) fn save_checkpoint_and_claim_chats_and_jobs(
     db: &DbState, checkpoint: &mut AgentCheckpoint, run: &str,
     context: &mut crate::agent::context::SandwichContext, jobs: &[String],

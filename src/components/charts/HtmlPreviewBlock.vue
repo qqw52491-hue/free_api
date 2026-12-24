@@ -125,6 +125,22 @@ const documentTitle = computed(() => {
 const BRIDGE_SCRIPT = `
 <script>
 (function() {
+  // srcdoc inherits the embedding page's base URL. A native #link can
+  // reload the whole desktop app inside the opaque sandbox on WebKit.
+  window.addEventListener('click', function(event) {
+    if (window === window.top || event.defaultPrevented) return;
+    var link = event.target.closest && event.target.closest('a[href],area[href]');
+    if (!link || link.hasAttribute('download')) return;
+    var href = link.getAttribute('href').trim();
+    if (href.charAt(0) !== '#') return;
+    event.preventDefault();
+    var id = href.slice(1);
+    try { id = decodeURIComponent(id); } catch (_) {}
+    var target = document.getElementById(id) || document.getElementsByName(id)[0];
+    if (target) target.scrollIntoView({block:'start'});
+    else if (!id || id.toLowerCase() === 'top') window.scrollTo(0, 0);
+  });
+
   var agentPort = null;
   window.addEventListener('message', function(e) {
     if (e.data === 'FREE_API_INIT_PORT' && e.ports && e.ports[0]) {
@@ -228,6 +244,7 @@ function handleIframeLoad() {
   if (!iframe?.contentWindow) return;
 
   // 建立全新的 MessageChannel 专线通道
+  currentChannel?.port1.close();
   currentChannel = new MessageChannel();
   currentChannel.port1.onmessage = (event) => {
     const { type, data } = event.data || {};
@@ -244,7 +261,7 @@ function handleIframeLoad() {
 
 // 兼容全局 window.top.postMessage 兜底通信
 function handleGlobalMessage(event: MessageEvent) {
-  if (event.data?.source === "FREE_API_AGENT_BRIDGE") {
+  if (event.source === iframeRef.value?.contentWindow && event.data?.source === "FREE_API_AGENT_BRIDGE") {
     const { type, data } = event.data;
     if (type === "SUBMIT") {
       emit("agent-submit", data);

@@ -43,8 +43,34 @@ pub fn read_agent_summary_markdown(app: AppHandle, path: String) -> Result<Strin
 pub async fn get_session_run_traces(
     state: State<'_, DbState>,
     session_id: String,
+    compact: Option<bool>,
 ) -> Result<Vec<serde_json::Value>, String> {
-    crate::agent::run_trace::list_session_traces(state.inner(), &session_id)
+    let db = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move ||
+        crate::agent::run_trace::session_traces(&db, &session_id, compact.unwrap_or(false))
+    ).await.map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn get_session_first_goal(
+    state: State<'_, DbState>,
+    session_id: String,
+) -> Result<Option<String>, String> {
+    crate::agent::run_trace::session_first_goal(state.inner(), &session_id)
+}
+
+#[tauri::command]
+pub async fn get_session_step_output(
+    state: State<'_, DbState>,
+    session_id: String,
+    run_id: String,
+    seq: i64,
+    output_id: String,
+) -> Result<String, String> {
+    let db = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move ||
+        crate::agent::run_trace::session_step_output(&db, &session_id, &run_id, seq, &output_id)
+    ).await.map_err(|e| e.to_string())?
 }
 
 /// 分页读取当前 session 任务资源中的记录；底层会执行资源归属校验和 100 条上限。
@@ -106,6 +132,19 @@ pub async fn read_artifact_by_id(
     artifact_id: String,
 ) -> Result<String, String> {
     crate::agent::artifact_manager::read_artifact_content(state.inner(), &artifact_id)
+}
+
+#[tauri::command]
+pub async fn read_artifact_preview_image(
+    state: State<'_, DbState>,
+    artifact_id: String,
+    relative: String,
+) -> Result<tauri::ipc::Response, String> {
+    let db = state.inner().clone();
+    let bytes = tauri::async_runtime::spawn_blocking(move ||
+        crate::agent::artifact_manager::preview_image(&db, &artifact_id, &relative)
+    ).await.map_err(|e| e.to_string())??;
+    Ok(tauri::ipc::Response::new(bytes))
 }
 
 /// 根据 artifact_id 用操作系统默认程序打开文件

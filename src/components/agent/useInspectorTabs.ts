@@ -32,6 +32,7 @@ export type StepTab = {
     preview?: boolean;
     touchedAt: number;
 };
+type PreviewContent = import("../../types/artifact").PreviewContent;
 export type PanelTabKind = "context" | "resources" | "team" | "preview" | "diff";
 export type PanelTab = {
     kind: PanelTabKind;
@@ -39,7 +40,7 @@ export type PanelTab = {
     label: string;
     diff?: FileDiffPayload;
     owner?: string;
-    preview?: string;
+    preview?: PreviewContent;
     top?: number;
     isPreviewSlot?: boolean;
     touchedAt: number;
@@ -74,7 +75,7 @@ export interface UseInspectorTabsOptions {
     selectedSubpartProp: () => "thought" | "tool" | null;
     teamStep: () => AgentStepItem | null | undefined;
     childTasks: () => ChildTaskSnapshot[] | undefined;
-    activePreviewContent: () => string;
+    activePreviewContent: () => PreviewContent;
     displayedWorkersList: ComputedRef<AgentWorkerItem[]>;
     effectiveDiffPayload: () => FileDiffPayload | null;
     customDiffPayload: Ref<FileDiffPayload | null>;
@@ -328,7 +329,13 @@ export function useInspectorTabs(opts: UseInspectorTabsOptions) {
         }
         if (tab === "preview") {
             const preview = opts.activePreviewContent();
-            const existing = opened.value.find(t => t.kind === "preview" && t.preview === preview);
+            const existing = opened.value.find(t => {
+                if (t.kind !== "preview") return false;
+                const previous = t.preview;
+                if (typeof previous !== "object" || typeof preview !== "object") return previous === preview;
+                return previous.artifactId === preview.artifactId && previous.localPath === preview.localPath
+                    && previous.format === preview.format && previous.text === preview.text;
+            });
             if (existing) return activate(existing.key);
             const serial = ++previewSerial;
             return showTab({

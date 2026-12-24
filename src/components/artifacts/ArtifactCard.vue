@@ -34,7 +34,7 @@
         type="button"
         class="artifact-action-btn btn-preview"
         title="在工作台或弹窗中预览此交付物"
-        @click.stop="handlePreview"
+        @click.stop="emit('preview', artifact)"
       >
         <svg viewBox="0 0 24 24"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>
         <span>预览</span>
@@ -184,19 +184,6 @@ async function copyFile() {
       // ignore
     }
   }
-}
-
-async function handlePreview() {
-  if (!props.artifact.content) {
-    if (props.artifact.artifactId) {
-      const text = await readArtifactById(props.artifact.artifactId);
-      if (text) props.artifact.content = text;
-    } else if (props.artifact.localPath) {
-      const text = await readArtifactFile(props.artifact.localPath);
-      if (text) props.artifact.content = text;
-    }
-  }
-  emit("preview", props.artifact);
 }
 
 async function handleOpenInSystem() {

@@ -17,6 +17,7 @@ const steps = [
     {id:"read", stepId:1, status:"succeeded", view:{kind:"read",path:"app.ts"}},
     {id:"write", stepId:2, status:"succeeded", view:{kind:"write",path:"app.ts"}},
     {id:"edit", stepId:3, status:"succeeded", view:{kind:"diff",path:"app.ts"}},
+    {id:"miss", stepId:5, status:"succeeded", view:{kind:"terminal",command:"grep -c old report.md",exit_code:1,outcome:"no_matches"}},
     {id:"cmd", stepId:4, status:"succeeded", view:{kind:"terminal",command:"echo OK",exit_code:0}},
 ];
 const facts = {receipt:"r",notices:["材料已变化"],verification:{status:"verified",evidence:"step_1"},
@@ -39,7 +40,9 @@ assert.match(text(), /材料已变化/);
 assert.match(text(), /退出码 0/);
 assert.match(text(), /收据未附宿主验证/);
 const buttons = nodes(render()).filter(n=>n?.type === "button");
-assert.equal(buttons.length,4);
+assert.equal(buttons.length,5);
+assert.match(text(), /检索未命中 · 退出码 1/);
+assert.match(text(), /失败 · 退出码 1/);
 buttons[0].props.onClick();
 assert.deepEqual(events,[["select-step","test"]]);
 props.facts.review = {status:"delivered_with_warnings",blocking_count:2};

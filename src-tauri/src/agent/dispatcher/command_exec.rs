@@ -566,9 +566,11 @@ pub(crate) fn composite_results_view(mcp: Vec<serde_json::Value>, files: Vec<ser
 }
 
 pub(crate) fn collect_shell_result_id(ids: &mut Vec<String>, result: &DispatchResult) {
-    if let Some(id) = result.view.as_ref().and_then(|view| view.get("completed_shell_job_id")).and_then(|v| v.as_str()) {
-        ids.push(id.to_owned());
-    }
+    let Some(view) = result.view.as_ref() else { return };
+    let single = view.get("completed_shell_job_id").and_then(serde_json::Value::as_str);
+    let batch = view.get("completed_shell_job_ids").and_then(serde_json::Value::as_array);
+    let branches = batch.into_iter().flatten().filter_map(serde_json::Value::as_str);
+    ids.extend(single.into_iter().chain(branches).map(str::to_owned));
 }
 
 pub(crate) fn attach_shell_result_ids(mut view: Option<serde_json::Value>, ids: Vec<String>) -> Option<serde_json::Value> {

@@ -777,7 +777,19 @@ export function useAgentSession(sessionId: string, options?: UseAgentSessionOpti
         return `${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}`;
     });
     const canStart = computed(() => Boolean(!isRunning.value && goalInput.value.trim()));
-    const selectedStep = computed(() => displayedSteps.value.find((item) => item.id === selectedStepId.value) || null);
+    // Reuse the run key from normalizeRunTrace. Looking up a selection should
+    // never flatten all turns or subscribe to every saved step.
+    const selectedTurn = computed(() => {
+        const id = selectedStepId.value;
+        if (!id?.startsWith("history-")) return undefined;
+        const runId = id.slice("history-".length, id.lastIndexOf("-step-"));
+        return historyTurns.value.find(turn => turn.id === runId);
+    });
+    const selectedStep = computed(() => {
+        const id = selectedStepId.value;
+        if (!id) return null;
+        return (selectedTurn.value?.steps ?? steps.value).find(item => item.id === id) ?? null;
+    });
     const completedToolCount = computed(() => steps.value.filter((item) => item.status === "succeeded").length);
     const failedToolCount = computed(() => steps.value.filter((item) => item.status === "failed").length);
 
@@ -891,6 +903,9 @@ export function useAgentSession(sessionId: string, options?: UseAgentSessionOpti
             return {
                 id: `history-${runId}-step-${stepId}-${index}`,
                 outputId: toText(step.output_id) || undefined,
+                historyOutput: typeof step.detail_seq === "number" && typeof step.output_id === "string"
+                    ? { sessionId: activeSessionId.value, runId, seq: step.detail_seq, outputId: step.output_id }
+                    : undefined,
                 stepId,
                 description: toText(step.description) || "已执行步骤",
                 planId: `history-run-${runId}-${sourcePlanId}`,
@@ -1015,7 +1030,7 @@ export function useAgentSession(sessionId: string, options?: UseAgentSessionOpti
         const isCurrent = () => !disposed && request === runTraceRequest && session === activeSessionId.value;
         void refreshTaskWorkflowSnapshot(session);
         try {
-            const traces = await invoke<unknown[]>("get_session_run_traces", { sessionId: session });
+            const traces = await invoke<unknown[]>("get_session_run_traces", { sessionId: session, compact: true });
             if (!isCurrent()) return;
             const normalized = (Array.isArray(traces) ? traces : []).map((trace) => normalizeRunTrace(trace));
             const legacy = normalized.flatMap(run => {
@@ -3009,6 +3024,7 @@ export function useAgentSession(sessionId: string, options?: UseAgentSessionOpti
         liveStepsRunId,
         legacyConversationMessages,
         selectedStepId,
+        selectedTurn,
         selectedStep,
         thought,
         isThinking,

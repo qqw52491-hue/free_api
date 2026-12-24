@@ -799,6 +799,45 @@ pub fn dispatch(
     }
 }
 
+/// Resolve an image relative to the registered document, without using the
+/// global filename fallback (another session may have the same chart names).
+pub(crate) fn preview_image(db: &DbState, artifact_id: &str, relative: &str) -> Result<Vec<u8>, String> {
+    let record = get_artifact_record(db, artifact_id)?;
+    if record.status != "ready" || !matches!(record.format.as_str(), "md" | "markdown") {
+        return Err("当前文档不可预览".into());
+    }
+    let document = Path::new(&record.canonical_path);
+    let root = document.parent().ok_or("文档目录不存在")?
+        .canonicalize().map_err(|e| e.to_string())?;
+    let path = Path::new(relative);
+    if relative.contains([':', '\\']) || path.components().any(|part| !matches!(part,
+        std::path::Component::Normal(_) | std::path::Component::CurDir)) {
+        return Err("只支持文档目录内的相对图片路径".into());
+    }
+    let image = root.join(path).canonicalize().map_err(|e| e.to_string())?;
+    if !image.starts_with(&root) || !image.is_file() {
+        return Err("图片不在文档目录内".into());
+    }
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    const MAX_BYTES: u64 = 10 * 1024 * 1024;
+    std::fs::File::open(image).map_err(|e| e.to_string())?
+        .take(MAX_BYTES + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > MAX_BYTES {
+        return Err("图片超过文档预览的 10MB 上限".into());
+    }
+    let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
+    let valid = match ext.as_str() {
+        "png" => bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
+        "jpg" | "jpeg" => bytes.starts_with(b"\xff\xd8\xff"),
+        "webp" => bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP"),
+        "gif" => bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a"),
+        _ => false,
+    };
+    if !valid { return Err("图片格式或文件内容不匹配".into()); }
+    Ok(bytes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -817,6 +856,33 @@ mod tests {
         )
         .unwrap();
         DbState(std::sync::Arc::new(std::sync::Mutex::new(conn)))
+    }
+
+    #[test]
+    fn preview_images_stay_with_the_registered_markdown() {
+        let db = test_db();
+        let dir = std::env::temp_dir().join(format!("md-test-{}", uuid::Uuid::new_v4()));
+        let charts = dir.join("report/charts");
+        std::fs::create_dir_all(&charts).unwrap();
+        let doc = dir.join("report/test.md");
+        std::fs::write(&doc, "![图](charts/图.png)").unwrap();
+        let png = b"\x89PNG\r\n\x1a\n";
+        std::fs::write(charts.join("图.png"), png).unwrap();
+        std::fs::write(charts.join("bad.png"), "text").unwrap();
+        std::fs::write(dir.join("other.png"), png).unwrap();
+        let result = dispatch(&db, "session", "register_file", &json!({"path":doc}));
+        assert!(result.success, "{}", result.stderr);
+        let id = list_session_artifacts(&db, "session").unwrap().pop().unwrap().id;
+        assert_eq!(preview_image(&db, &id, "./charts/图.png").unwrap(), png);
+        for invalid in ["../other.png", "charts/bad.png", "/other.png", "C:/other.png", "test.md"] {
+            assert!(preview_image(&db, &id, invalid).is_err());
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(dir.join("other.png"), charts.join("link.png")).unwrap();
+            assert!(preview_image(&db, &id, "charts/link.png").is_err());
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

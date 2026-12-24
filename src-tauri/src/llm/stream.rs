@@ -24,6 +24,33 @@ use super::*;
 
 pub const STREAM_INTERRUPTED_ERROR: &str = "agent_stream_interrupted";
 
+/// HTTP chunks can end inside a UTF-8 code point. Only decode complete SSE
+/// lines (or the final unterminated line), retaining just the unfinished bytes.
+#[derive(Default)]
+struct SseLines(Vec<u8>);
+
+impl SseLines {
+    fn feed(&mut self, chunk: &[u8], mut emit: impl FnMut(&str) -> bool) -> bool {
+        for part in chunk.split_inclusive(|&byte| byte == b'\n') {
+            self.0.extend_from_slice(part);
+            if part.ends_with(b"\n") {
+                let keep_reading = emit(String::from_utf8_lossy(&self.0).trim());
+                self.0.clear();
+                if !keep_reading {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    fn finish(self, mut emit: impl FnMut(&str) -> bool) {
+        if !self.0.is_empty() {
+            emit(String::from_utf8_lossy(&self.0).trim());
+        }
+    }
+}
+
 /// 发送一次流式请求（使用指定的 API Key），解析 SSE 事件并通过回调实时通知调用方。
 ///
 /// `on_event` 在每个 thinking/content chunk 到达时被调用，
@@ -122,11 +149,17 @@ pub async fn stream_once_with_key<F: FnMut(StreamEvent) -> bool>(
     let mut stream = resp.bytes_stream();
     let mut full_response = String::new();
     let mut thinking_text = String::new();
-    let mut line_buf = String::new();
+    let mut lines = SseLines::default();
     let mut usage_data: Option<RawUsage> = None;
     let mut finish_reason = None;
 
-    'stream_loop: loop {
+    let mut process = |line: &str, thinking: &mut String, content: &mut String| {
+        process_sse_line(
+            line, thinking, content, &mut usage_data, &mut finish_reason,
+            &mut first_token_instant, on_event,
+        )
+    };
+    loop {
         let item = tokio::select! {
             next = stream.next() => next,
             changed = interrupt_rx.changed() => {
@@ -163,38 +196,11 @@ pub async fn stream_once_with_key<F: FnMut(StreamEvent) -> bool>(
                 ));
             }
         };
-        line_buf.push_str(&String::from_utf8_lossy(&chunk));
-
-        while let Some(pos) = line_buf.find('\n') {
-            let line = line_buf[..pos].trim().to_string();
-            line_buf = line_buf[pos + 1..].to_string();
-            if !process_sse_line(
-                &line,
-                &mut thinking_text,
-                &mut full_response,
-                &mut usage_data,
-                &mut finish_reason,
-                &mut first_token_instant,
-                on_event,
-            ) {
-                break 'stream_loop;
-            }
+        if !lines.feed(&chunk, |line| process(line, &mut thinking_text, &mut full_response)) {
+            break;
         }
     }
-
-    // 处理缓冲区中残留的数据
-    let remaining = line_buf.trim().to_string();
-    if !remaining.is_empty() && remaining != "data: [DONE]" {
-        let _ = process_sse_line(
-            &remaining,
-            &mut thinking_text,
-            &mut full_response,
-            &mut usage_data,
-            &mut finish_reason,
-            &mut first_token_instant,
-            on_event,
-        );
-    }
+    lines.finish(|line| process(line, &mut thinking_text, &mut full_response));
 
     let total_duration_ms = start_instant.elapsed().as_millis() as u64;
     let ttft_ms = first_token_instant
@@ -227,4 +233,42 @@ pub async fn stream_once_with_key<F: FnMut(StreamEvent) -> bool>(
         tokens_per_second,
         attempt_count: 1,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn split_utf8_preserves_sse_content_reasoning_and_final_line() {
+        let name = "103交付版测试报告.md📄";
+        let wire = format!("data: {}\r\n\r\ndata: {}",
+            json!({"choices":[{"delta":{"reasoning_content":"核对"}}]}),
+            json!({"choices":[{"delta":{"content":name},"finish_reason":"stop"}]}));
+        for width in 1..=wire.len() {
+            let mut lines = SseLines::default();
+            let (mut thinking, mut content) = (String::new(), String::new());
+            let (mut usage, mut reason, mut first) = (None, None, None);
+            let mut emit = |line: &str| process_sse_line(
+                line, &mut thinking, &mut content, &mut usage, &mut reason, &mut first, &mut |_| true,
+            );
+            for chunk in wire.as_bytes().chunks(width) {
+                assert!(lines.feed(chunk, &mut emit));
+            }
+            lines.finish(emit);
+            assert_eq!(content, name);
+            assert_eq!(thinking, "核对");
+            assert_eq!(reason.as_deref(), Some("stop"));
+        }
+    }
+
+    #[test]
+    fn stopped_sse_consumer_never_receives_trailing_data() {
+        let mut lines = SseLines::default();
+        assert!(!lines.feed(b"first\nsecond\npartial", |line| {
+            assert_eq!(line, "first");
+            false
+        }));
+        lines.finish(|_| panic!("unexpected trailing data"));
+    }
 }

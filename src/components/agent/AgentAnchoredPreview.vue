@@ -69,7 +69,7 @@ export interface AgentPreviewDetails {
 import { computed, onBeforeUnmount, ref, shallowRef, useId, watch } from "vue";
 import AgentPreviewPayload from "./AgentPreviewPayload.vue";
 
-const props = defineProps<{ interactive?: boolean; describe: (id: string, node: HTMLElement) => AgentPreviewDetails | undefined }>();
+const props = defineProps<{ interactive?: boolean; onReveal?: (id: string, node: HTMLElement) => void; describe: (id: string, node: HTMLElement) => AgentPreviewDetails | undefined }>();
 const tooltipId = `agent-anchor-preview-${useId()}`;
 const card = ref<HTMLElement | null>(null);
 const active = shallowRef<HTMLElement | null>(null);
@@ -127,6 +127,7 @@ function show(node: HTMLElement, immediate = false, point?: CursorPoint) {
         if (props.interactive && focused instanceof HTMLElement && insideCard(focused)) focused.blur();
         nextPoint = initialPoint;
         active.value = node;
+        if (node.dataset.previewId) props.onReveal?.(node.dataset.previewId, node);
         revision.value++;
         node.dataset.preview = "true";
         if (props.interactive) {

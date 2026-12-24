@@ -85,7 +85,7 @@ const BUILTIN_TOOL_SPECS: &[BuiltinToolSpec] = &[
         actions: &[
             "finish(summary: string, details?: string, evidence_items?: {title: string, detail: string, output_ids?: string[]}[], artifacts?: string[]) — 依据用短标题和纯文本说明，原工具回执可按 output_id 回查。",
             r#"可选依据示例：{"tool":"finish","params":{"summary":"服务正在运行，尚未验证外部访问。","evidence_items":[{"title":"服务状态","detail":"查询返回 active。","output_ids":["实际回执的 output_id"]}]}}。没有引用时省略 output_ids。"#,
-            "终审分三类。阻塞缺陷修复实现或补证，事实纠正按证据局部修订原稿和相关报告，收窄或删除无依据的说法，避免无关扩写。两者可修正后重新提交。普通建议可选。批准方案不会豁免终审。若缺人工批准，请处理当前版本的审批，重复 finish 不会取得批准。",
+            "终审分三类。阻塞缺陷修复实现或补证，事实纠正按最新证据同步修订摘要、报告和相关产物，区分影响范围与实测范围，删减无依据的说法。两者可修正后重新提交。普通建议可选。批准方案不会豁免终审。若缺人工批准，请处理当前版本的审批，重复 finish 不会取得批准。",
             "文件数量只用于提醒，阶段审查由执行方按需调用 request_stage_review。交付只待本批阶段审查时宿主自动等待并复核原稿，其他后台任务用 wait_jobs 回收。验证声明按最后相关改动核对，区分语法、功能断言、预览和真实环境。",
             "交付时自动登记或刷新同路径文件。路径已知直接填入 artifacts，无需另查。路径未知可取 artifact_manager.list_artifacts 返回的 canonical_path。示例：{\"tool\":\"finish\",\"params\":{\"summary\":\"已附上原报告\",\"artifacts\":[\"/path/to/report.md\"]}}。路径换成实际回执中的 canonical_path；也可传同会话的对象 {\"artifact_id\":\"实际编号\"}。仅重新展示时无需读取或重写正文。",
             "终审未取得结论而用户希望接管时，调用 ask_human(kind: final_review_takeover) 展示确认卡片；普通聊天答复和自行派发的子审查不改变终审状态。收到宿主接管通知后，保留验证和已有阻塞，正常收尾。",
@@ -402,7 +402,7 @@ const BUILTIN_TOOL_SPECS: &[BuiltinToolSpec] = &[
             "调用格式优先 {\"tool\":\"local_shell\",\"params\":{\"command\":\"cargo check\",\"cwd\":\".\"}}。兼容旧 command 参数对象及非空命令字符串简写；简写只整理参数形状，仍走同一权限/目录/审查检查，不自动添加 cwd；附加选项放 params，两个来源冲突时不执行并报具体字段。外层 args 对象或字符串是参数容器，数组是进程参数。旧 command 对象优先于 params，命令字符串可搭配 params 中的选项。",
             "exec(command: string, args?: string[], cwd?: string, timeout_secs?: number [默认 60s，同步等待窗口上限 300s——到点不杀，自动转后台 job 交你裁决], env?: object, background?: boolean) — 在项目工作区执行 shell 命令行（支持参数数组与自定义环境变量；使用本机命令环境中注明的解释器，args 按字面传递；SESSION_TMP_DIR 与 TMPDIR 指向会话产物目录）。预估超过 5 分钟的任务（视频渲染/大构建/批处理）传 background:true 或 timeout_secs>300 直接后台执行——立即返回 job_id，输出实时写日志文件，wait_jobs 挂起回收 / job_cancel 中止；同步命令跑满 300s 未结束也会自动转为后台任务（不杀进程），由你决定续等还是中止",
             "副作用补报：命令执行后可用 get_step_output 回查原回执，也可自行执行只读核对。随后随下一步在 JSON 顶层附 side_effect_report:{output_id, description, verification_output_id?}。output_id 指原 Shell 回执；verification_output_id 指可选的核对回执。宿主已观察到的写入自动记录，只读或证据不足可省略补报。",
-            "退出码仅代表外层进程。制作产物与可选检索建议分开调用，组合命令非零先核对已有产物，避免重复执行。Python 执行测试可用 subprocess.run(..., check=True) 或汇总失败后非零退出，打印 returncode 不会传递退出码。包装脚本需保留关键检查退出码，例如 POSIX sh 下可用 sh check.sh >check.log 2>&1; rc=$?; tail -n 40 check.log; exit \"$rc\"。管道、分号、|| true、后台启动或最后的 echo/tail 可能掩盖内部失败；构建与重启建议拆成独立调用，先确认构建结果再重启。set -e 对 &&/|| 条件列表并非全覆盖。success 仅指进程退出，verification_status=not_assessed 不表示编译或业务通过；远端脚本也应传回退出码",
+            "执行前可用 cwd、版本探针确认目标目录和命令（如在目标机核对 docker compose version 或 docker-compose version），本机环境不代表远端。独立检索可并行，例如 grep -c 旧文案 report.md 返回 0 行、退出 1 可表示未命中。工具正常返回仍保留进程退出码。制作产物与可选检索建议分开调用，组合命令非零先核对已有产物，避免重复执行。Python 执行测试可用 subprocess.run(..., check=True) 或汇总失败后非零退出，打印 returncode 不会传递退出码。包装脚本需保留关键检查退出码，例如 POSIX sh 下可用 sh check.sh >check.log 2>&1; rc=$?; tail -n 40 check.log; exit \"$rc\"。管道、分号、|| true、后台启动或最后的 echo/tail 可能掩盖内部失败；构建与重启建议拆成独立调用，先确认构建结果再重启。set -e 对 &&/|| 条件列表并非全覆盖。元数据 success 仅指进程退出码为 0，tool_success 表示工具是否正常返回，verification_status=not_assessed 不表示编译或业务通过；远端脚本也应传回退出码",
             "⚠️【产物落点】shell 内写交付产物请用会话目录变量 SESSION_TMP_DIR（见本机命令环境）——裸相对路径 tmp/x 会落在当前执行目录下的 tmp/，既不是会话产物区也不随会话清理（系统会检测并提醒）；tmp/ 前缀路由只在 local_file/register_file 等工具参数中有效",
             "⚠️【基线提示】读取文件建议用 local_file(action: \"read\")——shell 读文件不建立乐观并发哈希基线，长命令回显可节选，优先展示 stdout/stderr，完整回执按 output_id 回查。Shell 改过文件后，先 local_file.read 重读目标区块，再按最新内容 edit/write",
         ],
@@ -654,6 +654,7 @@ mod shell_params_prompt_tests {
         assert!(menu.contains(r#"{"tool":"local_shell","params":{"command":"cargo check","cwd":"."}}"#));
         assert!(menu.contains("非空命令字符串简写") && menu.contains("不自动添加 cwd"));
         assert!(menu.contains("verification_status=not_assessed"));
+        assert!(menu.contains("grep -c") && menu.contains("本机环境不代表远端"));
         assert!(menu.contains("check=True") && menu.contains("同步超时转后台"));
         assert!(menu.contains("Shell 改过文件后") && menu.contains("保存成功不代表已看图"));
         assert!(menu.contains("构建与重启建议拆成独立调用"));

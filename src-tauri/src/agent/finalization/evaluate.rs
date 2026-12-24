@@ -543,6 +543,11 @@ pub(crate) async fn evaluate_completion<R: tauri::Runtime>(
             }).collect::<Vec<_>>().join("\n");
             notices.push(format!("【上次有效终审的阻塞意见】\n{findings}\n请结合当前材料核对这些问题是否已解决；仍成立的缺陷写入 blocking_issues，仅需更正说法的写入 correction_issues。"));
         }
+        // Keep previous suggestions distinct from actionable findings. Reuse the
+        // exact feedback lines so an inherited parent request needn't repeat them.
+        if let Some(notes) = previous_review.filter(|r| !r.is_passed()).and_then(ReviewResult::optional_notes) {
+            notices.push(format!("{}{notes}", ReviewResult::PREVIOUS_NOTES));
+        }
         // 指纹也可能来自技术失败。延续独立审查须有有效裁决或此前保留的阻塞。
         let mut independent_required = !previous_blockers.is_empty()
             || previous_review.is_some_and(|review| !review.diff_hash.is_empty());
@@ -802,18 +807,16 @@ fn review_failure_report(result: &ReviewResult, retries: u32) -> String {
         result.summary,
         issues,
         if result.blocking_issues.iter().all(|issue| issue.correction) {
-            "请对照打回原稿，按证据局部纠正交付文字、报告或验证范围后重新提交。无依据的说法可删除或收窄，保留已核实内容，避免扩写无关细节。无需为原说法扩展功能。有反证可随稿提交。"
+            "请对照打回原稿，按最新有效证据局部纠正摘要、报告和相关产物中的同一说法，重新生成后核对引用的数值。无依据的说法可删除或收窄，保留已核实内容，避免扩写无关细节。无需为原说法扩展功能。有反证可随稿提交。"
         } else if retries >= 3 {
             "修复或补充反证后仍可重新核验。涉及需求取舍时可请用户澄清；方案批准和重试次数均不代替终审。"
         } else {
             "请补正上述缺陷或证据后重新预检/交付。"
         }
     );
-    if !result.nit_issues.is_empty() {
-        report.push_str("\n【普通建议，仅供参考，不阻断交付】");
-        for nit in &result.nit_issues {
-            report.push_str(&format!("\n- [{}] {}", nit.file, nit.suggestion));
-        }
+    if let Some(notes) = result.optional_notes() {
+        report.push_str("\n【普通建议，仅供参考，不阻断交付】\n");
+        report.push_str(&notes);
     }
     report
 }

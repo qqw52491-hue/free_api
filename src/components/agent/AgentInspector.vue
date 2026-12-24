@@ -331,7 +331,12 @@
                     </details>
 
                     <!-- 执行输出 -->
-                    <details :key="`output-${selectedStep.id}`" class="data-section payload-accordion" :open="outputDisplay.expandOutput">
+                    <div v-if="selectedStep.historyOutput?.error" class="data-section" role="status">
+                        读取完整输出失败 · {{ selectedStep.historyOutput.error }}
+                        <button type="button" class="btn-copy" @click="loadHistoryOutput(selectedStep)">重试</button>
+                    </div>
+                    <div v-else-if="selectedStep.historyOutput?.loading" class="data-section" role="status">正在读取完整输出…</div>
+                    <details v-else :key="`output-${selectedStep.id}`" class="data-section payload-accordion" :open="outputDisplay.expandOutput">
                         <summary class="section-title-row" style="cursor: pointer; list-style: none; user-select: none;">
                             <h4>执行输出</h4>
                             <button type="button" class="btn-copy" @click.stop="copyText(formattedOutput, '执行输出')">
@@ -387,6 +392,7 @@
 </template>
 
 <script setup lang="ts">
+import { loadHistoryOutput } from "./historyOutput";
 import { computed, onBeforeUnmount, ref, watch } from "vue";
 import AgentWorkerStream from "./AgentWorkerStream.vue";
 import InspectorCanvasPreview from "./InspectorCanvasPreview.vue";
@@ -432,7 +438,7 @@ const props = withDefaults(
         resourceLoadError: string;
         finalSummary?: string;
         finalArtifacts?: AgentArtifactInput[];
-        activePreviewContent?: string;
+        activePreviewContent?: import("../../types/artifact").PreviewContent;
         latestContext?: Record<string, unknown> | null;
         currentGoal?: string;
         logContext?: boolean;
@@ -459,7 +465,7 @@ const emit = defineEmits<{
     "select-step": [id: string];
     "clear-team-step": [];
     "open-diff": [diffPayload: any];
-    "open-preview": [code: string];
+    "open-preview": [code: import("../../types/artifact").PreviewContent];
     "close": [];
     "toggle-maximize": [];
 }>();
@@ -517,6 +523,12 @@ const {
     emitSelectStep: id => emit("select-step", id),
     panes: { stepPane, previewPane, teamPane, contextPane, resourcesPane, diffPane, tabStrip },
 });
+
+watch(
+    () => !props.collapsed && activeTab.value === "detail" && selectedSubpart.value !== "thought" ? selectedStep.value : null,
+    step => { if (step?.historyOutput) void loadHistoryOutput(step); },
+    { immediate: true },
+);
 
 const stepDiffPayload = computed<FileDiffPayload | null>(() => extractDiffFromStep(selectedStep.value));
 const effectiveDiffPayload = computed<FileDiffPayload | null>(() => customDiffPayload.value || stepDiffPayload.value);
@@ -611,6 +623,8 @@ const formattedInput = computed(() => {
 
 const formattedOutput = computed(() => {
     if (!selectedStep.value) return "";
+    const detail = selectedStep.value.historyOutput;
+    if (detail) return detail.value === undefined ? "" : formatPayload(detail.value);
     return formatPayload(selectedStep.value.rawResult ?? selectedStep.value.result ?? {});
 });
 

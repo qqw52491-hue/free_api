@@ -64,7 +64,7 @@
     --stream-entry-gap: 18px;
 }
 .app-layout[data-appearance="v3"] .agent-timeline-list > .user-message:not(:first-child) { margin-top: 12px; }
-.app-layout[data-appearance="v3"] .stream-centered-content.is-ambient .agent-timeline-list > .ambient-plan-wrapper + .ambient-plan-wrapper {
+.app-layout[data-appearance="v3"] .stream-centered-content.is-ambient .agent-timeline-list > :is(.ambient-plan-wrapper, .history-plan) + :is(.ambient-plan-wrapper, .history-plan) {
     margin-top: 0 !important;
 }
 .app-layout[data-appearance="v3"] :is(.markdown-segment, .agent-text-body, .user-message-bubble, .narrative-copy, .composer-input-surface textarea) {

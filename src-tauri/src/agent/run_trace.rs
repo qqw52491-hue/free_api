@@ -120,19 +120,32 @@ pub fn load_run_steps(db: &DbState, run_id: &str) -> Result<Vec<Value>, String> 
 }
 
 pub fn list_session_traces(db: &DbState, session_id: &str) -> Result<Vec<Value>, String> {
+    session_traces(db, session_id, false)
+}
+
+/// Title backfill only needs the first goal, even for a multi-year history.
+pub(crate) fn session_first_goal(db: &DbState, session_id: &str) -> Result<Option<String>, String> {
+    db.reader()?.query_row(
+        "SELECT goal FROM agent_run_traces WHERE session_id=?1 ORDER BY started_at, id LIMIT 1",
+        [session_id], |row| row.get(0),
+    ).optional().map_err(|e| e.to_string())
+}
+
+// The display projection is opt-in. Evaluation, mobile, exports, and legacy
+// snapshots continue to receive their original records.
+pub(crate) fn session_traces(db: &DbState, session_id: &str, compact: bool) -> Result<Vec<Value>, String> {
     let conn = db.reader()?;
     let has_goal_message_id = conn.prepare("SELECT goal_message_id FROM agent_run_traces LIMIT 0").is_ok();
-    let query = if has_goal_message_id {
-        "SELECT id, goal, status, steps_json, completion_json, started_at, updated_at, completed_at, goal_message_id FROM agent_run_traces WHERE session_id=?1 ORDER BY started_at ASC, id ASC"
-    } else {
-        "SELECT id, goal, status, steps_json, completion_json, started_at, updated_at, completed_at, NULL FROM agent_run_traces WHERE session_id=?1 ORDER BY started_at ASC, id ASC"
-    };
+    let goal_id = if has_goal_message_id { "goal_message_id" } else { "NULL" };
+    let snapshot = if compact { "NULL" } else { "steps_json" };
+    let query = format!("SELECT id, goal, status, {snapshot}, completion_json, started_at,
+        updated_at, completed_at, {goal_id} FROM agent_run_traces t WHERE session_id=?1 ORDER BY started_at ASC, id ASC");
     let mut statement = conn
-        .prepare(query)
+        .prepare(&query)
         .map_err(|error| error.to_string())?;
     let rows = statement
         .query_map(params![session_id], |row| {
-            let steps_json: String = row.get(3)?;
+            let steps_json: Option<String> = row.get(3)?;
             let completion_json: Option<String> = row.get(4)?;
             Ok((
                 row.get::<_, String>(0)?,
@@ -151,19 +164,30 @@ pub fn list_session_traces(db: &DbState, session_id: &str) -> Result<Vec<Value>,
         let (id, goal, status, steps_json, completion_json, started_at, updated_at, completed_at, goal_message_id) =
             row.map_err(|error| error.to_string())?;
         // 行优先：增量持久化后 steps_json 只在启动/终态整写
-        let row_steps: Vec<Value> = conn
-            .prepare("SELECT step_json FROM agent_run_steps WHERE run_id=?1 ORDER BY seq ASC")
-            .and_then(|mut stmt| {
-                stmt.query_map(params![id], |r| r.get::<_, String>(0))
-                    .map(|rows| rows.filter_map(|r| r.ok()).collect::<Vec<_>>())
-            })
-            .unwrap_or_default()
-            .into_iter()
-            .filter_map(|raw| serde_json::from_str::<Value>(&raw).ok())
-            .collect();
+        let mut row_steps = Vec::new();
+        if let Ok(mut stmt) = conn.prepare_cached("SELECT seq, step_json FROM agent_run_steps WHERE run_id=?1 ORDER BY seq ASC") {
+            let mut rows = stmt.query([&id]).map_err(|e| e.to_string())?;
+            while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+                let raw = row.get_ref(1).map_err(|e| e.to_string())?.as_str().map_err(|e| e.to_string())?;
+                if let Ok(mut step) = serde_json::from_str::<Value>(raw) {
+                    if compact {
+                        compact_desktop_step(&mut step, row.get(0).map_err(|e| e.to_string())?);
+                    }
+                    row_steps.push(step);
+                }
+            }
+        }
         let steps = if !row_steps.is_empty() {
             Value::Array(row_steps)
         } else {
+            // Missing or unreadable incremental history still has a snapshot.
+            let steps_json = match steps_json {
+                Some(snapshot) => snapshot,
+                None => conn.query_row(
+                    "SELECT steps_json FROM agent_run_traces WHERE session_id=?1 AND id=?2",
+                    params![session_id, id], |row| row.get::<_, String>(0),
+                ).map_err(|e| e.to_string())?,
+            };
             serde_json::from_str::<Value>(&steps_json).unwrap_or_else(|_| json!([]))
         };
         let completion = completion_json
@@ -171,20 +195,73 @@ pub fn list_session_traces(db: &DbState, session_id: &str) -> Result<Vec<Value>,
             .and_then(|value| serde_json::from_str::<Value>(value).ok())
             .unwrap_or(Value::Null);
         let reviewers = review_step_history(&conn, session_id, &id).unwrap_or_default();
-        Ok(json!({
+        let mut trace = json!({
             "id": id,
             "goal": goal,
             "goal_message_id": goal_message_id,
             "status": status,
-            "steps": steps,
-            "reviewers": reviewers,
-            "completion": completion,
             "started_at": started_at,
             "updated_at": updated_at,
             "completed_at": completed_at,
-        }))
+        });
+        // Move large trees into the response instead of serializing another copy.
+        trace["steps"] = steps;
+        trace["reviewers"] = Value::Array(reviewers);
+        trace["completion"] = completion;
+        Ok(trace)
     })
     .collect()
+}
+
+// Keep the fields needed for file diffs, artifact and worker associations,
+// errors, and terminal previews. Only defer outputs with an exact lookup key.
+fn compact_desktop_step(step: &mut Value, seq: i64) {
+    let Some(fields) = step.as_object_mut() else { return };
+    fields.remove("detail_seq");
+    // The desktop timeline consumes thought, not the model's reasoning stream.
+    fields.remove("thinking");
+    if fields.get("command").is_some_and(|v| !v.is_null()) {
+        fields.remove("params");
+    }
+    if fields.get("metrics").is_some_and(Value::is_object) {
+        fields.remove("token_usage");
+    }
+    if fields.get("status").and_then(Value::as_str) != Some("succeeded")
+        || !fields.get("output_id").and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty() && s != "unknown_output_id")
+    {
+        return;
+    }
+    let Some(text) = fields.get("output").and_then(Value::as_str) else { return };
+    // Legacy artifact registrations and child associations are parsed inline.
+    if text.len() < 1024 || text.contains("artifact_id") { return; }
+    match fields.get("tool").and_then(Value::as_str) {
+        Some("parallel") if text.starts_with("【计划执行结果报告】")
+            && !text.contains("child_run_id") && !text.contains("【任务 ID:") => {}
+        Some("local_shell") if fields.get("view").is_some_and(|v|
+            v["kind"] == "terminal" && v["output_tail"].as_str().is_some_and(|s| !s.is_empty())) => {}
+        _ => return,
+    }
+    fields.remove("output");
+    fields.insert("detail_seq".into(), json!(seq));
+}
+
+/// Read the exact displayed step, not an MCP blob or a similarly numbered
+/// retry. If the row has since been replaced, never present a different result.
+pub(crate) fn session_step_output(
+    db: &DbState, session: &str, run: &str, seq: i64, output_id: &str,
+) -> Result<String, String> {
+    let conn = db.reader()?;
+    let raw: String = conn.query_row(
+        "SELECT s.step_json FROM agent_run_steps s JOIN agent_run_traces t ON t.id=s.run_id
+         WHERE t.session_id=?1 AND s.run_id=?2 AND s.seq=?3",
+        params![session, run, seq], |row| row.get(0),
+    ).map_err(|_| "当前会话没有对应步骤，请刷新历史。".to_string())?;
+    let step: Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+    if output_id.is_empty() || step["output_id"].as_str() != Some(output_id) {
+        return Err("步骤已更新，请刷新历史。".into());
+    }
+    step["output"].as_str().map(str::to_owned).ok_or_else(|| "该步骤没有文本输出。".into())
 }
 
 /// Mobile polling uses trace identity and counts to decide which details to fetch.
@@ -915,6 +992,53 @@ mod tests {
         assert_eq!(traces.len(), 1);
         assert_eq!(traces[0]["status"], "succeeded");
         assert_eq!(traces[0]["completion"]["summary"], "完成");
+    }
+
+    #[test]
+    fn compact_history_preserves_legacy_and_reads_only_the_exact_original_step() {
+        let db = test_db();
+        let body = format!("【计划执行结果报告】{}", "结果".repeat(1024));
+        let step = json!({"id":3, "status":"succeeded", "tool":"parallel", "output":body,
+            "thinking":"private", "thought":"summary", "output_id":"first"});
+        upsert_snapshot(&db, "legacy", "s", "goal", "succeeded", &[step.clone()], None).unwrap();
+        assert_eq!(session_traces(&db, "s", true).unwrap()[0]["steps"][0], step);
+        db.writer().unwrap().execute_batch(
+            "CREATE TABLE agent_run_steps (run_id TEXT, seq INTEGER, step_json TEXT, PRIMARY KEY(run_id,seq));"
+        ).unwrap();
+        upsert_snapshot(&db, "run", "s", "goal", "succeeded", &[], None).unwrap();
+        append_step(&db, "run", 7, &step).unwrap();
+        let mut retry = step.clone();
+        retry["output_id"] = json!("second");
+        retry["tool"] = json!("local_shell");
+        retry["view"] = json!({"kind":"terminal","output_tail":"tail"});
+        retry["output"] = json!("shell".repeat(1000));
+        append_step(&db, "run", 8, &retry).unwrap();
+        let mut failed = step.clone();
+        failed["status"] = json!("failed");
+        append_step(&db, "run", 9, &failed).unwrap();
+        for marker in ["child_run_id", "【任务 ID:", "artifact_id"] {
+            let mut inline = step.clone();
+            inline["output"] = json!(format!("{body}{marker}"));
+            compact_desktop_step(&mut inline, 10);
+            assert!(inline.get("output").is_some() && inline.get("detail_seq").is_none());
+        }
+        assert_eq!(session_first_goal(&db, "s").unwrap().as_deref(), Some("goal"));
+        assert_eq!(session_first_goal(&db, "other").unwrap(), None);
+        let compact = session_traces(&db, "s", true).unwrap();
+        let steps = &compact.iter().find(|t| t["id"]=="run").unwrap()["steps"];
+        assert_eq!(steps[0]["detail_seq"], 7);
+        assert_eq!(steps[0]["thought"], "summary");
+        assert!(steps[0].get("output").is_none() && steps[0].get("thinking").is_none());
+        assert_eq!(steps[1]["detail_seq"], 8);
+        assert_eq!(steps[1]["view"], retry["view"]);
+        assert_eq!(steps[2]["output"], body);
+        assert_eq!(session_step_output(&db, "s", "run", 7, "first").unwrap(), body);
+        assert_eq!(session_step_output(&db, "s", "run", 8, "second").unwrap(), "shell".repeat(1000));
+        assert!(session_step_output(&db, "s", "run", 8, "first").is_err());
+        assert!(session_step_output(&db, "other", "run", 7, "first").is_err());
+        assert!(session_step_output(&db, "s", "legacy", 7, "first").is_err());
+        let full = list_session_traces(&db, "s").unwrap();
+        assert_eq!(full.iter().find(|t| t["id"]=="run").unwrap()["steps"][0], step);
     }
 
     #[test]

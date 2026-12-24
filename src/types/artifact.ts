@@ -28,4 +28,13 @@ export interface ArtifactDescriptor {
   origin?: "managed_generated" | "workspace_write" | "external_import";
 }
 
+// Inline previews have no file identity. Saved tabs carry their own source
+// so switching tabs never resolves a chart against a different report.
+export type PreviewContent = string | {
+  text: string;
+  format: string;
+  artifactId?: string;
+  localPath?: string;
+};
+
 export type AgentArtifactInput = string | Partial<ArtifactDescriptor>;

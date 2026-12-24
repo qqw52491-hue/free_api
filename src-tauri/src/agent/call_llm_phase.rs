@@ -1011,7 +1011,9 @@ pub async fn run_call_llm_and_run_tool_phases(
             context.add_retry_failure(&inst, feedback, id, step_id);
 
             checkpoint.record_recoverable_error(error_detail.clone(), &context);
-            save_checkpoint(state.inner(), &mut checkpoint)?;
+            crate::agent::checkpoint::save_tool_feedback(
+                state.inner(), checkpoint, run_id, context, &dispatch_result,
+            )?;
             continue; // 带着错误信息，重新规划！
         }
     };

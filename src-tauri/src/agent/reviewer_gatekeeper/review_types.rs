@@ -47,6 +47,16 @@ pub struct NitIssue {
 }
 
 impl ReviewResult {
+    pub(crate) const PREVIOUS_NOTES: &'static str = "【上次终审的普通建议，非验收条件】\n";
+
+    pub(crate) fn optional_notes(&self) -> Option<String> {
+        (!self.nit_issues.is_empty()).then(|| {
+            self.nit_issues.iter()
+                .map(|nit| format!("- [{}] {}", nit.file, nit.suggestion))
+                .collect::<Vec<_>>().join("\n")
+        })
+    }
+
     pub(crate) const MECHANICAL_MODEL_ID: &'static str = "triage:mechanical_only";
 
     pub fn is_passed(&self) -> bool {

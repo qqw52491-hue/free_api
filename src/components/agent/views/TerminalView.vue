@@ -1,5 +1,5 @@
 <template>
-    <div class="term-card" :class="{ 'is-error': view.exit_code !== 0 || view.spawn_error, 'is-detail': detail }" @click.stop="$emit('select')">
+    <div class="term-card" :class="{ 'is-error': failed, 'is-detail': detail }" @click.stop="$emit('select')">
         <!-- 终端窗口标题栏：三色灯 + 命令 + 退出徽章 -->
         <div class="term-titlebar">
             <button class="view-chevron term-chevron" :class="{ open: effectiveExpanded }" @click.stop="toggle" title="展开/收起">
@@ -7,8 +7,8 @@
             </button>
             <span class="term-dots"><i class="dot r"></i><i class="dot y"></i><i class="dot g"></i></span>
             <span class="term-cmd" :title="view.cwd">$ {{ view.command }}</span>
-            <span class="term-exit" :class="view.spawn_error || view.exit_code !== 0 ? 'fail' : 'ok'">
-                {{ view.spawn_error ? 'SPAWN FAIL' : `exit ${view.exit_code}` }}
+            <span class="term-exit" :class="failed ? 'fail' : noMatches ? 'neutral' : 'ok'">
+                {{ view.spawn_error ? 'SPAWN FAIL' : `${noMatches ? '未命中 · ' : ''}exit ${view.exit_code}` }}
             </span>
         </div>
         <div v-if="view.status_note" class="term-meta" :title="view.status_note">仅进程退出状态 · 未判定编译/业务通过</div>
@@ -33,7 +33,8 @@ const props = defineProps<{ view: TerminalToolView; detail?: boolean; output?: s
 defineEmits<{ select: [] }>();
 
 // 约定：失败自动展开（错误要主动跳到眼前），成功默认收起
-const failed = computed(() => props.view.exit_code !== 0 || !!props.view.spawn_error);
+const noMatches = computed(() => props.view.outcome === "no_matches" && props.view.exit_code === 1);
+const failed = computed(() => !!props.view.spawn_error || (props.view.exit_code !== 0 && !noMatches.value));
 const { expanded, toggle } = useExpandable(failed.value);
 const effectiveExpanded = computed(() => props.detail || expanded.value);
 const displayOutput = computed(() => (props.detail && props.output ? props.output : props.view.output_tail));

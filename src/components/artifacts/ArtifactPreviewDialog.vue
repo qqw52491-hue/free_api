@@ -151,10 +151,12 @@
           <!-- 3. Markdown / 代码 / 富文本 / 图表产物 -->
           <template v-else-if="displayContent">
             <div class="markdown-preview-container">
-              <div
-                v-if="renderedMarkdown"
+              <RichContentRenderer
+                v-if="isMarkdownFormat"
                 class="artifact-markdown-rendered custom-scroll"
-                v-html="renderedMarkdown"
+                :content="displayContent"
+                :artifact-id="artifact.artifactId"
+                :data-document-path="artifact.localPath"
               />
               <pre v-else class="raw-code-block custom-scroll"><code>{{ displayContent }}</code></pre>
             </div>
@@ -188,6 +190,7 @@ import {
   resolveArtifactAbsolutePath,
   showArtifactInFolder,
 } from "../../utils/artifact";
+import RichContentRenderer from "../charts/RichContentRenderer.vue";
 import HtmlPreviewBlock from "../charts/HtmlPreviewBlock.vue";
 
 const props = defineProps<{
@@ -204,18 +207,18 @@ const localContent = ref<string>("");
 
 watch(
   () => [props.open, props.artifact] as const,
-  async ([isOpen, current]) => {
-    if (!isOpen || !current) {
-      localContent.value = "";
-      return;
-    }
+  async ([isOpen, current], _, cleanup) => {
+    let stale = false;
+    cleanup(() => { stale = true; });
+    localContent.value = "";
+    if (!isOpen || !current) return;
     if (current.content) {
       localContent.value = current.content;
       return;
     }
     if (current.localPath) {
       const text = await readArtifactFile(current.localPath);
-      if (text) {
+      if (!stale && text) {
         current.content = text;
         localContent.value = text;
       }
@@ -237,7 +240,7 @@ const canOpenInExternalWindow = computed(() => {
 });
 
 const isHtmlPreview = computed(() => {
-  if (!props.artifact) return false;
+  if (!props.artifact || isMarkdownFormat.value) return false;
   const content = displayContent.value;
   return (
     props.artifact.format === "html" ||
@@ -250,7 +253,7 @@ const isHtmlPreview = computed(() => {
 const isMarkdownFormat = computed(() => {
   const fmt = props.artifact?.format?.toLowerCase();
   const name = props.artifact?.name?.toLowerCase() || "";
-  return fmt === "md" || fmt === "markdown" || name.endsWith(".md");
+  return /^\.?(md|markdown)$/.test(fmt || "") || /\.(md|markdown)$/.test(name);
 });
 
 const renderedMarkdown = computed(() => {

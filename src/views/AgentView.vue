@@ -1132,19 +1132,14 @@ async function backfillSessionTitles(sessions: ChatSessionRow[]) {
     for (const session of sessions) {
         if (!session.title || session.title.startsWith("Agent 任务") || session.title.startsWith("未命名") || session.title.includes("#")) {
             try {
-                const traces = await invoke<any[]>("get_session_run_traces", { sessionId: session.id });
-                if (traces && traces.length > 0) {
-                    const firstGoal = traces[0]?.goal || "";
-                    if (firstGoal) {
-                        const smartTitle = extractSmartTitle(firstGoal);
-                        if (smartTitle && smartTitle !== session.title) {
-                            session.title = smartTitle;
-                            await invoke("rename_session", { id: session.id, title: smartTitle });
-                            const tab = tabs.value.find((t) => t.id === session.id);
-                            if (tab) tab.label = smartTitle;
-                            continue;
-                        }
-                    }
+                const firstGoal = await invoke<string | null>("get_session_first_goal", { sessionId: session.id });
+                const smartTitle = firstGoal && extractSmartTitle(firstGoal);
+                if (smartTitle && smartTitle !== session.title) {
+                    session.title = smartTitle;
+                    await invoke("rename_session", { id: session.id, title: smartTitle });
+                    const tab = tabs.value.find((t) => t.id === session.id);
+                    if (tab) tab.label = smartTitle;
+                    continue;
                 }
                 const msgs = await invoke<any[]>("get_messages", { sessionId: session.id });
                 if (msgs && msgs.length > 0) {

@@ -1295,21 +1295,8 @@ pub(super) async fn turn_main<'a, 'b>(
             checkpoint.record_gate_result(
                 rejected_plan.as_ref().unwrap_or(&result), rejected_review.as_ref(), &context,
             );
-            let mut shell_jobs = Vec::new();
-            if let Some(view) = result.view.as_ref() {
-                if let Some(id) = view.get("completed_shell_job_id").and_then(serde_json::Value::as_str) {
-                    shell_jobs.push(id.to_owned());
-                }
-                if let Some(ids) = view.get("completed_shell_job_ids").and_then(serde_json::Value::as_array) {
-                    shell_jobs.extend(ids.iter().filter_map(serde_json::Value::as_str).map(str::to_owned));
-                }
-            }
-            crate::agent::checkpoint::save_checkpoint_and_claim_chats_and_jobs(
-                state.inner(),
-                &mut checkpoint,
-                &run_id,
-                &mut context,
-                &shell_jobs,
+            crate::agent::checkpoint::save_tool_feedback(
+                state.inner(), &mut checkpoint, &run_id, &mut context, &result,
             )?;
         }
 

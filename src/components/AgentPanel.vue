@@ -404,7 +404,7 @@ const emit = defineEmits<{
 const composerRef = ref<InstanceType<typeof AgentComposer> | null>(null);
 const settingsOpen = ref(false);
 const teamStepId = ref<string | null>(null);
-const teamStep = computed(() => session.allSteps.value.find(step => step.id === teamStepId.value) ?? null);
+const teamStep = computed(() => teamStepId.value ? session.allSteps.value.find(step => step.id === teamStepId.value) ?? null : null);
 const selectedSubpart = ref<"thought" | "tool" | null>(null);
 const selectedHumanEventId = ref<string | null>(null);
 const selectedActiveThought = ref(false);
@@ -693,7 +693,7 @@ function handleStepSelect(id: string, part: "tool" | "thought" = "tool") {
     inspectorCollapsed.value = false;
     const step = session.selectedStep.value;
     if (!step) return inspectorRef.value?.switchTab("detail");
-    const turn = id.startsWith("history-") ? session.historyTurns.value.find(t => t.steps.includes(step)) : undefined;
+    const turn = id.startsWith("history-") ? session.selectedTurn.value : undefined;
     const run = turn?.id || session.liveStepsRunId.value || session.activeRunId.value;
     inspectorRef.value?.openStep(step, part, undefined, run, turn?.steps || session.steps.value, { preview: true });
 }
@@ -775,7 +775,8 @@ const dragWidth = ref<number | null>(null);
 const layout = computed(() => inspectorLayout(availableWidth.value, dragWidth.value ?? preferredWidth.value, wide.value || autoWide.value));
 const inspectorCollapsed = ref(true);
 const isResizing = ref(false);
-const activePreviewContent = ref("");
+type PreviewContent = import("../types/artifact").PreviewContent;
+const activePreviewContent = ref<PreviewContent>("");
 
 function resetWidth() {
     preferredWidth.value = 0;
@@ -841,7 +842,7 @@ function openPromptContextInspector() {
     });
 }
 
-function handleOpenPreview(code?: string) {
+function handleOpenPreview(code?: PreviewContent) {
     if (code) {
         activePreviewContent.value = code;
     }
@@ -1154,8 +1155,7 @@ defineExpose({
     min-width: 0;
     position: relative;
     overflow: hidden;
-    transition: grid-template-columns 0.2s ease;
-    will-change: grid-template-columns;
+    /* Resize the reading column once. Only the inspector animates, via transform/opacity. */
 }
 .manus-agent-grid.is-resizing {
     transition: none !important;
@@ -1214,7 +1214,7 @@ defineExpose({
     overflow: hidden;
     opacity: 1;
     transform: translateX(0);
-    transition: opacity 0.3s cubic-bezier(0.16, 1, 0.3, 1), transform 0.35s cubic-bezier(0.16, 1, 0.3, 1);
+    transition: opacity 0.12s ease, transform 0.16s ease-out;
     will-change: opacity, transform;
 }
 .inspector-wrapper.is-hidden {

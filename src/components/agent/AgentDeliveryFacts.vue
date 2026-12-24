@@ -41,7 +41,10 @@ const records = computed(() => {
         if (v?.kind === "terminal") {
             if (typeof v.command === "string" && v.command) label = v.command;
             if (v.spawn_error) outcome = "启动失败";
-            else if (Number.isInteger(v.exit_code)) outcome = [outcome, "退出码 " + v.exit_code].filter(Boolean).join(" · ");
+            else if (Number.isInteger(v.exit_code)) {
+                const search = v.outcome === "no_matches" && v.exit_code === 1 ? "检索未命中" : "";
+                outcome = [outcome, search, "退出码 " + v.exit_code].filter(Boolean).join(" · ");
+            }
         } else if ((v?.kind === "diff" || v?.kind === "write") && typeof v.path === "string" && v.path) {
             label = v.path;
             if (step.status === "succeeded") {

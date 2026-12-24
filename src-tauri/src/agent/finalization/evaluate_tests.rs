@@ -1197,7 +1197,8 @@ async fn approved_plan_does_not_waive_later_corrections_or_defects() {
     use crate::agent::child_reviewer::retirement_tests::MockReviewer;
     let mock = MockReviewer::new(vec![
         json!({"verdict":"passed","score":90,"blocking_issues":[],"summary":"范围夸大",
-            "correction_issues":[{"file":"摘要","issue":"只支持身份证却声称支持姓名","requirement":"纠正摘要"}]}),
+            "correction_issues":[{"file":"摘要","issue":"只支持身份证却声称支持姓名","requirement":"纠正摘要"}],
+            "nit_issues":[{"file":"摘要","suggestion":"可精简小标题"}]}),
         json!({"verdict":"rejected","score":40,"summary":"另有逻辑缺陷",
             "blocking_issues":[{"file":"过滤","issue":"空值时出错","requirement":"修复空值处理"}]}),
         json!({"verdict":"passed","score":92,"blocking_issues":[],"summary":"已核对",
@@ -1232,7 +1233,13 @@ async fn approved_plan_does_not_waive_later_corrections_or_defects() {
             assert!(evaluation.receipt.blockers.join(" ").contains(finding.label()));
         }
     }
-    assert_eq!(mock.requests.lock().unwrap().len(), 3);
+    let requests = mock.requests.lock().unwrap();
+    assert_eq!(requests.len(), 3);
+    assert!(!requests[0].to_string().contains("可精简小标题"));
+    let followup = requests[1].to_string();
+    assert!(followup.contains("上次终审的普通建议，非验收条件"));
+    assert_eq!(followup.matches("可精简小标题").count(), 1);
+    assert!(!requests[2].to_string().contains("可精简小标题"));
 }
 
 #[tokio::test]

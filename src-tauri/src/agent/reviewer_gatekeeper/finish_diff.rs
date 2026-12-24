@@ -507,7 +507,8 @@ fn build_finish_review_system_prompt(
 【验收对象与任务边界】先依据当前【任务目标】确定本次应交付什么，再判断该交付物是否合格。只读审查、排障诊断或报告任务的交付物是结论与证据：被审查项目存在缺陷可以是报告正确发现的内容，不自动构成报告自身的阻塞缺陷。此类任务可因结论错误、重要问题漏报、证据不足或风险被隐瞒而打回，但不得仅因已如实披露的问题尚未修复，就要求额外修改被审查项目后才能交报告。修复任务仍须核验实际修复，不能用一份报告代替应交付的代码。分流模式 code_review（包括失败回退默认）只规定审查方式，不改变用户授权的任务范围。
 
 【核心审查判定原则】
-尽量一次列全已发现的问题，数字、时间窗口和统计口径可交叉核对。复审重点检查纠正项与修改引入的回归，已解决的问题不重复列出。
+初审尽量一次列全已确认的问题。对照最新有效证据交叉核对摘要、报告和产物中的数字、时间窗口和验证范围，区分受影响与实际验证、不同环境和账号。同一事实多处不一致可合并列出位置和依据，已知事实冲突当轮列入纠正或阻塞。
+复审关注纠正项和回归，不重复已解决的问题。未采纳普通建议本身不构成缺陷。若改判，请说明新证据、材料变化或上次遗漏的具体矛盾。
 1. 需求与逻辑：任务的核心目标是否已正确实现？是否存在明显的逻辑断层、未处理的边界异常或空指针风险？
 2. 架构与稳定性：是否破坏已有功能？是否引入破坏性修改或未清理的临时脏代码？
 3. 严格区分问题等级：
@@ -775,6 +776,11 @@ async fn evaluate_finish_diff_once<R: tauri::Runtime>(
             "\n\n【门禁适用域交接与宿主补充观察】\n以下记录可能是机械检查不适用的原因、验证边界或审查期间的材料变化；请按记录中的实际事实核验，不把提示本身视为额外验收义务。\n",
         );
         for notice in gate_notices {
+            if let Some(previous) = notice.strip_prefix(ReviewResult::PREVIOUS_NOTES) {
+                if inherited.is_some_and(|prefix| prefix.contains_material(previous)) {
+                    continue;
+                }
+            }
             let compact = inherited.and_then(|prefix| prefix.compact_plan_notice(notice));
             text.push_str(&format!("- {}\n", compact.as_deref().unwrap_or(notice)));
         }
@@ -2334,6 +2340,9 @@ mod finish_review_regression_tests {
         assert!(executor_prompt.contains(r#"{"tool":"verify","params":{"id":"义务id"}}"#));
         assert!(executor_prompt.contains("missing_evidence 建议写 3 项"));
         assert!(executor_prompt.contains("900 个字符"));
+        assert!(executor_prompt.contains("初审尽量一次列全"));
+        assert!(executor_prompt.contains("未采纳普通建议本身不构成缺陷"));
+        assert!(executor_prompt.contains("上次遗漏的具体矛盾"));
         assert!(executor_prompt.contains("缺失证据导致明确验收要求无法确认时，须列入 blocking_issues"));
         assert!(!executor_prompt.contains(r#"{"tool":"read_file","path":"src/foo.rs"}"#));
         assert!(!executor_prompt.contains("预算 {} 步，用尽后必须输出判决 JSON"));

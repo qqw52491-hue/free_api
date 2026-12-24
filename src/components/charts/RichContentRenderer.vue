@@ -1,6 +1,6 @@
 <template>
   <div ref="root" class="rich-content-stream" :class="{ 'is-live-streaming': renderState.streaming }" @pointerdown="trackSelectionGesture" @click="handleCopyClick">
-    <template v-for="(block, idx) in parsedBlocks" :key="idx">
+    <template v-for="(block, idx) in displayBlocks" :key="idx">
       <div
         v-if="block.type === 'markdown'"
         class="markdown-segment markdown-content"
@@ -67,6 +67,7 @@ import { computed, defineAsyncComponent, onBeforeUnmount, ref, shallowRef, watch
 import { marked } from "marked";
 import { copyPlainText } from "../../utils/clipboard";
 import { getSelectionIn } from "../../utils/selection";
+import { resolvePreviewImages } from "./previewImages";
 import MarkdownImageGallery from './MarkdownImageGallery.vue';
 import { standaloneImages, type MarkdownImage } from './markdownImages';
 
@@ -84,6 +85,7 @@ const props = withDefaults(
   defineProps<{
     content: string;
     compactHtml?: boolean;
+    artifactId?: string;
     streaming?: boolean;
     markdownPreview?: boolean;
   }>(),
@@ -327,6 +329,17 @@ function decorateStreamingTail(html: string): string {
     return html;
   }
 }
+
+// Keep temporary URLs out of both shared Markdown caches. Normal chat and
+// streaming previews have no artifact id and keep the existing rendering path.
+const resolvedBlocks = shallowRef<ContentBlock[]>();
+watch(() => props.artifactId ? { id: props.artifactId, blocks: parsedBlocks.value } : null,
+  (source, _, cleanup) => {
+    resolvedBlocks.value = undefined;
+    if (!source) return;
+    cleanup(resolvePreviewImages(source.id, source.blocks, blocks => { resolvedBlocks.value = blocks; }));
+  }, { immediate: true, flush: "sync" });
+const displayBlocks = computed(() => resolvedBlocks.value ?? parsedBlocks.value);
 
 function getBlockHtml(block: ContentBlock, idx: number): string {
   const { streaming } = renderState.value;

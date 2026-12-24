@@ -1570,3 +1570,59 @@ async fn parallel_writes_execute_once_across_scheduling_windows() {
     }
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retry_feedback_consumes_only_the_synchronous_results_including_successful_siblings() {
+    use crate::agent::{checkpoint, context::SandwichContext, job_engine};
+    let (root, db, registry) = shell_params_fixture();
+    let mut context = SandwichContext::new("system".into(), "goal".into());
+    let mut cp = checkpoint::AgentCheckpoint::new("shell-session".into(), &context);
+    let other = job_engine::begin_job(&db, "shell-run", "shell-session", "shell", "async", "{}").unwrap();
+    job_engine::finish_job(&db, &other, "succeeded", 1, Some("async"), None).unwrap();
+    let ok = json!({"tool":"local_shell","params":{"command":"printf sibling"}});
+    let fail = json!({"tool":"local_shell","params":{"command":"exit 7"}});
+    for (raw, count) in [
+        (fail.clone(), 1),
+        (json!({"parallel":[ok, fail]}), 2),
+        (json!({"commands":[ok, fail]}), 2),
+    ] {
+        let inst: AgentInstruction = serde_json::from_value(raw).unwrap();
+        let (db_task, root_task, registry_task) = (db.clone(), root.clone(), registry.clone());
+        let (result, inst) = tokio::task::spawn_blocking(move || {
+            let pending = crate::agent::tools::view_image::PendingImageQueue::default();
+            let result = run_agent_step_with_images(&db_task, "shell-session", &inst, &registry_task,
+                Some(&root_task), &pending, Some("shell-run"), None);
+            (result, inst)
+        }).await.unwrap();
+        assert!(!result.success);
+        assert_eq!(job_engine::poll_pending_inbox(&db, "shell-run", 10).unwrap().len(), count + 1);
+        context.add_retry_failure(&inst, &result.stderr, "retry-output", 1);
+        cp.record_recoverable_error(result.stderr.clone(), &context);
+        checkpoint::save_tool_feedback(&db, &mut cp, "shell-run", &mut context, &result).unwrap();
+        let pending = job_engine::poll_pending_inbox(&db, "shell-run", 10).unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].job_id, other);
+        let saved = checkpoint::load_checkpoint(&db, "shell-session").unwrap().unwrap();
+        assert_eq!(saved.last_error.as_deref(), Some(result.stderr.as_str()));
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn standalone_negative_search_is_normal_feedback_in_parallel_and_sequence() {
+    let (root, db, registry) = shell_params_fixture();
+    let absent = json!({"tool":"local_shell","params":{"command":"grep -c stale /dev/null"}});
+    let sibling = json!({"tool":"local_shell","params":{"command":"printf sibling-ok"}});
+    for raw in [json!({"parallel":[absent, sibling]}), json!({"commands":[absent, sibling]})] {
+        let inst = serde_json::from_value(raw).unwrap();
+        let (db, root, registry) = (db.clone(), root.clone(), registry.clone());
+        let result = tokio::task::spawn_blocking(move || {
+            run_agent_step(&db, "search-status", &inst, &registry, Some(&root))
+        }).await.unwrap();
+        assert!(result.success, "{}", result.stderr);
+        assert!(result.stdout.contains("检索未命中") && result.stdout.contains("sibling-ok"), "{}", result.stdout);
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}

@@ -50,7 +50,7 @@ const props = defineProps<{
 const emit = defineEmits<{
     "inspect-step": [step: AgentStepItem, part: "tool" | "thought", worker: AgentWorkerItem, runId: string, steps: AgentStepItem[]];
     "open-diff": [payload: FileDiffPayload];
-    "open-preview": [code: string];
+    "open-preview": [code: import("../../types/artifact").PreviewContent];
     "inspect-worker": [id: string, worker: AgentWorkerItem];
 }>();
 const running = computed(() => props.worker.status === "running");

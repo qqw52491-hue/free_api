@@ -13,7 +13,7 @@ export function findScrollContainer(el: HTMLElement): HTMLElement | null {
   while (parent && parent !== document.body && parent !== document.documentElement) {
     const style = window.getComputedStyle(parent);
     const overflowY = style.overflowY;
-    if (overflowY === "auto" || overflowY === "scroll") {
+    if ((overflowY === "auto" || overflowY === "scroll") && parent.scrollHeight > parent.clientHeight) {
       return parent;
     }
     parent = parent.parentElement;
@@ -21,77 +21,101 @@ export function findScrollContainer(el: HTMLElement): HTMLElement | null {
   return null;
 }
 
+async function openLocalPath(localPath: string) {
+  try {
+    // 优先调用 Tauri 2 官方 opener 插件在系统资源管理器/默认程序中打开
+    await tauriOpenPath(localPath);
+  } catch (err) {
+    console.warn("调用 tauriOpenPath 异常，尝试后端安全命令打开:", err);
+    try {
+      const { invoke } = await import("@tauri-apps/api/core");
+      await invoke("open_artifact_in_system", { path: localPath });
+    } catch (invokeErr) {
+      console.error("在系统中打开本地文件/目录失败:", invokeErr);
+    }
+  }
+}
+
 /**
  * 全局链接点击事件处理器
  */
 export async function handleGlobalLinkClick(e: MouseEvent): Promise<void> {
-  const target = (e.target as HTMLElement)?.closest("a");
+  const target = e.target instanceof Element ? e.target.closest("a") : null;
   if (!target) return;
 
   // 导出下载文件等带有 download 属性的原生放行
   if (target.hasAttribute("download")) return;
 
-  const href = target.getAttribute("href") || target.getAttribute("data-local-path") || target.getAttribute("data-url");
+  let href = target.getAttribute("href") || target.getAttribute("data-local-path") || target.getAttribute("data-url");
   if (!href || href === "javascript:" || href.startsWith("blob:") || href.startsWith("data:")) {
     return;
   }
 
-  // 1. 文档大纲/目录锚点跳转 (TOC / #heading)
+  const scope = target.closest<HTMLElement>(".rich-content-stream, .artifact-markdown-rendered")
+    ?? target.closest<HTMLElement>(".canvas-scroll-content, .manus-inspector, .markdown-segment");
+  const source = scope?.dataset.documentPath?.replace(/\\/g, "/");
+  const fragment = href.indexOf("#");
+  if (source && fragment > 0) {
+    const name = normalizeLocalFilePath(href.slice(0, fragment)).replace(/\\/g, "/").replace(/^\.\//, "");
+    // Some generators include the current filename in every TOC entry.
+    if (name === source || name === source.split("/").pop()) href = href.slice(fragment);
+  }
+
   if (href.startsWith("#")) {
     e.preventDefault();
     e.stopPropagation();
-    const rawId = href.slice(1);
-    if (!rawId) return;
-
-    const decodedId = decodeURIComponent(rawId);
-    const slugId = decodedId.toLowerCase().replace(/[^\w\u4e00-\u9fa5]+/g, "-");
-    const cleanSlugId = slugId.replace(/^-+|-+$/g, "");
-
-    // 优先从触发点击的当前就近容器中寻找锚点（如右侧画布 .canvas-scroll-content 或独立段落），
-    // 避免因为左右分栏存在重复文档 ID 而错误定位到左侧对话流中
-    const localScope =
-      target.closest(".canvas-scroll-content") ||
-      target.closest(".manus-inspector") ||
-      target.closest(".rich-content-stream") ||
-      target.closest(".markdown-segment");
-
-    const findTargetIn = (scope: ParentNode): HTMLElement | null => {
-      // 1.1 精准属性与 slug 匹配
-      const candidates = [rawId, decodedId, slugId, cleanSlugId].filter(Boolean);
-      for (const cand of candidates) {
-        try {
-          const el = scope.querySelector<HTMLElement>(`[id="${CSS.escape(cand)}"], [name="${CSS.escape(cand)}"]`);
-          if (el) return el;
-        } catch {
-          // ignore selector escape errors
-        }
-      }
-
-      // 1.2 标题文字容错兜底（针对模型生成 TOC 时的细微标点/空格差异）
-      const headings = scope.querySelectorAll<HTMLElement>("h1, h2, h3, h4, h5, h6");
-      for (const h of headings) {
-        const text = (h.getAttribute("data-heading-text") || h.textContent || "").trim();
-        if (!text) continue;
-        if (text === decodedId || text === rawId) return h;
-        const hSlug = text.toLowerCase().replace(/[^\w\u4e00-\u9fa5]+/g, "-").replace(/^-+|-+$/g, "");
-        if (hSlug && (hSlug === cleanSlugId || hSlug === slugId)) return h;
-      }
-      return null;
-    };
-
-    const targetEl = (localScope ? findTargetIn(localScope) : null) || findTargetIn(document);
-
-    if (targetEl) {
-      const scrollParent = findScrollContainer(targetEl);
-      if (scrollParent && scrollParent !== document.body && scrollParent !== document.documentElement) {
-        const parentRect = scrollParent.getBoundingClientRect();
-        const elRect = targetEl.getBoundingClientRect();
-        const top = scrollParent.scrollTop + (elRect.top - parentRect.top);
-        scrollParent.scrollTo({ top: Math.max(0, top - 12), behavior: "smooth" });
-      } else {
-        targetEl.scrollIntoView({ behavior: "smooth", block: "start" });
+    const raw = href.slice(1);
+    let id = raw;
+    try { id = decodeURIComponent(raw); } catch { /* Allow literal percent signs. */ }
+    // A missing target in one report must not scroll another tab or message.
+    const root = scope ?? document;
+    const slug = (text: string) => text.toLowerCase().replace(/[^\w\u4e00-\u9fa5]+/g, "-").replace(/^-+|-+$/g, "");
+    let destination: HTMLElement | null = null;
+    for (const key of new Set([id, raw, slug(id)])) {
+      if (!key) continue;
+      const escaped = CSS.escape(key);
+      destination = root.querySelector<HTMLElement>(`[id="${escaped}"], a[name="${escaped}"]`);
+      if (destination) break;
+    }
+    if (!destination && id) {
+      const key = slug(id);
+      const headings = [...root.querySelectorAll<HTMLElement>("h1,h2,h3,h4,h5,h6")];
+      const matches = (h: HTMLElement, value: string) => {
+        const text = (h.dataset.headingText || h.textContent || "").trim();
+        return text === id || (value && slug(text) === value);
+      };
+      destination = headings.find(h => matches(h, key)) ?? null;
+      const duplicate = key.match(/^(.+)-(\d+)$/);
+      if (!destination && duplicate) {
+        destination = headings.filter(h => matches(h, duplicate[1]))[Number(duplicate[2])] ?? null;
       }
     }
+    if (!destination) {
+      if (!id || id.toLowerCase() === "top") {
+        const parent = scope ? findScrollContainer(target) : document.scrollingElement;
+        parent?.scrollTo({ top: 0, behavior: "smooth" });
+      }
+      return;
+    }
+    const parent = findScrollContainer(destination);
+    if (parent) {
+      const top = parent.scrollTop + destination.getBoundingClientRect().top - parent.getBoundingClientRect().top;
+      parent.scrollTo({ top: Math.max(0, top - parent.clientTop - 12), behavior: "smooth" });
+    } else if (!scope) {
+      destination.scrollIntoView({ behavior: "smooth", block: "start" });
+    }
+    return;
+  }
+
+  if (source && !/^(?:[a-z][a-z0-9+.-]*:|[\\/])/i.test(href)) {
+    // Relative links in saved documents belong to their own folder, never
+    // the app's dev server or the process working directory.
+    e.preventDefault();
+    e.stopPropagation();
+    const relative = normalizeLocalFilePath(href.split("?")[0]).replace(/\\/g, "/");
+    if (!relative || relative.startsWith("/") || relative.includes(":") || relative.split("/").includes("..")) return;
+    href = source.slice(0, source.lastIndexOf("/") + 1) + relative;
+    await openLocalPath(href);
     return;
   }
 
@@ -108,18 +132,7 @@ export async function handleGlobalLinkClick(e: MouseEvent): Promise<void> {
     const localPath = normalizeLocalFilePath(href);
     if (!localPath) return;
 
-    try {
-      // 优先调用 Tauri 2 官方 opener 插件在系统资源管理器/默认程序中打开
-      await tauriOpenPath(localPath);
-    } catch (err) {
-      console.warn("调用 tauriOpenPath 异常，尝试后端安全命令打开:", err);
-      try {
-        const { invoke } = await import("@tauri-apps/api/core");
-        await invoke("open_artifact_in_system", { path: localPath });
-      } catch (invokeErr) {
-        console.error("在系统中打开本地文件/目录失败:", invokeErr);
-      }
-    }
+    await openLocalPath(localPath);
     return;
   }
 

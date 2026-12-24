@@ -1270,31 +1270,37 @@ fn execute_command_blocking(
             let stderr_trimmed = truncate_output(&raw_stderr, MAX_OUTPUT_BYTES);
             let is_truncated = raw_stdout.len() > MAX_OUTPUT_BYTES || raw_stderr.len() > MAX_OUTPUT_BYTES;
 
-            // 检索类命令的退出码 1 语义是「无匹配」而非执行失败——这是反向证据
-            // （目标可能不存在），若笼统标"失败+修参数"会诱导模型换姿势反复重试
-            // 同一个不存在的符号（实测：幻觉函数名被 grep 追了 30+ 步）。
-            let search_no_match = !success
-                && exit_code == 1
-                && stderr_trimmed.is_empty()
-                && is_search_invocation(&cmd_str);
-            // && 可短路，分号与管道也不提供每段回执。不能据末段文本认定 grep 执行过。
-            let compound_search = search_no_match && last_command_segment(&cmd_str).len() != cmd_str.len();
+            // A standalone search may return useful negative evidence. Never infer
+            // per-command status from the last token of a pipeline or an && list.
+            let search_exit = exit_code == 1 && stdout_complete && stderr_complete
+                && raw_stderr.is_empty() && is_search_invocation(cmd_str);
+            let tail = if search_exit { last_command_segment(cmd_str) } else { cmd_str };
+            let compound_search = tail.len() != cmd_str.len();
+            let no_matches = search_exit && !compound_search && standalone_search(cmd_str, &raw_stdout);
             let search_note = if compound_search {
-                "组合命令退出 1，末段写有检索。未采集分段退出码，前序可能失败或已经产生产物，检索也可能未执行。先核对已有输出或产物，必要时单独执行检索。"
+                if cmd_str[..cmd_str.len() - tail.len()].ends_with(';') {
+                    "组合命令退出 1，末段检索可能无匹配（如 grep -c 输出 0）。分号前的各段状态未知，请核对已有输出或产物，按需单独验证，避免重跑整串命令。"
+                } else {
+                    "组合命令退出 1，末段写有检索。未采集分段退出码，前序可能失败或已经产生产物，检索也可能未执行。先核对已有输出或产物，必要时单独执行检索。"
+                }
+            } else if no_matches {
+                "检索未命中 (exit_code: 1)。仅描述本次查询范围，未判定验证目标是否通过。"
             } else {
-                "检索退出 1，可能无匹配。请核对范围和输出，不据此判定文件不存在。"
+                "检索命令退出 1，无法单独确认匹配状态。请核对命令和输出。"
             };
             // shell 解析层失败（引号不配平/EOF 等）：命令根本没跑起来，
             // 修复方向是"重写引号或改用 args 数组"，不是重试/改参数语义
             let shell_syntax_error = !success
-                && !search_no_match
+                && !search_exit
                 && is_shell_parse_error(&stderr_trimmed);
             let (kind, retryable, safe_to_retry, recommended_action) = if success {
                 ("success", false, true, "inspect_output_and_verify_goal")
             } else if compound_search {
                 ("compound_exit", false, false, "inspect_prior_output_before_retry")
-            } else if search_no_match {
+            } else if no_matches {
                 ("no_matches", false, false, "inspect_search_scope")
+            } else if search_exit {
+                ("search_exit", false, false, "inspect_search_scope")
             } else if shell_syntax_error {
                 ("shell_syntax", true, false, "fix_quoting_or_use_args_array")
             } else {
@@ -1303,7 +1309,7 @@ fn execute_command_blocking(
 
             let status_badge = if success {
                 format!("ℹ️ [进程正常退出] (exit_code: 0, 耗时: {}ms)\n{}", duration_ms, PROCESS_EXIT_NOTE)
-            } else if search_no_match {
+            } else if search_exit {
                 format!(
                     "🔍 {search_note} 耗时 {}ms",
                     duration_ms
@@ -1367,6 +1373,7 @@ fn execute_command_blocking(
                 "stderr_observation": stderr_observation,
                 "duration_ms": duration_ms,
                 "success": success,
+                "tool_success": success || no_matches,
                 "kind": kind,
                 "retryable": retryable,
                 "safe_to_retry": safe_to_retry,
@@ -1411,6 +1418,7 @@ fn execute_command_blocking(
                 "command": cmd_str,
                 "cwd": cwd.display().to_string(),
                 "exit_code": exit_code,
+                "outcome": kind,
                 "exit_scope": "shell_process",
                 "verification_status": "not_assessed",
                 "status_note": PROCESS_EXIT_NOTE,
@@ -1424,9 +1432,9 @@ fn execute_command_blocking(
             // 失败时 stderr 必须带真实诊断尾部——重试链路只回传 stderr 字段，
             // 只写"退出码: N"等于让模型盲改（实测：cargo 编译错模型连续重读
             // 文件找不存在的错因）。分别保留 stdout / stderr 的有界尾部。
-            let stderr_field = if success {
+            let stderr_field = if success || no_matches {
                 String::new()
-            } else if search_no_match {
+            } else if search_exit {
                 format!(
                     "{search_note}\n{}",
                     failure_diagnostics(&stdout_trimmed, &stderr_trimmed)
@@ -1452,14 +1460,14 @@ fn execute_command_blocking(
                 }
                 msg
             };
-            let stderr_field = if success { stderr_field } else {
+            let stderr_field = if success || no_matches { stderr_field } else {
                 format!("[进程启动目录 cwd：{}]\n{}\n{}", cwd.display(), stderr_field, observation_line)
             };
             DispatchResult {
                 view: Some(view),
                 stdout: format!("{}\n\n<!-- 结构化元数据: {} -->", formatted_stdout.trim_end(), payload),
                 stderr: stderr_field,
-                success,
+                success: success || no_matches,
                 route: format!("local_shell:{}", kind),
             }
         }
@@ -1547,7 +1555,25 @@ fn last_command_segment(cmd: &str) -> &str {
     &cmd[start..]
 }
 
-/// 快照目录内条目相对路径集合（浅递归、封顶防爆），用于 shell 前后 diff。
+/// Only the simple form is eligible for ordinary feedback. Avoid inferring
+/// semantics through redirects, expansion, shell wrappers or extra processes.
+fn standalone_search(cmd: &str, stdout: &str) -> bool {
+    let Some(first) = cmd.split_whitespace().next() else { return false };
+    if first.contains('=') || cmd.contains(['&', '<', '>', '`', '\n', '\r']) || cmd.contains("$(") {
+        return false;
+    }
+    // A multi-name lookup can find some programs but still exit 1.
+    let program = first.rsplit(['/', '\\']).next().unwrap_or(first).trim_end_matches(".exe");
+    if matches!(program, "which" | "command") && !stdout.trim().is_empty() {
+        return false;
+    }
+    match crate::platform_shell::current().dialect {
+        crate::platform_shell::Dialect::Sh => true,
+        // CMD and PowerShell quoting/expansion differ from POSIX.
+        _ => !cmd.contains([';', '|', '^', '%', '!', '(', ')', '$']),
+    }
+}
+
 /// 判定命令是否为「检索类」调用（其退出码 1 语义 = 无匹配，而非失败）。
 /// 管线的退出码取最后一个分段——只看 | && || ; 分隔后的末段命令。
 /// 集合：grep 家族/rg/ag/ack/ugrep/git grep/which/command -v（缺席语义相同）。
@@ -2020,8 +2046,27 @@ mod tests {
         assert!(!short.success && short.stderr.contains("检索也可能未执行"));
         assert!(!short.stderr.contains("无匹配"));
         let simple = dispatch(&db, "grep-miss", "exec",
-            &json!({"command":"grep -E 'missing|absent' /dev/null"}), Some(temp.path()));
-        assert!(!simple.success && simple.stderr.contains("可能无匹配"));
+            &json!({"command":"grep -E '^(missing|absent)$' /dev/null"}), Some(temp.path()));
+        assert!(simple.success && simple.stderr.is_empty());
+        assert_eq!(simple.route, "local_shell:no_matches");
+        assert!(simple.stdout.contains("检索未命中"));
+        assert_eq!(simple.view.as_ref().unwrap()["exit_code"], 1);
+        assert_eq!(simple.view.as_ref().unwrap()["outcome"], "no_matches");
+
+        let count = dispatch(&db, "grep-miss", "exec",
+            &json!({"command":"grep -c '旧文案' /dev/null"}), Some(temp.path()));
+        assert!(count.success && count.stdout.contains("--- STDOUT ---\n0"));
+        assert!(count.stdout.contains(r#""success":false"#));
+        assert_eq!(count.view.as_ref().unwrap()["verification_status"], "not_assessed");
+        let repeated = dispatch(&db, "grep-miss", "exec",
+            &json!({"command":"printf 'created\n'; grep -c old /dev/null; grep -c stale /dev/null"}), Some(temp.path()));
+        assert!(!repeated.success && repeated.stderr.contains("分号前的各段状态未知"));
+        assert!(repeated.stderr.contains("created\n0\n0"));
+        assert_eq!(repeated.view.as_ref().unwrap()["outcome"], "compound_exit");
+        for command in ["grep missing absent.txt", "grep '[' /dev/null", "exit 1", "grep x /dev/null & false"] {
+            let failed = dispatch(&db, "grep-miss", "exec", &json!({"command":command}), Some(temp.path()));
+            assert!(!failed.success, "{command}");
+        }
     }
 
     /// 事故同形：构建失败被 OR-list 吞掉，最后的端口探针返回 0。

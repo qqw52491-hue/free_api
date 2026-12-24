@@ -342,7 +342,7 @@
                             class="ambient-plan-stream"
                             :class="{ 'is-collapsed-mask': shouldCollapseAmbientStream(entry) }"
                         >
-                        <template v-for="item in getAmbientDisplayItems(entry)" :key="item.id">
+                        <template v-for="item in visibleAmbientItems(entry)" :key="item.id">
                             <!-- 0. 阶段解说段落 (每轮 thought 叙述：学到什么/当前判断/下一步意图) -->
                             <RichContentRenderer
                                 v-if="item.type === 'narrative'"
@@ -697,7 +697,7 @@
 
                         <!-- 正在思考与实时推进流 (独立放在下方，保证折叠时也清晰可见) -->
                         <div
-                            v-if="entry.status === 'running' && isRunning"
+                            v-if="isPlanRunning(entry)"
                             class="ambient-live-text-row"
                         >
                             <div class="ambient-live-text-bar" @click="getPlanRunningPreview(entry).line3.actionKind === 'think' && toggleLiveThoughtExpanded()">
@@ -1417,7 +1417,7 @@
             @close-doc="previewDocModal = null"
         />
     </div>
-        <AgentAnchoredPreview ref="stepPreview" :describe="describeStepPreview" interactive />
+        <AgentAnchoredPreview ref="stepPreview" :describe="describeStepPreview" :on-reveal="loadPreviewOutput" interactive />
     </div>
 </template>
 <script setup lang="ts">
@@ -1445,6 +1445,7 @@ import FileIcon from "./FileIcon.vue";
 import { getStepJobIds, workerRowOwners } from "./workerAssociation";
 import AgentWorkerProgress from "./AgentWorkerProgress.vue";
 import AgentQuestionNav from "./AgentQuestionNav.vue";
+import { loadHistoryOutput } from "./historyOutput";
 import AgentAnchoredPreview, { type AgentPreviewDetails } from "./AgentAnchoredPreview.vue";
 import AgentTimelineList from "./AgentTimelineList.vue";
 import AgentTimelineSections from "./AgentTimelineSections.vue";
@@ -1837,7 +1838,7 @@ const emit = defineEmits<{
     "select-human": [id: string];
     "select-active-thought": [];
     "submit-human": [answer: string, waitKey?: string | null];
-    "open-preview": [code: string];
+    "open-preview": [code: import("../../types/artifact").PreviewContent];
     "inspect-worker": [id: string, worker: AgentWorkerItem];
     "open-team-deck": [stepId?: string];
     "open-diff": [payload: FileDiffPayload];
@@ -1937,8 +1938,12 @@ function getStepHistoricalReviews(step: AgentStepItem): AgentWorkerItem[] {
 }
 
 
+let previewRequest = 0;
+onBeforeUnmount(() => { previewRequest++; });
 async function handlePreviewArtifact(artifact: ArtifactDescriptor) {
+    const request = ++previewRequest;
     const { isArtifactPreviewable, openArtifactById, openArtifactInSystem } = await import("../../utils/artifact");
+    if (request !== previewRequest) return;
     if (!isArtifactPreviewable(artifact)) {
         if (artifact.artifactId) {
             await openArtifactById(artifact.artifactId);
@@ -1948,7 +1953,10 @@ async function handlePreviewArtifact(artifact: ArtifactDescriptor) {
         return;
     }
 
-    if (!artifact.content) {
+    // The card emits synchronously. Read once, in click order, and keep
+    // disk content out of the persisted artifact descriptor.
+    let content = artifact.content;
+    if (!content) {
         // PDF/Office 文档：经宿主转换管道（soffice → pdf → pdftoppm → 逐页 PNG）
         // 渲染为内联 HTML 直接上画布；转换链不可用则回退系统程序打开。
         const fmt = (artifact.format || "").toLowerCase().replace(/^\./, "");
@@ -1956,12 +1964,14 @@ async function handlePreviewArtifact(artifact: ArtifactDescriptor) {
         if (convertibleExts.includes(fmt) && artifact.localPath) {
             try {
                 const res = await invoke<{ html?: string }>("render_artifact_preview", { path: artifact.localPath });
+                if (request !== previewRequest) return;
                 if (res?.html) {
                     emit("open-preview", res.html);
                     return;
                 }
             } catch {
                 // 缺 LibreOffice/poppler 或转换失败 → 走系统打开兜底
+                if (request !== previewRequest) return;
             }
             if (artifact.artifactId) {
                 await openArtifactById(artifact.artifactId);
@@ -1972,16 +1982,17 @@ async function handlePreviewArtifact(artifact: ArtifactDescriptor) {
         }
         if (artifact.artifactId) {
             const { readArtifactById } = await import("../../utils/artifact");
-            const text = await readArtifactById(artifact.artifactId);
-            if (text) artifact.content = text;
+            content = await readArtifactById(artifact.artifactId) ?? undefined;
         } else if (artifact.localPath) {
             const { readArtifactFile } = await import("../../utils/artifact");
-            const text = await readArtifactFile(artifact.localPath);
-            if (text) artifact.content = text;
+            content = await readArtifactFile(artifact.localPath) ?? undefined;
         }
     }
-    if (artifact.content) {
-        emit("open-preview", artifact.content);
+    if (request === previewRequest && content) {
+        emit("open-preview", {
+            text: content, format: artifact.format,
+            artifactId: artifact.artifactId, localPath: artifact.localPath,
+        });
     }
 }
 
@@ -2414,10 +2425,18 @@ function stepErrorPreview(step: AgentStepItem) {
     return isFailed ? "工具调用执行异常，未返回标准成功信号。" : "";
 }
 
-function describeStepPreview(id: string, node: HTMLElement): AgentPreviewDetails | undefined {
+function previewStep(id: string, node: HTMLElement) {
     const runId = node.dataset.previewRunId;
     const steps = runId ? props.historyTurns.find(turn => turn.id === runId)?.steps : props.steps;
-    const step = steps?.find(item => item.id === id);
+    return steps?.find(item => item.id === id);
+}
+
+function loadPreviewOutput(id: string, node: HTMLElement) {
+    void loadHistoryOutput(previewStep(id, node));
+}
+
+function describeStepPreview(id: string, node: HTMLElement): AgentPreviewDetails | undefined {
+    const step = previewStep(id, node);
     if (!step) return undefined;
 
     const operation = formatStepOperation(step);
@@ -2440,7 +2459,9 @@ function describeStepPreview(id: string, node: HTMLElement): AgentPreviewDetails
     const time = Number.isFinite(step.timestamp) && step.timestamp > 0 ? formatClock(step.timestamp) : "";
     const badges: NonNullable<AgentPreviewDetails["badges"]> = [];
     if (terminal && typeof view.exit_code === "number" && Number.isFinite(view.exit_code)) {
-        badges.push({ label: `进程退出码 ${view.exit_code}`, tone: view.exit_code === 0 ? undefined : "failed" });
+        const noMatches = view.outcome === "no_matches" && view.exit_code === 1 && !view.spawn_error;
+        const label = noMatches ? "检索未命中" : view.outcome === "compound_exit" ? "组合命令，分段状态未知" : "";
+        badges.push({ label: `${label ? label + " · " : ""}进程退出码 ${view.exit_code}`, tone: view.exit_code === 0 || noMatches ? undefined : "failed" });
         if (view.verification_status === "not_assessed") badges.push({ label: "未判定验证结果" });
     }
     if (view?.kind === "search" && typeof view.total_hits === "number" && Number.isFinite(view.total_hits)) {
@@ -2484,7 +2505,9 @@ function describeStepPreview(id: string, node: HTMLElement): AgentPreviewDetails
             {
                 id: "output",
                 label: "执行输出",
-                value: step.rawResult ?? step.result ?? view,
+                value: step.historyOutput
+                    ? step.historyOutput.value ?? (step.historyOutput.error ? "读取完整输出失败，请打开详情重试" : "正在读取完整输出…")
+                    : step.rawResult ?? step.result ?? view,
                 emptyText: "这一步没有记录输出。",
                 defaultOpen: true,
                 maxHeight: "230px",
@@ -2536,27 +2559,30 @@ function toggleAmbientStreamExpand(entryId: string) {
     expandedAmbientStreamMap.value[entryId] = !expandedAmbientStreamMap.value[entryId];
 }
 
+const ambientPreviewSize = 4;
+const ambientStepCounts = new WeakMap<AmbientDisplayItem[], number>();
 function getAmbientStepCount(entry: PlanEntry): number {
     const items = getAmbientDisplayItems(entry);
-    return items.filter(item => item.type !== 'narrative' && item.type !== 'intervention').length;
-}
-
-function shouldCollapseAmbientStream(entry: PlanEntry): boolean {
-    // 1. 任务运行期间（没有运行结束）：绝不折叠，实时全量显示每一个步骤链路
-    if (props.isRunning) return false;
-
-    // 2. 若用户已手动展开，则不折叠
-    if (isAmbientStreamExpanded(entry.id)) return false;
-
-    // 3. 任务彻底运行完成之后，且步骤很长（> 4 项），才折叠并呈现渐隐遮罩
-    return getAmbientStepCount(entry) > 4;
+    let count = ambientStepCounts.get(items);
+    if (count === undefined) {
+        count = items.reduce((sum, item) => sum + Number(item.type === "step" || item.type === "repeat-group"), 0);
+        ambientStepCounts.set(items, count);
+    }
+    return count;
 }
 
 function shouldShowAmbientExpandBtn(entry: PlanEntry): boolean {
-    // 运行期间保持全量展示，不显示折叠小箭头
-    if (props.isRunning) return false;
-    // 任务彻底运行完成之后且步骤很长，显示小箭头支持用户展开/收起
-    return getAmbientStepCount(entry) > 4;
+    // Only the live turn follows execution. Starting it must not expand saved turns.
+    return !(props.isRunning && !entry.runId) && getAmbientStepCount(entry) > ambientPreviewSize;
+}
+
+function shouldCollapseAmbientStream(entry: PlanEntry): boolean {
+    return !isAmbientStreamExpanded(entry.id) && shouldShowAmbientExpandBtn(entry);
+}
+
+function visibleAmbientItems(entry: PlanEntry): AmbientDisplayItem[] {
+    const items = getAmbientDisplayItems(entry);
+    return shouldCollapseAmbientStream(entry) ? items.slice(0, ambientPreviewSize) : items;
 }
 
 function getDirName(filePath?: string): string {
