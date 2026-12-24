@@ -1012,7 +1012,13 @@ pub(crate) fn save_checkpoint_and_claim_chats_and_jobs(
     save_checkpoint_in_tx(db, checkpoint, context, "检查点保存冲突，Shell 结果未确认", |tx, _| {
         crate::agent::conversation::claim_messages_on(tx, &session, run, &context.pending_claim_chat_ids)?;
         for id in jobs {
-            let changed = tx.execute("UPDATE agent_background_jobs SET consumed=1 WHERE id=?1 AND parent_run_id=?2 AND parent_session_id=?3 AND consumed=0 AND status IN ('succeeded','failed')", params![id, run, session]).map_err(|e|e.to_string())?;
+            let changed = tx.execute(
+                "UPDATE agent_background_jobs SET consumed=1
+                 WHERE id=?1 AND parent_run_id=?2 AND parent_session_id=?3 AND consumed=0
+                   AND (status IN ('succeeded','failed') OR
+                        (job_type='shell' AND status='interrupted' AND error_kind='result_unknown'))",
+                params![id, run, session],
+            ).map_err(|e| e.to_string())?;
             if changed != 1 { return Err(format!("Shell 结果 {id} 无法确认，检查点未保存")); }
         }
         Ok(())

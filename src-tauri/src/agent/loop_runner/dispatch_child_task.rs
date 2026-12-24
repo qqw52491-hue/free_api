@@ -24,6 +24,31 @@ fn apply_return(ctx: &mut DispatchCtx<'_>, id: &str) -> Result<bool, String> {
     )
 }
 
+// After collection the parent already has a durable handoff. Wait and dispatch
+// recovery return status and a lookup key, never a second copy of the result.
+fn collected_status(body: &Value, id: &str) -> Value {
+    let mut status = json!({
+        "child_run_id": id,
+        "collected": true,
+        "read_full": {"tool":"child_task","params":{"action":"result","child_run_id":id}},
+    });
+    for key in ["child_session_id", "execution_status", "execution_ended", "delivery_accepted", "handoff_accepted"] {
+        if let Some(value) = body.get(key) {
+            status[key] = value.clone();
+        }
+    }
+    status
+}
+
+fn recovered_output(ctx: &mut DispatchCtx<'_>, body: Value) -> Result<DispatchResult, String> {
+    if let Some(id) = body["child_run_id"].as_str() {
+        if body["execution_ended"] == true && apply_return(ctx, id)? {
+            return Ok(output(collected_status(&body, id)));
+        }
+    }
+    Ok(output(body))
+}
+
 pub(super) async fn dispatch_child_task(
     ctx: &mut DispatchCtx<'_>,
     inst: &AgentInstruction,
@@ -77,8 +102,7 @@ async fn dispatch_inner(
     };
     let (mut params, resolved_role) = match child_task::dispatch::prepare(ctx.state.inner(), ctx.final_session_id, ctx.parent_run_id, &key, requested, &effective_action)? {
         child_task::dispatch::PreparedDispatch::Receipt(body) => {
-            if body["execution_ended"] == true { apply_return(ctx, body["child_run_id"].as_str().unwrap_or_default())?; }
-            return Ok(output(body));
+            return recovered_output(ctx, body);
         }
         child_task::dispatch::PreparedDispatch::Params(params, card) => (params, card),
     };
@@ -232,7 +256,7 @@ async fn dispatch_inner(
                 let owner = child_task::task_owner(ctx.state.inner(), &actor, id)?;
                 let mut body = child_task::status(ctx.state.inner(), &owner, id)?;
                 if body["execution_ended"] == true && owner == actor.session && apply_return(ctx, id)? {
-                    body = child_task::status(ctx.state.inner(), &owner, id)?;
+                    body = collected_status(&body, id);
                 }
                 body
             } else {
@@ -268,13 +292,11 @@ async fn dispatch_inner(
             ));
         }
         if owner == actor.session && body["execution_ended"] == true {
-            let external = {
-                let conn = ctx.state.writer()?;
-                child_task::external::is_external(&conn, id)?
-            };
-            if external {
-                apply_return(ctx, id)?;
-            }
+            // Full result collection is the same for internal and external children.
+            // The separate read_agent_result and step-output routes remain read-only.
+            crate::agent::child_receipt::collect_task_result(
+                ctx.state.inner(), ctx.final_session_id, id, ctx.checkpoint, ctx.context, true,
+            )?;
         }
         return Ok(DispatchResult {
             view: None,
@@ -391,8 +413,7 @@ async fn dispatch_inner(
     if let Some(ref id) = existing {
         let body = child_task::result(ctx.state.inner(), ctx.final_session_id, id)?;
         if body["execution_status"] != "running" {
-            apply_return(ctx, id)?;
-            return Ok(output(body));
+            return recovered_output(ctx, body);
         }
         if child_task::runtime::active(ctx.parent_run_id).contains(id) {
             return Ok(output(child_task::status(
@@ -408,8 +429,7 @@ async fn dispatch_inner(
             ctx.parent_run_id,
             id,
         )? {
-            apply_return(ctx, id)?;
-            return Ok(output(body));
+            return recovered_output(ctx, body);
         }
     }
     let mut model_selection=if existing.is_some() {child_task::models::Selection {model_id:String::new(),source:"registered_execution".into()}} else {
@@ -546,8 +566,7 @@ async fn dispatch_external(
     if let Some(id) = child_task::find_task(db, ctx.final_session_id, &key)? {
         let body = child_task::result(db, ctx.final_session_id, &id)?;
         if body["execution_ended"] == true {
-            apply_return(ctx, &id)?;
-            return Ok(output(body));
+            return recovered_output(ctx, body);
         }
         if child_task::runtime::attached(&id) {
             return Ok(output(child_task::status(db, ctx.final_session_id, &id)?));
@@ -561,8 +580,8 @@ async fn dispatch_external(
         child_task::external::store_result(
             db, &binding, Err(child_task::external::INTERRUPTED.into()), true, 0,
         )?;
-        apply_return(ctx, &id)?;
-        return Ok(output(child_task::result(db, ctx.final_session_id, &id)?));
+        let body = child_task::result(db, ctx.final_session_id, &id)?;
+        return recovered_output(ctx, body);
     }
     if inst.dispatches.is_some() || slot.is_some() {
         return Err("外部 Agent 请逐次派发；本次未启动。".into());
@@ -651,4 +670,17 @@ pub(super) async fn dispatch_alias(ctx: &mut DispatchCtx<'_>, inst: &AgentInstru
     if reports.len()==1 {return Ok(ArmOutcome::Done(reports.remove(0)));}
     let success=reports.iter().any(|r|r.success);
     Ok(ArmOutcome::Done(DispatchResult{view:None,success,stdout:json!({"results":reports.iter().map(|r|json!({"success":r.success,"output":r.stdout,"error":r.stderr})).collect::<Vec<_>>(),"notice":"共享工作区支持并行；请核对各项受理结果并协调相关修改。"}).to_string(),stderr:String::new(),route:"child_task:batch".into()}))
+}
+
+#[cfg(test)]
+#[test]
+fn collected_wait_returns_identity_and_read_pointer_without_replaying_delivery() {
+    let body = json!({"child_run_id":"child", "execution_status":"failed", "execution_ended":true,
+        "handoff_accepted":false,"summary":"旧摘要","delivery":{"summary":"旧摘要","output":"原文"}});
+    let status = collected_status(&body, "child");
+    assert_eq!(status["execution_status"], "failed");
+    assert_eq!(status["handoff_accepted"], false);
+    assert_eq!(status["read_full"]["params"], json!({"action":"result","child_run_id":"child"}));
+    assert!(!status.to_string().contains("旧摘要"));
+    assert!(output(body).stdout.contains("原文"));
 }

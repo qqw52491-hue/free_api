@@ -1016,6 +1016,33 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     #[test]
+    fn unknown_shell_notification_is_consumed_without_changing_the_outcome() {
+        use crate::agent::{checkpoint, context::SandwichContext, types::DispatchResult};
+        let (base, db) = setup_test_db();
+        let id = begin_job(&db, "run", "session", "shell", "probe", "{}").unwrap();
+        finish_job(&db, &id, "interrupted", 0, Some("unknown"), Some("result_unknown")).unwrap();
+        let mut context = SandwichContext::new("system".into(), "goal".into());
+        let mut cp = checkpoint::AgentCheckpoint::new("session".into(), &context);
+        let result = DispatchResult {
+            view: Some(serde_json::json!({"completed_shell_job_id":id})),
+            route: "local_shell:result_unknown".into(),
+            success: false, stdout: String::new(), stderr: "未取得 Shell 退出回执".into(),
+        };
+        context.add_host_feedback(&result.stderr);
+        cp.record_recoverable_error(result.stderr.clone(), &context);
+        assert!(checkpoint::save_tool_feedback(&db, &mut cp, "other", &mut context, &result).is_err());
+        assert_eq!(poll_pending_inbox(&db, "run", 10).unwrap().len(), 1);
+        checkpoint::save_tool_feedback(&db, &mut cp, "run", &mut context, &result).unwrap();
+        assert!(poll_pending_inbox(&db, "run", 10).unwrap().is_empty());
+        assert!(poll_targeted_inbox(&db, "run", &[id.clone()]).unwrap().is_empty());
+        let preserved: bool = db.writer().unwrap().query_row(
+            "SELECT consumed=1 AND status='interrupted' AND error_kind='result_unknown' AND result_json='unknown'
+             FROM agent_background_jobs WHERE id=?1", [&id], |row| row.get(0)).unwrap();
+        assert!(preserved);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
     fn synchronous_results_and_checkpoint_commit_or_roll_back_together() {
         use crate::agent::checkpoint::{save_checkpoint, save_checkpoint_and_claim_chats_and_jobs, load_checkpoint, AgentCheckpoint};
         use crate::agent::context::SandwichContext;

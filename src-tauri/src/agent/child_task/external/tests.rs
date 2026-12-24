@@ -75,6 +75,29 @@ async fn until(condition: impl Fn() -> bool) {
     .expect("mock Codex did not reach the expected phase");
 }
 
+#[test]
+fn explicit_result_collection_keeps_original_and_does_not_reinject_it() {
+    let workdir = Temp(std::env::temp_dir().join(format!("external-result-{}", uuid::Uuid::new_v4())));
+    std::fs::create_dir_all(&workdir.0).unwrap();
+    let db = DbState(Arc::new(Mutex::new(crate::db::init_db(&workdir.0.join("tasks.db")).unwrap())));
+    let binding = register(&db, "parent-session", "parent-run", &workdir.0,
+        "explicit-result".into(), &json!({"task":"查结果"}), &json!({"name":"fixture","kind":"codex"})).unwrap();
+    let full = "独立回执正文：中文🙂。".repeat(300);
+    store_result(&db, &binding, Ok(full.clone()), false, 1).unwrap();
+    let id = &binding.child_run;
+    let mut context = SandwichContext::new("system".into(), "parent goal".into());
+    let mut cp = AgentCheckpoint::new(binding.parent_session.clone(), &context);
+    assert!(crate::agent::child_receipt::collect_task_result(&db, &binding.parent_session, id, &mut cp, &mut context, true).unwrap());
+    let stored = load_checkpoint(&db, &binding.parent_session).unwrap().unwrap();
+    let before = serde_json::to_string(&stored.data).unwrap();
+    assert!(!before.contains("独立回执正文"));
+    assert!(before.contains(id));
+    assert!(before.contains("再次读取"));
+    assert!(collect_task(&db, &binding.parent_session, id, &mut cp, &mut context).unwrap());
+    assert_eq!(serde_json::to_string(&cp.data).unwrap(), before);
+    assert_eq!(child_task::result(&db, &binding.parent_session, id).unwrap()["delivery"]["output"], full);
+}
+
 #[tokio::test]
 async fn external_codex_progress_and_parent_receipt_with_local_process() {
     let workdir =

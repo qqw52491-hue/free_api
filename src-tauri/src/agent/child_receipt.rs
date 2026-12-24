@@ -99,17 +99,32 @@ fn receipt_feedback(id: &str, status: &str, text: &str, deferred: bool) -> Strin
 }
 
 fn task_handoff_text(body: &Value) -> String {
-    let projection = crate::agent::child_task::projection(body);
-    if let Some(summary) = body["delivery"]["summary"]
-        .as_str()
-        .map(str::trim)
-        .filter(|text| !text.is_empty())
+    let Some(summary) = body["delivery"]["summary"].as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+        return crate::agent::child_task::projection(body);
+    };
+    // Project only the receipt. Preserve the stored result for explicit reads.
+    let preview: String = summary.chars().take(500).collect();
+    let mut rest = body.clone();
+    let delivery = rest["delivery"].as_object_mut().expect("summary belongs to delivery");
+    delivery.remove("summary");
+    if let Some(suffix) = delivery.get("output").and_then(Value::as_str)
+        .and_then(|s| s.trim_start().strip_prefix(summary))
     {
-        let summary: String = summary.chars().take(500).collect();
-        format!("交接摘要：{summary}\n{projection}")
-    } else {
-        projection
+        let suffix = suffix.to_owned();
+        delivery.remove("output");
+        if !suffix.trim().is_empty() {
+            delivery.insert("output_after_summary".into(), json!(suffix));
+        }
     }
+    if preview.len() < summary.len() {
+        delivery.insert("summary_continuation".into(), json!(&summary[preview.len()..]));
+    }
+    if rest["host_error"].as_str() == Some(summary) {
+        if let Some(fields) = rest.as_object_mut() {
+            fields.remove("host_error");
+        }
+    }
+    format!("交接摘要：{preview}\n{}", crate::agent::child_task::projection(&rest))
 }
 
 /// Explicit child_task collections use the same visible handoff as automatic pickup.
@@ -119,6 +134,19 @@ pub(crate) fn collect_task(
     id: &str,
     checkpoint: &mut AgentCheckpoint,
     context: &mut SandwichContext,
+) -> Result<bool, String> {
+    collect_task_result(db, session, id, checkpoint, context, false)
+}
+
+/// For an explicit result read, the ordinary tool step carries the requested text.
+/// Persist a recovery pointer with the import in case execution stops before that step.
+pub(crate) fn collect_task_result(
+    db: &DbState,
+    session: &str,
+    id: &str,
+    checkpoint: &mut AgentCheckpoint,
+    context: &mut SandwichContext,
+    explicit_read: bool,
 ) -> Result<bool, String> {
     let already_applied = db
         .writer()?
@@ -138,11 +166,13 @@ pub(crate) fn collect_task(
         let body = crate::agent::child_task::result(db, session, id)?;
         let mut candidate = context.clone();
         crate::agent::child_task::import_effects(db, id, checkpoint.step_id, &mut candidate)?;
+        let text = if explicit_read {
+            "子任务已回收，正文见本次 result 返回值，也可按 child_run_id 再次读取。".to_owned()
+        } else {
+            task_handoff_text(&body)
+        };
         candidate.add_host_feedback(&receipt_feedback(
-            id,
-            body["execution_status"].as_str().unwrap_or("unknown"),
-            &task_handoff_text(&body),
-            false,
+            id, body["execution_status"].as_str().unwrap_or("unknown"), &text, false,
         ));
         crate::agent::checkpoint::save_checkpoint_and_consume(
             db,
@@ -1860,6 +1890,35 @@ mod tests {
         let _ = std::fs::remove_dir_all(base);
     }
 
+    #[test]
+    fn explicit_internal_collection_claims_once_and_keeps_original_result() {
+        use crate::agent::{
+            checkpoint::{load_checkpoint, save_checkpoint},
+            child_reviewer::{begin_child_run, finish_child_run, poll_completed_delivery_receipts},
+        };
+        let (base, db) = test_db("explicit-internal-result");
+        let env = test_env(&db, &base);
+        let mut context = SandwichContext::new("system".into(), "parent goal".into());
+        let mut cp = AgentCheckpoint::new(env.session_id.into(), &context);
+        save_checkpoint(&db, &mut cp).unwrap();
+        let id = begin_child_run(&db, env.parent_run_id, env.session_id, &base, "mock", 0, "task", None).unwrap();
+        let summary = "独立子任务摘要🙂";
+        let full = format!("{summary}\n{}", "完整证据".repeat(600));
+        let result = json!({"handoff_accepted":true,"delivery":{"summary":summary,"output":full}});
+        finish_child_run(&db, &id, "succeeded", 1, 0, 0, None, Some(&result.to_string()));
+        assert_eq!(poll_completed_delivery_receipts(&db, env.parent_run_id, None).unwrap().len(), 1);
+        assert!(collect_task_result(&db, env.session_id, &id, &mut cp, &mut context, true).unwrap());
+        assert!(poll_completed_delivery_receipts(&db, env.parent_run_id, None).unwrap().is_empty());
+        let persisted = load_checkpoint(&db, env.session_id).unwrap().unwrap();
+        let before = serde_json::to_string(&persisted.data).unwrap();
+        assert!(!before.contains(summary));
+        assert!(before.contains(&id));
+        assert!(collect_task(&db, env.session_id, &id, &mut cp, &mut context).unwrap());
+        assert_eq!(serde_json::to_string(&cp.data).unwrap(), before);
+        assert_eq!(crate::agent::child_task::result(&db, env.session_id, &id).unwrap()["delivery"]["output"], full);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
     #[tokio::test]
     async fn long_child_receipt_batch_reaches_parent_and_replays_only_until_committed() {
         use crate::agent::{
@@ -1913,7 +1972,7 @@ mod tests {
                 assert_eq!(header["preview_truncated"], true);
                 assert_eq!(header["read_full"]["action"], "read_agent_result");
                 assert_eq!(header["read_full"]["params"]["child_run_id"], id.as_str());
-                assert!(body.contains(summary));
+                assert_eq!(body.matches(summary.as_str()).count(), 1);
                 assert!(body.chars().count() < 3100);
             }
         };

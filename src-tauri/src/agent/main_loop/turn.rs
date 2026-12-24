@@ -802,7 +802,6 @@ pub(super) async fn turn_main<'a, 'b>(
             checkpoint.clear_final_review_finish_draft();
             finish_challenged = is_finish;
             output_text = "已收到新的用户补充，本次交付尚未提交；请先处理补充内容后再交付。".into();
-            context.add_host_feedback(&output_text);
         }
         if finish_gate_requested && result.success && late_messages == 0 {
             let generation = *interrupt_rx.borrow();
@@ -935,15 +934,11 @@ pub(super) async fn turn_main<'a, 'b>(
                     rejected_review = evaluation.review_result;
                     revision_feedback = true;
                 }
-                if !revision_feedback {
-                    for blocker in &receipt.blockers {
-                        context.add_host_feedback(&format!("【交付未提交】{}", blocker));
-                    }
-                }
+                // A single action/receipt pair below carries both the decision and its guidance.
                 if rejected_plan.is_some() {
-                    context.add_host_feedback("本次交付未通过方案检查。按上面的具体原因处理当前方案，重复提交无法代替审查或人工批准。");
+                    output_text.push_str("\n本次交付未通过方案检查。按上述原因处理当前方案，重复提交无法代替审查或人工批准。");
                 } else if !revision_feedback {
-                    context.add_host_feedback("预检/交付使用同一检查结果；重试次数不会自动核销阻塞项。修正证据或完成验证后再提交，不必重复发送已保存的全部义务。");
+                    output_text.push_str("\n预检与交付共用检查结果。按需修正证据或完成验证，无需重发已保存的全部义务。");
                 }
                 context.record_step_outcome(false);
             } else {
@@ -1089,7 +1084,7 @@ pub(super) async fn turn_main<'a, 'b>(
                 }
                 let feedback = format!("{observation}\n可用 finish_patch 局部修订本次退稿（base_output_id 取本条 output_id），或完整 finish。");
                 context.add_revision_step(&instruction, &feedback, &output_id);
-            } else if revision_feedback || is_prepare_finish {
+            } else if finish_gate_requested && !is_actually_completed {
                 context.add_revision_step(&instruction, observation, &output_id);
             } else if !is_actually_completed {
                 context.add_step(&instruction, observation, &output_id, step_id);

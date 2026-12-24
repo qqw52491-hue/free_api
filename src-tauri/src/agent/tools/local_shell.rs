@@ -1515,9 +1515,11 @@ fn execute_command_blocking(
             if !unknown {
                 if let Some((_, path)) = receipt { let _ = std::fs::remove_file(path); }
             }
-            if !unknown { if let Some(view) = dispatch_result.view.as_mut().and_then(serde_json::Value::as_object_mut) {
+            // The notification is ready even if the process outcome is unknown.
+            // Keep the original exit receipt for investigation in that case.
+            if let Some(view) = dispatch_result.view.as_mut().and_then(serde_json::Value::as_object_mut) {
                 view.insert("completed_shell_job_id".into(), serde_json::Value::String(id));
-            } }
+            }
         }
     }
     dispatch_result
