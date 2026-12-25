@@ -343,7 +343,7 @@
                             :class="{ 'is-collapsed-mask': shouldCollapseAmbientStream(entry) }"
                         >
                         <template v-for="item in visibleAmbientItems(entry)" :key="item.id">
-                            <!-- 0. 阶段解说段落 (每轮 thought 叙述：学到什么/当前判断/下一步意图) -->
+                            <!-- 随步骤展示开场和关键进展 -->
                             <RichContentRenderer
                                 v-if="item.type === 'narrative'"
                                 class="ambient-narrative"
@@ -812,6 +812,14 @@
                         class="plan-running-preview"
                         @click="togglePlan(entry)"
                     >
+                        <RichContentRenderer
+                            v-if="latestPlanFinding(entry)"
+                            class="ambient-narrative"
+                            :content="latestPlanFinding(entry)"
+                            :compact-html="true"
+                            @click.stop
+                            @open-preview="$emit('open-preview', $event)"
+                        />
                         <!-- 第 1 条数据：前第 2 步操作记录与耗时 -->
                         <div
                             v-if="getPlanRunningPreview(entry).line1"
@@ -1005,6 +1013,13 @@
                         >
                             <div class="plan-children">
                                 <article v-for="step in getVisiblePlanSteps(entry)" :key="step.id" class="goal-node" :class="[`status-${step.status}`, { 'is-subagent': isSubAgentTool(step.tool), 'is-waitjobs': isWaitJobsTool(step.tool) }]">
+                                    <RichContentRenderer
+                                        v-if="step.finding?.trim()"
+                                        class="ambient-narrative"
+                                        :content="step.finding"
+                                        :compact-html="true"
+                                        @open-preview="$emit('open-preview', $event)"
+                                    />
                                     <!-- 主步骤第1行：干脆利落，只展示步骤意图与执行耗时状态，点击查看整体过程 -->
                                     <button class="goal-row" :class="{ selected: step.id === selectedStepId, 'subagent-row': isSubAgentTool(step.tool), 'waitjobs-row': isWaitJobsTool(step.tool) }" type="button"
                                         :data-preview-id="step.id"
@@ -2644,7 +2659,16 @@ function isAmbientKeyStep(step: AgentStepItem): boolean {
     return true;
 }
 
-// 阶段解说段落：thought 作为面向用户的每轮叙述（区别于 description 一句话进度标签）
+// 详细视图收起时只保留最近一次明示的进展，展开后按原步骤逐条显示。
+function latestPlanFinding(entry: PlanEntry): string {
+    for (let i = entry.steps.length - 1; i >= 0; i--) {
+        const text = entry.steps[i].finding?.trim();
+        if (text) return text;
+    }
+    return '';
+}
+
+// 兼容早期使用 thought 的步骤，不从模型的 thinking 流生成解说。
 function stepNarrative(step: AgentStepItem): string {
     const narr = (step.thought || '').trim();
     if (!narr) return '';
@@ -2674,7 +2698,8 @@ function buildAmbientDisplayItems(entry: PlanEntry): AmbientDisplayItem[] {
 
         // 互斥兜底：本步 finding 将渲染时，thought 解说不再单独渲染（防同一步两段大白话）
         const finding = (step.finding || '').trim();
-        const findingRenderable = !!finding && (step.findingKind === 'breakthrough' || step.findingKind === 'milestone' || step.findingKind === 'summary' || step.findingKind === 'start');
+        // 风险和阻塞已有专用动作行。缺少分类的进展也保留正文。
+        const findingRenderable = !!finding && step.findingKind !== 'warning' && step.findingKind !== 'blocker';
 
         // 🌟 阶段解说与持续思考流：允许呈现不同阶段思考，解除单次置位封锁，配合 trim 去除微小扰动重复
         const narr = findingRenderable ? '' : stepNarrative(step);
@@ -2850,7 +2875,7 @@ function computeAmbientAction(step: AgentStepItem): AmbientActionDisplay {
         const isFailed = step.status === 'failed';
         const isWarning = isChallenged || isFailed;
 
-        let explanation = explicitFinding || (desc && desc !== '执行操作' ? desc : '') || op.actionText || extractSubagentTask(step);
+        let explanation = (desc && desc !== '执行操作' ? desc : '') || op.actionText || extractSubagentTask(step);
         explanation = explanation.replace(/^[💡🎯📌🚀⚠️⚡✏️💭❌]\s*/, '').trim();
         explanation = explanation.replace(/^(子审查|子代理|审查|子任务|协同任务)[：:\s]*/i, '').trim();
 
@@ -3933,16 +3958,23 @@ function completionArtifacts(value: unknown): AgentArtifactInput[] {
     });
 }
 const liveFinalReviewIds = computed(() => props.reviewProgress.flatMap(review => review.childRunId || []).join(" "));
+// 完成通知先于历史回写。停止运行后仍由同一实时视图展示提问、步骤和回答，
+// 直到该运行的终态快照接管。只按运行身份交接，不按提问文本去重。
+function liveTimelineOwner() {
+    if (!showLiveTimeline.value) return null;
+    return props.isRunning ? props.activeRunId : props.liveRunId;
+}
+
 // 历史步骤全部已出现在同一运行的实时视图时，才隐藏该回合。
 function isHistoryTurnCoveredByLive(turn: HistoryTurn): boolean {
-    if (!showLiveTimeline.value || !props.isRunning || !props.activeRunId || turn.id !== props.activeRunId) return false;
+    if (turn.id !== liveTimelineOwner()) return false;
     if (!props.steps.length) return false;
     if (turn.messages.some(message => message.role === "user") || turn.reviewers?.length || turn.summary || turn.artifacts.length) return false;
     return historyStepsNotCoveredByLive(turn).length === 0;
 }
 
 function historyStepsNotCoveredByLive(turn: HistoryTurn): AgentStepItem[] {
-    if (!showLiveTimeline.value || !props.isRunning || !props.activeRunId || turn.id !== props.activeRunId) return turn.steps;
+    if (turn.id !== liveTimelineOwner()) return turn.steps;
     const liveCounts = new Map<string, number>();
     const historyCounts = new Map<string, number>();
     for (const step of props.steps) if (step.outputId) liveCounts.set(step.outputId, (liveCounts.get(step.outputId) || 0) + 1);
@@ -3960,7 +3992,7 @@ const historyTimelineEntries = computed<TimelineEntry[]>(() => {
     const activeReviewIds = liveFinalReviewIds.value.split(" ");
 
     for (const turn of [...turnsToRender].sort((a, b) => a.startedAt - b.startedAt)) {
-        const hasLiveGoal = showLiveTimeline.value && props.isRunning && props.activeRunId === turn.id && Boolean(props.currentGoal);
+        const hasLiveGoal = liveTimelineOwner() === turn.id && Boolean(props.currentGoal);
         if (!hasLiveGoal) timeline.push({ id: `history-user-${turn.id}`, type: "user", timestamp: turn.startedAt, content: turn.goal });
         // 过滤掉最终已由 completion 展示的助手消息，只保留人工干预记录
         const humanMessages = turn.messages.filter(m => m.role === "user" && !liveHumanMessageIds.value.has(m.id));
@@ -4081,18 +4113,19 @@ watch(() => runningPlanId.value && planInnerRefs[runningPlanId.value], (pane, _,
 const baseTimelineEntries = computed<TimelineEntry[]>(() => {
     const history = historyTimelineEntries.value;
     const live = liveTimelineEntries.value;
-    if (!showLiveTimeline.value || !props.isRunning || !props.activeRunId) return [...history, ...live];
-    const prefix = `history-${props.activeRunId}-`;
+    const owner = liveTimelineOwner();
+    if (!owner) return [...history, ...live];
+    const prefix = `history-${owner}-`;
     const belongsToCurrent = (entry: TimelineEntry) => entry.id.startsWith(prefix)
-        || entry.id.startsWith(`history-message-${props.activeRunId}-`)
-        || entry.id === `history-reviews-${props.activeRunId}`
-        || entry.id === `history-completion-${props.activeRunId}`;
+        || entry.id.startsWith(`history-message-${owner}-`)
+        || entry.id === `history-reviews-${owner}`
+        || entry.id === `history-completion-${owner}`;
     const previous = history.filter(entry => !belongsToCurrent(entry));
     const current = history.filter(belongsToCurrent);
     const goal = live.filter(entry => entry.id === "live-user-goal");
-    const activity = [...current, ...live.filter(entry => entry.id !== "live-user-goal")];
+    const activity = [...current, ...live.filter(entry => entry.id !== "live-user-goal" && entry.type !== "completion")];
     activity.sort((a, b) => a.timestamp - b.timestamp);
-    return [...previous, ...goal, ...activity];
+    return [...previous, ...goal, ...activity, ...live.filter(entry => entry.type === "completion")];
 });
 const historyEntryIds = computed(() => new Set(historyTimelineEntries.value.map(entry => entry.id)));
 // 只以身份/锚点变更重算位置；心跳和片段计数不重建步骤分组。
@@ -4285,6 +4318,9 @@ watch([
     () => props.steps.length, () => props.steps.at(-1)?.id, () => props.steps.at(-1)?.status,
     () => timelineEntries.value.length, () => timelineEntries.value.at(-1)?.id,
     () => props.completionMessage, () => props.historyTurns.length, showLiveTimeline,
+    // WebKit can clamp scrollTop while the typewriter replaces Markdown nodes.
+    // Pin in the same patch, before that scroll can disable follow ahead of ResizeObserver.
+    () => typewriterTexts["live-completion"],
 ], () => {
     // Pin after the patch, before a scroll event from a temporarily shorter
     // timeline can be mistaken for the reader leaving the bottom.

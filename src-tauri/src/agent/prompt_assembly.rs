@@ -461,6 +461,27 @@ mod tests {
     use super::{detailed_tools_menu, BUILTIN_TOOL_SPECS};
 
     #[test]
+    fn progress_examples_attach_to_the_action_and_survive_parsing() {
+        use crate::agent::{types::AgentInstruction, utils::normalize_raw_instruction_value};
+        let core = include_str!("../../prompts/core_logic.md");
+        for (section, kind) in [("### 形态 A：", "start"), ("### 形态 B：", "breakthrough")] {
+            let (_, section) = core.split_once(section).unwrap();
+            let (_, block) = section.split_once("```json\n").unwrap();
+            let mut raw = serde_json::from_str(block.split_once("```").unwrap().0).unwrap();
+            normalize_raw_instruction_value(&mut raw);
+            let inst: AgentInstruction = serde_json::from_value(raw).unwrap();
+            assert_eq!(inst.finding_kind.as_deref(), Some(kind));
+            assert!(inst.finding.as_deref().is_some_and(|text| !text.trim().is_empty()));
+            assert!(inst.thought.is_empty());
+            if kind == "start" {
+                assert_eq!(inst.tool.as_deref(), Some("task_store"));
+            } else {
+                assert!(inst.parallel.is_some_and(|branches| !branches.is_empty()));
+            }
+        }
+    }
+
+    #[test]
     fn stable_menu_covers_every_builtin_without_loading_full_manuals() {
         use crate::agent::context::budget::conservative_token_estimate as estimate;
         let core = include_str!("../../prompts/core_logic.md");

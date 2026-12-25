@@ -8,7 +8,8 @@ const node = ast.statements.find(n => ts.isFunctionDeclaration(n) && n.name?.tex
 assert(node);
 const partial = ast.statements.find(n => ts.isFunctionDeclaration(n) && n.name?.text === 'historyStepsNotCoveredByLive');
 assert(partial);
-const code = ts.transpileModule(partial.getText(ast) + '\n' + node.getText(ast) + '\n({isHistoryTurnCoveredByLive, historyStepsNotCoveredByLive});', {compilerOptions:{module:ts.ModuleKind.CommonJS}}).outputText;
+const owner = ast.statements.find(n => ts.isFunctionDeclaration(n) && n.name?.text === 'liveTimelineOwner');
+const code = ts.transpileModule(owner.getText(ast) + '\n' + partial.getText(ast) + '\n' + node.getText(ast) + '\n({isHistoryTurnCoveredByLive, historyStepsNotCoveredByLive});', {compilerOptions:{module:ts.ModuleKind.CommonJS}}).outputText;
 const props = {isRunning:true,activeRunId:'new',steps:[]};
 const showLiveTimeline = {value:true};
 const {isHistoryTurnCoveredByLive: f, historyStepsNotCoveredByLive: remaining} = vm.runInNewContext(code,{props,showLiveTimeline});
@@ -100,6 +101,12 @@ assert.equal(f(current),false);
 assert.deepEqual(remaining(current),current.steps,'the persisted terminal timeline must keep all steps when live is suppressed');
 showLiveTimeline.value=true;
 props.activeRunId=null; assert.equal(f(current),false);
+props.isRunning=false; props.liveRunId='new';
+assert.equal(f(current),true, 'the live reply still owns its steps while the saved run is pending');
+assert.equal(f(old),false);
+showLiveTimeline.value=false;
+assert.equal(f(current),false, 'saved terminal record takes over after the reply');
+showLiveTimeline.value=true; props.isRunning=true; props.liveRunId=null;
 props.activeRunId='new'; current.steps.push({id:'2',outputId:'receipt-2'}); assert.equal(f(current),false); assert.equal(remaining(current).length, 1); assert.equal(remaining(current)[0].id, '2');
 props.steps.push({id:'retry',outputId:'receipt-1'}); assert.equal(remaining(current).length, 2);
 

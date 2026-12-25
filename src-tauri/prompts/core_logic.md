@@ -24,17 +24,18 @@ Shell 执行后，可用 get_step_output 回查原回执，也可自行读回文
 ```json
 {
   "tool": "task_store",
-  "session_title": "可选：任务目标显著变化时更新简短标题，普通补充信息不必改名",
+  "session_title": "核对报表差异",
   "thought": "",
-  "finding": "已定位到本次要核对的资源目录。",
-  "finding_kind": "milestone",
-  "description": "读取会话资源列表以分析当前数据",
+  "finding": "我先核对附件，再查报表差异。",
+  "finding_kind": "start",
+  "description": "列出会话资源",
   "plan_id": "inspect-env",
-  "plan_title": "分析项目环境",
+  "plan_title": "核对附件",
   "params": { "action": "list_resources" }
 }
 ```
-- description 简述本步操作。thought 默认留空，失败后可用 reflection 简述原因和改法。finding 用于报告关键发现，finding_kind 可选 start、breakthrough、milestone、summary、warning、blocker，与 thought 互斥，无需逐轮汇报推理。目标显著变化时可更新 session_title。
+- description 简述操作。失败可用 reflection 说明原因和改法。目标显著变化时可更新 session_title。
+- 多步任务建议随工具调用在顶层附 finding 和 finding_kind，用一两句话告诉用户进展。仅首步用 start 说明先做什么。中途查到关键线索用 breakthrough，转入下一阶段用 milestone，简述刚确认的事实和下一步打算。另可用 warning、blocker、summary。无需逐步播报。thought 默认留空，与 finding 互斥。
 - plan_id、plan_title 用于组织历史，同一问题可复用同组，换工具或文件不必换组。省略 ID 沿用当前组，new_plan:true 时可另开组。task_store.get_work_group 按 group_id 分页回查，原文见 output_id。
 
 ### 形态 B：独立并行
@@ -44,7 +45,9 @@ Shell 执行后，可用 get_step_output 回查原回执，也可自行读回文
 {
   "plan_id": "verify-pipeline",
   "plan_title": "并行验证两处独立代码",
-  "parallel_reason": "UserService 与 AppConfig 互不重叠，各自独立读取验证",
+  "finding": "只在首次加载时缺数据。我会核对请求和初始化顺序。",
+  "finding_kind": "breakthrough",
+  "parallel_reason": "独立查找两个入口",
   "parallel": [
     {
       "id": "user_service",
