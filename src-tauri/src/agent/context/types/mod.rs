@@ -412,6 +412,9 @@ pub struct SandwichContext {
     /// 与 run_trace 步骤 id、避坑台账 Step N 同基准）。
     #[serde(default)]
     pub current_step_id: usize,
+    /// 新主任务的分阶段进展提示。恢复、子任务和审查不继承。
+    #[serde(skip)]
+    pub(crate) new_main_task: bool,
     /// 本 run 累计 LLM 用量（含被门禁打回的步骤；随 checkpoint 持久化，
     /// 崩溃恢复后继续累计，比重启即零的局部变量口径更真）。
     #[serde(default)]
@@ -542,6 +545,7 @@ impl SandwichContext {
             consecutive_failures: 0,
             evidence_ledger: BTreeMap::new(),
             current_step_id: 0,
+            new_main_task: false,
             run_prompt_tokens: 0,
             run_completion_tokens: 0,
             dehydration_rearm_tokens: 0,

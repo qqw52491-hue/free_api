@@ -241,7 +241,7 @@ impl SandwichContext {
         self.route_limits.iter().copied().chain(route).map(|(window, output)| derive(window, output))
             .min_by_key(|b| b.max_allowed_history_tokens)
             .unwrap_or_else(|| derive(self.context_window_tokens, self.compaction_model_config
-                .as_ref().map_or(0, |cfg| cfg.request_output_limit(""))))
+                .as_ref().map_or(0, |cfg| cfg.agent_output_limit(""))))
     }
 
     /// 历史超过预算低水位且旧回执能腾出足够空间时，批量写入节选。
@@ -501,7 +501,9 @@ impl SandwichContext {
         {
             if compact_to_low
                 && compact_count == dehydrate_limit
-                && (budget.high_watermark_tokens == 0 || back_tokens < budget.high_watermark_tokens)
+                && (budget.high_watermark_tokens == 0 || back_tokens < budget.high_watermark_tokens
+                    || self.turns_history[compact_count].content.as_str()
+                        .is_some_and(|s| s.starts_with("【执行输出")))
             {
                 // 连续 user 消息无须配对。只在保护区从工具回执开始时留住它的调用。
                 if compact_count > 0 && self.turns_history[compact_count - 1].role == "assistant" {
@@ -535,7 +537,6 @@ impl SandwichContext {
         let index = RuleIndex::build(&plan.projected, &self.receipt_refs);
         let archive_text = plan.render(&index, summary);
         let ArchivePlan { budget, current_tokens, protected_from_back, compact_count, .. } = plan;
-        let compact_to_low = plan.archive_budget.is_some();
         let to_compact: Vec<_> = self.turns_history.drain(..compact_count).collect();
         self.invalidate_history_calibration();
         self.receipt_refs.forget(&to_compact);
@@ -578,9 +579,10 @@ impl SandwichContext {
             let mut degraded_any = false;
             // 摘要导致轻微超标时，不能再把刚保留下来的近期回执全部改成句柄。
             let mut eligible = self.turns_history.len();
-            if compact_to_low && after_tokens <= budget.max_allowed_history_tokens {
+            if after_tokens <= budget.max_allowed_history_tokens {
                 eligible = eligible.saturating_sub(protected_from_back);
             }
+            let mut remaining = after_tokens;
             for msg in self.turns_history.iter_mut().take(eligible) {
                 if msg.role == "user" {
                     let text = match &msg.content {
@@ -595,23 +597,33 @@ impl SandwichContext {
                         let id = self.receipt_refs.get(&text).and_then(|v| v.first()).map(String::as_str)
                             .or_else(|| super::receipt_refs::legacy_id(&text));
                         if let Some(id) = id.filter(|_| text.len() > 300) {
+                            // 优先保留能放入窗口的首尾和分支状态。低水位只是压缩目标。
+                            let original = conservative_token_estimate(&text);
+                            let excerpt = super::assembler::dehydrate_with_refs(msg, &self.receipt_refs);
+                            let excerpt_cost = excerpt.content.as_str().map_or(original, conservative_token_estimate);
+                            if excerpt_cost < original
+                                && remaining.saturating_sub(original) + excerpt_cost <= budget.max_allowed_history_tokens
+                            {
+                                self.receipt_refs.replace(msg, &excerpt);
+                                *msg = excerpt;
+                                degraded_any = true;
+                                break;
+                            }
                             let handle = format!(
-                                "【执行输出精简句柄】\noutput_id: {}\n[结果未保留，不能据此判断成功或失败；可调用 search_step_output / get_step_output(output_id={}) 回查已保存回执；未保存的上游内容无法恢复]",
+                                "【执行输出精简句柄】\noutput_id: {}\n[本轮上下文省略了回执正文，未标明执行结果。可用 search_step_output 或 get_step_output(output_id={}) 回查原记录。]",
                                 id, id
                             );
-                            if compact_to_low {
-                                let saved = conservative_token_estimate(&text)
-                                    .saturating_sub(conservative_token_estimate(&handle));
-                                if saved == 0 {
-                                    continue;
-                                }
-                                excess = excess.saturating_sub(saved);
+                            let saved = original.saturating_sub(conservative_token_estimate(&handle));
+                            if saved == 0 {
+                                continue;
                             }
+                            remaining = remaining.saturating_sub(saved);
+                            excess = excess.saturating_sub(saved);
                             let next = ChatMessage { role: "user".into(), content: json!(handle) };
                             self.receipt_refs.replace(msg, &next);
                             *msg = next;
                             degraded_any = true;
-                            if excess == 0 {
+                            if excess == 0 || remaining <= budget.max_allowed_history_tokens {
                                 break;
                             }
                         }

@@ -532,6 +532,7 @@ pub(crate) async fn run_agent_main_loop_in_workspace_inner(
         }
     }
     let mut context = context::SandwichContext::new(system_prompt, goal.clone());
+    context.new_main_task = !is_resuming_existing && delegation.is_none() && initial_review.is_none();
     context.inherited_final_review_prefix = initial_review.as_ref()
         .and_then(|review| review.parent_prefix.clone())
         .filter(|prefix| !is_resuming_existing || !prefix.is_plan_scope())
@@ -626,7 +627,7 @@ pub(crate) async fn run_agent_main_loop_in_workspace_inner(
             RoutingTier::Vision
         };
         let limits = |model: &crate::llm::ModelConfig, tier: RoutingTier| {
-            (model.context_window as usize, model.request_output_limit(model_routing.reasoning_effort_for(&tier)))
+            (model.context_window as usize, model.agent_output_limit(model_routing.reasoning_effort_for(&tier)))
         };
         context.route_limits = vec![limits(cfg, tier)];
         if !model_routing.pro.trim().is_empty() && !model_routing.flash.trim().is_empty() {

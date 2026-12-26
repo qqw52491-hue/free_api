@@ -435,7 +435,7 @@ pub async fn run_call_llm_and_run_tool_phases(
         let tier_name = routing.tier.to_string();
         // 实际选中的视觉/角色档也参与本次预算，不把它的限制留给后续普通轮次。
         let limits = routed.as_ref().map(|cfg| {
-            let output = cfg.request_output_limit(model_routing.reasoning_effort_for(&routing.tier));
+            let output = cfg.agent_output_limit(model_routing.reasoning_effort_for(&routing.tier));
             (cfg.context_window as usize, output)
         });
         let mut interrupted_outcome = |duration, thinking_text: &str| {

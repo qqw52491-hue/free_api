@@ -49,7 +49,7 @@
         ] {
             let config = ModelConfig::from_conn(&conn, id).unwrap();
             assert_eq!((config.max_tokens, config.context_window), (output, window));
-            assert_eq!(config.request_output_limit("auto"), output as usize);
+            assert_eq!(config.agent_output_limit("auto"), output as usize);
             let body = config.build_body(&[], "auto");
             assert_eq!(body["max_tokens"], output);
             if config.is_ollama {
@@ -94,6 +94,30 @@
         let mut config = config("configured-model", "https://example.invalid/v1");
         config.provider_capabilities = profile.to_string();
         config
+    }
+
+    #[test]
+    fn agent_budget_respects_thinking_and_local_request_fields() {
+        let mut cfg = with_capabilities(r#"{
+            "max_tokens_field":"max_completion_tokens",
+            "base":{"thinking":{"type":"enabled","budget_tokens":70000}}
+        }"#);
+        cfg.max_tokens = 128_000;
+        let (body, limit) = cfg.agent_request(&[], "high");
+        assert_eq!(limit, 74_096);
+        assert_eq!(body["max_completion_tokens"], limit);
+        assert_eq!(body["thinking"]["budget_tokens"], 70_000);
+        assert!(body.get("max_tokens").is_none());
+        assert_eq!(cfg.build_body(&[], "high")["max_completion_tokens"], 128_000);
+
+        let mut local = config("local", "http://localhost:11434/v1");
+        local.is_ollama = true;
+        local.max_tokens = 128_000;
+        let (body, limit) = local.agent_request(&[], "auto");
+        assert_eq!(limit, 64_000);
+        assert_eq!(body["max_tokens"], limit);
+        assert_eq!(body["options"]["num_predict"], limit);
+        assert_eq!(body["options"]["num_ctx"], 128_000);
     }
 
     #[test]
@@ -282,8 +306,8 @@
         }"#);
         assert_eq!(cfg.build_body(&[], "low")["max_completion_tokens"], 1024);
         assert_eq!(cfg.build_body(&[], "high")["max_completion_tokens"], 5000);
-        assert_eq!(cfg.request_output_limit("low"), 1024);
-        assert_eq!(cfg.request_output_limit("high"), 5000);
+        assert_eq!(cfg.agent_output_limit("low"), 1024);
+        assert_eq!(cfg.agent_output_limit("high"), 5000);
         let custom = with_capabilities(r#"{"max_tokens_field":"custom_cap","base":{"custom_cap":24000}}"#);
-        assert_eq!(custom.request_output_limit("auto"), 24000);
+        assert_eq!(custom.agent_output_limit("auto"), 24000);
     }

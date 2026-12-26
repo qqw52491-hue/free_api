@@ -1121,3 +1121,55 @@ fn growing_tail_after_calibrated_request_triggers_archive_after_restore() {
     assert!(resumed.turns_history[0].content.as_str().unwrap().starts_with("【历史早期执行归档"));
     assert_eq!(resumed.last_reported_fixed_tokens, None);
 }
+
+#[test]
+fn oversized_generation_limit_keeps_parallel_search_and_lookup_visible() {
+    use crate::agent::plan_tree::PlanExecutionReport;
+    let mut model = summary_model("http://localhost".into());
+    model.context_window = 256_000;
+    model.max_tokens = 256_000;
+    let mut ctx = SandwichContext::new("规约".repeat(7300), "汇总各厂商活动".into());
+    ctx.route_limits = vec![(1_048_576, 65_536), (256_000, model.agent_output_limit("low"))];
+    ctx.compaction_model_config = Some(model);
+    ctx.add_host_feedback("入口调查参考");
+    for (step, tool, count) in [(3, "web_fetch", 10), (6, "get_step_output", 4)] {
+        let instruction = serde_json::from_value(json!({
+            "parallel": vec![json!({"tool":tool, "params":{"query":"活动细节"}});count],
+            "finding":"正在核对来源", "finding_kind":"milestone"
+        })).unwrap();
+        let results: Vec<_> = (0..count).map(|n| json!({
+            "id":format!("branch-{n}"), "tool":tool, "ok":true, "timed_out":false,
+            "data":{"output":format!("result-{step}-{n} {}", "a".repeat(7000))}
+        })).collect();
+        let report = PlanExecutionReport {
+            success:true, total_steps:count, successful_steps:count, failed_steps:0, timed_out_steps:0,
+            elapsed_total_ms:1, status:"success".into(), error_summary:None, results:json!(results),
+        }.to_llm_feedback();
+        let b = ctx.current_budget();
+        assert_eq!(b.context_window_tokens, 256_000);
+        assert_eq!(b.max_output_tokens, 128_000);
+        ctx.last_reported_prompt_tokens = Some(16_722);
+        ctx.last_reported_history_estimate_tokens = Some(ctx.history_estimated_tokens());
+        ctx.last_reported_fixed_tokens = Some(b.static_prefix_tokens + b.tail_state_tokens);
+        ctx.add_step(&instruction, &report, &format!("batch-{step}"), step);
+        assert!(ctx.prepare_archive(None).is_none());
+    }
+    let request = serde_json::to_string(&ctx.assemble_messages()).unwrap();
+    for term in ["result-3-0", "result-3-9", "result-6-0", "result-6-3", "正在核对来源"] {
+        assert!(request.contains(term), "{term}");
+    }
+    assert!(!request.contains("精简句柄"));
+}
+
+#[test]
+fn tight_archive_preserves_receipt_excerpt_when_it_fits() {
+    let mut ctx = SandwichContext::new("sys".into(), "goal".into());
+    ctx.route_limits = vec![(8_000, 4_096)];
+    ctx.add_host_feedback(&"previous".repeat(2000));
+    ctx.turns_history.push(ChatMessage {role:"assistant".into(),content:json!("action")});
+    ctx.push_receipt(format!("【执行输出 (v5)】\noutput_id: example\nstart {} end", "x".repeat(12_000)), "example");
+    ctx.maybe_compact_history();
+    let last = ctx.turns_history.last().unwrap().content.as_str().unwrap();
+    assert!(last.contains("start") && last.contains("end") && last.contains("output_id: example"));
+    assert!(ctx.history_estimated_tokens() <= ctx.current_budget().max_allowed_history_tokens);
+}

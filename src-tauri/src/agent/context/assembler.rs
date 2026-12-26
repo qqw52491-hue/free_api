@@ -269,6 +269,13 @@ impl SandwichContext {
                 bottom_state_card.push_str(&format!("{}\n", pointer.trim_end()));
             }
         }
+        if self.new_main_task {
+            bottom_state_card.push_str(if self.current_step_id == 0 && self.run_prompt_tokens == 0 {
+                "\n【任务开场】如果需要多步处理，请随这次操作在 JSON 顶层附 \"finding_kind\":\"start\" 和 \"finding\"，用一句话告诉用户你准备怎么做。能直接回答就用 finish，无需开场。\n"
+            } else {
+                "\n【用户进展】默认省略 finding 和 finding_kind。找到线索、逐项核对、重试等常规进度只写 description。仅当结论或方案发生重大变化、有重要风险或需要用户决定时附一句。结尾直接 finish。\n"
+            });
+        }
         let trimmed_bottom = bottom_state_card.trim_end();
         if !trimmed_bottom.is_empty() {
             messages.push(ChatMessage {
@@ -522,6 +529,26 @@ pub(crate) fn measure_prompt_breakdown(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn opening_note_is_only_for_the_first_decision_of_a_new_main_task() {
+        let mut ctx = SandwichContext::new("sys".into(), "goal".into());
+        let notes = |ctx: &SandwichContext| {
+            let messages = ctx.assemble_messages();
+            let has = |tag: &str| messages.iter()
+                .any(|m| m.content.as_str().is_some_and(|s| s.contains(tag)));
+            (has("【任务开场】"), has("【用户进展】"))
+        };
+        assert_eq!(notes(&ctx), (false, false));
+        ctx.new_main_task = true;
+        assert_eq!(notes(&ctx), (true, false));
+        assert!(ctx.turns_history.is_empty());
+        ctx.run_prompt_tokens = 12000;
+        assert_eq!(notes(&ctx), (false, true));
+        ctx.run_prompt_tokens = 0;
+        ctx.current_step_id = 1;
+        assert_eq!(notes(&ctx), (false, true));
+    }
     use crate::agent::context::budget::StateCardLevel;
 
     /// view_image 一次性注入契约：暂存队列出现在组装尾部（image_url 形态），

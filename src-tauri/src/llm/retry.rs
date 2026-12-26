@@ -64,7 +64,7 @@ pub async fn stream_with_retry<F: FnMut(StreamEvent) -> bool>(
     on_event: &mut F,
 ) -> Result<StreamResult, String> {
     stream_with_attempt_budget(
-        config, messages, reasoning_effort, interrupt_rx,
+        config, &config.build_body(messages, reasoning_effort), interrupt_rx,
         AttemptBudget::KeyMinimum(max_retries), on_event,
     ).await
 }
@@ -80,7 +80,7 @@ pub(crate) async fn stream_with_attempt_limit<F: FnMut(StreamEvent) -> bool>(
     on_event: &mut F,
 ) -> Result<StreamResult, String> {
     stream_with_attempt_budget(
-        config, messages, reasoning_effort, interrupt_rx,
+        config, &config.build_body(messages, reasoning_effort), interrupt_rx,
         AttemptBudget::Exact(max_attempts), on_event,
     ).await
 }
@@ -102,8 +102,7 @@ impl AttemptBudget {
 
 async fn stream_with_attempt_budget<F: FnMut(StreamEvent) -> bool>(
     config: &ModelConfig,
-    messages: &[serde_json::Value],
-    reasoning_effort: &str,
+    body: &Value,
     interrupt_rx: &mut watch::Receiver<u64>,
     attempt_budget: AttemptBudget,
     on_event: &mut F,
@@ -158,7 +157,7 @@ async fn stream_with_attempt_budget<F: FnMut(StreamEvent) -> bool>(
             attempts_made += 1;
             let attempt = tokio::time::timeout(
                 tokio::time::Duration::from_millis(remaining_ms),
-                stream_once_with_key(config, &lease, &mut failure, messages, reasoning_effort, interrupt_rx, on_event),
+                stream_once_with_key(config, &lease, &mut failure, body, interrupt_rx, on_event),
             )
             .await;
 
@@ -256,19 +255,14 @@ const RESILIENT_MAX_WAIT: std::time::Duration = std::time::Duration::from_secs(1
 /// 实测场景：端点突发故障恰好打在任务尾部（发 finish 前），一次硬失败曾直接判死整个任务。
 pub async fn stream_with_resilient_retry<F: FnMut(StreamEvent) -> bool>(
     config: &ModelConfig,
-    messages: &[serde_json::Value],
-    reasoning_effort: &str,
+    body: Value,
     interrupt_rx: &mut watch::Receiver<u64>,
     transient_request_retries: u32,
     on_event: &mut F,
 ) -> Result<StreamResult, String> {
     let slot = crate::llm_breaker::slot_key(&config.platform_name, &config.model_id);
-    let mut result = stream_with_retry(
-        config,
-        messages,
-        reasoning_effort,
-        interrupt_rx,
-        transient_request_retries,
+    let mut result = stream_with_attempt_budget(
+        config, &body, interrupt_rx, AttemptBudget::KeyMinimum(transient_request_retries),
         on_event,
     )
     .await;
@@ -311,12 +305,8 @@ pub async fn stream_with_resilient_retry<F: FnMut(StreamEvent) -> bool>(
         if cancelled {
             return Err(STREAM_INTERRUPTED_ERROR.to_string());
         }
-        result = stream_with_retry(
-            config,
-            messages,
-            reasoning_effort,
-            interrupt_rx,
-            transient_request_retries,
+        result = stream_with_attempt_budget(
+            config, &body, interrupt_rx, AttemptBudget::KeyMinimum(transient_request_retries),
             on_event,
         )
         .await;
@@ -450,6 +440,28 @@ mod exact_attempt_tests {
                 }
             }).await.expect("mock did not receive a request");
         }
+    }
+
+    #[tokio::test]
+    async fn agent_generation_budget_matches_actual_request_including_tier_overrides() {
+        let mut e = MockEndpoint::start(vec![1, 2, 3], 400).await;
+        e.config.context_window = 256_000;
+        e.config.max_tokens = 256_000;
+        e.config.provider_capabilities = json!({
+            "tiers":{"low":{"max_tokens":65536}, "high":{"max_tokens":262144}},
+            "tier_options":{"high":{"max_tokens_field":"custom_limit"}}
+        }).to_string();
+        let (_sender, mut rx) = watch::channel(0u64);
+        let messages = [json!({"role":"user","content":"test"})];
+        for (tier, field, expected) in [("auto","max_tokens",128000), ("low","max_tokens",65536),
+                                      ("high","custom_limit",128000)] {
+            let body = e.config.agent_request(&messages, tier).0;
+            stream_with_resilient_retry(&e.config, body, &mut rx, 1, &mut |_| true).await.unwrap();
+            let sent = e.bodies.lock().unwrap();
+            assert_eq!(sent.last().unwrap()[field], expected);
+            assert_eq!(e.config.agent_output_limit(tier), expected);
+        }
+        assert_eq!(e.config.build_body(&messages, "auto")["max_tokens"], 256000);
     }
 
     #[tokio::test]

@@ -35,7 +35,7 @@ Shell 执行后，可用 get_step_output 回查原回执，也可自行读回文
 }
 ```
 - description 简述操作。失败可用 reflection 说明原因和改法。目标显著变化时可更新 session_title。
-- 多步任务建议随工具调用在顶层附 finding 和 finding_kind，用一两句话告诉用户进展。仅首步用 start 说明先做什么。中途查到关键线索用 breakthrough，转入下一阶段用 milestone，简述刚确认的事实和下一步打算。另可用 warning、blocker、summary。无需逐步播报。thought 默认留空，与 finding 互斥。
+- 多步任务随首次工具调用在顶层附 finding 和 finding_kind="start"，一句话说明计划。中途默认省略，仅改变结论的发现（breakthrough）、改变方案的转折（milestone）、风险或阻塞（warning、blocker）时简报。避免重复道歉或预告。结尾直接用 finish 交付。thought 默认留空，与 finding 互斥。
 - plan_id、plan_title 用于组织历史，同一问题可复用同组，换工具或文件不必换组。省略 ID 沿用当前组，new_plan:true 时可另开组。task_store.get_work_group 按 group_id 分页回查，原文见 output_id。
 
 ### 形态 B：独立并行
@@ -45,7 +45,7 @@ Shell 执行后，可用 get_step_output 回查原回执，也可自行读回文
 {
   "plan_id": "verify-pipeline",
   "plan_title": "并行验证两处独立代码",
-  "finding": "只在首次加载时缺数据。我会核对请求和初始化顺序。",
+  "finding": "复测排除了网络故障，改查初始化顺序。",
   "finding_kind": "breakthrough",
   "parallel_reason": "独立查找两个入口",
   "parallel": [

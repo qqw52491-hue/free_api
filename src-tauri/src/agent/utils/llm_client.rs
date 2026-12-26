@@ -17,7 +17,7 @@ use tokio::sync::watch;
 
 // 将格式约束放在每次模型调用的最后一条消息，避免长系统契约被模型的临时计划文本淹没。
 // 它不改变工具参数、会话工作区或任务目标，仅要求最终外层输出可被宿主解析。
-pub(crate) const FINAL_JSON_OUTPUT_ANCHOR: &str = "【本轮最终输出】现在直接输出一个合法 JSON 对象。首字符必须是 `{`；调用工具时顶层同时写 tool 和 params，只有 params 无法执行。JSON 外不得添加说明文字，也不得用代码围栏包裹整个对象。summary、details 等面向用户的字符串正文可以使用 Markdown（标题、加粗、列表、代码块等）；字符串中的换行、双引号与反斜杠须按 JSON 规则转义。";
+pub(crate) const FINAL_JSON_OUTPUT_ANCHOR: &str = "【本轮最终输出】现在直接输出一个合法 JSON 对象。首字符必须是 `{`；单工具在顶层写 tool 和 params，并行用顶层 parallel 数组，只有 params 无法执行。JSON 外不得添加说明文字，也不得用代码围栏包裹整个对象。summary、details 等面向用户的字符串正文可以使用 Markdown（标题、加粗、列表、代码块等）；字符串中的换行、双引号与反斜杠须按 JSON 规则转义。";
 const MISSING_TOOL_WITH_PARAMS: &str =
     "指令可执行性校验失败: 已收到顶层 params 对象，缺少可执行入口（tool/action）。";
 
@@ -603,8 +603,7 @@ pub(crate) async fn call_llm(
         // 5. 调用 llm 层发送请求（含 HTTP 重试 + 端点韧性等待：硬失败等恢复窗口再重试，任务不再因单次端点故障即死）
         let result = match llm::stream_with_resilient_retry(
             &config,
-            &api_values,
-            reasoning_effort,
+            config.agent_request(&api_values, reasoning_effort).0,
             interrupt_rx,
             transient_request_retries,
             &mut on_event,

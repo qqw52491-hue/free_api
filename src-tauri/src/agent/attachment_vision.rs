@@ -306,8 +306,7 @@ pub(crate) async fn prepare(
                 let mut ignore = |_: llm::StreamEvent<'_>| true;
                 let call = llm::stream_with_resilient_retry(
                     &config,
-                    &messages,
-                    effort,
+                    config.build_body(&messages, effort),
                     interrupt,
                     0,
                     &mut ignore,

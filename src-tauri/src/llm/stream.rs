@@ -59,8 +59,7 @@ pub async fn stream_once_with_key<F: FnMut(StreamEvent) -> bool>(
     config: &ModelConfig,
     lease: &key_pool::Lease<'_>,
     failure: &mut Option<(u16, Option<std::time::Duration>)>,
-    messages: &[serde_json::Value],
-    reasoning_effort: &str,
+    body: &serde_json::Value,
     interrupt_rx: &mut watch::Receiver<u64>,
     on_event: &mut F,
 ) -> Result<StreamResult, String> {
@@ -68,7 +67,6 @@ pub async fn stream_once_with_key<F: FnMut(StreamEvent) -> bool>(
     if interrupt_rx.has_changed().unwrap_or(false) {
         return Err(STREAM_INTERRUPTED_ERROR.to_string());
     }
-    let mut body = config.build_body(messages, reasoning_effort);
     let url = config.endpoint_url();
     let headers = config.auth_headers_for_key(lease.key());
 
@@ -79,7 +77,7 @@ pub async fn stream_once_with_key<F: FnMut(StreamEvent) -> bool>(
     let request = client
         .post(&url)
         .headers(headers.clone())
-        .json(&body)
+        .json(body)
         .timeout(std::time::Duration::from_secs(config.timeout_secs))
         .send();
     tokio::pin!(request);
@@ -103,8 +101,9 @@ pub async fn stream_once_with_key<F: FnMut(StreamEvent) -> bool>(
         let err_body = resp.text().await.unwrap_or_default();
 
         // 🩹 自愈检测：若为 400 Bad Request 且检测到敏感参数被拒，就地修正 payload 重发 1 次
+        let mut retry_body = std::borrow::Cow::Borrowed(body);
         if status == reqwest::StatusCode::BAD_REQUEST
-            && crate::agent::model_filter::self_heal_bad_request_payload(&mut body, &err_body)
+            && crate::agent::model_filter::self_heal_bad_request_payload(retry_body.to_mut(), &err_body)
         {
             println!(
                 "🔄 [参数自愈重试] 已自动剔除/修正非法字段，正在向 [{}] 原地重试...",
@@ -115,7 +114,7 @@ pub async fn stream_once_with_key<F: FnMut(StreamEvent) -> bool>(
             let retry_req = client
                 .post(&url)
                 .headers(headers)
-                .json(&body)
+                .json(retry_body.as_ref())
                 .timeout(std::time::Duration::from_secs(config.timeout_secs))
                 .send();
             tokio::pin!(retry_req);

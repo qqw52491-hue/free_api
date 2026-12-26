@@ -303,7 +303,7 @@ impl ParentRequestPrefix {
         hash.update([0]);
         hash.update(config.endpoint_url().as_bytes());
         hash.update([0]);
-        hash.update(config.build_body(&[], effort).to_string().as_bytes());
+        hash.update(config.agent_request(&[], effort).0.to_string().as_bytes());
         format!("{:x}", hash.finalize())
     }
 
@@ -780,9 +780,7 @@ impl ParentRequestPrefix {
                 conservative_token_estimate(&content.to_string()) + 8
             })
             .sum();
-        let output_tokens = config.build_body(&[], effort)["max_tokens"]
-            .as_u64()
-            .unwrap_or(16_384) as usize;
+        let output_tokens = config.agent_output_limit(effort);
         if self
             .prompt_tokens
             .saturating_add(suffix_tokens)

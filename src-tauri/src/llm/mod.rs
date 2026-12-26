@@ -205,15 +205,43 @@ impl ModelConfig {
         self.construct_request(messages, reasoning_effort).0
     }
 
-    /// 与发送路径共用档位补丁、字段重命名和厂商归一化。没有显式上限时按模型配置预留。
-    pub(crate) fn request_output_limit(&self, effort: &str) -> usize {
-        let body = self.build_body(&[], effort);
+    /// Agent 每步都需要携带目标和回执。单次生成最多使用窗口的一半，
+    /// 不因供应商给出与窗口等大的输出上限而把历史预算扣成零。
+    /// 只修改实际存在的输出字段，不回写模型、不补回明确移除的字段。
+    pub(crate) fn agent_request(&self, messages: &[Value], effort: &str) -> (Value, usize) {
+        let mut body = self.build_body(messages, effort);
         let profile = serde_json::from_str::<Value>(&self.provider_capabilities).unwrap_or_default();
-        let custom = capabilities::token_field(&profile, effort).and_then(|key| body.get(key));
-        [custom, body.get("max_tokens"), body.get("max_completion_tokens"),
-            body.get("max_output_tokens"), body.pointer("/options/num_predict")]
-            .into_iter().flatten().filter_map(Value::as_i64).filter(|n| *n > 0).max()
-            .unwrap_or_else(|| model_limit_or_default(self.max_tokens, DEFAULT_MODEL_MAX_TOKENS)) as usize
+        let custom = capabilities::token_field(&profile, effort);
+        let window = model_limit_or_default(self.context_window, DEFAULT_MODEL_CONTEXT_WINDOW);
+        // 对带显式思考预算的请求保留协议要求的输出余量。
+        let thinking = body.pointer("/thinking/budget_tokens").and_then(Value::as_i64)
+            .filter(|n| *n > 0).map_or(0, |n| n.saturating_add(4096));
+        let ceiling = (window / 2).max(1).max(thinking);
+        let mut largest = 0;
+        let mut bound = |field: &mut Value| {
+            if let Some(n) = field.as_i64().filter(|n| *n > 0) {
+                let limit = n.min(ceiling);
+                largest = largest.max(limit);
+                if limit < n {
+                    *field = json!(limit);
+                }
+            }
+        };
+        for key in ["max_tokens", "max_completion_tokens", "max_output_tokens"]
+            .into_iter().chain(custom)
+        {
+            if let Some(value) = body.get_mut(key) {
+                bound(value);
+            }
+        }
+        if let Some(value) = body.pointer_mut("/options/num_predict") {
+            bound(value);
+        }
+        (body, model_limit_or_default(largest, model_limit_or_default(self.max_tokens, DEFAULT_MODEL_MAX_TOKENS)) as usize)
+    }
+
+    pub(crate) fn agent_output_limit(&self, effort: &str) -> usize {
+        self.agent_request(&[], effort).1
     }
 
     fn construct_request(&self, messages: &[Value], reasoning_effort: &str) -> (Value, bool) {

@@ -69,6 +69,20 @@ fn history_action_json(instruction: &AgentInstruction, plan_title: Option<&str>,
     if let Some(t) = plan_title.filter(|t| !t.is_empty()) {
         fields.push(("plan_title", json!(t)));
     }
+    // 保留已经向用户说过的进展，不挤掉本来能完整保留的参数，也不写入思考。
+    if let Some(finding) = instruction.finding.as_deref().filter(|text| !text.trim().is_empty()) {
+        let before = fields.len();
+        fields.push(("finding", json!(finding)));
+        if let Some(kind) = &instruction.finding_kind {
+            fields.push(("finding_kind", json!(kind)));
+        }
+        let params_cost = params_key.as_ref().map_or(0, |(key, value)| {
+            conservative_token_estimate(&value.to_string()) + key.len() + 4
+        });
+        if conservative_token_estimate(&serialize_ordered_json(&fields)) + params_cost > budget {
+            fields.truncate(before);
+        }
+    }
     if let Some((k, v)) = params_key {
         fields.push((k, v));
         let full = serialize_ordered_json(&fields);
@@ -82,7 +96,10 @@ fn history_action_json(instruction: &AgentInstruction, plan_title: Option<&str>,
         let (_, params) = fields.pop().unwrap();
         let raw = params.to_string();
         // 整体节选，不把截断的参数冒充成仍可执行的调用。
-        if k != "params" {
+        if k == "parallel" {
+            // 并行是顶层结构，不能把节选写成会被分发器拒绝的 tool=parallel。
+            fields.push(("parallel_count", json!(params.as_array().map_or(0, Vec::len))));
+        } else if k != "params" {
             fields.push(("tool", json!(instruction.get_tool())));
         }
         fields.push(("params_ref", json!(format!("params:{output_id}"))));
@@ -279,6 +296,11 @@ mod tests {
         let back: AgentInstruction = serde_json::from_str(&s).unwrap();
         assert_eq!(back.parallel.as_ref().map(|p| p.len()), Some(2));
         assert_eq!(back.description, "读取控制器并检索入口");
+        let abbreviated = history_action_json(&i, Some("定位入口"), 0, "oid");
+        let view: serde_json::Value = serde_json::from_str(&abbreviated).unwrap();
+        assert!(view.get("tool").is_none() && view.get("parallel").is_none());
+        assert_eq!(view["parallel_count"], 2);
+        assert_eq!(view["params_ref"], "params:oid");
     }
 
     #[test]
