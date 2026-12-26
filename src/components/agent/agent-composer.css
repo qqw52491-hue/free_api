@@ -18,7 +18,9 @@
     border-radius: 12px;
     background: var(--theme-bg-panel, #1c1c1f);
     box-shadow: 0 4px 20px rgba(0, 0, 0, 0.25);
-    transition: all 0.2s ease;
+    transition: border-color var(--motion-normal, 180ms) var(--motion-ease, cubic-bezier(.2, .8, .2, 1)),
+                box-shadow var(--motion-normal, 180ms) var(--motion-ease, cubic-bezier(.2, .8, .2, 1)),
+                background-color var(--motion-normal, 180ms) ease;
 }
 .manus-composer.is-dragging {
     border-color: #6366f1;
@@ -1350,11 +1352,20 @@ textarea::placeholder {
     color: var(--theme-on-inverse, #141416);
     cursor: pointer;
     background: var(--theme-inverse-bg, #ffffff);
-    transition: all 0.15s;
+    transition: background-color var(--motion-quick, 120ms) var(--motion-ease, cubic-bezier(.2, .8, .2, 1)),
+                color var(--motion-quick, 120ms) var(--motion-ease, cubic-bezier(.2, .8, .2, 1)),
+                opacity var(--motion-quick, 120ms) var(--motion-ease, cubic-bezier(.2, .8, .2, 1)),
+                transform var(--motion-quick, 120ms) var(--motion-ease, cubic-bezier(.2, .8, .2, 1)),
+                box-shadow var(--motion-quick, 120ms) ease;
 }
 .submit-control:hover:not(:disabled) {
     background: var(--theme-inverse-bg, #f4f4f5);
     transform: translateY(-1px);
+}
+@media (prefers-reduced-motion: no-preference) {
+    .submit-control:active:not(:disabled) {
+        transform: scale(0.92);
+    }
 }
 .submit-control:disabled {
     opacity: 0.3;

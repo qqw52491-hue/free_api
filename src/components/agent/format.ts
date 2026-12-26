@@ -584,7 +584,7 @@ export function resolveMarkdownMediaSource(href: string): string {
     return href;
 }
 
-export function renderMarkdown(content: string, { cache = true }: { cache?: boolean } = {}): string {
+export function renderMarkdown(content: string, { cache = true, streaming = false }: { cache?: boolean; streaming?: boolean } = {}): string {
     if (!content) return "";
     const cacheable = cache && content.length <= MAX_CACHEABLE_LENGTH;
     const cached = cacheable ? markdownCache.get(content) : undefined;
@@ -652,7 +652,9 @@ export function renderMarkdown(content: string, { cache = true }: { cache?: bool
             try {
                 highlighted = validLang
                     ? hljs.highlight(text, { language: validLang, ignoreIllegals: true }).value
-                    : hljs.highlightAuto(text).value;
+                    : streaming
+                        ? text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+                        : hljs.highlightAuto(text).value;
             } catch {
                 highlighted = text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
             }

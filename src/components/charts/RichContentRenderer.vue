@@ -4,7 +4,7 @@
       <div
         v-if="block.type === 'markdown'"
         class="markdown-segment markdown-content"
-        v-html="getBlockHtml(block, idx)"
+        v-markdown-segment="getSegmentPayload(block, idx)"
       ></div>
       <MarkdownImageGallery
         v-else-if="block.type === 'images'"
@@ -30,7 +30,7 @@ const sanitizeCache = new Map<string, string>();
 const MAX_SANITIZE_CACHE = 800;
 const MAX_SANITIZE_LENGTH = 60000;
 
-function renderSegmentMarkdown(segment: string, cache: boolean): string {
+function renderSegmentMarkdown(segment: string, cache: boolean, streaming = false): string {
   const cacheable = cache && segment.length <= MAX_SANITIZE_LENGTH;
   const cached = cacheable ? sanitizeCache.get(segment) : undefined;
   if (cached !== undefined) {
@@ -38,7 +38,7 @@ function renderSegmentMarkdown(segment: string, cache: boolean): string {
     sanitizeCache.set(segment, cached);
     return cached;
   }
-  const sanitized = DOMPurify.sanitize(renderMarkdown(segment, { cache }), {
+  const sanitized = DOMPurify.sanitize(renderMarkdown(segment, { cache, streaming }), {
     FORBID_TAGS: ["form", "iframe", "object", "embed", "script", "style"],
     USE_PROFILES: { html: true, svg: true, mathMl: true },
   });
@@ -70,6 +70,7 @@ import { getSelectionIn } from "../../utils/selection";
 import { resolvePreviewImages } from "./previewImages";
 import MarkdownImageGallery from './MarkdownImageGallery.vue';
 import { standaloneImages, type MarkdownImage } from './markdownImages';
+import { patchMarkdownSegment, type MarkdownSegmentPayload } from "./streamingMarkdown";
 
 const EChartsBlock = defineAsyncComponent(() => import("./EChartsBlock.vue"));
 const MermaidBlock = defineAsyncComponent(() => import("./MermaidBlock.vue"));
@@ -78,6 +79,9 @@ interface ContentBlock {
   type: "markdown" | "echarts" | "mermaid" | "images";
   content: string;
   html?: string;
+  chunks?: string[];
+  tailHtml?: string;
+  hasDefinitions?: boolean;
   images?: MarkdownImage[];
 }
 
@@ -197,22 +201,51 @@ const parsedBlocks = computed<ContentBlock[]>(() => {
   }
 
   if (!tokens || tokens.length === 0) {
-    return [{ type: "markdown", content: text, html: renderSegmentMarkdown(text, !streaming) }];
+    return [
+      streaming
+        ? { type: "markdown", content: text, chunks: [text], hasDefinitions: false, tailHtml: renderSegmentMarkdown(text, false, true) }
+        : { type: "markdown", content: text, chunks: [text], hasDefinitions: false, html: renderSegmentMarkdown(text, true, false) },
+    ];
   }
 
   const blocks: ContentBlock[] = [];
   let accumulatedMarkdown = "";
+  let accumulatedTokens: Array<{ raw: string; type: string }> = [];
 
   function flushMarkdown() {
     const trimmed = accumulatedMarkdown.trim();
     if (trimmed) {
-      blocks.push({
-        type: "markdown",
-        content: trimmed,
-        html: renderSegmentMarkdown(trimmed, !streaming),
-      });
+      const chunks: string[] = [];
+      let hasDefinitions = false;
+      for (const tok of accumulatedTokens) {
+        if (tok.type === "def") hasDefinitions = true;
+        if (tok.type === "space" && chunks.length > 0) {
+          chunks[chunks.length - 1] += tok.raw || "";
+        } else if (tok.raw) {
+          chunks.push(tok.raw);
+        }
+      }
+      if (streaming) {
+        const tailRaw = chunks.length > 0 ? chunks[chunks.length - 1] : trimmed;
+        blocks.push({
+          type: "markdown",
+          content: trimmed,
+          chunks,
+          hasDefinitions,
+          tailHtml: renderSegmentMarkdown(tailRaw, false, true),
+        });
+      } else {
+        blocks.push({
+          type: "markdown",
+          content: trimmed,
+          chunks,
+          hasDefinitions,
+          html: renderSegmentMarkdown(trimmed, true, false),
+        });
+      }
     }
     accumulatedMarkdown = "";
+    accumulatedTokens = [];
   }
 
   for (let i = 0; i < tokens.length; i++) {
@@ -263,72 +296,18 @@ const parsedBlocks = computed<ContentBlock[]>(() => {
 
     // 其余普通 token 保持原始文本拼装到 markdown 渲染段中
     accumulatedMarkdown += token.raw || "";
+    accumulatedTokens.push({ raw: token.raw || "", type: token.type || "" });
   }
 
   flushMarkdown();
-  return blocks.length ? blocks : [{ type: "markdown", content: text, html: renderSegmentMarkdown(text, !streaming) }];
+  return blocks.length
+    ? blocks
+    : [
+        streaming
+          ? { type: "markdown", content: text, chunks: [text], hasDefinitions: false, tailHtml: renderSegmentMarkdown(text, false, true) }
+          : { type: "markdown", content: text, chunks: [text], hasDefinitions: false, html: renderSegmentMarkdown(text, true, false) },
+      ];
 });
-
-function decorateStreamingTail(html: string): string {
-  if (!html || typeof window === "undefined" || !window.DOMParser) return html;
-  if (typeof document !== "undefined" && document.hidden) return html;
-  try {
-    const parser = new DOMParser();
-    const doc = parser.parseFromString(html, "text/html");
-
-    const walker = doc.createTreeWalker(doc.body, NodeFilter.SHOW_TEXT);
-    let lastTextNode: Text | null = null;
-    while (walker.nextNode()) {
-      const node = walker.currentNode as Text;
-      if (node.textContent && node.textContent.trim().length > 0) {
-        lastTextNode = node;
-      }
-    }
-
-    if (!lastTextNode || !lastTextNode.textContent) {
-      return html;
-    }
-
-    const fullText = lastTextNode.textContent;
-    const trimmed = fullText.trimEnd();
-    const trailingSpaces = fullText.slice(trimmed.length);
-
-    // 末尾字符呈现纯透明度渐显阶梯（0.92 -> 0.14）：
-    // 上一句完全凝实，新字平滑浮现；仅用纯 opacity 避免 WebKit/Wayland 下 blur 滤镜软光栅化开销
-    const opacities = [0.92, 0.80, 0.66, 0.52, 0.38, 0.25, 0.14];
-    const tailCount = Math.min(opacities.length, trimmed.length);
-    if (tailCount <= 0) return html;
-
-    const activeOpacities = opacities.slice(opacities.length - tailCount);
-    const prefix = trimmed.slice(0, trimmed.length - tailCount);
-    const tailChars = Array.from(trimmed.slice(trimmed.length - tailCount));
-
-    const parent = lastTextNode.parentNode;
-    if (!parent) return html;
-
-    const frag = doc.createDocumentFragment();
-    if (prefix) {
-      frag.appendChild(doc.createTextNode(prefix));
-    }
-
-    for (let i = 0; i < tailChars.length; i++) {
-      const span = doc.createElement("span");
-      span.className = "stream-tail-fade";
-      span.style.opacity = String(activeOpacities[i]);
-      span.textContent = tailChars[i];
-      frag.appendChild(span);
-    }
-
-    if (trailingSpaces) {
-      frag.appendChild(doc.createTextNode(trailingSpaces));
-    }
-
-    parent.replaceChild(frag, lastTextNode);
-    return doc.body.innerHTML;
-  } catch {
-    return html;
-  }
-}
 
 // Keep temporary URLs out of both shared Markdown caches. Normal chat and
 // streaming previews have no artifact id and keep the existing rendering path.
@@ -341,14 +320,37 @@ watch(() => props.artifactId ? { id: props.artifactId, blocks: parsedBlocks.valu
   }, { immediate: true, flush: "sync" });
 const displayBlocks = computed(() => resolvedBlocks.value ?? parsedBlocks.value);
 
-function getBlockHtml(block: ContentBlock, idx: number): string {
+const renderSettledChunk = (raw: string) => renderSegmentMarkdown(raw, false, false);
+
+function getSegmentPayload(block: ContentBlock, idx: number): MarkdownSegmentPayload {
   const { streaming } = renderState.value;
-  const baseHtml = block.html ?? renderSegmentMarkdown(block.content, !streaming);
-  if (!streaming || idx !== parsedBlocks.value.length - 1) {
-    return baseHtml;
+  if (streaming && idx === displayBlocks.value.length - 1 && !props.artifactId) {
+    return {
+      streaming: true,
+      html: block.html,
+      chunks: block.chunks,
+      tailHtml: block.tailHtml,
+      hasDefinitions: block.hasDefinitions,
+      renderSettledChunk,
+    };
   }
-  return decorateStreamingTail(baseHtml);
+  return {
+    streaming: false,
+    html: block.html ?? renderSegmentMarkdown(block.content, !streaming, false),
+    chunks: block.chunks,
+    hasDefinitions: block.hasDefinitions,
+    renderSettledChunk,
+  };
 }
+
+const vMarkdownSegment = {
+  created(el: HTMLElement, binding: { value: MarkdownSegmentPayload }) {
+    if (typeof el.appendChild === "function") patchMarkdownSegment(el, binding.value);
+  },
+  beforeUpdate(el: HTMLElement, binding: { value: MarkdownSegmentPayload }) {
+    if (typeof el.appendChild === "function") patchMarkdownSegment(el, binding.value);
+  },
+};
 </script>
 
 <style scoped>
@@ -378,51 +380,10 @@ function getBlockHtml(block: ContentBlock, idx: number): string {
   font-weight: 600;
 }
 
-/* 🌟 类似 ChatGPT 的自然平滑流式渐入微动效（极快但有丝滑渐显质感） */
-@keyframes chatgpt-stream-fade-in {
-  0% {
-    opacity: 0;
-    transform: translateY(3px);
-  }
-  100% {
-    opacity: 1;
-    transform: translateY(0);
-  }
-}
-
-.markdown-segment :deep(p),
-.markdown-segment :deep(li),
-.markdown-segment :deep(pre),
-.markdown-segment :deep(blockquote),
-.markdown-segment :deep(table),
-.markdown-segment :deep(h1),
-.markdown-segment :deep(h2),
-.markdown-segment :deep(h3),
-.markdown-segment :deep(h4) {
-  animation: chatgpt-stream-fade-in 0.16s cubic-bezier(0.16, 1, 0.3, 1);
-}
-
-/* 真流式期间：每个 chunk 都整体重建 innerHTML，若保留逐元素入场动画
-   所有元素会反复重放 = 全文闪烁。改为关掉块级动画 +
-   给最后一个 markdown 段挂"底部渐显遮罩"——新流入的文字落在
-   半透明区、随内容生长逐渐凝实，形成"字从淡到浓浮出来"的流动感 */
-.rich-content-stream.is-live-streaming .markdown-segment :deep(p),
-.rich-content-stream.is-live-streaming .markdown-segment :deep(li),
-.rich-content-stream.is-live-streaming .markdown-segment :deep(pre),
-.rich-content-stream.is-live-streaming .markdown-segment :deep(blockquote),
-.rich-content-stream.is-live-streaming .markdown-segment :deep(table),
-.rich-content-stream.is-live-streaming .markdown-segment :deep(h1),
-.rich-content-stream.is-live-streaming .markdown-segment :deep(h2),
-.rich-content-stream.is-live-streaming .markdown-segment :deep(h3),
-.rich-content-stream.is-live-streaming .markdown-segment :deep(h4) {
-  animation: none !important;
-}
-
-/* 🌟 新流入文字纯透明度过渡：无颜色渐变，文字颜色天然继承，上一句完全凝实，末端纯透明度 100% -> 0% 阶梯 */
+/* 🌟 新流入文字纯透明度阶梯：无颜色渐变，文字颜色天然继承，避免流结束时全文闪烁 */
 .markdown-segment :deep(.stream-tail-fade) {
   display: inline !important;
   color: inherit !important;
-  transition: opacity 0.12s linear;
 }
 
 /* 标题样式：拉开上下段落呼吸感与层级区分 */

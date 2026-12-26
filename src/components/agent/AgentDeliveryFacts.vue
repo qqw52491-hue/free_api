@@ -113,9 +113,13 @@ summary, button { display: flex; gap: 6px 14px; align-items: center; cursor: poi
 summary { flex-wrap: wrap; list-style: none; }
 summary::-webkit-details-marker { display: none; }
 summary:hover, button:hover { background: #8881; }
-.arrow { margin-left: auto; font-size: 18px; line-height: 1; }
+.arrow { margin-left: auto; font-size: 18px; line-height: 1; transition: transform var(--motion-normal, 180ms) var(--motion-ease, cubic-bezier(.2, .8, .2, 1)); }
 [open] .arrow { transform: rotate(90deg); }
 .body { padding: 0 12px 12px; overflow-wrap: anywhere; white-space: pre-wrap; }
+@media (prefers-reduced-motion: no-preference) {
+    .body { animation: delivery-fade var(--motion-normal, 180ms) var(--motion-ease, cubic-bezier(.2, .8, .2, 1)); }
+}
+@keyframes delivery-fade { from { opacity: 0; } to { opacity: 1; } }
 .body strong { display: block; margin: 10px 0 3px; }
 .rows { max-height: 252px; overflow: auto; }
 button { width: 100%; font: inherit; color: inherit; border: 0; background: none; padding: 6px 0; text-align: left; }

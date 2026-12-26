@@ -841,7 +841,9 @@
     border: 1px solid rgba(var(--theme-foreground-rgb), 0.08);
     background: rgba(var(--theme-foreground-rgb), 0.02);
     box-sizing: border-box;
-    transition: all 0.2s cubic-bezier(0.16, 1, 0.3, 1);
+    transition: border-color var(--motion-normal, 180ms) var(--motion-ease, cubic-bezier(.2, .8, .2, 1)),
+                background-color var(--motion-normal, 180ms) var(--motion-ease, cubic-bezier(.2, .8, .2, 1)),
+                box-shadow var(--motion-normal, 180ms) var(--motion-ease, cubic-bezier(.2, .8, .2, 1));
 }
 
 .plan-node + .plan-node {
@@ -908,7 +910,9 @@
     font-weight: 500;
     cursor: pointer;
     line-height: 1.2;
-    transition: all 0.15s cubic-bezier(0.16, 1, 0.3, 1);
+    transition: background-color var(--motion-quick, 120ms) var(--motion-ease, cubic-bezier(.2, .8, .2, 1)),
+                color var(--motion-quick, 120ms) var(--motion-ease, cubic-bezier(.2, .8, .2, 1)),
+                box-shadow var(--motion-quick, 120ms) var(--motion-ease, cubic-bezier(.2, .8, .2, 1));
 }
 
 .stream-view-toggle .toggle-btn:hover {
@@ -1097,20 +1101,8 @@
 }
 
 .plan-children-wrapper {
-    display: grid;
-    grid-template-rows: 0fr;
-    opacity: 0;
-    transform: translateY(-4px);
-    transition: grid-template-rows 0.35s cubic-bezier(0.16, 1, 0.3, 1), 
-                opacity 0.28s cubic-bezier(0.16, 1, 0.3, 1), 
-                transform 0.35s cubic-bezier(0.16, 1, 0.3, 1);
-    will-change: grid-template-rows, opacity, transform;
-}
-
-.plan-children-wrapper.expanded {
-    grid-template-rows: 1fr;
-    opacity: 1;
-    transform: translateY(0);
+    display: block;
+    min-width: 0;
 }
 
 .plan-children-inner {
@@ -1167,7 +1159,10 @@
     backdrop-filter: blur(8px);
     cursor: pointer;
     z-index: 10;
-    transition: all 0.2s ease;
+    transition: background-color var(--motion-quick, 120ms) ease,
+                border-color var(--motion-quick, 120ms) ease,
+                color var(--motion-quick, 120ms) ease,
+                transform var(--motion-quick, 120ms) var(--motion-ease, cubic-bezier(.2, .8, .2, 1));
     margin: 4px auto 2px auto;
 }
 
@@ -1244,7 +1239,6 @@
     gap: 2px;
     padding: 0;
     width: 100%;
-    transition: max-height 0.25s cubic-bezier(0.16, 1, 0.3, 1);
 }
 
 /* 溢出折叠渐变遮罩 (具体步骤多了隐藏，约 4-5 项单行步骤，其余平滑渐隐) */
@@ -1273,7 +1267,10 @@
     color: var(--theme-status-info, #94a3b8);
     cursor: pointer;
     box-shadow: var(--theme-shadow, 0 2px 8px rgba(0, 0, 0, 0.35));
-    transition: all 0.15s ease;
+    transition: background-color var(--motion-quick, 120ms) ease,
+                color var(--motion-quick, 120ms) ease,
+                border-color var(--motion-quick, 120ms) ease,
+                transform var(--motion-quick, 120ms) var(--motion-ease, cubic-bezier(.2, .8, .2, 1));
     z-index: 5;
 }
 
@@ -1794,7 +1791,9 @@
     border-radius: 4px;
     padding: 1px 6px;
     cursor: pointer;
-    transition: all 0.15s ease;
+    transition: color var(--motion-quick, 120ms) ease,
+                background-color var(--motion-quick, 120ms) ease,
+                border-color var(--motion-quick, 120ms) ease;
 }
 
 .action-group-toggle-btn:hover {
@@ -2045,7 +2044,9 @@
     font-size: 10.5px;
     cursor: pointer;
     flex-shrink: 0;
-    transition: all 0.15s cubic-bezier(0.16, 1, 0.3, 1);
+    transition: color var(--motion-quick, 120ms) var(--motion-ease, cubic-bezier(.2, .8, .2, 1)),
+                background-color var(--motion-quick, 120ms) var(--motion-ease, cubic-bezier(.2, .8, .2, 1)),
+                border-color var(--motion-quick, 120ms) var(--motion-ease, cubic-bezier(.2, .8, .2, 1));
     user-select: none;
 }
 
@@ -2056,7 +2057,7 @@
 }
 
 .thought-expand-btn svg {
-    transition: transform 0.2s cubic-bezier(0.16, 1, 0.3, 1);
+    transition: transform var(--motion-normal, 180ms) var(--motion-ease, cubic-bezier(.2, .8, .2, 1));
 }
 
 .thought-expand-btn svg.rotate-180 {
@@ -2109,30 +2110,14 @@
     padding-right: 6px;
 }
 
-/* 展开折叠动效 */
-.thought-accordion-enter-active,
-.thought-accordion-leave-active {
-    transition: all 0.22s cubic-bezier(0.16, 1, 0.3, 1);
-    max-height: 360px;
-    opacity: 1;
-    overflow: hidden;
-}
-
-.thought-accordion-enter-from,
-.thought-accordion-leave-to {
-    max-height: 0;
-    opacity: 0;
-    margin-top: 0;
-    padding-top: 0;
-    padding-bottom: 0;
-    overflow: hidden;
-}
-
 .goal-node {
     margin: 0;
     display: flex;
     flex-direction: column;
-    animation: step-appear 0.25s cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.plan-node.is-active-plan .goal-node {
+    animation: step-appear 0.2s var(--motion-ease, cubic-bezier(.2, .8, .2, 1));
 }
 
 @keyframes step-appear {
@@ -2599,19 +2584,6 @@ button.root-row {
     50% { opacity: 0.3; }
 }
 
-.live-term-collapse-enter-active,
-.live-term-collapse-leave-active {
-    transition: max-height 0.26s ease, opacity 0.26s ease, margin-top 0.26s ease;
-    max-height: 170px;
-}
-
-.live-term-collapse-enter-from,
-.live-term-collapse-leave-to {
-    max-height: 0;
-    opacity: 0;
-    margin-top: 0;
-}
-
 .active-thought-initial {
     display: flex;
     align-items: center;
@@ -2621,7 +2593,7 @@ button.root-row {
     color: var(--theme-status-info, #93c5fd);
 }
 
-/* 交付物与总结 (支持流光与渐进式流式输出) */
+/* 交付物与总结 (增量块级渐显，避免整块重播淡入闪烁) */
 .final-response {
     position: relative;
     width: 100%;
@@ -2629,7 +2601,8 @@ button.root-row {
     padding: 6px 0 16px;
     border: 0;
     background: transparent;
-    transition: all 0.25s ease;
+    transition: opacity var(--motion-normal, 180ms) var(--motion-ease, cubic-bezier(.2, .8, .2, 1)),
+                background-color var(--motion-normal, 180ms) ease;
 }
 /* 正在输出时的流式容器（无需光标与横条，末尾文字自然流动浮现） */
 .summary-rich.is-streaming-text {
@@ -2648,22 +2621,6 @@ button.root-row {
 
 .skip-text-reveal:hover {
     color: var(--theme-text-primary, #e4e4e7);
-}
-
-/* 最终回复的文本整体渐进浮现动效 */
-.final-response .summary-rich {
-    animation: textProgressiveFadeIn 0.35s cubic-bezier(0.16, 1, 0.3, 1) forwards;
-}
-
-@keyframes textProgressiveFadeIn {
-    from {
-        opacity: 0.85;
-        transform: translateY(2px);
-    }
-    to {
-        opacity: 1;
-        transform: translateY(0);
-    }
 }
 
 /* 徽标微呼吸脉冲点 */
@@ -3227,11 +3184,12 @@ button.root-row {
     -webkit-mask-image: linear-gradient(to right, transparent 0, #000 18px, #000 100%);
 }
 
-/* 🌟 垂直翻牌 / 上下翻转 Ticker 动效 (Flip-up Ticker Transition) */
+/* 🌟 垂直翻牌 / 上下翻转 Ticker 动效 (Flip-up Ticker Transition，仅用 transform/opacity 保持合成层丝滑) */
 .ticker-flip-enter-active,
 .ticker-flip-leave-active {
-    transition: transform 0.32s cubic-bezier(0.16, 1, 0.3, 1), opacity 0.32s cubic-bezier(0.16, 1, 0.3, 1), filter 0.32s cubic-bezier(0.16, 1, 0.3, 1);
-    will-change: transform, opacity, filter;
+    transition: transform 200ms var(--motion-ease, cubic-bezier(.2, .8, .2, 1)),
+                opacity 200ms var(--motion-ease, cubic-bezier(.2, .8, .2, 1));
+    will-change: transform, opacity;
 }
 
 .ticker-flip-leave-active {
@@ -3246,8 +3204,7 @@ button.root-row {
 
 .ticker-flip-enter-from {
     opacity: 0;
-    transform: translateY(100%);
-    filter: blur(2.5px);
+    transform: translateY(65%);
 }
 
 .ticker-flip-enter-to {
@@ -3262,8 +3219,7 @@ button.root-row {
 
 .ticker-flip-leave-to {
     opacity: 0;
-    transform: translateY(-100%);
-    filter: blur(2.5px);
+    transform: translateY(-65%);
 }
 
 .running-preview-line .preview-think-tag {
@@ -4075,7 +4031,6 @@ article:hover .msg-header-actions .msg-fork-btn:disabled {
     color: var(--theme-status-info, #94a3b8);
     font-size: 12.5px;
     line-height: 1.5;
-    animation: fadeIn 0.2s ease;
 }
 
 .completion-pending-tag {
@@ -4102,4 +4057,41 @@ article:hover .msg-header-actions .msg-fork-btn:disabled {
     color: var(--theme-text-primary, #cbd5e1);
     font-size: 12px;
     letter-spacing: 0.1px;
+}
+
+.float-pill-enter-active,
+.float-pill-leave-active {
+    transition: opacity var(--motion-normal, 180ms) var(--motion-ease, cubic-bezier(.2, .8, .2, 1)),
+                transform var(--motion-normal, 180ms) var(--motion-ease, cubic-bezier(.2, .8, .2, 1));
+}
+.float-pill-enter-from,
+.float-pill-leave-to {
+    opacity: 0;
+    transform: translateY(-4px) scale(0.96);
+}
+
+.status-banner-enter-active {
+    transition: opacity var(--motion-normal, 180ms) var(--motion-ease, cubic-bezier(.2, .8, .2, 1)),
+                transform var(--motion-normal, 180ms) var(--motion-ease, cubic-bezier(.2, .8, .2, 1));
+}
+.status-banner-enter-from {
+    opacity: 0;
+    transform: translateY(4px);
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .ticker-flip-enter-active,
+    .ticker-flip-leave-active,
+    .float-pill-enter-active,
+    .float-pill-leave-active,
+    .status-banner-enter-active {
+        transition: none !important;
+    }
+    .line-step-switch,
+    .badge-step-switch,
+    .icon-anim-switch,
+    .plan-node.is-active-plan .goal-node,
+    .text-shimmer-flow {
+        animation: none !important;
+    }
 }

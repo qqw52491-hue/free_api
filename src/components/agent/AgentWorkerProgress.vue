@@ -40,6 +40,7 @@
             </button>
         </div>
         <p v-if="stopError" class="review-stop-error" role="alert">{{ stopError }}</p>
+        <Transition :css="false" v-bind="smoothCollapseHooks">
         <div v-if="expanded && review" class="review-live-body">
             <div v-if="!review.childRunId" class="review-stats-grid" aria-label="实际请求与取证统计">
                 <span class="stat-chip">
@@ -106,6 +107,8 @@
                 </div>
             </details>
         </div>
+        </Transition>
+        <Transition :css="false" v-bind="smoothCollapseHooks">
         <div v-if="expanded && worker" class="review-live-body worker-live-body">
             <div v-if="worker.steps?.length || workerModel || visibleWorkerTool" class="review-stats-grid" aria-label="已上报的子任务步骤">
                 <span v-if="worker.steps?.length" class="stat-chip">
@@ -160,6 +163,7 @@
                 </div>
             </details>
         </div>
+        </Transition>
     </article>
 </template>
 
@@ -172,6 +176,7 @@ import { isReviewTerminal, type ReviewProgressItem } from './reviewProgress';
 import { reviewDiagnosis, reviewStatusLabel } from './reviewDiagnostics';
 import { stopReviewKey } from './reviewCancellation';
 import { executionModelId, useExecutionModelLabel, workerModelReferences } from './executionModelDisplay';
+import { smoothCollapseHooks } from './smoothCollapse';
 const props = withDefaults(defineProps<{ worker?: AgentWorkerItem; review?: ReviewProgressItem; isRunning?: boolean }>(), { isRunning: false });
 defineEmits<{ inspect: [] }>();
 const stopReview = inject(stopReviewKey, null);
@@ -365,7 +370,9 @@ button {
     text-overflow: ellipsis;
     white-space: nowrap;
     border-radius: 4px;
-    transition: all 0.15s ease;
+    transition: background-color var(--motion-quick, 120ms) ease,
+                border-color var(--motion-quick, 120ms) ease,
+                color var(--motion-quick, 120ms) ease;
 }
 
 .worker-identity:hover {
@@ -459,7 +466,9 @@ button {
     color: var(--theme-status-info, #94a3b8);
     font-size: 10.5px;
     border-radius: 3px;
-    transition: all 0.12s ease;
+    transition: background-color var(--motion-quick, 120ms) ease,
+                border-color var(--motion-quick, 120ms) ease,
+                color var(--motion-quick, 120ms) ease;
 }
 
 .worker-thought-toggle:hover {

@@ -741,25 +741,35 @@ export function useAgentSession(sessionId: string, options?: UseAgentSessionOpti
     let unlisteners: UnlistenFn[] = [];
     let listenerGeneration = 0;
     let streamDisplayTimer: ReturnType<typeof setTimeout> | null = null;
+    let streamDisplayRaf: number | null = null;
     let pendingThought: string | undefined;
 
     function clearStreamDisplay() {
         if (streamDisplayTimer !== null) clearTimeout(streamDisplayTimer);
+        if (streamDisplayRaf !== null && typeof cancelAnimationFrame === "function") cancelAnimationFrame(streamDisplayRaf);
         streamDisplayTimer = null;
+        streamDisplayRaf = null;
         pendingThought = undefined;
     }
 
     function flushStreamDisplay() {
         if (streamDisplayTimer !== null) clearTimeout(streamDisplayTimer);
+        if (streamDisplayRaf !== null && typeof cancelAnimationFrame === "function") cancelAnimationFrame(streamDisplayRaf);
         streamDisplayTimer = null;
+        streamDisplayRaf = null;
         if (pendingThought !== undefined) thought.value = pendingThought;
         pendingThought = undefined;
     }
 
     function queueThoughtDisplay(text: string) {
-        // 合并思考显示赋值，不合并步骤或控制事件。
+        // 合并思考显示赋值，不合并步骤或控制事件；前台对齐刷新帧，后台回退定时器。
         pendingThought = text;
-        if (streamDisplayTimer === null) streamDisplayTimer = setTimeout(flushStreamDisplay, 32);
+        if (streamDisplayTimer !== null || streamDisplayRaf !== null) return;
+        if (typeof requestAnimationFrame === "function" && (typeof document === "undefined" || !document.hidden)) {
+            streamDisplayRaf = requestAnimationFrame(flushStreamDisplay);
+        } else {
+            streamDisplayTimer = setTimeout(flushStreamDisplay, 32);
+        }
     }
     let logSequence = 0;
     let runGeneration = 0;

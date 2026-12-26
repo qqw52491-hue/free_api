@@ -49,8 +49,13 @@ summary { display: flex; align-items: center; gap: 5px; width: fit-content; curs
 summary::-webkit-details-marker { display: none; }
 summary:hover { color: inherit; }
 summary span, .sources { font-size: var(--agent-caption, 12px); color: var(--theme-text-muted, #999); }
+summary svg { transition: transform var(--motion-normal, 180ms) var(--motion-ease, cubic-bezier(.2, .8, .2, 1)); }
 [open] svg { transform: rotate(90deg); }
 .evidence-list { margin: 6px 0 2px 6px; padding-left: 14px; border-left: 2px solid var(--theme-border, #8884); overflow-wrap: anywhere; }
+@media (prefers-reduced-motion: no-preference) {
+    .evidence-list { animation: evidence-fade var(--motion-normal, 180ms) var(--motion-ease, cubic-bezier(.2, .8, .2, 1)); }
+}
+@keyframes evidence-fade { from { opacity: 0; } to { opacity: 1; } }
 .evidence-item + .evidence-item { margin-top: 12px; }
 strong { font-weight: 600; }
 .evidence-detail { white-space: pre-wrap; opacity: .88; }

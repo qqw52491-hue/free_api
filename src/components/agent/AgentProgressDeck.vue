@@ -1,53 +1,30 @@
 <template>
     <transition name="deck-slide">
         <div v-if="shouldShow" class="agent-progress-deck" @click.stop>
-            <!-- 🌟 折叠态 (Image 2: 5 files +42 -12 >) -->
-            <div
-                v-if="!isExpanded"
-                class="deck-collapsed-pill"
-                role="button"
-                tabindex="0"
-                title="点击查看修改文件列表"
-                @click.stop="toggleExpanded"
-                @keydown.enter="toggleExpanded"
-            >
-                <span class="collapsed-count">
-                    {{ allModifiedFiles.length }} {{ allModifiedFiles.length === 1 ? 'file' : 'files' }}
-                </span>
-                <span v-if="totalAdditions > 0" class="stat-add">+{{ totalAdditions }}</span>
-                <span v-if="totalDeletions > 0" class="stat-del">-{{ totalDeletions }}</span>
-                <svg
-                    class="chevron-right-icon"
-                    viewBox="0 0 24 24"
-                    width="12"
-                    height="12"
-                    fill="none"
-                    stroke="currentColor"
-                    stroke-width="2.2"
-                    stroke-linecap="round"
-                    stroke-linejoin="round"
-                >
-                    <polyline points="9 18 15 12 9 6" />
-                </svg>
-            </div>
-
-            <!-- 🌟 展开态 (Image 3: 5 files with changes v ... View all) -->
-            <div v-else class="deck-expanded-panel">
-                <!-- 顶栏标题与 View all -->
-                <div class="panel-header">
+            <div class="deck-expanded-panel">
+                <div class="panel-header" :class="{ 'is-collapsed': !isExpanded }">
                     <div
                         class="header-toggle"
                         role="button"
                         tabindex="0"
-                        title="点击收起文件列表"
+                        :aria-expanded="isExpanded"
+                        :title="isExpanded ? '点击收起文件列表' : '点击查看修改文件列表'"
                         @click.stop="toggleExpanded"
                         @keydown.enter="toggleExpanded"
                     >
-                        <span class="header-title">
+                        <span v-if="!isExpanded" class="collapsed-count">
+                            {{ allModifiedFiles.length }} {{ allModifiedFiles.length === 1 ? 'file' : 'files' }}
+                        </span>
+                        <span v-else class="header-title">
                             {{ allModifiedFiles.length }} {{ allModifiedFiles.length === 1 ? 'file' : 'files' }} with changes
                         </span>
+                        <template v-if="!isExpanded">
+                            <span v-if="totalAdditions > 0" class="stat-add">+{{ totalAdditions }}</span>
+                            <span v-if="totalDeletions > 0" class="stat-del">-{{ totalDeletions }}</span>
+                        </template>
                         <svg
-                            class="chevron-down-icon"
+                            class="chevron-right-icon"
+                            :class="{ 'is-open': isExpanded }"
                             viewBox="0 0 24 24"
                             width="12"
                             height="12"
@@ -57,11 +34,12 @@
                             stroke-linecap="round"
                             stroke-linejoin="round"
                         >
-                            <polyline points="6 9 12 15 18 9" />
+                            <polyline points="9 18 15 12 9 6" />
                         </svg>
                     </div>
 
                     <button
+                        v-if="isExpanded"
                         type="button"
                         class="view-all-btn"
                         title="在右侧打开全部代码变更对比"
@@ -72,7 +50,8 @@
                 </div>
 
                 <!-- 文件改动清单 -->
-                <div class="panel-file-list">
+                <Transition :css="false" v-bind="smoothCollapseHooks">
+                <div v-if="isExpanded" class="panel-file-list">
                     <div
                         v-for="file in allModifiedFiles"
                         :key="file.path || file.fileName"
@@ -104,6 +83,7 @@
                         </span>
                     </div>
                 </div>
+                </Transition>
             </div>
         </div>
     </transition>
@@ -114,6 +94,7 @@ import { computed, ref } from 'vue';
 import type { AgentStepItem, AgentTokenUsage, FileChangeChip, FileDiffPayload } from './types';
 import { diffPayloadFromChip, parseStepFileChanges, aggregateFileChips } from './diffUtils';
 import FileIcon from './FileIcon.vue';
+import { smoothCollapseHooks } from './smoothCollapse';
 
 const props = withDefaults(
     defineProps<{
@@ -262,12 +243,21 @@ function handleViewAll() {
     align-items: center;
     justify-content: center;
     margin-left: 1px;
-    transition: transform 0.15s ease, color 0.15s ease;
+    transition: transform var(--motion-normal, 180ms) var(--motion-ease, cubic-bezier(.2, .8, .2, 1)),
+                color var(--motion-quick, 120ms) ease;
 }
 
-.deck-collapsed-pill:hover .chevron-right-icon {
+.chevron-right-icon.is-open {
+    transform: rotate(90deg);
+}
+
+.header-toggle:hover .chevron-right-icon:not(.is-open) {
     color: var(--theme-text-primary, #d4d4d8);
     transform: translateX(1px);
+}
+
+.header-toggle:hover .chevron-right-icon.is-open {
+    color: var(--theme-text-primary, #d4d4d8);
 }
 
 /* 🌟 展开态 (Image 3: 5 files with changes v ... View all) */
@@ -289,10 +279,14 @@ function handleViewAll() {
     padding: 0 2px;
 }
 
+.panel-header.is-collapsed {
+    margin-bottom: 0;
+}
+
 .header-toggle {
     display: inline-flex;
     align-items: center;
-    gap: 5px;
+    gap: 6px;
     cursor: pointer;
     user-select: none;
     color: var(--theme-text-secondary, #9ca3af);

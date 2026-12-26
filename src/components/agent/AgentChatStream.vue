@@ -21,7 +21,9 @@
                     <span class="toggle-text">⚡ 全量</span>
                 </button>
             </div>
-            <button v-if="!followLiveTail" type="button" class="follow-latest" @click="resumeLiveFollow">{{ isRunning ? "跟随最新输出" : "跳到最新消息" }}</button>
+            <Transition name="float-pill">
+                <button v-if="!followLiveTail" type="button" class="follow-latest" @click="resumeLiveFollow">{{ isRunning ? "跟随最新输出" : "跳到最新消息" }}</button>
+            </Transition>
         </div>
         <AgentQuestionNav v-if="!workerPosition" :marks="questionMarks" :active-id="activeQuestionId" @select="jumpToQuestion" />
     <div ref="streamElement" class="process-tree" data-preview-viewport :class="{ 'is-running': isRunning, 'is-following-tail': followLiveTail }" aria-label="Agent 分层执行过程" @scroll.passive="onStreamScroll">
@@ -346,6 +348,7 @@
                             <!-- 随步骤展示开场和关键进展 -->
                             <RichContentRenderer
                                 v-if="item.type === 'narrative'"
+                                v-live-entry="entry.id"
                                 class="ambient-narrative"
                                 :content="item.text || ''"
                                 :compact-html="true"
@@ -614,7 +617,7 @@
                             </div>
 
                             <!-- 命令输出：执行中自动展开实时输出，结束后自动收起；可用箭头手动展开/收起 -->
-                            <Transition name="live-term-collapse">
+                            <Transition :css="false" v-bind="smoothCollapseHooks">
                                 <div
                                     v-if="hasAmbientTerm(item.step, item.action) && isAmbientTermOpen(item.step)"
                                     class="live-term-box ambient-term-box"
@@ -655,6 +658,7 @@
                                         <time class="ambient-text-time">{{ formatClock(item.timestamp) }}</time>
                                     </div>
                                 </div>
+                                <Transition :css="false" v-bind="smoothCollapseHooks">
                                 <div v-if="expandedRepeatGroupIds.has(item.id)" class="ambient-action-group-list">
                                     <button
                                         v-for="subStep in item.steps"
@@ -677,6 +681,7 @@
                                         <time class="ambient-text-time mini">{{ formatClock(subStep.timestamp) }}</time>
                                     </button>
                                 </div>
+                                </Transition>
                             </div>
                         </template>
 
@@ -688,7 +693,7 @@
                             type="button"
                             class="ambient-stream-expand-btn"
                             :title="isAmbientStreamExpanded(entry.id) ? '收起具体步骤' : `展开全部 (${getAmbientStepCount(entry)} 项步骤)`"
-                            @click.stop="toggleAmbientStreamExpand(entry.id)"
+                            @click.stop="toggleAmbientStreamExpand(entry.id, $event)"
                         >
                             <svg viewBox="0 0 24 24" class="chevron-mini-icon" :class="{ 'is-flipped': isAmbientStreamExpanded(entry.id) }">
                                 <path d="m6 9 6 6 6-6" />
@@ -740,7 +745,7 @@
                                     </svg>
                                 </button>
                             </div>
-                            <Transition name="thought-accordion">
+                            <Transition :css="false" v-bind="smoothCollapseHooks">
                                 <div v-if="isLiveThoughtExpanded && getPlanRunningPreview(entry).line3.actionKind === 'think'" class="ambient-live-thought-expanded">
                                     <div class="thought-expanded-header">
                                         <span class="thought-expanded-title">主 Agent · 思考过程</span>
@@ -867,7 +872,7 @@
                             </div>
                         </div>
 
-                        <Transition name="live-term-collapse">
+                        <Transition :css="false" v-bind="smoothCollapseHooks">
                             <div v-if="props.liveShellOutput" class="live-term-box" @click.stop>
                                 <div class="live-term-head">
                                     <span class="live-term-dot" :class="{ done: props.liveShellOutput.done }"></span>
@@ -1005,6 +1010,7 @@
                     </div>
 
                     <div class="plan-children-wrapper" :class="{ expanded: isPlanExpanded(entry) }">
+                        <Transition :css="false" v-bind="smoothCollapseHooks">
                         <div
                             v-if="isPlanExpanded(entry)"
                             class="plan-children-inner"
@@ -1185,11 +1191,13 @@
                                 <span>回到底部 · 跟随最新步骤</span>
                             </button>
                         </div>
+                        </Transition>
                     </div>
                     </template>
                 </article>
                 <article
                     v-else-if="entry.type === 'active-thought'"
+                    v-live-entry="'live-active-thought'"
                     :data-tl="entry.id"
                     :class="[
                         streamViewMode === 'ambient' ? 'ambient-plan-wrapper' : 'plan-node status-running is-active-plan is-collapsed',
@@ -1242,7 +1250,7 @@
                                     </svg>
                                 </button>
                             </div>
-                            <Transition name="thought-accordion">
+                            <Transition :css="false" v-bind="smoothCollapseHooks">
                                 <div v-if="isLiveThoughtExpanded" class="ambient-live-thought-expanded">
                                     <div class="thought-expanded-header">
                                         <span class="thought-expanded-title">实时思考推演</span>
@@ -1398,6 +1406,7 @@
             </template>
             </AgentTimelineSections>
 
+            <Transition name="status-banner">
             <div v-if="completionPending && isRunning && !completionMessage" class="completion-pending-banner" role="status">
                 <span class="completion-pending-tag">
                     <svg class="pending-spinner-svg" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5">
@@ -1408,9 +1417,11 @@
                 </span>
                 <span class="completion-pending-text">正在验收，通过后展示最终答复…</span>
             </div>
+            </Transition>
 
             <slot name="worker-output" />
             <!-- 人工干预/交互选择卡片 (单选/多选/确认/传文件/补充输入) -->
+            <Transition name="status-banner">
             <AgentHumanInterventionCard
                 v-if="isWaitingForHuman"
                 :key="humanWaitKey ?? undefined"
@@ -1420,6 +1431,7 @@
                 :is-sending="isSendingHuman || !humanWaitKey"
                 @submit="(answer, waitKey) => $emit('submit-human', answer, waitKey)"
             />
+            </Transition>
 
             <p v-if="isRunning && !timelineEntries.length && !visibleLegacyMessages.length" class="idle-live"><i></i>{{ stateDescription }}</p>
         </div>
@@ -1472,6 +1484,7 @@ import { historicalWorkerSnapshot, type ChildTaskSnapshot } from "./delegatedTas
 import { getWorkerLiveLine } from "./liveThoughtPreview";
 import { timelineRepeat } from "./timelineRepeats";
 import { deliveryLabel } from "./deliveryDisplay";
+import { animateContainerResize, prefersReducedMotion, smoothCollapseHooks } from "./smoothCollapse";
 
 const attachmentParseCache = new Map<string, { cleanText: string; attachments: ParsedAttachment[] }>();
 let attachmentCacheChars = 0;
@@ -2173,14 +2186,25 @@ function handleActionCardClick(step: AgentStepItem) {
 
 // 🌟 终态交付 Markdown 丝滑流式打字渐显 (Typewriter Stream Reveal)
 const typewriterTexts = reactive<Record<string, string>>({});
+const activeTypewriterId = ref<string | null>(null);
 const typewriterDoneIds = new Set<string>();
 const typewriterSkippedIds = new Set<string>();
 const typewriterAnimFrames = new Map<string, number>();
 const typewriterTargets = new Map<string, string>();
+const typewriterLastTime = new Map<string, number>();
+const typewriterCarry = new Map<string, number>();
+
+function snapCodePointBoundary(text: string, index: number): number {
+    if (index > 0 && index < text.length) {
+        const code = text.charCodeAt(index - 1);
+        if (code >= 0xd800 && code <= 0xdbff) return index + 1;
+    }
+    return index;
+}
 
 function updateSmoothStream(id: string, targetText: string) {
     typewriterTargets.set(id, targetText);
-    if (!props.viewActive || typewriterSkippedIds.has(id)) {
+    if (!props.viewActive || typewriterSkippedIds.has(id) || prefersReducedMotion()) {
         finishTypewriterInstantly(id, targetText);
         return;
     }
@@ -2193,17 +2217,18 @@ function updateSmoothStream(id: string, targetText: string) {
             return;
         }
     }
+    activeTypewriterId.value = id;
     if (typewriterAnimFrames.has(id)) {
         // 已经在运行 tick，目标文本已在 typewriterTargets 更新，tick 每帧会读取最新 target
         return;
     }
 
     if (typewriterTexts[id] === undefined) {
-        typewriterTexts[id] = targetText.slice(0, Math.min(2, targetText.length));
+        typewriterTexts[id] = targetText.slice(0, snapCodePointBoundary(targetText, Math.min(2, targetText.length)));
     }
 
-    function tick() {
-        if (!props.viewActive) {
+    function tick(now: number) {
+        if (!props.viewActive || prefersReducedMotion()) {
             finishTypewriterInstantly(id, typewriterTargets.get(id));
             return;
         }
@@ -2214,25 +2239,25 @@ function updateSmoothStream(id: string, targetText: string) {
         if (remaining <= 0) {
             typewriterTexts[id] = target;
             typewriterAnimFrames.delete(id);
+            typewriterLastTime.delete(id);
+            typewriterCarry.delete(id);
             typewriterDoneIds.add(id);
+            if (activeTypewriterId.value === id) activeTypewriterId.value = null;
             return;
         }
 
-        // 自适应帧级阻尼插值：
-        // 1. 如果缓冲区积压很多（后端网络突发大 chunk），动态平滑提速追赶
-        // 2. 如果积压平缓（普通字句输出），每帧推进 1-2 字（约 60-100 字/秒），如流水自然延展
-        let step = 1;
-        if (remaining > 50) {
-            step = Math.max(3, Math.ceil(remaining / 6));
-        } else if (remaining > 20) {
-            step = Math.max(2, Math.ceil(remaining / 8));
-        } else if (remaining > 6) {
-            step = Math.max(1, Math.ceil(remaining / 10));
-        } else {
-            step = 1;
-        }
+        // 基于帧间隔时间的自适应平滑速度：
+        // 在 60Hz / 120Hz / 144Hz 屏幕上保持一致的视觉流速，长文自动顺滑加速追赶
+        const prev = typewriterLastTime.get(id) ?? (now - 16.67);
+        const dt = Math.min(48, Math.max(4, now - prev));
+        typewriterLastTime.set(id, now);
 
-        const nextLen = Math.min(target.length, current.length + step);
+        const charsPerSec = 150 + remaining * 2.8;
+        const rawStep = (charsPerSec * dt) / 1000 + (typewriterCarry.get(id) ?? 0);
+        const whole = Math.max(1, Math.floor(rawStep));
+        typewriterCarry.set(id, Math.max(0, rawStep - whole));
+
+        const nextLen = snapCodePointBoundary(target, Math.min(target.length, current.length + whole));
         typewriterTexts[id] = target.slice(0, nextLen);
 
         if (nextLen < target.length) {
@@ -2240,7 +2265,10 @@ function updateSmoothStream(id: string, targetText: string) {
             typewriterAnimFrames.set(id, handle);
         } else {
             typewriterAnimFrames.delete(id);
+            typewriterLastTime.delete(id);
+            typewriterCarry.delete(id);
             typewriterDoneIds.add(id);
+            if (activeTypewriterId.value === id) activeTypewriterId.value = null;
         }
     }
 
@@ -2265,7 +2293,7 @@ function getCompletionDisplayText(entry: { id: string; summary?: string; title?:
 
     // 渐显只使用已提交的回答，不接续未验收的草稿。
     updateSmoothStream(entry.id, fullText);
-    return typewriterTexts[entry.id] || fullText.slice(0, 1);
+    return typewriterTexts[entry.id] || fullText.slice(0, snapCodePointBoundary(fullText, 1));
 }
 
 function isStreamingCompletion(entry: { id: string; summary?: string; title?: string; failed?: boolean }): boolean {
@@ -2282,8 +2310,11 @@ function finishTypewriterInstantly(id: string, fullText?: string) {
         cancelAnimationFrame(typewriterAnimFrames.get(id)!);
         typewriterAnimFrames.delete(id);
     }
+    typewriterLastTime.delete(id);
+    typewriterCarry.delete(id);
     typewriterDoneIds.add(id);
     typewriterSkippedIds.add(id);
+    if (activeTypewriterId.value === id) activeTypewriterId.value = null;
     if (fullText) {
         typewriterTexts[id] = fullText;
         typewriterTargets.set(id, fullText);
@@ -2570,8 +2601,16 @@ function isAmbientStreamExpanded(entryId: string): boolean {
     return !!expandedAmbientStreamMap.value[entryId];
 }
 
-function toggleAmbientStreamExpand(entryId: string) {
-    expandedAmbientStreamMap.value[entryId] = !expandedAmbientStreamMap.value[entryId];
+async function toggleAmbientStreamExpand(entryId: string, event?: MouseEvent) {
+    const btn = event?.currentTarget instanceof HTMLElement ? event.currentTarget : null;
+    const streamEl = btn?.closest(".ambient-plan-stream-wrap")?.querySelector<HTMLElement>(".ambient-plan-stream") ?? null;
+    const beforeHeight = streamEl?.getBoundingClientRect().height ?? 0;
+    const willExpand = !expandedAmbientStreamMap.value[entryId];
+    expandedAmbientStreamMap.value[entryId] = willExpand;
+    if (willExpand && streamEl && beforeHeight > 0) {
+        await nextTick();
+        animateContainerResize(streamEl, beforeHeight, 220);
+    }
 }
 
 const ambientPreviewSize = 4;
@@ -3705,16 +3744,23 @@ onBeforeUnmount(() => {
     typewriterTargets.clear();
     typewriterDoneIds.clear();
     typewriterSkippedIds.clear();
+    typewriterLastTime.clear();
+    typewriterCarry.clear();
+    activeTypewriterId.value = null;
 });
 function followThoughtTail() {
     // 已有一个滚动动画在跑就不用再起——tick 每帧会重新读 scrollHeight，
     // 新内容来了自动把剩余距离拉大 → 步长自动变大，天然"追不上就加速"
     if (!props.viewActive || thoughtScrollRaf !== null) return;
-    const tick = () => {
+    let lastTime: number | null = null;
+    const tick = (now: number) => {
         if (!props.viewActive) {
             thoughtScrollRaf = null;
             return;
         }
+        const dt = lastTime === null ? 16.67 : Math.min(48, Math.max(4, now - lastTime));
+        lastTime = now;
+        const scale = dt / 16.67;
         // 折叠态的 .active-thought-content 与展开态的 .thought-expanded-body
         // 都可能存在，一起追底（展开面板此前没人滚，一直钉在第一行）
         const els = streamElement.value?.querySelectorAll<HTMLElement>(
@@ -3742,12 +3788,13 @@ function followThoughtTail() {
                 return;
             }
             settled = false;
-            // 限速追赶滚：阻尼比例让近处缓行，封顶 ~26px/帧 保证肉眼
-            // 看得见滚动过程；积压极大时才允许提速，但绝不瞬移
-            let step = Math.ceil(remaining * 0.14);
-            if (remaining > 600) step = Math.ceil(remaining * 0.45);
-            step = Math.min(step, 26);
-            if (step < 3) step = 3;
+            // 限速追赶滚：按帧耗时归一化，60Hz/120Hz 保持一致的柔和滚动节奏
+            const rate = remaining > 600 ? 0.45 : 0.14;
+            let step = Math.ceil(remaining * (1 - Math.pow(1 - rate, scale)));
+            const maxStep = Math.ceil(26 * scale);
+            const minStep = Math.max(1, Math.round(3 * scale));
+            step = Math.min(step, maxStep);
+            if (step < minStep) step = minStep;
             if (step > remaining) step = remaining;
             el.scrollTop += step;
         });
@@ -4308,12 +4355,36 @@ function waitJobsTileText(step: AgentStepItem): string {
 }
 function formatConversationTime(value: string) { const date = new Date(value); return Number.isNaN(date.getTime()) ? "" : date.toLocaleString("zh-CN", { hour: "2-digit", minute: "2-digit", month: "numeric", day: "numeric" }); }
 watch(() => props.historyTurns, (turns) => {
-    if (Array.isArray(turns)) {
-        for (const turn of turns) {
-            typewriterDoneIds.add(`history-completion-${turn.id}`);
+    if (!Array.isArray(turns)) return;
+    for (const turn of turns) {
+        const historyId = `history-completion-${turn.id}`;
+        if (typewriterDoneIds.has(historyId) || typewriterAnimFrames.has(historyId) || typewriterTexts[historyId] !== undefined) {
+            continue;
+        }
+        const liveActive = turn.id === props.liveRunId
+            && !typewriterDoneIds.has("live-completion")
+            && !typewriterSkippedIds.has("live-completion")
+            && typewriterTexts["live-completion"] !== undefined;
+        const liveShown = liveActive ? typewriterTexts["live-completion"] : "";
+        const turnSummary = turn.summary || "";
+        if (liveActive && liveShown.length > 0 && liveShown.length < turnSummary.length && turnSummary.startsWith(liveShown)) {
+            const liveFrame = typewriterAnimFrames.get("live-completion");
+            if (liveFrame !== undefined) {
+                cancelAnimationFrame(liveFrame);
+                typewriterAnimFrames.delete("live-completion");
+            }
+            typewriterLastTime.delete("live-completion");
+            typewriterCarry.delete("live-completion");
+            typewriterDoneIds.add("live-completion");
+            typewriterTexts[historyId] = liveShown;
+            typewriterTargets.set(historyId, turnSummary);
+            activeTypewriterId.value = historyId;
+            updateSmoothStream(historyId, turnSummary);
+        } else {
+            typewriterDoneIds.add(historyId);
         }
     }
-}, { immediate: true });
+}, { immediate: true, flush: "sync" });
 watch([
     () => props.steps.length, () => props.steps.at(-1)?.id, () => props.steps.at(-1)?.status,
     () => timelineEntries.value.length, () => timelineEntries.value.at(-1)?.id,
@@ -4321,6 +4392,7 @@ watch([
     // WebKit can clamp scrollTop while the typewriter replaces Markdown nodes.
     // Pin in the same patch, before that scroll can disable follow ahead of ResizeObserver.
     () => typewriterTexts["live-completion"],
+    () => activeTypewriterId.value ? typewriterTexts[activeTypewriterId.value] : undefined,
 ], () => {
     // Pin after the patch, before a scroll event from a temporarily shorter
     // timeline can be mistaken for the reader leaving the bottom.
@@ -4340,6 +4412,9 @@ watch(() => props.isRunning, (running, wasRunning) => {
             typewriterSkippedIds.delete(id);
             delete typewriterTexts[id];
             typewriterTargets.delete(id);
+            typewriterLastTime.delete(id);
+            typewriterCarry.delete(id);
+            if (activeTypewriterId.value === id) activeTypewriterId.value = null;
         }
         // Live plan IDs can be reused in the next turn.
         for (const id of Object.keys(planFollowTailState)) delete planFollowTailState[id];
@@ -4359,6 +4434,7 @@ const vLiveEntry = {
     mounted(el: HTMLElement, { value: id }: { value: string }) {
         if (!streamReady || !props.viewActive || !id.startsWith("live-")) return;
         const reply = id === "live-completion";
+        const thought = id === "live-active-thought";
         const step = id.startsWith("live-plan-");
         if ((step && !props.isRunning) || document.documentElement.dataset.appearance !== "v3"
             || !el.animate || window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
@@ -4368,9 +4444,19 @@ const vLiveEntry = {
             lastStepEntrance = now;
         }
         el.animate([
-            { opacity: .3, transform: reply ? "translateY(6px)" : step ? "translateX(10px)" : "translateX(12px)" },
+            {
+                opacity: 0,
+                transform: reply
+                    ? "translateY(8px)"
+                    : step || thought
+                        ? "translateY(6px)"
+                        : "translateY(10px) scale(0.985)",
+            },
             { opacity: 1, transform: "none" },
-        ], { duration: reply ? 220 : step ? 180 : 200, easing: "cubic-bezier(.2,.75,.25,1)" });
+        ], {
+            duration: reply ? 220 : step || thought ? 180 : 200,
+            easing: "cubic-bezier(.2, .8, .2, 1)",
+        });
     },
 };
 </script>
