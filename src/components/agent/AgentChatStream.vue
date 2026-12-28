@@ -4357,6 +4357,8 @@ function formatConversationTime(value: string) { const date = new Date(value); r
 watch(() => props.historyTurns, (turns) => {
     if (!Array.isArray(turns)) return;
     for (const turn of turns) {
+        // 运行中快照也会进入历史列表，等正文落盘后再接管实时打字进度。
+        if (turn.status !== "succeeded" || !turn.summary) continue;
         const historyId = `history-completion-${turn.id}`;
         if (typewriterDoneIds.has(historyId) || typewriterAnimFrames.has(historyId) || typewriterTexts[historyId] !== undefined) {
             continue;

@@ -79,6 +79,15 @@ function removeNodes(nodes: ChildNode[]): void {
   }
 }
 
+// The previous tail still has fade spans even when its raw text already ends
+// at a paragraph boundary. Re-render it once when it becomes settled.
+function settledPrefixLength(previous: ChunkRecord[], next: string[]): number {
+  const limit = Math.min(previous.length, next.length) - 1;
+  let count = 0;
+  while (count < limit && previous[count].raw === next[count]) count++;
+  return count;
+}
+
 export function patchMarkdownSegment(
   el: HTMLElement,
   payload: MarkdownSegmentPayload,
@@ -93,25 +102,12 @@ export function patchMarkdownSegment(
       payload.chunks &&
       payload.chunks.length > 0
     ) {
-      const prefixLen = payload.chunks.length - 1;
-      let prefixMatches = state.chunks.length >= prefixLen;
-      if (prefixMatches) {
-        for (let i = 0; i < prefixLen; i++) {
-          if (state.chunks[i].raw !== payload.chunks[i]) {
-            prefixMatches = false;
-            break;
-          }
+      const keepCount = settledPrefixLength(state.chunks, payload.chunks);
+      if (keepCount > 0) {
+        for (const chunk of state.chunks.slice(keepCount)) removeNodes(chunk.nodes);
+        for (const raw of payload.chunks.slice(keepCount)) {
+          el.appendChild(htmlToFragment(payload.renderSettledChunk(raw)));
         }
-      }
-      if (prefixMatches) {
-        // Keep all settled prefix DOM nodes untouched; replace only the tail chunk
-        // with its clean undecorated HTML so text nodes have no fade spans left.
-        for (let i = prefixLen; i < state.chunks.length; i++) {
-          removeNodes(state.chunks[i].nodes);
-        }
-        const tailRaw = payload.chunks[prefixLen];
-        const tailFrag = htmlToFragment(payload.renderSettledChunk(tailRaw));
-        el.appendChild(tailFrag);
         segmentStates.set(el, {
           mode: "static",
           chunks: [],
@@ -142,14 +138,7 @@ export function patchMarkdownSegment(
 
     const total = payload.chunks.length;
     const prefixLen = total - 1;
-    let keepCount = 0;
-    while (
-      keepCount < prefixLen &&
-      keepCount < state.chunks.length &&
-      state.chunks[keepCount].raw === payload.chunks[keepCount]
-    ) {
-      keepCount++;
-    }
+    const keepCount = settledPrefixLength(state.chunks, payload.chunks);
 
     for (let i = keepCount; i < state.chunks.length; i++) {
       removeNodes(state.chunks[i].nodes);

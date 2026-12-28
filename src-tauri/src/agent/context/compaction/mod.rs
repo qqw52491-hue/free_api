@@ -520,6 +520,10 @@ impl SandwichContext {
             && self.turns_history[0].role == "user"
             && self.turns_history[0].content.as_str().is_some_and(|s| s.starts_with("【历史早期执行归档卡片")))
         {
+            // 只剩受保护的调用和长回执时没有可归档的前缀，仍须检查窗口上限。
+            if current_tokens > budget.max_allowed_history_tokens {
+                self.trim_receipts_to_budget(&budget, protected_from_back);
+            }
             return None;
         }
 
@@ -531,6 +535,59 @@ impl SandwichContext {
             budget, current_tokens, protected_from_back, compact_count, projected, available,
             archive_budget: compact_to_low.then_some(available),
         })
+    }
+
+    // 从最旧的回执开始节选。能放下时保留近期原文，放不下节选才退到回查句柄。
+    fn trim_receipts_to_budget(&mut self, budget: &ContextBudget, protected: usize) -> usize {
+        let initial = self.history_estimated_tokens();
+        let limit = budget.max_allowed_history_tokens;
+        if initial <= limit && initial <= budget.low_watermark_tokens + 500 {
+            return initial;
+        }
+        let mut eligible = self.turns_history.len();
+        if initial <= limit {
+            eligible = eligible.saturating_sub(protected);
+        }
+        let mut remaining = initial;
+        for msg in self.turns_history.iter_mut().take(eligible) {
+            let Some(text) = msg.content.as_str() else { continue };
+            if msg.role != "user" || text.len() <= 300
+                || !(text.starts_with("【执行输出") || text.starts_with("【历史工具回执（节选）】"))
+            {
+                continue;
+            }
+            let Some(id) = self.receipt_refs.get(text).and_then(|v| v.first()).map(String::as_str)
+                .or_else(|| super::receipt_refs::legacy_id(text)) else { continue };
+
+            let original = conservative_token_estimate(text);
+            let rest = remaining.saturating_sub(original);
+            let excerpt = super::assembler::dehydrate_with_refs(msg, &self.receipt_refs);
+            let cost = excerpt.content.as_str().map_or(original, conservative_token_estimate);
+            let (next, next_cost) = if cost < original && rest + cost <= limit {
+                (excerpt, cost)
+            } else {
+                let handle = format!(
+                    "【执行输出精简句柄】\noutput_id: {}\n[本轮上下文省略了回执正文，未标明执行结果。可用 search_step_output 或 get_step_output(output_id={}) 回查原记录。]",
+                    id, id
+                );
+                let handle_cost = conservative_token_estimate(&handle);
+                if handle_cost >= original {
+                    continue;
+                }
+                (ChatMessage { role: "user".into(), content: json!(handle) }, handle_cost)
+            };
+            self.receipt_refs.replace(msg, &next);
+            *msg = next;
+            remaining = rest + next_cost;
+            if remaining <= limit {
+                break;
+            }
+        }
+        if remaining != initial {
+            self.invalidate_history_calibration();
+            return self.history_estimated_tokens();
+        }
+        initial
     }
 
     fn finish_archive(&mut self, plan: ArchivePlan, summary: Option<String>) {
@@ -572,68 +629,7 @@ impl SandwichContext {
             // 摘要保留为历史材料；列表格式不证明其中条目是已确认事实。
         }
 
-        // 摘要写入后再按实际估算检查，优先缩短最老的工具回执。
-        let mut after_tokens = self.history_estimated_tokens();
-        let mut excess = after_tokens.saturating_sub(budget.low_watermark_tokens + 500);
-        if excess > 0 {
-            let mut degraded_any = false;
-            // 摘要导致轻微超标时，不能再把刚保留下来的近期回执全部改成句柄。
-            let mut eligible = self.turns_history.len();
-            if after_tokens <= budget.max_allowed_history_tokens {
-                eligible = eligible.saturating_sub(protected_from_back);
-            }
-            let mut remaining = after_tokens;
-            for msg in self.turns_history.iter_mut().take(eligible) {
-                if msg.role == "user" {
-                    let text = match &msg.content {
-                        serde_json::Value::String(s) => s.clone(),
-                        _ => continue,
-                    };
-                    // 摘要中可以引用多个 output_id，不能把整张归档卡当一份工具输出丢弃。
-                    if text.starts_with("【历史早期执行归档") {
-                        continue;
-                    }
-                    if text.starts_with("【执行输出") || text.starts_with("【历史工具回执（节选）】") {
-                        let id = self.receipt_refs.get(&text).and_then(|v| v.first()).map(String::as_str)
-                            .or_else(|| super::receipt_refs::legacy_id(&text));
-                        if let Some(id) = id.filter(|_| text.len() > 300) {
-                            // 优先保留能放入窗口的首尾和分支状态。低水位只是压缩目标。
-                            let original = conservative_token_estimate(&text);
-                            let excerpt = super::assembler::dehydrate_with_refs(msg, &self.receipt_refs);
-                            let excerpt_cost = excerpt.content.as_str().map_or(original, conservative_token_estimate);
-                            if excerpt_cost < original
-                                && remaining.saturating_sub(original) + excerpt_cost <= budget.max_allowed_history_tokens
-                            {
-                                self.receipt_refs.replace(msg, &excerpt);
-                                *msg = excerpt;
-                                degraded_any = true;
-                                break;
-                            }
-                            let handle = format!(
-                                "【执行输出精简句柄】\noutput_id: {}\n[本轮上下文省略了回执正文，未标明执行结果。可用 search_step_output 或 get_step_output(output_id={}) 回查原记录。]",
-                                id, id
-                            );
-                            let saved = original.saturating_sub(conservative_token_estimate(&handle));
-                            if saved == 0 {
-                                continue;
-                            }
-                            remaining = remaining.saturating_sub(saved);
-                            excess = excess.saturating_sub(saved);
-                            let next = ChatMessage { role: "user".into(), content: json!(handle) };
-                            self.receipt_refs.replace(msg, &next);
-                            *msg = next;
-                            degraded_any = true;
-                            if excess == 0 || remaining <= budget.max_allowed_history_tokens {
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-            if degraded_any {
-                after_tokens = self.history_estimated_tokens();
-            }
-        }
+        let after_tokens = self.trim_receipts_to_budget(&budget, protected_from_back);
 
         // 压缩断代：清空工具手册已加载标记，若新周期继续使用会自动重新追加最新手册
         self.fetched_tools.clear();

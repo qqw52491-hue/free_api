@@ -1173,3 +1173,36 @@ fn tight_archive_preserves_receipt_excerpt_when_it_fits() {
     assert!(last.contains("start") && last.contains("end") && last.contains("output_id: example"));
     assert!(ctx.history_estimated_tokens() <= ctx.current_budget().max_allowed_history_tokens);
 }
+
+#[test]
+fn lone_action_and_receipt_use_the_best_representation_that_fits() {
+    let instruction = serde_json::from_value(json!({
+        "tool": "local_shell", "params": {"command": "echo example"}
+    })).unwrap();
+    for (max_output, expected) in [(3_200, "full"), (4_096, "excerpt"), (6_850, "handle")] {
+        // 原文用例也要在单步入口的 4K 采样阈值内。
+        let size = if expected == "full" { 10_000 } else { 12_000 };
+        let output = format!("start {} end", "x".repeat(size));
+        let mut ctx = SandwichContext::new("sys".into(), "goal".into());
+        ctx.route_limits = vec![(8_000, max_output)];
+        ctx.add_step(&instruction, &output, "exact-1", 0);
+        let budget = ctx.current_budget();
+        assert!(ctx.history_estimated_tokens() <= budget.max_allowed_history_tokens, "{expected}");
+        assert_eq!(ctx.turns_history.len(), 2);
+        assert_eq!(ctx.turns_history[0].role, "assistant");
+        let receipt = ctx.turns_history[1].content.as_str().unwrap();
+        assert_eq!(ctx.receipt_refs.get(receipt).unwrap(), &["exact-1"]);
+        assert!(receipt.contains("output_id: exact-1"));
+        match expected {
+            "full" => assert!(receipt.contains(&output)),
+            "excerpt" => {
+                assert!(receipt.starts_with("【历史工具回执（节选）】"));
+                assert!(receipt.contains("start") && receipt.contains("end"));
+            }
+            _ => assert!(receipt.starts_with("【执行输出精简句柄】")),
+        }
+        let before = ctx.turns_history.clone();
+        ctx.maybe_compact_history();
+        assert_eq!(ctx.turns_history, before);
+    }
+}

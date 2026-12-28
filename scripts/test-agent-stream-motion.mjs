@@ -6,6 +6,29 @@ import { createApp, h, reactive, nextTick } from 'vue';
 import '/src/style.css';
 import '/src/themes.css';
 import Chat from '/src/components/agent/AgentChatStream.vue';
+import Rich from '/src/components/charts/RichContentRenderer.vue';
+
+window.checkParagraphBoundary = async (finishTogether) => {
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const state = reactive({content: '标题段落\\n\\n已确认原因并完成测试\\n\\n', streaming: true});
+    const app = createApp({render: () => h(Rich, state)});
+    app.mount(host);
+    try {
+        const first = host.querySelector('p');
+        const faded = () => host.querySelectorAll('p:nth-child(2) .stream-tail-fade').length;
+        const before = faded();
+        state.content += '接下来复核结果。';
+        if (!finishTogether) await nextTick();
+        state.streaming = false;
+        await nextTick();
+        return { before, after: faded(), sameFirst: first === host.querySelector('p'),
+            paragraphs: host.querySelectorAll('p').length };
+    } finally {
+        app.unmount();
+        host.remove();
+    }
+};
 
 document.documentElement.dataset.theme = 'dark';
 document.documentElement.dataset.appearance = 'v3';
@@ -115,60 +138,73 @@ await withAgentBrowser({ entry, style: css }, async ({ call, evaluate, waitFor }
     assert.equal(incResult.firstChildIsText, true, 'final paragraph firstChild must be a clean Text node');
     assert.equal(incResult.settledAnims, 0, 'settled blocks must not replay entrance animations');
 
+    for (const together of [true, false]) {
+        const boundary = await evaluate(`checkParagraphBoundary(${together})`);
+        assert.deepEqual(boundary, { before: 10, after: 0, sameFirst: true, paragraphs: 3 },
+            'previous tail must settle even when the final frame adds a paragraph');
+    }
+
     // 2. Seamless live-to-history handoff: active typewriter transfers exact progress; older turn renders instantly.
     const oldSummary = 'Older saved summary content that must appear immediately. '.repeat(8);
     const longSummary = 'Handoff smooth answer segment. '.repeat(80);
-    await evaluate(`Object.assign(testChat, {
-        currentGoal: 'Test handoff',
-        isRunning: true,
-        activeRunId: 'run-handoff',
-        liveRunId: 'run-handoff',
-        completionMessage: '',
-        finalSummary: '',
-        historyTurns: [{
-            id: 'run-old', goal: 'Old goal', status: 'succeeded',
-            startedAt: Date.now() - 60000, completedAt: Date.now() - 50000,
-            steps: [], messages: [], artifacts: [], summary: ${JSON.stringify(oldSummary)},
-        }],
-    });`);
-    await waitFor('!!document.querySelector("[data-tl=history-completion-run-old]")', 'old turn mounted');
-    const oldImmediateLen = await evaluate('document.querySelector("[data-tl=history-completion-run-old] .markdown-segment").textContent.length');
-    assert(oldImmediateLen >= oldSummary.trim().length - 1, 'older saved turn must render 100% immediately');
+    for (const withSnapshot of [false, true]) {
+        await evaluate(`Object.assign(testChat, {
+            currentGoal: 'Test handoff',
+            isRunning: true,
+            activeRunId: 'run-handoff-${withSnapshot}',
+            liveRunId: 'run-handoff-${withSnapshot}',
+            completionMessage: '',
+            finalSummary: '',
+            historyTurns: [{
+                id: 'run-old', goal: 'Old goal', status: 'succeeded',
+                startedAt: Date.now() - 60000, completedAt: Date.now() - 50000,
+                steps: [], messages: [], artifacts: [], summary: ${JSON.stringify(oldSummary)},
+            }, ...(${withSnapshot} ? [{
+                id: 'run-handoff-${withSnapshot}', goal: 'Test handoff', status: 'running',
+                startedAt: Date.now(), steps: [], messages: [], artifacts: [], summary: '',
+            }] : [])],
+        });`);
+        await evaluate('flushChatRender()');
+        await waitFor('!!document.querySelector("[data-tl=history-completion-run-old]")', 'old turn mounted');
+        const oldImmediateLen = await evaluate('document.querySelector("[data-tl=history-completion-run-old] .markdown-segment").textContent.length');
+        assert(oldImmediateLen >= oldSummary.trim().length - 1, 'older saved turn must render 100% immediately');
 
-    await evaluate(`Object.assign(testChat, {
-        isRunning: false,
-        activeRunId: null,
-        completionMessage: '完成',
-        finalSummary: ${JSON.stringify(longSummary)},
-    });`);
-    await waitFor('!!document.querySelector("[data-tl=live-completion] .markdown-segment")', 'live completion started');
-    await evaluate('new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))');
-    const handoffCheck = await evaluate(`(async () => {
-        const liveLen = document.querySelector('[data-tl=live-completion] .markdown-segment').textContent.length;
-        const full = ${JSON.stringify(longSummary)};
-        testChat.historyTurns = [
-            ...testChat.historyTurns,
-            {
-                id: 'run-handoff', goal: 'Test handoff', status: 'succeeded',
-                startedAt: Date.now() - 2000, completedAt: Date.now(),
-                steps: [], messages: [], artifacts: [], summary: full,
-            },
-        ];
-        await flushChatRender();
-        const histEl = document.querySelector('[data-tl=history-completion-run-handoff] .markdown-segment');
-        const histLenAtMount = histEl ? histEl.textContent.length : -1;
-        const start = performance.now();
-        while (performance.now() - start < 4000) {
-            if (!document.querySelector('[data-tl=history-completion-run-handoff].is-streaming')) break;
-            await new Promise(requestAnimationFrame);
-        }
-        await flushChatRender();
-        const histFinalLen = document.querySelector('[data-tl=history-completion-run-handoff] .markdown-segment').textContent.length;
-        return { liveLen, histLenAtMount, histFinalLen, fullLen: full.trim().length };
-    })()`);
-    assert(handoffCheck.liveLen > 0 && handoffCheck.liveLen < handoffCheck.fullLen * 0.8, 'live completion must be mid-reveal before handoff: ' + JSON.stringify(handoffCheck));
-    assert(handoffCheck.histLenAtMount > 0 && handoffCheck.histLenAtMount < handoffCheck.fullLen * 0.9, 'history completion must continue from carried-over length instead of snapping to 100%: ' + JSON.stringify(handoffCheck));
-    assert(handoffCheck.histFinalLen >= handoffCheck.fullLen - 1, 'handoff completion must finish to full length: ' + JSON.stringify(handoffCheck));
+        await evaluate(`Object.assign(testChat, {
+            isRunning: false,
+            activeRunId: null,
+            completionMessage: '完成',
+            finalSummary: ${JSON.stringify(longSummary)},
+        });`);
+        await waitFor('!!document.querySelector("[data-tl=live-completion] .markdown-segment")', 'live completion started');
+        await evaluate('new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))');
+        const handoffCheck = await evaluate(`(async () => {
+            const liveLen = document.querySelector('[data-tl=live-completion] .markdown-segment').textContent.length;
+            const full = ${JSON.stringify(longSummary)};
+            testChat.historyTurns = [
+                ...testChat.historyTurns.filter(turn => turn.id === 'run-old'),
+                {
+                    id: 'run-handoff-${withSnapshot}', goal: 'Test handoff', status: 'succeeded',
+                    startedAt: Date.now() - 2000, completedAt: Date.now(),
+                    steps: [], messages: [], artifacts: [], summary: full,
+                },
+            ];
+            await flushChatRender();
+            const histEl = document.querySelector('[data-tl=history-completion-run-handoff-${withSnapshot}] .markdown-segment');
+            const histLenAtMount = histEl ? histEl.textContent.length : -1;
+            const start = performance.now();
+            while (performance.now() - start < 4000) {
+                if (!document.querySelector('[data-tl=history-completion-run-handoff-${withSnapshot}].is-streaming')) break;
+                await new Promise(requestAnimationFrame);
+            }
+            await flushChatRender();
+            const histFinalLen = document.querySelector('[data-tl=history-completion-run-handoff-${withSnapshot}] .markdown-segment').textContent.length;
+            return { liveLen, histLenAtMount, histFinalLen, fullLen: full.trim().length };
+        })()`);
+        assert(handoffCheck.liveLen > 0 && handoffCheck.liveLen < handoffCheck.fullLen * 0.8, 'live completion must be mid-reveal before handoff: ' + JSON.stringify(handoffCheck));
+        assert.equal(handoffCheck.histLenAtMount, handoffCheck.liveLen, 'saved reply must inherit the exact live prefix');
+        assert(handoffCheck.histLenAtMount > 0 && handoffCheck.histLenAtMount < handoffCheck.fullLen * 0.9, 'history completion must continue from carried-over length instead of snapping to 100%: ' + JSON.stringify(handoffCheck));
+        assert(handoffCheck.histFinalLen >= handoffCheck.fullLen - 1, 'handoff completion must finish to full length: ' + JSON.stringify(handoffCheck));
+    }
 
     // 3. Step bars, repeat groups, ambient expand, and ticker-flip without filter: blur.
     await evaluate(`Object.assign(testChat, {

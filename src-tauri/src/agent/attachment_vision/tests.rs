@@ -166,6 +166,7 @@ async fn observed_attachments_restore_planning_and_survive_checkpoint_recovery()
     .await;
     std::fs::write(f.data.root.join("evidence.txt"), "fixture evidence").unwrap();
     let mut context = context();
+    context.new_main_task = true;
     let original = context.turns_history.clone();
     assert_eq!(
         AgentRouter::route_for_step(&context, &f.routing(), 0).tier,
@@ -188,6 +189,9 @@ async fn observed_attachments_restore_planning_and_survive_checkpoint_recovery()
         .map(|m| m.content.to_string())
         .collect::<Vec<_>>()
         .join("\n");
+    assert_eq!(context.run_prompt_tokens, 100);
+    assert!(projected.contains("【任务开场】"));
+    assert!(!projected.contains("【用户进展】"));
     assert_eq!(
         projected.matches("可见输入区底部模型按钮").count(),
         1,

@@ -270,10 +270,11 @@ impl SandwichContext {
             }
         }
         if self.new_main_task {
-            bottom_state_card.push_str(if self.current_step_id == 0 && self.run_prompt_tokens == 0 {
+            // 附件观察也计入用量，只有执行模型给出指令才算完成首次决策。
+            bottom_state_card.push_str(if self.current_step_id == 0 && self.last_execution_model.is_none() {
                 "\n【任务开场】如果需要多步处理，请随这次操作在 JSON 顶层附 \"finding_kind\":\"start\" 和 \"finding\"，用一句话告诉用户你准备怎么做。能直接回答就用 finish，无需开场。\n"
             } else {
-                "\n【用户进展】默认省略 finding 和 finding_kind。找到线索、逐项核对、重试等常规进度只写 description。仅当结论或方案发生重大变化、有重要风险或需要用户决定时附一句。结尾直接 finish。\n"
+                "\n【用户进展】首次确认关键发现、转入重要阶段、调整方案或遇到风险和阻塞时，可随操作附 finding 和 finding_kind，一句话说明刚确认了什么、接下来做什么。常规搜索、逐项核对和重试只写 description，已说过的不重复。结尾直接 finish。\n"
             });
         }
         let trimmed_bottom = bottom_state_card.trim_end();
@@ -544,8 +545,11 @@ mod tests {
         assert_eq!(notes(&ctx), (true, false));
         assert!(ctx.turns_history.is_empty());
         ctx.run_prompt_tokens = 12000;
-        assert_eq!(notes(&ctx), (false, true));
+        assert_eq!(notes(&ctx), (true, false));
+        ctx.last_execution_model = Some("planner".into());
         ctx.run_prompt_tokens = 0;
+        assert_eq!(notes(&ctx), (false, true));
+        ctx.last_execution_model = None;
         ctx.current_step_id = 1;
         assert_eq!(notes(&ctx), (false, true));
     }
