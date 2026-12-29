@@ -10,6 +10,7 @@ CREATE TABLE agent_run_traces (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, go
 CREATE TABLE chat_sessions (id TEXT PRIMARY KEY, title TEXT NOT NULL, model_id TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, message_count INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE chat_messages (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, role TEXT NOT NULL, content TEXT NOT NULL, attachments TEXT, created_at TEXT NOT NULL, model_id TEXT);
 INSERT INTO chat_sessions VALUES ('s','t','m','now','now',0);").unwrap();
+    crate::db::init_agent_inbox(&conn).unwrap();
     DbState(Arc::new(Mutex::new(conn)))
 }
 fn ready(c: &SandwichContext, cp: &AgentCheckpoint) -> FinalizationReceipt {

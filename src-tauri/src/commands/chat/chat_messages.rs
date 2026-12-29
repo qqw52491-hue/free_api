@@ -20,7 +20,15 @@ pub async fn get_messages(
 ) -> Result<Vec<ChatMessage>, String> {
     let conn = state.reader()?;
     let select_sql = if crate::agent::conversation::chat_messages_has_run_id(&conn) {
-        "SELECT id, session_id, role, content, attachments, created_at, model_id, run_id FROM chat_messages WHERE session_id=?1 ORDER BY created_at ASC"
+        // A tab reopened during startup or final verification can already
+        // display the accepted messages. Only the engine drains the inbox.
+        "SELECT id,session_id,role,content,attachments,created_at,model_id,run_id FROM (
+           SELECT id,session_id,role,content,attachments,created_at,model_id,run_id,rowid AS seq,0 AS staged
+           FROM chat_messages WHERE session_id=?1
+           UNION ALL
+           SELECT id,session_id,'user',content,NULL,created_at,NULL,run_id,rowid,1
+           FROM agent_inbox_pending WHERE session_id=?1
+         ) ORDER BY created_at,staged,seq"
     } else {
         "SELECT id, session_id, role, content, attachments, created_at, model_id, NULL FROM chat_messages WHERE session_id=?1 ORDER BY created_at ASC"
     };

@@ -54,7 +54,13 @@ pub(super) fn spawn(app: AppHandle, launch: Launch) {
         // override a terminal decision that the main loop already committed.
         if let Err(error) = outcome {
             match fail_unfinished(db.inner(), &session, &run, &error) {
-                Ok(true) => channel::notify_session_event(&session, "failed"),
+                Ok(true) => {
+                    if let Err(e) = crate::agent::inbox::on_exit(db.inner(), &session, &run) {
+                        eprintln!("[work] 保留待收消息失败 {e}");
+                    }
+                    channel::notify_session_event(&session, "failed");
+                    super::wake::on_idle(db.inner(), &session);
+                }
                 Ok(false) => {}
                 Err(e) => eprintln!("[work] 保存启动失败状态出错 {run} {e}"),
             }

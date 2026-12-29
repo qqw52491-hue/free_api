@@ -1603,7 +1603,7 @@ function humanQuestionFromStep(step: AgentStepItem | undefined): string {
 
 function matchSavedHumanReplies(steps: AgentStepItem[], messages: HistoryMessage[]): Map<string, AgentStepItem> {
     const matches = new Map<string, AgentStepItem>();
-    const replies = messages.filter(message => message.role === "user");
+    const replies = messages.filter(message => message.role === "user" && !message.id.startsWith("inbox-"));
     let previousReplyStepAt = -Infinity;
     // The trace timestamp records completion, which follows the saved reply.
     // An identical reply in a later question must not reuse the previous message.
@@ -1646,8 +1646,14 @@ const liveHumanMessageIds = computed(() => new Set(
     showLiveTimeline.value ? props.humanInterventions.flatMap(item => item.messageId ? [item.messageId] : []) : [],
 ));
 const visibleLegacyMessages = computed(() => props.legacyMessages.filter(
-    message => !liveHumanMessageIds.value.has(message.id),
+    message => !liveHumanMessageIds.value.has(message.id) && !message.id.startsWith("work-report-"),
 ));
+const workReports = computed(() => props.legacyMessages
+    .filter(message => message.role === "assistant" && message.id.startsWith("work-report-"))
+    .map((message): TimelineEntry => ({
+        id: message.id, type: "message", role: message.role, content: message.content,
+        timestamp: Date.parse(message.created_at), isHuman: false,
+    })).sort((a, b) => a.timestamp - b.timestamp));
 
 interface StepInterventionRow {
     /** 对应时间线条目 id（与标记行一致），点击时原样 emit select-human，保证 Inspector 查找命中 */
@@ -4042,6 +4048,17 @@ function historyStepsNotCoveredByLive(turn: HistoryTurn): AgentStepItem[] {
     return turn.steps.filter(step => !step.outputId || liveCounts.get(step.outputId) !== 1 || historyCounts.get(step.outputId) !== 1);
 }
 
+function compareTurnEntries(a: TimelineEntry, b: TimelineEntry) {
+    const order = a.timestamp - b.timestamp
+        || Number(a.type === "message" && a.isHuman) - Number(b.type === "message" && b.isHuman);
+    if (order) return order;
+    // Date.parse discards sub-millisecond precision. Preserve insertion order
+    // for simultaneous user messages instead of sorting their random IDs.
+    const key = (entry: TimelineEntry) => entry.type === "message" && entry.role === "user" && !entry.isHuman
+        ? "inbox" : entry.id;
+    return key(a).localeCompare(key(b));
+}
+
 const historyTimelineEntries = computed<TimelineEntry[]>(() => {
     const timeline: TimelineEntry[] = [];
     // 过滤掉当前正在实时运行中的回合，由 live 视图独立渲染，防止双份重复
@@ -4051,7 +4068,11 @@ const historyTimelineEntries = computed<TimelineEntry[]>(() => {
     });
     const activeReviewIds = liveFinalReviewIds.value.split(" ");
 
+    let report = 0;
     for (const turn of [...turnsToRender].sort((a, b) => a.startedAt - b.startedAt)) {
+        while (report < workReports.value.length && workReports.value[report].timestamp <= turn.startedAt) {
+            timeline.push(workReports.value[report++]);
+        }
         const hasLiveGoal = liveTimelineOwner() === turn.id && Boolean(props.currentGoal);
         if (!hasLiveGoal) timeline.push({ id: `history-user-${turn.id}`, type: "user", timestamp: turn.startedAt, content: turn.goal });
         // 过滤掉最终已由 completion 展示的助手消息，只保留人工干预记录
@@ -4064,6 +4085,11 @@ const historyTimelineEntries = computed<TimelineEntry[]>(() => {
             middle.push({ id: `history-message-${turn.id}-${message.id}`, type: "message", timestamp: message.timestamp, role: message.role, content: message.content, isHuman: false });
         }
         for (const message of humanMessages) {
+            if (message.id.startsWith("inbox-")) {
+                middle.push({ id: `history-message-${turn.id}-${message.id}`, type: "message",
+                    timestamp: message.timestamp, role: "user", content: message.content, isHuman: false });
+                continue;
+            }
             const anchorStep = savedHumanReplySteps.value.get(turn.id)?.get(message.id);
             const row: StepInterventionRow = {
                 entryId: `history-message-${turn.id}-${message.id}`,
@@ -4081,7 +4107,7 @@ const historyTimelineEntries = computed<TimelineEntry[]>(() => {
             }
         }
         for (const p of plans) p.interventions?.sort((a, b) => a.timestamp - b.timestamp);
-        middle.sort((a, b) => a.timestamp - b.timestamp || Number(a.type === "message" && a.isHuman) - Number(b.type === "message" && b.isHuman) || a.id.localeCompare(b.id));
+        middle.sort(compareTurnEntries);
         assignInterventionAnchors(middle);
         timeline.push(...middle);
         const linkedReviews = new Set([...turn.steps.flatMap(getStepJobIds), ...activeReviewIds, ...historicalStepReviewers.value.placedIds]);
@@ -4110,6 +4136,7 @@ const historyTimelineEntries = computed<TimelineEntry[]>(() => {
             });
         }
     }
+    timeline.push(...workReports.value.slice(report));
     return timeline;
 });
 
@@ -4124,6 +4151,11 @@ function currentTimeline(): TimelineEntry[] {
     for (const p of plans) for (const s of p.steps) stepToPlan.set(s.id, p);
     const middle: TimelineEntry[] = [...plans];
     props.humanInterventions.forEach((item, index) => {
+        if (item.messageId?.startsWith("inbox-")) {
+            middle.push({ id: item.messageId, type: "message", timestamp: item.timestamp,
+                role: "user", content: item.message, isHuman: false });
+            return;
+        }
         const row: StepInterventionRow = {
             entryId: `live-human-${item.timestamp}-${index}`,
             summary: interventionSummary(item.message),
@@ -4139,7 +4171,7 @@ function currentTimeline(): TimelineEntry[] {
         }
     });
     for (const p of plans) p.interventions?.sort((a, b) => a.timestamp - b.timestamp);
-    middle.sort((a, b) => a.timestamp - b.timestamp || Number(a.type === "message" && a.isHuman) - Number(b.type === "message" && b.isHuman) || a.id.localeCompare(b.id));
+    middle.sort(compareTurnEntries);
     assignInterventionAnchors(middle);
     timeline.push(...middle);
     if ((props.isThinking || Boolean(props.thought) || props.isRunning) && !plans.length) {

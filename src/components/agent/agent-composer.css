@@ -1549,7 +1549,7 @@ textarea::placeholder {
     background: rgba(239, 68, 68, 0.2);
 }
 
-/* 运行中模式切换按钮 (立即打断 vs 排队执行) */
+/* 运行中的补充、排队和打断 */
 .mode-switch-pill {
     display: inline-flex;
     align-items: center;
@@ -1581,6 +1581,21 @@ textarea::placeholder {
 .mode-switch-pill.is-queue:hover {
     background: rgba(245, 158, 11, 0.22);
     border-color: rgba(245, 158, 11, 0.55);
+}
+.mode-switch-pill.is-message,
+.mode-switch-pill.is-message:hover:not(:disabled) {
+    color: var(--text-primary, inherit);
+    border-color: color-mix(in srgb, currentColor 20%, transparent);
+    background: color-mix(in srgb, currentColor 6%, transparent);
+}
+.send-mode-menu .plan-menu-item small {
+    color: var(--theme-text-secondary, #a1a1aa);
+    font-size: 11px;
+    margin-left: auto;
+}
+.send-mode-menu .plan-menu-item:disabled {
+    opacity: .55;
+    cursor: not-allowed;
 }
 .submit-control.is-interrupt-submit {
     background: linear-gradient(135deg, #ef4444, #dc2626);

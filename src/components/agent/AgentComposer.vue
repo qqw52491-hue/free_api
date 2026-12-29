@@ -81,11 +81,7 @@
                     rows="1"
                     @input="handleInput"
                     @paste="handlePaste"
-                    @keydown.ctrl.enter.exact.prevent="submit('interrupt')"
-                    @keydown.meta.enter.exact.prevent="submit('interrupt')"
-                    @keydown.alt.enter.prevent="submit('queue')"
-                    @keydown.ctrl.shift.enter.prevent="submit('queue')"
-                    @keydown.meta.shift.enter.prevent="submit('queue')"
+                    @keydown.enter="handleComposerEnter"
                 />
                 <div class="composer-bottom-row">
                     <div class="composer-tools">
@@ -998,6 +994,10 @@
                         <div v-if="showShortcutTooltip" class="shortcut-popover-card">
                             <div class="shortcut-popover-title">⌨️ 发送与控制快捷键</div>
                             <div class="shortcut-row">
+                                <div class="shortcut-keys"><kbd>↵</kbd></div>
+                                <div class="shortcut-desc">运行中默认补充消息，下一步一起处理</div>
+                            </div>
+                            <div class="shortcut-row">
                                 <div class="shortcut-keys"><kbd>Ctrl</kbd> + <kbd>↵</kbd></div>
                                 <div class="shortcut-desc"><strong class="text-red">⚡ 立即打断</strong>：中断前序，立即切换新任务</div>
                             </div>
@@ -1141,18 +1141,29 @@
                         </button>
                     </div>
 
-                    <!-- 运行中模式切换：立即打断 vs 排队执行 -->
-                    <button
-                        v-if="isRunning && !isWaitingForHuman"
-                        type="button"
-                        class="mode-switch-pill"
-                        :class="{ 'is-queue': submitMode === 'queue' }"
-                        :title="submitMode === 'interrupt' ? '当前模式: ⚡ 立即打断当前任务 (点击切换为排队执行)' : '当前模式: ⏳ 排队等待当前任务完成后执行 (点击切换为立即打断)'"
-                        @click="submitMode = submitMode === 'interrupt' ? 'queue' : 'interrupt'"
-                    >
-                        <span class="mode-icon">{{ submitMode === 'interrupt' ? '⚡' : '⏳' }}</span>
-                        <span>{{ submitMode === 'interrupt' ? '立即打断' : '排队执行' }}</span>
-                    </button>
+                    <div v-if="isRunning && !isWaitingForHuman" ref="sendModePicker" class="resume-review-picker">
+                        <button type="button" class="mode-switch-pill"
+                            :class="{ 'is-queue': submitMode === 'queue', 'is-message': submitMode === 'message' }"
+                            :data-submit-mode="submitMode" :aria-expanded="sendMenuOpen" :title="submitHint"
+                            :aria-label="'运行中发送方式，当前' + sendModes[submitMode].label"
+                            @click.stop="sendMenuOpen = !sendMenuOpen">
+                            {{ sendModes[submitMode].label }}
+                            <svg width="10" height="10" viewBox="0 0 12 12" fill="none" stroke="currentColor" aria-hidden="true">
+                                <path d="m2 8 4-4 4 4" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.4"/>
+                            </svg>
+                        </button>
+                        <div v-if="sendMenuOpen" class="plan-dropdown-menu resume-review-menu send-mode-menu"
+                            role="group" aria-label="运行中发送方式" @click.stop>
+                            <button v-for="(item, mode) in sendModes" :key="mode" type="button"
+                                class="plan-menu-item" :class="{ selected: submitMode === mode }"
+                                :aria-pressed="submitMode === mode" :data-send-mode="mode"
+                                :disabled="mode === 'message' && hasPhysicalAttachment"
+                                @click="selectSendMode(mode)">
+                                <span>{{ item.label }}</span>
+                                <small>{{ mode === 'message' && hasPhysicalAttachment ? '文件需随新任务载入' : item.hint }}</small>
+                            </button>
+                        </div>
+                    </div>
 
                     <button
                         v-if="isRunning && isWaitingForHuman"
@@ -1173,7 +1184,7 @@
                         }"
                         type="button"
                         :disabled="!canSubmit || isSending"
-                        :title="stopRequested ? '正在停止，请等待当前任务结束' : !isRunning && modelSetupHint ? modelSetupHint : isRunning ? (isWaitingForHuman ? '回答当前请求' : (submitMode === 'interrupt' ? '⚡ 立即打断当前任务并切换为新目标' : '⏳ 加入队列，等当前任务完成后自动执行')) : (taskStartMode === 'resume' ? '继续原任务，保留审查状态' : '开始新任务')"
+                        :title="stopRequested ? '正在停止，请等待当前任务结束' : !isRunning && modelSetupHint ? modelSetupHint : isRunning ? (isWaitingForHuman ? '回答当前请求' : submitHint) : (taskStartMode === 'resume' ? '继续原任务，保留审查状态' : '开始新任务')"
                         @click="submit"
                     >
                         <svg viewBox="0 0 24 24"><path d="m7 12 5-5 5 5M12 7v10"/></svg>
@@ -1230,6 +1241,7 @@ const props = defineProps<{
     draft: string;
     sessionId: string;
     isRunning: boolean;
+    messageRunId?: string | null;
     isWaitingForHuman: boolean;
     humanWaitKey?: string | null;
     isSending: boolean;
@@ -1257,7 +1269,7 @@ const emit = defineEmits<{
     "update:model-routing": [routing: ModelRouting];
     "update:autoPilot": [value: boolean];
     "update:planMode": [mode: PlanExecutionMode];
-    submit: [payload?: { text: string; attachments: ParsedAttachment[]; mode?: "interrupt" | "queue" | "new"; taskStartMode?: "resume" | "new"; humanWaitKey?: string | null; onRejected?: () => void }];
+    submit: [payload?: { text: string; attachments: ParsedAttachment[]; mode?: "message" | "interrupt" | "queue" | "new"; messageRunId?: string | null; taskStartMode?: "resume" | "new"; humanWaitKey?: string | null; onRejected?: () => void }];
     "cancel-queue": [index: number];
     stop: [];
     "disable-saved-stage-review": [];
@@ -1388,7 +1400,24 @@ function dismissModeGuide() {
     activeModeGuide.value = null;
 }
 
-const submitMode = ref<"interrupt" | "queue">("queue");
+const sendModes = {
+    message: { label: "补充消息", hint: "继续当前任务，下一步处理" },
+    queue: { label: "排队执行", hint: "本轮结束后开始新任务" },
+    interrupt: { label: "立即打断", hint: "停止当前任务，切换目标" },
+} as const;
+type LiveSubmitMode = keyof typeof sendModes;
+const sendModePicker = ref<HTMLElement | null>(null);
+const sendMenuOpen = ref(false);
+const selectedMode = ref<LiveSubmitMode>("message");
+watch([() => props.messageRunId, () => props.isWaitingForHuman], () => {
+    sendMenuOpen.value = false;
+    selectedMode.value = "message";
+});
+function selectSendMode(mode: LiveSubmitMode) {
+    selectedMode.value = mode;
+    sendMenuOpen.value = false;
+    textareaRef.value?.focus();
+}
 const showShortcutTooltip = ref(false);
 
 const textareaRef = ref<HTMLTextAreaElement | null>(null);
@@ -1406,6 +1435,14 @@ interface ParsedAttachment {
 }
 
 const attachments = ref<ParsedAttachment[]>([]);
+const hasPhysicalAttachment = computed(() => attachments.value.some(file => !file.is_pasted_snippet));
+// File grants and attachment mounting are established at task entry.
+const submitMode = computed<LiveSubmitMode>(() =>
+    hasPhysicalAttachment.value && selectedMode.value === "message" ? "queue" : selectedMode.value);
+const submitHint = computed(() => submitMode.value === "message"
+    ? "补充到当前任务，下一步一起处理"
+    : submitMode.value === "interrupt" ? "立即打断当前任务并切换为新目标"
+    : hasPhysicalAttachment.value ? "文件需要在任务启动时载入，将排队执行" : "加入队列，等当前任务完成后自动执行");
 const conversationRefs = ref<ConversationReference[]>([]);
 
 function referenceConversation(item: ConversationReference) {
@@ -2324,6 +2361,7 @@ function selectCardLevel(level: StateCardLevel) {
 
 function handleClickOutside(e: MouseEvent) {
     const target = e.target as Node;
+    if (!sendModePicker.value?.contains(target)) sendMenuOpen.value = false;
     if (resumeReviewMenuOpen.value && !resumeReviewMenuRef.value?.contains(target)) {
         resumeReviewMenuOpen.value = false;
     }
@@ -2344,6 +2382,10 @@ function handleClickOutside(e: MouseEvent) {
 
 function handleKeyDown(e: KeyboardEvent) {
     if (e.key === "Escape") {
+        if (sendMenuOpen.value) {
+            sendMenuOpen.value = false;
+            sendModePicker.value?.querySelector("button")?.focus();
+        }
         if (resumeReviewMenuOpen.value) {
             resumeReviewMenuOpen.value = false;
             resumeReviewMenuRef.value?.querySelector("button")?.focus();
@@ -2406,9 +2448,10 @@ const modelSetupHint = computed(() => {
 });
 const placeholderText = computed(() => props.isRunning
     ? props.isWaitingForHuman
-        ? "补充自定义说明后按回车提交…"
+        ? "输入回答，点击发送提交到当前问题…"
+        : submitMode.value === "message" ? "继续发消息，Agent 下一步会一起处理…"
         : (submitMode.value === "queue"
-            ? "输入后续任务，将在当前任务执行完毕后自动开始…"
+            ? (hasPhysicalAttachment.value ? "文件随下一任务载入，当前任务完成后自动开始…" : "输入后续任务，将在当前任务执行完毕后自动开始…")
             : "输入新任务，立即中断当前任务并以此为新目标执行…")
     : taskStartMode.value === "resume" ? "补充说明或输入继续，将保留原任务与审查状态…"
     : conversationRefs.value.length ? "想让 Agent 结合引用的对话做什么？" : "想让 Agent 帮你做什么？",
@@ -2419,6 +2462,16 @@ const canSubmit = computed(() => {
         && (Boolean(props.draft.trim()) || attachments.value.length > 0);
 });
 
+function handleComposerEnter(event: KeyboardEvent) {
+    if (event.isComposing || event.keyCode === 229 || event.defaultPrevented) return;
+    const command = event.ctrlKey || event.metaKey;
+    const queue = event.altKey || (command && event.shiftKey);
+    // Keep plain Enter for multiline task drafts and explicit human replies.
+    if (!queue && !command && (event.shiftKey || !props.isRunning || props.isWaitingForHuman)) return;
+    event.preventDefault();
+    if (!event.repeat) void submit(queue ? "queue" : command ? "interrupt" : undefined);
+}
+
 async function submit(explicitMode?: "interrupt" | "queue" | "new" | Event) {
     if (!canSubmit.value || props.isSending) return;
 
@@ -2426,7 +2479,9 @@ async function submit(explicitMode?: "interrupt" | "queue" | "new" | Event) {
     const references = conversationRefs.value;
     conversationRefs.value = [];
     const replacing = explicitMode === "new";
-    const humanWaitKey = !replacing && props.isWaitingForHuman ? props.humanWaitKey ?? null : undefined;
+    const messageRunId = props.messageRunId;
+    const sessionAtSubmit = props.sessionId;
+    const humanWaitKey = props.isWaitingForHuman ? props.humanWaitKey ?? null : undefined;
     const mode = typeof explicitMode === "string"
         ? explicitMode
         : props.isRunning && !props.isWaitingForHuman ? submitMode.value : undefined;
@@ -2445,7 +2500,9 @@ async function submit(explicitMode?: "interrupt" | "queue" | "new" | Event) {
 
     const currentAtts = [...attachments.value];
     const onRejected = () => {
+        if (props.sessionId !== sessionAtSubmit) return;
         if (!props.draft.trim()) emit("update:draft", userText);
+        else if (userText) emit("update:draft", userText + "\n" + props.draft);
         for (const item of references) referenceConversation(item);
         attachments.value = [...currentAtts, ...attachments.value];
     };
@@ -2487,9 +2544,9 @@ async function submit(explicitMode?: "interrupt" | "queue" | "new" | Event) {
 
         const visiblePrompt = withConversationReferences(promptParts.join("\n\n"), references);
         attachments.value = [];
-        emit("submit", { text: visiblePrompt, attachments: realAttachments, mode, taskStartMode: startMode, humanWaitKey, onRejected });
+        emit("submit", { text: visiblePrompt, attachments: realAttachments, mode, messageRunId, taskStartMode: startMode, humanWaitKey, onRejected });
     } else {
-        emit("submit", { text: withConversationReferences(userText, references), attachments: [], mode, taskStartMode: startMode, humanWaitKey, onRejected });
+        emit("submit", { text: withConversationReferences(userText, references), attachments: [], mode, messageRunId, taskStartMode: startMode, humanWaitKey, onRejected });
     }
 }
 

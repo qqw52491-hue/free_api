@@ -147,7 +147,7 @@ fn create(
     run: &str,
     goal: &str,
     title: Option<&str>,
-    workspace: Workspace,
+    project: Option<&projects::AgentProject>,
 ) -> Result<(String, String, String), String> {
     // Nested launches retain the original unattended budget. A user starting
     // a different logical task in this same conversation gets a fresh budget.
@@ -170,13 +170,6 @@ fn create(
     if count >= i64::from(MAX_TOTAL_CHILDREN_PER_RUN) {
         return Err(format!("本次任务及其后续 Work 已创建 {count} 个独立 Work，达到每条任务链上限 {MAX_TOTAL_CHILDREN_PER_RUN}，本次未创建。"));
     }
-    let project = match workspace {
-        Workspace::Private => None,
-        Workspace::CurrentProject => Some(
-            projects::project_for_session(tx, src.session)?
-                .ok_or("当前对话未绑定项目。独立临时目录请使用 private。")?,
-        ),
-    };
     let name = title.filter(|v| !v.is_empty()).unwrap_or(goal);
     let title = format!(
         "Work · {}",
@@ -187,7 +180,7 @@ fn create(
             .collect::<Vec<_>>()
             .join(" ")
     );
-    let session = if let Some(p) = &project {
+    let session = if let Some(p) = project {
         let session =
             projects::create_project_session_row(tx, &p.id, &title, &settings.routing.pro)?;
         // Keep narrower shared-directory overrides, including explicit exclusions.
@@ -247,7 +240,7 @@ struct ResumeTarget {
     goal: String,
     message: Option<String>,
     trace_task: Option<String>,
-    project: bool,
+    project: Option<String>,
     settings: String,
     phase: Option<String>,
     checkpoint_task: Option<String>,
@@ -257,7 +250,7 @@ struct ResumeTarget {
 impl ResumeTarget {
     fn load(conn: &Connection, work_id: &str) -> Result<Self, String> {
         let prior = conn.query_row(
-            "SELECT t.goal,t.goal_message_id,t.history_task_id,w.project_id IS NOT NULL,w.settings_json,
+            "SELECT t.goal,t.goal_message_id,t.history_task_id,w.project_id,w.settings_json,
                     cp.phase,json_extract(cp.snapshot_json,'$.data.history_task_id'),
                     coalesce(json_extract(cp.snapshot_json,'$.workspace_moved'),0)
              FROM agent_works w JOIN agent_run_traces t ON t.id=w.run_id AND t.session_id=w.session_id
@@ -310,12 +303,24 @@ pub(super) fn admit(
             goal,
             title,
             workspace,
+            project_id,
             ..
         } => {
             settings
                 .routing
                 .stages
                 .validate_for_new_task(Some(settings.plan_mode.as_str()))?;
+            let project = match workspace {
+                Workspace::Private => None,
+                Workspace::CurrentProject => Some(
+                    projects::project_for_session(&tx, src.session)?
+                        .ok_or("当前对话未绑定项目。请用 work.projects 选择项目或使用 private。")?,
+                ),
+                Workspace::Project => Some(projects::get_project(
+                    &tx,
+                    project_id.as_deref().ok_or("指定项目需要 project_id。")?,
+                )?),
+            };
             let (work, session, message) = create(
                 &tx,
                 src,
@@ -323,7 +328,7 @@ pub(super) fn admit(
                 &run,
                 goal,
                 title.as_deref(),
-                *workspace,
+                project.as_ref(),
             )?;
             (
                 work,
@@ -331,7 +336,7 @@ pub(super) fn admit(
                 goal.clone(),
                 Some(message),
                 None,
-                *workspace == Workspace::CurrentProject,
+                project.map(|p| p.id),
             )
         }
         Request::Resume { work_id, run_id } => {
@@ -366,8 +371,9 @@ pub(super) fn admit(
     identity.record(&tx, src.session, &work, &session, &run)?;
     tx.commit().map_err(|e| e.to_string())?;
     let receipt = json!({"accepted":true,"work_id":work,"session_id":session,"run_id":run,"status":"queued",
-        "workspace":if project {"current_project"}else{"private"},
-        "note":if project {"已受理，共用项目可写目录时须等当前任务释放。可结束本轮，稍后用 work.status 核对。"}
+        "project_id":project,
+        "workspace":match req { Request::Start{workspace,..} => *workspace, _ if project.is_some()=>Workspace::Project, _=>Workspace::Private },
+        "note":if project.is_some() {"已受理。可写目录有重叠时须等持有者释放，可结束本轮，稍后用 work.status 核对。"}
         else {"已受理。可继续聊天或结束本轮，完成和人工问题会另行通知。"}});
     Ok((
         receipt,
@@ -405,39 +411,19 @@ pub(super) fn supplement(db: &DbState, src: &Source, req: &Request) -> Result<Va
             return Ok(receipt);
         }
         let session = target(&tx, src.session, work_id, run_id)?;
-        let record = runs
-            .get(run_id)
-            .filter(|r| r.session_id == session)
-            .ok_or("Work 没有在执行，补充未发出。")?;
-        if control::active_execution_run_id(&session)?.as_deref() != Some(run_id)
-            || record.status == "waiting_human"
-            || control::current_human_wait(&session, run_id).is_some()
-        {
-            return Err("当前执行已变化或正等人工回答，未发送补充。".into());
-        }
-        channel::http::validate_supplement_target(record)?;
         verify_project(&tx, &session, run_id)?;
-        let now = Utc::now().to_rfc3339();
         let content = format!(
             "【来自发起会话 {} 的 Agent 补充，不是人工审批】\n{}",
             src.session, message
         );
-        let written = tx
-            .execute(
-                "INSERT INTO chat_messages(id,session_id,role,content,created_at,run_id)
-            SELECT ?1,?2,'user',?3,?4,?5 WHERE EXISTS(
-            SELECT 1 FROM agent_run_traces WHERE session_id=?2 AND id=?5 AND status='running')",
-                params![Uuid::new_v4().to_string(), session, content, now, run_id],
-            )
-            .map_err(|e| e.to_string())?;
-        if written != 1 {
-            return Err("Work 未在执行，补充未发出。".into());
-        }
-        tx.execute(
-            "UPDATE chat_sessions SET updated_at=?1, message_count=message_count+1 WHERE id=?2",
-            params![now, session],
-        )
-        .map_err(|e| e.to_string())?;
+        crate::agent::inbox::insert_on(
+            &tx,
+            runs.get(run_id),
+            &session,
+            run_id,
+            &format!("inbox-{}", Uuid::new_v4()),
+            &content,
+        )?;
         identity.record(&tx, src.session, work_id, &session, run_id)?;
         tx.commit().map_err(|e| e.to_string())?;
         session

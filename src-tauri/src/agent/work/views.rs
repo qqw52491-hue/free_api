@@ -73,6 +73,37 @@ fn summary(row: &rusqlite::Row<'_>) -> rusqlite::Result<Summary> {
     })
 }
 
+/// Search only the project's registration table. The path helps distinguish
+/// duplicate names, but it is never accepted as a dispatch target.
+pub(super) fn projects(
+    db: &DbState,
+    query: &str,
+    offset: u32,
+    limit: u32,
+) -> Result<Value, String> {
+    let conn = db.reader()?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT id,name,root_path FROM agent_projects
+         WHERE ?1='' OR id=?1 OR instr(lower(name),lower(?1))>0
+         ORDER BY updated_at DESC,id LIMIT ?2 OFFSET ?3",
+        )
+        .map_err(|e| e.to_string())?;
+    let mut projects = stmt
+        .query_map(params![query, limit + 1, offset], |r| {
+            Ok(
+                json!({"project_id":r.get::<_,String>(0)?, "name":r.get::<_,String>(1)?,
+                  "root_path":r.get::<_,String>(2)?}),
+            )
+        })
+        .map_err(|e| e.to_string())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())?;
+    let more = projects.len() > limit as usize;
+    projects.truncate(limit as usize);
+    Ok(json!({"projects": projects, "next_offset": more.then(||offset.saturating_add(limit))}))
+}
+
 pub(super) fn list(db: &DbState, owner: &str, offset: u32, limit: u32) -> Result<Value, String> {
     let conn = db.reader()?;
     let mut stmt=conn.prepare(&format!("{SELECT} WHERE w.owner_session_id=?1 ORDER BY w.created_at DESC,w.id DESC LIMIT ?2 OFFSET ?3"))
@@ -85,6 +116,71 @@ pub(super) fn list(db: &DbState, owner: &str, offset: u32, limit: u32) -> Result
     let more = works.len() > limit as usize;
     works.truncate(limit as usize);
     Ok(json!({"works":works,"next_offset":more.then(||offset.saturating_add(limit))}))
+}
+
+fn delivery(
+    conn: &Connection,
+    session: &str,
+    run: &str,
+    offset: u32,
+    limit: usize,
+) -> Result<(String, usize, Option<String>), String> {
+    conn.query_row(
+            "SELECT substr(t.goal,1,360),(SELECT count(*) FROM agent_run_steps WHERE run_id=t.id),
+                substr(CASE WHEN t.status='succeeded' THEN coalesce(
+                    (SELECT content FROM chat_messages WHERE session_id=t.session_id AND run_id=t.id
+                       AND role='assistant' ORDER BY rowid DESC LIMIT 1),
+                    CASE WHEN json_valid(t.completion_json) THEN json_extract(t.completion_json,'$.summary') END)
+                WHEN t.status IN ('cancelled','failed') AND json_valid(t.completion_json) THEN coalesce(
+                    json_extract(t.completion_json,'$.reason'),json_extract(t.completion_json,'$.summary')) END,?3,?4)
+             FROM agent_run_traces t WHERE t.id=?1 AND t.session_id=?2",
+            params![run,session,i64::from(offset)+1,limit+1],
+            |r|Ok((r.get::<_,String>(0)?,r.get::<_,usize>(1)?,r.get::<_,Option<String>>(2)?))
+        ).map_err(|e|e.to_string())
+}
+
+/// Reuse the same authoritative attempt and saved-question projection as
+/// work.status. A wake only reads a bounded excerpt, never raw execution logs.
+pub(super) fn reports(conn: &Connection, owner: &str) -> Result<Vec<super::wake::Item>, String> {
+    let mut stmt = conn
+        .prepare(&format!(
+            "{SELECT} WHERE w.owner_session_id=?1
+        AND w.reported_run_id IS NOT w.run_id AND t.status IN ('succeeded','failed','cancelled')
+        ORDER BY t.updated_at,w.id"
+        ))
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([owner], summary)
+        .map_err(|e| e.to_string())?;
+    let mut items = Vec::new();
+    for row in rows {
+        let item = row.map_err(|e| e.to_string())?;
+        if item.saved_wait {
+            continue;
+        }
+        let (goal, _, text) = delivery(conn, &item.session_id, &item.run_id, 0, 1200)?;
+        let model = conn
+            .query_row(
+                "SELECT CASE WHEN json_valid(settings_json) THEN
+            json_extract(settings_json,'$.routing.flash') END FROM agent_works WHERE id=?1",
+                [&item.work_id],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .map_err(|e| e.to_string())?;
+        items.push(super::wake::Item {
+            id: item.work_id,
+            run: item.run_id,
+            title: item.title,
+            goal,
+            status: item.status,
+            model,
+            body: text.unwrap_or_default(),
+        });
+        if items.len() == 6 {
+            break;
+        }
+    }
+    Ok(items)
 }
 
 pub(super) fn status(db: &DbState, owner: &str, id: &str, offset: u32) -> Result<Value, String> {
@@ -102,18 +198,7 @@ pub(super) fn status(db: &DbState, owner: &str, id: &str, offset: u32) -> Result
             .map_err(|e| e.to_string())?
             .ok_or("当前对话找不到该 Work，请先用 work.list。")?;
         let mut value = json!(item);
-        let (goal,count,body)=tx.query_row(
-            "SELECT substr(t.goal,1,360),(SELECT count(*) FROM agent_run_steps WHERE run_id=t.id),
-                substr(CASE WHEN t.status='succeeded' THEN coalesce(
-                    (SELECT content FROM chat_messages WHERE session_id=t.session_id AND run_id=t.id
-                       AND role='assistant' ORDER BY rowid DESC LIMIT 1),
-                    json_extract(t.completion_json,'$.summary'))
-                WHEN t.status IN ('cancelled','failed') THEN coalesce(
-                    json_extract(t.completion_json,'$.reason'),json_extract(t.completion_json,'$.summary')) END,?3,?4)
-             FROM agent_run_traces t WHERE t.id=?1 AND t.session_id=?2",
-            params![item.run_id,item.session_id,i64::from(offset)+1,PAGE+1],
-            |r|Ok((r.get::<_,String>(0)?,r.get::<_,usize>(1)?,r.get::<_,Option<String>>(2)?))
-        ).map_err(|e|e.to_string())?;
+        let (goal, count, body) = delivery(&tx, &item.session_id, &item.run_id, offset, PAGE)?;
         value["goal_preview"] = json!(goal);
         value["step_count"] = json!(count);
         if let Some(text) = body.filter(|_| !item.saved_wait) {
@@ -136,6 +221,7 @@ pub(super) fn status(db: &DbState, owner: &str, id: &str, offset: u32) -> Result
         value["active"] = json!(
             control::active_execution_run_id(&item.session_id)?.as_deref() == Some(&item.run_id)
         );
+        value["can_supplement"] = json!(item.status == "queued" && value["active"] == true);
         // Do not hold SQLite while reading the shared channel store.
         let runs = channel::runs_store().lock().map_err(|e| e.to_string())?;
         if let Some(record) = runs
@@ -144,7 +230,8 @@ pub(super) fn status(db: &DbState, owner: &str, id: &str, offset: u32) -> Result
         {
             value["last_progress"] = json!(record.last_progress);
             value["can_supplement"] = json!(
-                item.status == "running"
+                value["active"] == true
+                    && matches!(item.status.as_str(), "queued" | "running")
                     && channel::http::validate_supplement_target(record).is_ok()
             );
             if item.status == "waiting_human" {

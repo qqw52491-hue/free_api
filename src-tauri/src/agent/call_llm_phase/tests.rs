@@ -42,6 +42,12 @@ impl Fixture {
                     chunk
                 };
                 async move {
+                    if let Some(reply) = chunk.get("fixture_json") {
+                        return (
+                            [(axum::http::header::CONTENT_TYPE, "application/json")],
+                            reply.to_string(),
+                        );
+                    }
                     if chunk["fixture_delay"].as_bool().unwrap_or(false) {
                         tokio::time::sleep(std::time::Duration::from_secs(30)).await;
                     }

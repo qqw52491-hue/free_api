@@ -108,7 +108,7 @@ fn map_resource(row: &rusqlite::Row<'_>) -> rusqlite::Result<AgentProjectResourc
     })
 }
 
-fn get_project(conn: &Connection, project_id: &str) -> Result<AgentProject, String> {
+pub(crate) fn get_project(conn: &Connection, project_id: &str) -> Result<AgentProject, String> {
     conn.query_row(
         "SELECT id, name, root_path, created_at, updated_at FROM agent_projects WHERE id=?1",
         params![project_id],

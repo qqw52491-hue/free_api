@@ -185,10 +185,11 @@ const BUILTIN_TOOL_SPECS: &[BuiltinToolSpec] = &[
     },
     BuiltinToolSpec {
         name: "work",
-        quick: "主对话独立后台任务 start(goal,workspace?=private|current_project)、list、status(work_id)、supplement/cancel/resume。受理后本轮可结束，同项目排队",
+        quick: "独立后台 start(goal,workspace?=private|current_project|project,project_id?)、projects、list、status(work_id)、supplement/cancel/resume。目录冲突排队",
         summary: "普通主对话和 Work 可单独调用 work 开独立对话、管理本对话创建的 Work。需要本轮集成和回收时用 child_task。受理只表示已登记，Work 独立交付，完成或需要人工回答时另行通知。应用退出会中断执行。",
         actions: &[
             r#"独立执行 {"tool":"work","params":{"action":"start","goal":"核对报告并列出待确认项","title":"报告核对"}}。默认 private 使用独立临时目录。workspace=current_project 只用当前项目，须等本轮释放工作区，避免在本轮等待。写清独立目标、边界和约束，历史可用 task_store.sessions 回查。可选 request_id 在同一逻辑任务内重试时保持一致。"#,
+            r#"projects(query?,offset?,limit?) 查已登记项目名和 ID。跨项目用 {"tool":"work","params":{"action":"start","goal":"检查最近提交","workspace":"project","project_id":"<登记ID>"}}。按返回的项目 ID 精确派发，名称和路径不能代替 ID。"#,
             r#"list(offset?,limit?) 列本对话创建的 Work。status(work_id,offset?) 查当前 run_id、进度和结果，按 next_offset 续读。waiting_human 请用户打开 Work 原问题回答。"#,
             r#"supplement(work_id,run_id,message) 给正在运行的 Work 补充要求，不代答人工问题。cancel(work_id,run_id) 请求停止。resume(work_id,run_id) 恢复已停止或失败的原任务，不改变授权。控制用最新 run_id，恢复后 work_id 不变。"#,
         ],

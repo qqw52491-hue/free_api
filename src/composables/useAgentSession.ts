@@ -146,6 +146,7 @@ export function selectMessagesForRun(
 ): PersistedConversationMessage[] {
     const normalizedSummary = run.summary.trim();
     return messages.filter((message) => {
+        if (message.id.startsWith("work-report-")) return false;
         if (goalMessageIds.has(message.id)) return false;
         const explicitReplyOwner = replyOwners.get(message.id);
         if (message.run_id) {
@@ -177,6 +178,9 @@ export function selectLegacyConversationMessages(
     const effectiveRunStart = activeRun?.startedAt ?? activeState.runStartedAt ?? null;
     const now = activeState.now ?? Date.now();
     return messages.filter((message) => {
+        // Work reports are independent assistant messages even when their
+        // timestamps coincide with the end or start of a foreground run.
+        if (message.id.startsWith("work-report-")) return true;
         if (goalMessageIds.has(message.id)) return false;
         if (
             message.run_id
@@ -416,6 +420,15 @@ export interface QueuedAgentGoal {
     createdAt: number;
 }
 
+function newDesktopId(): string {
+    // Available in desktop webviews without a secure web origin.
+    const bytes = crypto.getRandomValues(new Uint8Array(16));
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    const hex = Array.from(bytes, byte => byte.toString(16).padStart(2, "0")).join("");
+    return [hex.slice(0, 8), hex.slice(8, 12), hex.slice(12, 16), hex.slice(16, 20), hex.slice(20)].join("-");
+}
+
 export function useAgentSession(sessionId: string, options?: UseAgentSessionOptions) {
     const activeSessionId = ref(sessionId);
     let disposed = false;
@@ -459,6 +472,7 @@ export function useAgentSession(sessionId: string, options?: UseAgentSessionOpti
         text: string;
         attachments?: ParsedAttachment[];
         afterStop?: boolean;
+        awaitingReceipt?: boolean;
     } | null>(null);
     const queuedGoals = ref<QueuedAgentGoal[]>([]);
     interface CancelAgentRunResult {
@@ -671,6 +685,20 @@ export function useAgentSession(sessionId: string, options?: UseAgentSessionOpti
         () => activeSessionId.value,
         (message) => appendLog(`[会话历史加载失败] ${message}`),
     );
+    // Messages sent from another client can arrive before the first trace
+    // snapshot, or while this tab is closed. Merge by persisted identity.
+    const timelineInterventions = computed<AgentHumanIntervention[]>(() => {
+        const run = activeRunId.value;
+        const live = humanInterventions.value;
+        if (!run) return live;
+        const received = new Set(live.map(item => item.messageId));
+        const remote = conversationMessages.value.filter(message =>
+            message.role === "user" && message.id.startsWith("inbox-")
+            && message.run_id === run && !received.has(message.id));
+        return remote.length ? [...live, ...remote.map(message => ({
+            messageId: message.id, message: message.content, timestamp: traceTimestamp(message.created_at),
+        }))] : live;
+    });
     const runReplyMessageOwners = computed(() => findRunReplyMessageOwners(historyRuns.value));
     const runGoalMessageIds = computed(() => findRunGoalMessageIds(conversationMessages.value, historyRuns.value, runReplyMessageOwners.value));
     const historyTurns = computed<AgentHistoryTurn[]>(() => historyRuns.value.map((run) => ({
@@ -777,6 +805,15 @@ export function useAgentSession(sessionId: string, options?: UseAgentSessionOpti
     // 用于识别"迟到的旧代 run-done"——该事件自身不携带代数，无法靠代数比对识别自己已过期。
     let awaitingRunStart = false;
     let startingDesktopRunId: string | null = null;
+    // A second Enter may arrive during draft promotion, before the host has
+    // registered the first run. Only the matching start event can release it.
+    const pendingStart = shallowRef<{ id: string; ready: Promise<boolean>; resolve: (ok: boolean) => void }>();
+    const messageRunId = computed(() => pendingStart.value?.id ?? activeRunId.value);
+    function settleStart(id: string, ok: boolean) {
+        if (pendingStart.value?.id !== id) return;
+        pendingStart.value.resolve(ok);
+        pendingStart.value = undefined;
+    }
     let deferredStopRunId: string | null = null;
 
     const stateMeta = computed(() => AGENT_RUN_STATE_CATALOG[runState.value]);
@@ -1008,7 +1045,7 @@ export function useAgentSession(sessionId: string, options?: UseAgentSessionOpti
     }
     function summaryFromConversation(run: HistoryRunSnapshot) {
         const assistantMessages = conversationMessages.value.filter((message) => {
-            if (message.role === "user" || !message.content.trim()) return false;
+            if (message.role === "user" || message.id.startsWith("work-report-") || !message.content.trim()) return false;
             return message.run_id ? message.run_id === run.id : isMessageInsideRun(message, run);
         });
         return assistantMessages.length ? finishSummaryText(assistantMessages[assistantMessages.length - 1].content.trim()) : "";
@@ -2294,7 +2331,8 @@ export function useAgentSession(sessionId: string, options?: UseAgentSessionOpti
         hasError.value = false;
         currentGoal.value = "";
         clearHumanWait();
-        humanInput.value = "";
+        // Input typed during ensureSession belongs to the follow-up already.
+        if (!pendingStart.value) humanInput.value = "";
         stopRequested.value = false;
         activeRunId.value = null;
         liveStepsRunId.value = null;
@@ -2333,7 +2371,7 @@ export function useAgentSession(sessionId: string, options?: UseAgentSessionOpti
             runGeneration++;
             stopRequested.value = false;
             stoppingRunId = null;
-            if (pendingReplacementGoal.value?.afterStop) pendingReplacementGoal.value = null;
+            pendingReplacementGoal.value = null;
         }
         awaitingRunStart = false;
         clearStreamDisplay();
@@ -2347,6 +2385,7 @@ export function useAgentSession(sessionId: string, options?: UseAgentSessionOpti
         clearHumanWait();
         liveStepsRunId.value = runId;
         activeRunId.value = runId;
+        if (ownStart) settleStart(runId, true);
         reviewProgress.value = [];
         reviewProgressStartedAt.value = Date.now();
         stoppedReviewIds.clear();
@@ -2530,6 +2569,7 @@ export function useAgentSession(sessionId: string, options?: UseAgentSessionOpti
                     return;
                 }
                 const currentGenAtDone = runGeneration;
+                const finishedActiveRun = !!doneRunId && doneRunId === activeRunId.value;
                 executionRevision++;
                 // 目标 ID 已核对匹配，再重置运行态，避免旧任务或无 ID 事件提前清掉 isRunning。
                 isRunning.value = false;
@@ -2567,11 +2607,14 @@ export function useAgentSession(sessionId: string, options?: UseAgentSessionOpti
                             if (finalDecision.releaseStop) {
                                 stoppingRunId = null;
                                 stopRequested.value = false;
-                                if (isDeletedSession) {
-                                    pendingReplacementGoal.value = null;
-                                } else if (pendingReplacementGoal.value?.afterStop) {
-                                    startPendingReplacement();
-                                }
+                            }
+                            if (isDeletedSession) {
+                                pendingReplacementGoal.value = null;
+                                clearQueuedGoals();
+                            } else if (finishedActiveRun && activeLocalRunCount === 0) {
+                                // Work and channel runs have no local invoke().finally.
+                                // Only the matching terminal event may advance this tab.
+                                startNextGoal();
                             }
                         }
                     }
@@ -2610,23 +2653,21 @@ export function useAgentSession(sessionId: string, options?: UseAgentSessionOpti
         waitingCheckpointVersion?: number,
     ) {
         const requestedGoal = (nextGoal ?? goalInput.value).trim();
-        if (!requestedGoal) return;
+        if (!requestedGoal || pendingStart.value || disposed || isRunning.value || stopRequested.value) return;
+        const desktopRunId = newDesktopId();
+        let resolve!: (ok: boolean) => void;
+        const ready = new Promise<boolean>(done => { resolve = done; });
+        pendingStart.value = { id: desktopRunId, ready, resolve };
         if (initialExecutionSync) await initialExecutionSync;
-        if (disposed || isRunning.value || stopRequested.value) return;
+        if (disposed || isRunning.value || stopRequested.value) return settleStart(desktopRunId, false);
         // 不按消息关键词猜意图；失败/取消后默认续跑，排队/目标替换显式新任务。
         const selectedTaskMode = taskStartMode ?? (canResumeTask.value ? "resume" : undefined);
         const requestedPlanMode = selectedTaskMode === "resume" ? undefined : planMode.value;
 
         let currentSessionId: string;
         try { currentSessionId = await ensureSession(); }
-        catch (err) { appendLog(`[会话持久化异常] ${toText(err)}`); return; }
-        if (disposed || isRunning.value || stopRequested.value) return;
-        // getRandomValues is also available in desktop webviews without a secure web origin.
-        const bytes = crypto.getRandomValues(new Uint8Array(16));
-        bytes[6] = (bytes[6] & 0x0f) | 0x40;
-        bytes[8] = (bytes[8] & 0x3f) | 0x80;
-        const hex = Array.from(bytes, byte => byte.toString(16).padStart(2, "0")).join("");
-        const desktopRunId = `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+        catch (err) { appendLog(`[会话持久化异常] ${toText(err)}`); return settleStart(desktopRunId, false); }
+        if (disposed || isRunning.value || stopRequested.value) return settleStart(desktopRunId, false);
 
         const currentGeneration = ++runGeneration;
         executionRevision++;
@@ -2679,6 +2720,7 @@ export function useAgentSession(sessionId: string, options?: UseAgentSessionOpti
             }
         } finally {
             activeLocalRunCount = Math.max(0, activeLocalRunCount - 1);
+            settleStart(desktopRunId, false);
             if (startingDesktopRunId === desktopRunId) startingDesktopRunId = null;
             if (deferredStopRunId === desktopRunId) deferredStopRunId = null;
             if (!disposed && currentGeneration === runGeneration) {
@@ -2716,23 +2758,34 @@ export function useAgentSession(sessionId: string, options?: UseAgentSessionOpti
                 if (waitingCheckpointVersion !== undefined && hasError.value) {
                     await syncExecutionSnapshot();
                 }
-                if (!startPendingReplacement() && queuedGoals.value.length > 0) {
-                    const next = queuedGoals.value.shift();
-                    if (next) {
-                        await nextTick();
-                        appendLog(`[启动排队任务] ${next.text}`);
-                        void runAgent(next.text, next.attachments, "new");
-                    }
-                }
+                startNextGoal();
             } else {
                 appendLog(`[生命周期同步] 检测到已由新代数任务(#${runGeneration})接管，跳过旧任务(#${currentGeneration})终态清理。`);
             }
         }
     }
 
+    function startNextGoal() {
+        if (disposed || pendingStart.value || isRunning.value || activeRunId.value
+            || stopRequested.value || activeLocalRunCount > 0) return;
+        if (!pendingReplacementGoal.value && !queuedGoals.value.length) return;
+        // A tab can briefly return to idle while its history refreshes. Keep
+        // unsent text when automatically advancing to the next explicit goal.
+        if (!humanInput.value && goalInput.value) humanInput.value = goalInput.value;
+        if (pendingReplacementGoal.value) {
+            startPendingReplacement();
+            return;
+        }
+        const next = queuedGoals.value.shift();
+        if (next) {
+            appendLog(`[启动排队任务] ${next.text}`);
+            void runAgent(next.text, next.attachments, "new");
+        }
+    }
+
     function startPendingReplacement() {
         const next = pendingReplacementGoal.value;
-        if (!next || isRunning.value || stopRequested.value || activeLocalRunCount > 0) return false;
+        if (!next || next.awaitingReceipt || pendingStart.value || isRunning.value || stopRequested.value || activeLocalRunCount > 0) return false;
         pendingReplacementGoal.value = null;
         void runAgent(next.text, next.attachments, "new");
         return true;
@@ -2903,13 +2956,38 @@ export function useAgentSession(sessionId: string, options?: UseAgentSessionOpti
         queuedGoals.value = [];
     }
 
+    let messageTail = Promise.resolve();
+    function sendAgentMessage(text: string, runId = messageRunId.value) {
+        const message = text.trim();
+        const messageId = newDesktopId();
+        const starting = pendingStart.value;
+        const sentAt = Date.now();
+        // Per-conversation serialization preserves order even when IPC resolves
+        // out of order. Never re-target a delayed message to the next run.
+        const send = messageTail.then(async () => {
+            if (!message || !runId || (starting && (starting.id !== runId || !await starting.ready))
+                || disposed || activeRunId.value !== runId || !isRunning.value || stopRequested.value
+                || isWaitingForHuman.value) throw new Error("当前任务已变化，补充消息未发送。");
+            const receipt = await invoke<{ ok: boolean; id: string }>("submit_agent_message", {
+                sessionId: activeSessionId.value, runId, messageId, message,
+            });
+            if (!receipt?.ok) throw new Error("没有收到补充消息的保存回执。");
+            if (!disposed && activeRunId.value === runId && !runTerminal.value) {
+                humanInterventions.value.push({ message, messageId: receipt.id, timestamp: sentAt });
+                autoScrollToBottom();
+            }
+        });
+        messageTail = send.catch(error => { if (!disposed) appendLog(`[补充消息未发送] ${toText(error)}`); });
+        return send;
+    }
+
     async function sendHumanInput(
         overrideText?: string,
         mode: "interrupt" | "queue" = "interrupt",
         attachments?: ParsedAttachment[]
     ) {
         const message = (overrideText ?? humanInput.value).trim();
-        if (!message || isSendingHuman.value || stopRequested.value) return;
+        if (!message || isSendingHuman.value || stopRequested.value) return false;
         if (isWaitingForHuman.value) {
             return answerHuman(message, attachments);
         }
@@ -2926,29 +3004,35 @@ export function useAgentSession(sessionId: string, options?: UseAgentSessionOpti
                 appendLog(`[排队任务] 已排队后续执行：${message}`);
             } else {
                 // A late replace request must never target the next run or silently create a new one.
+                const starting = pendingStart.value;
+                if (starting && (!await starting.ready || activeRunId.value !== starting.id)) return false;
                 const session = activeSessionId.value;
                 const generation = runGeneration;
                 const runId = activeRunId.value;
-                if (!runId) {
-                    appendLog("[目标变更未提交] 当前运行尚未登记。");
-                    return;
+                if (!runId || pendingReplacementGoal.value || isWaitingForHuman.value || stopRequested.value) {
+                    appendLog("[目标变更未提交] 没有可切换的执行，或已有控制请求在处理。");
+                    return false;
                 }
-                pendingReplacementGoal.value = { text: message, attachments };
+                pendingReplacementGoal.value = { text: message, attachments, awaitingReceipt: true };
                 const pending = pendingReplacementGoal.value;
                 try {
                     await invoke("replace_agent_goal", { sessionId: session, runId, goal: message });
                     if (disposed || generation !== runGeneration || session !== activeSessionId.value
-                        || (activeRunId.value !== runId && !completedRunIds.has(runId))) return;
-                    humanInput.value = "";
+                        || pendingReplacementGoal.value !== pending) return false;
+                    pending.awaitingReceipt = false;
                     appendLog(`[目标打断替换] 已请求中断当前任务并切换：${message}`);
+                    startNextGoal();
                 } catch (error) {
-                    if (disposed || generation !== runGeneration || session !== activeSessionId.value) return;
+                    if (disposed || generation !== runGeneration || session !== activeSessionId.value) return false;
                     if (pendingReplacementGoal.value === pending) pendingReplacementGoal.value = null;
                     appendLog(`[输入发送失败] ${toText(error)}`);
                     await syncExecutionSnapshot();
+                    if (completedRunIds.has(runId) && generation === runGeneration) startNextGoal();
+                    return false;
                 }
             }
             autoScrollToBottom();
+            return true;
         } finally {
             isSendingHuman.value = false;
         }
@@ -2977,6 +3061,7 @@ export function useAgentSession(sessionId: string, options?: UseAgentSessionOpti
 
     onUnmounted(() => {
         disposed = true;
+        if (pendingStart.value) settleStart(pendingStart.value.id, false);
         listenerGeneration++;
         runGeneration++;
         invalidateConversationLoad();
@@ -3033,6 +3118,8 @@ export function useAgentSession(sessionId: string, options?: UseAgentSessionOpti
         allSteps: displayedSteps,
         historyTurns,
         activeRunId,
+        messageRunId,
+        sendAgentMessage,
         liveStepsRunId,
         legacyConversationMessages,
         selectedStepId,
@@ -3047,6 +3134,7 @@ export function useAgentSession(sessionId: string, options?: UseAgentSessionOpti
         activeStepNumber,
         logs,
         humanInterventions,
+        timelineInterventions,
         llmParseErrors,
         tokenUsage,
         retryAttempts,

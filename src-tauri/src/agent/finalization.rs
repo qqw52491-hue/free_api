@@ -522,6 +522,9 @@ fn commit_terminal_inner(
     if status == "succeeded" && crate::agent::agent_mailbox::replies::pending_on(&tx,run_id)? {
         return Err(crate::agent::agent_mailbox::replies::PENDING_REPLY.into());
     }
+    if status == "succeeded" && crate::agent::inbox::pending_on(&tx, session_id, run_id)? {
+        return Err(crate::agent::inbox::PENDING_MESSAGE.into());
+    }
 
     // 与普通 checkpoint 保存同口径：终审等待时人工停止可独立追加排除，
     // 必须在本次事务内合并，既不丢用户决定，也不覆盖其他执行者的版本。
@@ -673,6 +676,7 @@ mod tests {
              CREATE TABLE chat_messages (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, role TEXT NOT NULL, content TEXT NOT NULL, attachments TEXT, created_at TEXT NOT NULL, model_id TEXT);",
         )
         .unwrap();
+        crate::db::init_agent_inbox(&conn).unwrap();
         DbState(Arc::new(Mutex::new(conn)))
     }
 

@@ -18,7 +18,7 @@ const sessions=['source','work-a','work-b','work-c'].map((id,i)=>({
 }));
 const notice=(index,status,event_id)=>({work_id:'id-'+index,session_id:sessions[index].id,title:sessions[index].title,
     status,event_id,run_id:'run-'+index});
-window.fixture={queued:true,saved:false,pending:[],dismissed:[],answers:[],goals:[],notify:async()=>{
+window.fixture={queued:true,saved:false,pending:[],dismissed:[],messages:[],reports:[],answers:[],goals:[],notify:async()=>{
     fixture.pending=[notice(1,'waiting_human','run-1:wait:wait-1'),notice(2,'succeeded','run-2:succeeded')];
     await emit("channel-session-event",{kind:"waiting_human",session_id:"work-a"});
 }};
@@ -26,10 +26,17 @@ fixture.startQueued=async()=>{
     fixture.queued=false;
     await emit("channel-session-event",{kind:"work_started",session_id:"work-c"});
 };
+fixture.notifyReport=()=>emit("channel-session-event",{kind:"message",session_id:"source"});
+fixture.workDone=()=>emit("channel-run-done",{status:"done",session_id:"work-c",run_id:"run-3"});
 fixture.notifySaved=()=>emit("channel-session-event",{kind:"start",session_id:"work-b"});
 mockIPC((cmd,args)=>{
     switch(cmd) {
         case 'get_sessions':return sessions;
+        case 'get_messages':return args.sessionId==='source' ? [...fixture.reports] : [];
+        case 'submit_agent_message':
+            fixture.messages.push(args);
+            if (args.message==='测试投递失败') throw Error("任务刚刚结束");
+            return {ok:true,id:'inbox-'+args.messageId};
         case 'get_all_models_with_platform':return [{id:'m',name:'m',display_name:'本地测试',platform_name:'mock'}];
         case 'get_agent_checkpoint':return null;
         case 'control_child_task':return {tasks:[]};
@@ -95,6 +102,14 @@ await withAgentBrowser({entry},async({call,evaluate,waitFor,screenshot})=>{
     await click('[data-reference-session="source"]');
     assert.equal(await evaluate(el(source)+'.value'),'顺便帮我看看下周的计划');
     assert.equal(await evaluate('!!'+el('.work-notice')),false);
+    await evaluate(`(async()=>{
+        fixture.reports.push({id:'work-report-r1',session_id:'source',role:'assistant',
+            created_at:new Date().toISOString(),content:'Work · 汇总项目进度  ·  已完成\\n\\n已按月份汇总。'});
+        await fixture.notifyReport();
+    })()`);
+    await waitFor('!!'+el('[data-tl="work-report-r1"]'));
+    assert.equal(await evaluate(el(source)+'.value'),'顺便帮我看看下周的计划');
+    await capture('work-report.png');
 
     await click('[data-reference-session="work-c"]');
     await waitFor('document.body.innerText.includes("工作区空闲后将自动开始")');
@@ -102,6 +117,33 @@ await withAgentBrowser({entry},async({call,evaluate,waitFor,screenshot})=>{
     await capture('work-queued.png');
     await evaluate('fixture.startQueued()');
     await waitFor('!document.body.innerText.includes("工作区空闲后将自动开始")');
+    const current='[data-session-composer="work-c"] ';
+    const mode=el(current+'[data-submit-mode]');
+    await waitFor(mode+'?.dataset.submitMode==="message"');
+    for (const action of ['queue','interrupt','message']) {
+        await click(current+'[data-submit-mode]');
+        if (action==='queue') await capture('work-send-modes.png');
+        await click(current+'[data-send-mode="'+action+'"]');
+        await waitFor(mode+'?.dataset.submitMode==="'+action+'"');
+    }
+    const enter=options=>evaluate(`${el(current+'textarea')}.dispatchEvent(new KeyboardEvent('keydown',
+        {key:'Enter',bubbles:true,cancelable:true,...${JSON.stringify(options)}}))`);
+    await fill(current+'textarea','先跑已有用例');
+    assert.equal(await enter({isComposing:true}), true);
+    assert.equal(await enter({shiftKey:true}), true);
+    assert.equal(await evaluate('fixture.messages.length'),0);
+    assert.equal(await enter({}), false);
+    await fill(current+'textarea','再看看手机端');
+    await click(current+'.submit-control');
+    await waitFor('fixture.messages.length === 2');
+    assert.deepEqual(await evaluate('fixture.messages.map(m=>[m.sessionId,m.runId,m.message])'),
+        [['work-c','run-3','先跑已有用例'],['work-c','run-3','再看看手机端']]);
+    await waitFor('document.querySelectorAll(\'[data-tl^="inbox-"]\').length===2');
+    await capture('work-messages.png');
+    await fill(current+'textarea','测试投递失败');
+    await click(current+'.submit-control');
+    await waitFor(el(current+'textarea')+'.value==="测试投递失败"');
+    assert.equal(await evaluate('fixture.answers.length'),1);
     assert.equal(await evaluate('fixture.goals.length'),0);
     // A saved wait follows a different path. Returning to its conversation
     // must neither answer it nor start a fresh task.
@@ -121,5 +163,16 @@ await withAgentBrowser({entry},async({call,evaluate,waitFor,screenshot})=>{
     assert.deepEqual(await evaluate('fixture.goals.map(g=>[g.sessionId,g.taskStartMode,g.waitingCheckpointVersion,g.goal])'),
         [['work-b','resume',8,'使用中文']]);
     assert.equal(await evaluate('fixture.answers.length'),1);
+    await click('[data-reference-session="work-c"]');
+    await waitFor('!!'+el(current+'textarea'));
+    await fill(current+'textarea','这个排在下一轮');
+    assert.equal(await enter({altKey:true}),false);
+    await waitFor('!!'+el(current+'.queue-pill'));
+    assert.equal(await evaluate('fixture.goals.length'),1);
+    await fill(current+'textarea','我还在打字');
+    await evaluate('fixture.workDone()');
+    await waitFor('fixture.goals.length===2');
+    assert.equal(await evaluate('fixture.goals[1].goal'),'这个排在下一轮');
+    assert.equal(await evaluate(el(current+'textarea')+'.value'),'我还在打字');
 });
 console.log('Work notifications, foreground draft and scoped human reply passed.');

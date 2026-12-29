@@ -275,6 +275,34 @@ pub(crate) async fn handler_sessions(
     Ok(Json(json!({ "sessions": sessions })))
 }
 
+/// Bounded side messages for the phone's compact timeline. Keep the original
+/// messages in chat and avoid loading step logs or an entire long history.
+pub(crate) fn recent_agent_messages(
+    conn: &rusqlite::Connection,
+    session: &str,
+) -> Result<Vec<Value>, String> {
+    let mut stmt = conn.prepare("SELECT id,run_id,role,substr(content,1,2049),created_at FROM (
+        SELECT id,run_id,role,content,created_at,rowid AS seq,0 AS staged FROM chat_messages
+            WHERE session_id=?1 AND ((role='user' AND id GLOB 'inbox-*')
+              OR (role='assistant' AND id GLOB 'work-report-*' AND run_id IS NULL))
+        UNION ALL SELECT id,run_id,'user',content,created_at,rowid,1 FROM agent_inbox_pending WHERE session_id=?1
+    ) ORDER BY created_at DESC,staged DESC,seq DESC LIMIT 64").map_err(|e| e.to_string())?;
+    let rows = stmt.query_map([session], |r| {
+        let mut text: String = r.get(3)?;
+        if text.chars().count() > 2048 {
+            text = truncate_chars(&text, 2047);
+            text.push('…');
+        }
+        Ok(json!({
+            "id": r.get::<_,String>(0)?, "run_id": r.get::<_,Option<String>>(1)?,
+            "role": r.get::<_,String>(2)?, "content": text, "created_at": r.get::<_,String>(4)?
+        }))
+    }).map_err(|e| e.to_string())?;
+    let mut messages = rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
+    messages.reverse();
+    Ok(messages)
+}
+
 /// GET /channel/session/{session_id}/traces：会话全部 run trace 的元数据（不含 steps）
 pub(crate) async fn handler_session_traces(
     AxumState(state): AxumState<Arc<ChannelState>>,
@@ -287,7 +315,7 @@ pub(crate) async fn handler_session_traces(
     }
     let db = state.app.state::<DbState>();
     if headers.get("X-Channel-Trace-Metadata").is_some_and(|value| value == "compact") {
-        let (session, task_checkpoint) = {
+        let (session, task_checkpoint, messages) = {
             let conn = db_conn(&state.app)?;
             let session = super::mobile_task::mobile_session_on(&conn, session_id.trim())
                 .map_err(internal_error)?;
@@ -297,11 +325,16 @@ pub(crate) async fn handler_session_traces(
             } else {
                 None
             };
-            (session, task_checkpoint)
+            let messages = if session.is_some() {
+                recent_agent_messages(&conn,session_id.trim()).map_err(internal_error)?
+            } else {
+                Vec::new()
+            };
+            (session, task_checkpoint, messages)
         };
         let traces = crate::agent::run_trace::list_session_trace_metadata(db.inner(), session_id.trim())
             .map_err(internal_error)?;
-        return Ok(Json(json!({ "traces": traces, "session": session, "task_checkpoint": task_checkpoint })));
+        return Ok(Json(json!({ "traces": traces, "session": session, "task_checkpoint": task_checkpoint, "messages": messages })));
     }
     let records = crate::agent::run_trace::list_session_traces(db.inner(), session_id.trim())
         .map_err(internal_error)?;

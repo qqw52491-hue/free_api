@@ -156,7 +156,7 @@ pub fn recovery_policy_for(instruction: &AgentInstruction) -> RecoveryPolicy {
 
     if tool == "work" {
         return match action.as_str() {
-            "list" | "status" => RecoveryPolicy::SafeRetry,
+            "projects" | "list" | "status" => RecoveryPolicy::SafeRetry,
             "start" | "resume" | "supplement" | "cancel" => RecoveryPolicy::Idempotent,
             _ => RecoveryPolicy::HumanReview,
         };

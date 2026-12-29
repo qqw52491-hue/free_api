@@ -691,6 +691,7 @@ pub(crate) async fn run_agent_main_loop_in_workspace_inner(
     } else { Vec::new() };
     context.turns_history = entry_history.messages;
     context.conversation_cursor = entry_history.cursor;
+    crate::agent::inbox::open(state.inner(), &final_session_id, &run_id)?;
     if let Some(owner) = work_origin {
         context.add_host_feedback(&format!(
             "这是独立后台 Work，发起会话 {owner}。如需背景，可用 task_store.sessions 只读回查。任务自行交付，人工审批仍由用户处理。"

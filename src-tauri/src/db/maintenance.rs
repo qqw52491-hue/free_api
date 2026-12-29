@@ -80,6 +80,7 @@ const SESSION_SCOPED_TABLES: &[(&str, SessionKey)] = &[
     ("agent_run_steps", SessionKey::ViaRunTraces),
     ("agent_works", SessionKey::SessionId),
     ("agent_work_requests", SessionKey::SessionId),
+    ("agent_inbox_pending", SessionKey::SessionId),
     ("agent_run_traces", SessionKey::SessionId),
     ("agent_child_runs", SessionKey::ParentSessionId),
     ("agent_background_jobs", SessionKey::ParentSessionId),

@@ -401,7 +401,101 @@ async function testExecutionBoundaries() {
     assert.equal(handlers.size, 0, 'listeners registered after unmount are released immediately');
 }
 
+async function continuousMessages() {
+    const sent = [];
+    let finishRun, firstSaved;
+    const s = await session('succeeded', {invoke:{
+        run_agent_main_loop: () => new Promise(resolve => {finishRun=resolve;}),
+        submit_agent_message: async args => {
+            sent.push(args);
+            if (sent.length === 1) await new Promise(resolve => {firstSaved=resolve;});
+            return {ok:true,id:'inbox-'+args.messageId};
+        },
+        replace_agent_goal: () => assert.fail('补充不能打断任务'),
+        send_human_intervention: () => assert.fail('补充不能替人回答'),
+    }});
+    const running = s.runAgent('第一条');
+    const second = s.sendAgentMessage('继续');
+    const third = s.sendAgentMessage('继续');
+    s.humanInput.value = '还没打完的第四条';
+    const next = () => new Promise(resolve => setImmediate(resolve));
+    await next();
+    assert.equal(s.humanInput.value, '还没打完的第四条');
+    assert.equal(sent.length,0);
+    const run = requests[0].desktopRunId;
+    await handlers.get('channel-run-started')({payload:{session_id:'existing-session',run_id:run,goal:'第一条'}});
+    await next();
+    assert.equal(sent.length,1,'第二条入库后才发第三条');
+    firstSaved();
+    await Promise.all([second,third]);
+    assert.deepEqual(sent.map(x=>[x.runId,x.message]),[[run,'继续'],[run,'继续']]);
+    assert.notEqual(sent[0].messageId,sent[1].messageId);
+    assert.equal(s.humanInput.value, '还没打完的第四条');
+    assert.equal(s.humanInterventions.value.length,2);
+    assert.equal(s.queuedGoals.value.length,0);
+    await assert.rejects(s.sendAgentMessage('错误目标','old-run'));
+    await handlers.get('agent-progress-existing-session')({payload:{
+        type:'agent_paused',run_id:run, wait_id:'wait',message:'确认吗？'}});
+    await assert.rejects(s.sendAgentMessage('批准',run));
+    assert.equal(sent.length,2);
+    finishRun();
+    await running;
+    await assert.rejects(s.sendAgentMessage('结束后',run));
+    assert.equal(requests.length,1);
+}
+
+async function externalWorkComposerModes() {
+    const active = {run_id:'work-1',goal:'后台任务'};
+    const event = (run_id, status = 'done') => handlers.get('channel-run-done')({
+        payload:{session_id:'existing-session',run_id,status},
+    });
+    const tick = () => new Promise(resolve => setImmediate(resolve));
+    const open = (invoke = {}) => session('running', {invoke:{
+        get_agent_execution_snapshot: () => ({active}),
+        ...invoke,
+    }});
+    let s = await open();
+    const files = [{file_name:'描述.txt',file_path:'/tmp/描述.txt'}];
+    await s.sendHumanInput('单独排队', 'queue', files);
+    await event('older');
+    assert.equal(requests.length, 0);
+    await event('work-1');
+    await tick();
+    assert.equal(requests.length, 1, '外部 Work 的结束事件也应启动下一条排队目标');
+    assert.equal(requests[0].taskStartMode, 'new');
+    assert.equal(requests[0].goal, '单独排队');
+    assert.deepEqual(requests[0].attachments, files);
+    await event('work-1');
+    assert.equal(requests.length, 1);
+
+    let accept;
+    s = await open({replace_agent_goal: args => {
+        assert.equal(args.runId, 'work-1');
+        return new Promise(resolve => {accept=resolve;});
+    }});
+    const changing = s.sendHumanInput('切换目标', 'interrupt');
+    await event('work-1','cancelled');
+    assert.equal(requests.length, 0, '中断命令未确认时不能提前开新任务');
+    accept();
+    await changing;
+    await tick();
+    assert.deepEqual(requests.map(r => [r.goal, r.taskStartMode]), [['切换目标', 'new']]);
+    s = await open({replace_agent_goal: () => {}});
+    await s.sendHumanInput('先收到命令回执', 'interrupt');
+    assert.equal(requests.length, 0);
+    await event('work-1','cancelled');
+    await tick();
+    assert.deepEqual(requests.map(r => r.goal), ['先收到命令回执']);
+    s = await open();
+    await s.sendHumanInput('会话删除后不要启动', 'queue');
+    await event('work-1','deleted');
+    await tick();
+    assert.equal(requests.length, 0);
+}
+
 async function main() {
+    await externalWorkComposerModes();
+    await continuousMessages();
     for (const status of ['failed', 'cancelled', 'running', 'waiting_human']) {
         const s = await session(status);
         assert.equal(s.canResumeTask.value, true, status);

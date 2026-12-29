@@ -182,7 +182,7 @@
                         :selected-narrative="selectedNarrativeId"
                         :thought="session.thought.value"
                         :is-thinking="session.isThinking.value"
-                        :human-interventions="session.humanInterventions.value"
+                        :human-interventions="session.timelineInterventions.value"
                         :state-description="session.statusDescription.value"
                         :run-state="session.runState.value"
                         :is-running="session.isRunning.value"
@@ -218,7 +218,8 @@
                     ref="composerRef"
                     :draft="composerDraft"
                     :session-id="panelId"
-                    :is-running="session.isRunning.value"
+                    :is-running="composerBusy"
+                    :message-run-id="session.messageRunId.value"
                     :is-waiting-for-human="session.isWaitingForHuman.value"
                     :human-wait-key="session.humanWaitKey.value"
                     :is-sending="session.isSendingHuman.value"
@@ -622,16 +623,18 @@ const activeReasoningProfileLabel = computed(() => {
     const routing = session.modelRouting.value;
     return `推理 ${reasoningEffortLabel(routing.pro_reasoning_effort)} · 执行 ${reasoningEffortLabel(routing.flash_reasoning_effort)} · 视觉 ${reasoningEffortLabel(routing.vision_reasoning_effort)}`;
 });
+// The composer accepts the next message while the first run is being registered.
+const composerBusy = computed(() => session.isRunning.value || Boolean(session.messageRunId.value));
 const composerDraft = computed({
-    get: () => session.isRunning.value ? session.humanInput.value : session.goalInput.value,
+    get: () => composerBusy.value ? session.humanInput.value : session.goalInput.value,
     set: (value: string) => {
-        if (session.isRunning.value) session.humanInput.value = value;
+        if (composerBusy.value) session.humanInput.value = value;
         else session.goalInput.value = value;
     },
 });
 
-// 💡 保护用户草稿：当任务运行结束 (isRunning 从 true 变为 false) 时，自动将 humanInput 中未发送的草稿平滑保留至 goalInput，绝不清空用户输入
-watch(() => session.isRunning.value, (running, prevRunning) => {
+// Return unsent text to the idle composer even when startup fails.
+watch(composerBusy, (running, prevRunning) => {
     if (prevRunning && !running) {
         const pendingDraft = session.humanInput.value.trim();
         if (pendingDraft) {
@@ -744,31 +747,47 @@ function handleOpenDiff(payload: FileDiffPayload) {
     inspectorCollapsed.value = false;
     inspectorRef.value?.openDiff(payload);
 }
-function submitComposer(payload?: { text: string; attachments?: any[]; mode?: "interrupt" | "queue" | "new"; taskStartMode?: "resume" | "new"; humanWaitKey?: string | null; onRejected?: () => void }) {
-    if (payload?.mode === "new") {
-        void session.endTaskAndStartNew(payload.text, payload.attachments).then((accepted) => {
-            if (!accepted) payload.onRejected?.();
-        });
-        return;
-    }
+function submitComposer(payload?: { text: string; attachments?: any[]; mode?: "message" | "interrupt" | "queue" | "new"; messageRunId?: string | null; taskStartMode?: "resume" | "new"; humanWaitKey?: string | null; onRejected?: () => void }) {
     const waiting = session.isWaitingForHuman.value;
     const currentWaitKey = waiting ? session.humanWaitKey.value : undefined;
-    if (session.stopRequested.value || (payload && payload.humanWaitKey !== currentWaitKey)) {
+    if (session.stopRequested.value || (payload && payload.humanWaitKey !== currentWaitKey)
+        || (payload?.messageRunId !== undefined && payload.messageRunId !== session.messageRunId.value)) {
         payload?.onRejected?.();
+        emit("show-toast", "任务状态已变化，请确认后重新发送。", "warning");
         return;
     }
     const text = (payload?.text ?? composerDraft.value).trim();
     if (!text && (!payload?.attachments || payload.attachments.length === 0)) return;
-    if (waiting) {
+    if (payload?.mode === "new") {
+        void session.endTaskAndStartNew(payload.text, payload.attachments).then((accepted) => {
+            if (!accepted) payload.onRejected?.();
+        });
+    } else if (waiting) {
         void session.answerHuman(text, payload?.attachments, currentWaitKey).then((accepted) => {
             if (!accepted) payload?.onRejected?.();
         });
-    } else if (session.isRunning.value) {
-        void session.sendHumanInput(text, payload?.mode || "interrupt", payload?.attachments);
+    } else if (payload?.mode === "message" || (!payload?.mode && session.messageRunId.value && !payload?.attachments?.length)) {
+        if (payload?.attachments?.length) {
+            payload.onRejected?.();
+            emit("show-toast", "文件需随下一任务载入，请选择排队执行。", "warning");
+            return;
+        }
+        void session.sendAgentMessage(text, payload?.messageRunId ?? session.messageRunId.value).catch(error => {
+            payload?.onRejected?.();
+            emit("show-toast", String(error), "warning");
+        });
+    } else if (session.isRunning.value || session.messageRunId.value) {
+        void session.sendHumanInput(text, payload?.mode || "queue", payload?.attachments).then(accepted => {
+            if (!accepted) {
+                payload?.onRejected?.();
+                emit("show-toast", "未能提交到当前任务，请核对运行状态。", "warning");
+            }
+        });
     } else {
         void session.runAgent(text || session.goalInput.value, payload?.attachments, payload?.taskStartMode);
     }
-    composerDraft.value = "";
+    // AgentComposer cleared its submitted draft before asynchronous file work.
+    if (!payload) composerDraft.value = "";
 }
 function openPluginManager() {
     settingsOpen.value = false;

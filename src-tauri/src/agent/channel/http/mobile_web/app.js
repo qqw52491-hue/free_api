@@ -240,7 +240,8 @@ async function api(path, opts = {}) {
     headers["Content-Type"] = "application/json";
   }
   const method = (opts.method || "GET").toUpperCase();
-  const retryableAdmission = method === "POST" && path === "/channel/mobile/task";
+  const retryableAdmission = method === "POST" &&
+    (path === "/channel/mobile/task" || /^\/channel\/run\/[^/]+\/supplement$/.test(path));
   // An admission can safely time out because a retry reuses the same request ID.
   const canTimeOut = (method === "GET" || retryableAdmission)
     && !opts.signal && typeof AbortController !== "undefined";
@@ -1170,6 +1171,7 @@ async function loadFlow(sessionId) {
       run,
       checkpoint,
       traces: uniqueTraces,
+      messages: tracesRes.messages || [],
       artifacts: artsRes.artifacts || [],
     };
     details.expected = expected;
@@ -1423,6 +1425,21 @@ function renderTimeline(flow, active, dirLabel, fullDirPath) {
   }
 
   const ids = new Set(flow.traces.map(trace => trace.id));
+  const supplements = new Map();
+  const reports = new Map();
+  for (const message of flow.messages || []) {
+    if (message.role === "user" && ids.has(message.run_id)) {
+      const group = supplements.get(message.run_id) || [];
+      group.push(message.content);
+      supplements.set(message.run_id, group);
+    } else if (message.role === "assistant") {
+      const received = Date.parse(message.created_at);
+      const previous = flow.traces.findLast(trace => Date.parse(trace.started_at) <= received) || flow.traces.at(-1);
+      const group = reports.get(previous.id) || [];
+      group.push(message.content);
+      reports.set(previous.id, group);
+    }
+  }
   for (const [id, node] of rendered.turns) {
     if (!ids.has(id)) {
       node.element.remove();
@@ -1439,11 +1456,13 @@ function renderTimeline(flow, active, dirLabel, fullDirPath) {
     if (node.element !== next) timeline.insertBefore(node.element, next);
     next = node.element.nextElementSibling;
 
-    if (node.goalText !== trace.goal) {
+    const extra = supplements.get(trace.id);
+    const extraKey = extra && JSON.stringify(extra);
+    if (node.goalText !== trace.goal || node.extraKey !== extraKey) {
       node.goalText = trace.goal;
-      node.goal.innerHTML = trace.goal
-        ? `<div class="goal-bubble"><span class="arrow">→</span><div class="gtxt">${formatMarkdown(trace.goal)}</div></div>`
-        : "";
+      node.extraKey = extraKey;
+      node.goal.innerHTML = [trace.goal, ...(extra || [])].filter(Boolean)
+        .map(text => `<div class="goal-bubble"><span class="arrow">→</span><div class="gtxt">${formatMarkdown(text)}</div></div>`).join("");
     }
     const expansion = S.expandedTurns.get(trace.id);
     if (node.stepData !== trace.steps || node.stepRevision !== expansion?.revision) {
@@ -1465,13 +1484,16 @@ function renderTimeline(flow, active, dirLabel, fullDirPath) {
       || (isLatest && failed && !active ? flow.run?.error : "") || "";
     const receipt = trace.status === "succeeded" && completion?.finalization_receipt;
     const items = receipt && receipt === completion.delivery_facts?.receipt ? completion.evidence_items : null;
-    if (node.resultText !== result || node.failed !== failed || node.evidenceReceipt !== receipt) {
+    const updates = reports.get(trace.id);
+    const reportKey = updates && JSON.stringify(updates);
+    if (node.resultText !== result || node.failed !== failed || node.evidenceReceipt !== receipt || node.reportKey !== reportKey) {
+      node.reportKey = reportKey;
       node.resultText = result;
       node.evidenceReceipt = receipt;
       node.failed = failed;
-      node.result.innerHTML = result
+      node.result.innerHTML = (result
         ? `<div class="result-card ${failed ? "fail" : ""}"><div class="rlabel">${failed ? "✕ 失败原因" : "✓ 执行结果"}</div>${formatMarkdown(result)}${renderDeliveryEvidence(items)}</div>`
-        : "";
+        : "") + (updates || []).map(text => `<div class="result-card"><div class="rlabel">后台汇报</div>${formatMarkdown(text)}</div>`).join("");
     }
   }
 }
@@ -1586,7 +1608,11 @@ function pendingMobileAdmission(scope) {
     let saved = null;
     try {
       const entry = JSON.parse(sessionStorage.getItem("free_api_admission:" + scope));
-      if (entry?.body?.request_id && typeof entry.draftText === "string") {
+      const validTarget = entry?.supplementRun
+        ? typeof entry.supplementRun === "string" && entry.body?.message_id && entry.body.session_id &&
+          sessionAdmissionScope(entry.body.session_id) === scope && typeof entry.body.text === "string"
+        : entry?.body?.request_id;
+      if (validTarget && typeof entry.draftText === "string") {
         saved = { ...entry, posted: true, files: [], uploaded: new Set() };
       }
     } catch (_) {}
@@ -1601,7 +1627,9 @@ function rememberMobileAdmission(scope, attempt) {
   try {
     const key = "free_api_admission:" + scope;
     if (attempt?.posted) {
-      sessionStorage.setItem(key, JSON.stringify({ body: attempt.body, draftText: attempt.draftText }));
+      sessionStorage.setItem(key, JSON.stringify({
+        body: attempt.body, draftText: attempt.draftText, supplementRun: attempt.supplementRun,
+      }));
     } else {
       sessionStorage.removeItem(key);
     }
@@ -1696,6 +1724,7 @@ function updateComposerSubmit(flow = currentFlow()) {
   const startMode = composerStartMode(flow);
   let message = "";
   if (stale) message = "会话已失效或归属已变更。草稿仍保留，请重新打开正确的会话。";
+  else if (attempt?.supplementRun) message = "上条补充尚未确认。再次发送只核对原任务的补充，新的编辑会保留。";
   else if (checking) message = "上次提交尚未确认。再次发送会核对原任务，新的编辑会保留。";
   else if (refreshing) message = "原任务状态已变化，刷新后可重新选择。";
   else if (flow && !flow.session) message = "会话归属尚未确认，请先刷新再发送。";
@@ -1714,19 +1743,23 @@ function updateComposerSubmit(flow = currentFlow()) {
     if (choice.getAttribute("aria-pressed") !== ariaPressed) choice.setAttribute("aria-pressed", ariaPressed);
     choice.disabled = !choices || inFlight;
   }
-  const label = checking ? "核对原提交" : startMode === "resume" ? "继续原任务" : startMode === "new" ? "新开一轮" : "发送";
+  const supplement = !attempt && !stale && flow?.run?.status === "running";
+  const interrupt = $("btnInterrupt");
+  interrupt.classList.toggle("hidden", !supplement);
+  interrupt.disabled = !supplement || inFlight;
+  const label = checking ? "核对原提交" : supplement ? "补充消息" : startMode === "resume" ? "继续原任务" : startMode === "new" ? "新开一轮" : "发送";
   if (btn.title !== label) {
     btn.title = label;
     btn.setAttribute("aria-label", label);
   }
   btn.disabled = !flow || !!stale || !flow.session || inFlight || (!checking && !active && !startMode);
-  $("btnClip").disabled = !flow?.session || !!stale;
+  $("btnClip").disabled = !flow?.session || !!stale || supplement;
   const input = $("followInput");
   const placeholder = stale ? "会话已失效，草稿仍保留"
     : !flow ? "会话加载中…"
     : checking ? "可编辑下一条消息，原提交内容已保留…"
     : flow.run?.status === "waiting_human" ? "回复 Agent 的提问…"
-    : active ? "输入新目标会请求停止当前执行…"
+    : active ? "继续发消息，Agent 下一步会一起处理…"
     : startMode === "resume" ? "可补充说明，或直接发送以继续…"
     : choices && !startMode ? "选择继续原任务或新开一轮…"
     : "在当前会话输入新一轮的目标…";
@@ -1891,7 +1924,7 @@ async function deleteSession(sessionId) {
   }
 }
 
-async function sendComposer() {
+async function sendComposer(mode) {
   const f = currentFlow();
   const input = $("followInput");
   if (!f?.session || f.sessionUnavailable || pendingComposerSends.has(f.sessionId)) return;
@@ -1900,6 +1933,7 @@ async function sendComposer() {
   let draftText = input.value;
   const text = draftText.trim();
   const runActive = isActiveRun(f.run);
+  if (mode === "interrupt" && (attempt || f.run?.status !== "running")) return;
   const startMode = runActive ? attempt?.body.task_start_mode : composerStartMode(f);
   if (!attempt?.posted && ((!runActive && !startMode) || (!text && startMode !== "resume"))) return;
   pendingComposerSends.add(f.sessionId);
@@ -1912,10 +1946,28 @@ async function sendComposer() {
     if (!attempt && f.run?.status === "waiting_human") {
       await api(`/channel/run/${f.run.run_id}/answer`, { method: "POST", body: JSON.stringify({ text, wait_id: f.run.wait_id }) });
       successMessage = "已回答，Agent 继续执行";
-    } else if (!attempt && f.run?.status === "running") {
+    } else if (!attempt && f.run?.status === "running" && mode === "interrupt") {
       await api(`/channel/run/${f.run.run_id}/goal`, { method: "POST", body: JSON.stringify({ goal: text }) });
       keepDraft = true;
       successMessage = "已请求停止当前执行，目标留在草稿中";
+    } else if (attempt?.supplementRun || (!attempt && f.run?.status === "running")) {
+      if (!attempt && S.composerFiles.length) {
+        toast("补充消息只支持文字。请移除附件，或在下一轮发送。");
+        return;
+      }
+      // Retrying a lost receipt must never send an old supplement to a
+      // newer run, turn it into a new goal, or answer a pending question.
+      if (!attempt) {
+        attempt = { supplementRun: f.run.run_id, posted: true, draftText,
+          body: { text, message_id: mobileRequestId(), session_id: f.sessionId } };
+        rememberMobileAdmission(scope, attempt);
+      }
+      draftText = attempt.draftText;
+      await api(`/channel/run/${encodeURIComponent(attempt.supplementRun)}/supplement`, {
+        method: "POST", body: JSON.stringify(attempt.body),
+      });
+      rememberMobileAdmission(scope, null);
+      successMessage = "补充已保存到原任务";
     } else {
       if (!attempt?.posted) {
         const options = composerOptions(f.sessionId);
@@ -1968,7 +2020,10 @@ async function sendComposer() {
       await loadFlow(f.sessionId).catch(() => {});
     }
   } catch (e) {
-    if (attempt && DEFINITIVE_ADMISSION_ERRORS.has(e.code)) {
+    if (attempt?.supplementRun && [400, 404, 409, 413, 422].includes(e.status)) {
+      rememberMobileAdmission(scope, null);
+      if (isOpenSession(f.sessionId)) loadFlow(f.sessionId).catch(() => {});
+    } else if (attempt && DEFINITIVE_ADMISSION_ERRORS.has(e.code)) {
       rememberMobileAdmission(scope, null);
       if (e.code === "session_unavailable" || e.code === "session_project_mismatch") {
         invalidateComposerSession(f.sessionId);
@@ -2269,6 +2324,7 @@ function bind() {
     if (S.currentSessionId) deleteSession(S.currentSessionId);
   };
   $("btnSend").onclick = sendComposer;
+  $("btnInterrupt").onclick = () => sendComposer("interrupt");
   $("btnStop").onclick = stopRun;
   $("composerResume").onclick = () => chooseComposerStartMode("resume");
   $("composerNewTurn").onclick = () => chooseComposerStartMode("new");

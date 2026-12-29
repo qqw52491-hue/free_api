@@ -294,7 +294,7 @@ pub(super) async fn turn_main<'a, 'b>(
             return Err(reason);
         }
 
-        crate::agent::channel::set_supplements_closed(&run_id, false);
+        crate::agent::inbox::open(state.inner(), &final_session_id, &run_id)?;
         let imported_live = crate::agent::conversation::import_live_messages(
             state.inner(),
             &final_session_id,
@@ -1264,6 +1264,19 @@ pub(super) async fn turn_main<'a, 'b>(
                     &conversation_model_id,
                 ) {
                     Ok(finish) => finish,
+                    Err(error) if error == crate::agent::inbox::PENDING_MESSAGE => {
+                        // The draft passed review before another user message was accepted.
+                        // Preserve the step, then import the messages before planning again.
+                        checkpoint.pending_finalization = None;
+                        checkpoint.clear_final_review_finish_draft();
+                        context.add_step(&instruction, &model_output_text, &output_id, step_id);
+                        context.add_host_feedback("核验期间收到新消息，交付尚未提交。请处理补充后再交付。");
+                        checkpoint.complete_step(step_id, &context);
+                        crate::agent::checkpoint::save_checkpoint_and_claim_chats(
+                            state.inner(), &mut checkpoint, &run_id, &mut context,
+                        )?;
+                        break 'turn ControlFlow::Continue(());
+                    }
                     Err(error) if error == crate::agent::agent_mailbox::replies::PENDING_REPLY => {
                         context.add_step(&instruction, &model_output_text, &output_id, step_id);
                         crate::agent::agent_mailbox::coordination::kick(state.inner());

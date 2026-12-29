@@ -16,6 +16,9 @@ fn work_calls_have_one_explicit_action_and_no_model_supplied_permissions_or_answ
         json!({"goal":"missing action"}),
         json!({"action":"start","goal":" "}),
         json!({"action":"start","goal":"A","project_id":"somewhere"}),
+        json!({"action":"start","goal":"A","workspace":"project"}),
+        json!({"action":"start","goal":"A","workspace":"project","project_id":" "}),
+        json!({"action":"projects","limit":31}),
         json!({"action":"start","goal":"A","auto_pilot":true}),
         json!({"action":"start","goal":"A","workspace":"/outside"}),
         json!({"action":"answer","message":"yes"}),
@@ -141,6 +144,7 @@ impl Fixture {
 fn start_request(workspace: Workspace) -> Request {
     Request::Start {
         goal: "独立工作".into(),
+        project_id: None,
         title: Some("检查".into()),
         workspace,
         request_id: None,
@@ -473,7 +477,7 @@ async fn overlapping_project_waits_past_normal_timeout_cancel_and_resume_do_not_
 }
 
 #[tokio::test]
-async fn supplement_is_bound_to_live_attempt_and_never_replies_to_human_question_or_after_close() {
+async fn supplement_is_bound_to_live_attempt_and_never_replies_to_human_question_or_after_exit() {
     use tauri::{Emitter, Manager};
     let f = Fixture::new();
     let (work, l) = f.start(1, Workspace::Private);
@@ -492,10 +496,12 @@ async fn supplement_is_bound_to_live_attempt_and_never_replies_to_human_question
         run_id: l.run.clone(),
         message: "增加标题".into(),
     };
-    assert!(admission::supplement(f.db(), &f.src(2), &req).is_err());
-    channel::set_supplements_closed(&l.run, false);
     let request = admission::supplement(f.db(), &f.src(2), &req).unwrap();
     assert_eq!(request["accepted"], true);
+    assert!(
+        crate::agent::inbox::pending_on(&f.db().reader().unwrap(), &l.session, &l.run).unwrap()
+    );
+    crate::agent::inbox::open(f.db(), &l.session, &l.run).unwrap();
     assert_eq!(
         admission::supplement(f.db(), &f.src(2), &req).unwrap()["replayed"],
         true
@@ -552,8 +558,6 @@ async fn supplement_is_bound_to_live_attempt_and_never_replies_to_human_question
         matches!(rx.recv().await,Some(control::HumanControl::Answer(answer,_)) if answer=="暂不批准")
     );
     assert_eq!(notices(f.db()).unwrap(), json!([]));
-    channel::set_supplements_closed(&l.run, true);
-    assert!(admission::supplement(f.db(), &f.src(4), &req).is_err());
     drop(wait);
     control::release_run_channels(&l.session, &l.run, false).await;
     run_trace::upsert_snapshot(
@@ -567,6 +571,7 @@ async fn supplement_is_bound_to_live_attempt_and_never_replies_to_human_question
     )
     .unwrap();
     guard.finish(&Ok(()), Some(l.owner));
+    assert!(admission::supplement(f.db(), &f.src(4), &req).is_err());
     dismiss_notice(f.db(), &work, notice["event_id"].as_str().unwrap()).unwrap();
     assert_eq!(notices(f.db()).unwrap()[0]["status"], "failed");
     assert_eq!(f.status(&work)["reason"], "测试结束");
@@ -875,4 +880,469 @@ async fn cancel_before_run_registration_and_project_change_before_lock_are_respe
     };
     drop(launch);
     assert!(admit(f.db(), &f.src(3), &req, settings()).is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn registered_projects_share_names_but_not_identity_directories_or_write_locks() {
+    let f = Fixture::new();
+    let register = |dir: &str| {
+        let root = f.data.root.join(dir);
+        std::fs::create_dir_all(&root).unwrap();
+        projects::create_project_row(
+            &f.db().writer().unwrap(),
+            "Demo项目",
+            root.to_str().unwrap(),
+        )
+        .unwrap()
+    };
+    let first = register("one");
+    let second = register("two");
+    let page = views::projects(f.db(), "demo", 0, 1).unwrap();
+    assert_eq!(page["next_offset"], 1);
+    let next = views::projects(f.db(), "项目", 1, 1).unwrap();
+    assert_ne!(
+        page["projects"][0]["project_id"],
+        next["projects"][0]["project_id"]
+    );
+    assert_eq!(next["next_offset"], Value::Null);
+    let target = views::projects(f.db(), &second.id, 0, 30).unwrap();
+    assert_eq!(target["projects"][0]["root_path"], second.root_path);
+    let start = |id: &str, step| {
+        let req = parse(
+            "start",
+            &json!({"workspace":"project","project_id":id,"goal":"独立检查"}),
+        )
+        .unwrap();
+        admit(f.db(), &f.src(step), &req, settings())
+    };
+    assert!(start(&second.root_path, 1).is_err());
+    assert!(start(&second.name, 1).is_err());
+    let (receipt, l) = start(&second.id, 1).unwrap();
+    let l = l.unwrap();
+    assert_eq!(receipt["project_id"], second.id);
+    assert_eq!(receipt["workspace"], "project");
+    {
+        let conn = f.db().writer().unwrap();
+        assert!(projects::project_for_session(&conn, &f.parent)
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            projects::project_for_session(&conn, &l.session)
+                .unwrap()
+                .unwrap()
+                .id,
+            second.id
+        );
+        conn.execute("INSERT INTO agent_project_sessions(session_id,project_id,created_at) VALUES(?1,?2,'now')",
+            params![f.parent, first.id]).unwrap();
+        conn.execute(
+            "INSERT INTO agent_session_directories(session_id,canonical_path,access,updated_at)
+            VALUES(?1,'/personal','read_write','now')",
+            [&f.parent],
+        )
+        .unwrap();
+    }
+    let _lock = workspace_lock::acquire_workspace_lock(
+        std::path::Path::new(&first.root_path),
+        &f.parent,
+        &f.run,
+        "foreground",
+    )
+    .await
+    .unwrap();
+    let mut rx = channels(&l).await;
+    let _other = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        enter_workspace(
+            f.db(),
+            std::path::Path::new(&second.root_path),
+            &l.session,
+            &l.run,
+            &l.goal,
+            &mut rx,
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .unwrap();
+    control::release_run_channels(&l.session, &l.run, false).await;
+    let (_, pending) = start(&second.id, 2).unwrap();
+    let pending = pending.unwrap();
+    let conn = f.db().writer().unwrap();
+    assert_eq!(
+        projects::project_for_session(&conn, &f.parent)
+            .unwrap()
+            .unwrap()
+            .id,
+        first.id
+    );
+    assert!(
+        projects::session_directories::config_row(&conn, &pending.session)
+            .unwrap()
+            .directories
+            .is_empty()
+    );
+    conn.execute("DELETE FROM agent_projects WHERE id=?1", [&second.id])
+        .unwrap();
+    assert!(admission::verify_project(&conn, &pending.session, &pending.run).is_err());
+    drop(conn);
+    assert!(start(&second.id, 3).is_err());
+}
+
+#[tokio::test]
+async fn live_messages_are_ordered_deduplicated_and_rechecked_in_the_commit_transaction() {
+    use crate::agent::{conversation::import_live_messages, finalization, inbox};
+    use tauri::Manager;
+    let f = Fixture::new();
+    let (_, l) = f.start(1, Workspace::Private);
+    let app = tauri::test::mock_app();
+    app.manage(f.db().clone());
+    let guard =
+        channel::SessionRunGuard::for_execution(app.handle(), &l.session, &l.run, &l.goal, 3, true);
+    let mut rx = channels(&l).await;
+    let send = |key: &str, body: &str| inbox::send(f.db(), &l.session, &l.run, key, body);
+    let first = Uuid::new_v4().to_string();
+    let second = Uuid::new_v4().to_string();
+    let last = Uuid::new_v4().to_string();
+    assert_eq!(send(&first, "同一句").unwrap()["pending"], true);
+    assert_eq!(send(&first, "同一句").unwrap()["replayed"], true);
+    let staged = crate::commands::get_messages(app.state(), l.session.clone())
+        .await
+        .unwrap();
+    assert_eq!(staged.len(), 2);
+    assert_eq!(staged[1].id, format!("inbox-{first}"));
+    assert!(send(&first, "另一句").is_err());
+    assert!(inbox::send(f.db(), &f.parent, &l.run, &first, "同一句").is_err());
+    assert!(inbox::send(f.db(), &l.session, &f.run, &second, "错发").is_err());
+    let _lock = enter_workspace(f.db(), &f.data.root, &l.session, &l.run, &l.goal, &mut rx)
+        .await
+        .unwrap()
+        .unwrap();
+    let (mut cp, mut ctx) = bind_task(f.db(), &l);
+    inbox::open(f.db(), &l.session, &l.run).unwrap();
+    assert_eq!(send(&first, "同一句").unwrap()["replayed"], true);
+    assert_eq!(send(&second, "同一句").unwrap()["pending"], false);
+    let saved = crate::commands::get_messages(app.state(), l.session.clone())
+        .await
+        .unwrap();
+    assert_eq!(saved.len(), 3);
+    assert_eq!(saved[1].id, staged[1].id);
+    assert_eq!(saved[2].id, format!("inbox-{second}"));
+    assert_eq!(
+        import_live_messages(f.db(), &l.session, &mut ctx).unwrap(),
+        2
+    );
+    assert_eq!(ctx.effective_goal().matches("同一句").count(), 2);
+    assert_eq!(ctx.user_goal, l.goal);
+    assert_eq!(
+        ctx.pending_claim_chat_ids,
+        [format!("inbox-{first}"), format!("inbox-{second}")]
+    );
+    assert_eq!(
+        import_live_messages(f.db(), &l.session, &mut ctx).unwrap(),
+        0
+    );
+    {
+        let _wait = control::HumanWait::open(&l.session, &l.run);
+        assert!(send(&last, "同意").is_err());
+        assert!(rx.try_recv().is_err());
+    }
+    channel::set_supplements_closed(&l.run, true);
+    assert_eq!(send(&last, "再测手机").unwrap()["pending"], true);
+    let commit = |checkpoint: &mut AgentCheckpoint| {
+        finalization::commit_finalization(
+            f.db(),
+            checkpoint,
+            &l.run,
+            &l.session,
+            &l.goal,
+            &[],
+            &json!({"summary":"完成"}),
+            "完成",
+            "mock",
+        )
+    };
+    let version = cp.version;
+    assert_eq!(commit(&mut cp).unwrap_err(), inbox::PENDING_MESSAGE);
+    assert_eq!(cp.version, version);
+    inbox::open(f.db(), &l.session, &l.run).unwrap();
+    assert_eq!(
+        import_live_messages(f.db(), &l.session, &mut ctx).unwrap(),
+        1
+    );
+    assert!(ctx.effective_goal().ends_with("再测手机"));
+    assert!(rx.try_recv().is_err());
+    channel::set_supplements_closed(&l.run, true);
+    cp.mark_done(&ctx);
+    commit(&mut cp).unwrap();
+    assert!(send(&Uuid::new_v4().to_string(), "太迟").is_err());
+    control::release_run_channels(&l.session, &l.run, false).await;
+    guard.finish(&Ok(()), Some(l.owner));
+    assert_eq!(send(&last, "再测手机").unwrap()["replayed"], true);
+    let conn = f.db().writer().unwrap();
+    let count: (i64, i64) = conn
+        .query_row(
+            "SELECT message_count,(SELECT COUNT(*) FROM chat_messages WHERE session_id=?1)
+        FROM chat_sessions WHERE id=?1",
+            [&l.session],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(count, (5, 5));
+}
+
+#[test]
+fn pending_message_recovery_survives_rollback_and_repeated_restart() {
+    use crate::agent::inbox;
+    use tauri::Manager;
+    let f = Fixture::new();
+    let (_, l) = f.start(1, Workspace::Private);
+    let app = tauri::test::mock_app();
+    app.manage(f.db().clone());
+    let guard =
+        channel::SessionRunGuard::for_execution(app.handle(), &l.session, &l.run, &l.goal, 3, true);
+    let key = Uuid::new_v4().to_string();
+    inbox::send(f.db(), &l.session, &l.run, &key, "掉电前的要求").unwrap();
+    {
+        let conn = f.db().writer().unwrap();
+        conn.execute_batch("CREATE TRIGGER refuse_message BEFORE DELETE ON agent_inbox_pending BEGIN SELECT RAISE(ABORT,'test'); END;").unwrap();
+        assert!(inbox::recover_pending(&conn).is_err());
+        assert!(inbox::pending_on(&conn, &l.session, &l.run).unwrap());
+        conn.execute_batch("DROP TRIGGER refuse_message;").unwrap();
+        inbox::recover_pending(&conn).unwrap();
+        inbox::recover_pending(&conn).unwrap();
+        assert!(!inbox::pending_on(&conn, &l.session, &l.run).unwrap());
+        assert_eq!(
+            conn.query_row(
+                "SELECT count(*) FROM chat_messages WHERE session_id=?1",
+                [&l.session],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+            2
+        );
+    }
+    guard.finish(&Err("启动已停止".into()), Some(l.owner));
+}
+
+fn report_messages(db: &DbState, owner: &str) -> Vec<String> {
+    let conn = db.reader().unwrap();
+    let mut stmt = conn
+        .prepare(
+            "SELECT content FROM chat_messages WHERE session_id=?1
+        AND role='assistant' AND run_id IS NULL AND id GLOB 'work-report-*' ORDER BY rowid",
+        )
+        .unwrap();
+    let rows = stmt.query_map([owner], |r| r.get(0)).unwrap();
+    rows.map(Result::unwrap).collect()
+}
+
+#[tokio::test]
+async fn wake_batches_terminal_events_only_when_idle_and_reports_each_attempt_once() {
+    let f = Fixture::new();
+    let (first, a) = f.start(1, Workspace::Private);
+    let (_, b) = f.start(2, Workspace::Private);
+    let (_, c) = f.start(3, Workspace::Private);
+    for (l, status, summary) in [
+        (&a, "succeeded", "输出 A"),
+        (&b, "failed", "失败 B"),
+        (&c, "cancelled", "停止 C"),
+    ] {
+        run_trace::upsert_snapshot(
+            f.db(),
+            &l.run,
+            &l.session,
+            &l.goal,
+            status,
+            &[],
+            Some(&json!({"summary":summary})),
+        )
+        .unwrap();
+    }
+    dismiss_notice(f.db(), &first, &format!("{}:succeeded", a.run)).unwrap();
+    let before = notices(f.db()).unwrap();
+    let batch = views::reports(&f.db().reader().unwrap(), &f.parent).unwrap();
+    assert_eq!(batch.len(), 3);
+    let db = f.db().clone();
+    let owner = f.parent.clone();
+    wake::deliver(&db, &owner, false).await.unwrap();
+    assert!(report_messages(&db, &owner).is_empty());
+    assert!(!wake::commit(&db, &owner, &batch, "不打断", None).unwrap());
+    assert_eq!(
+        views::reports(&db.reader().unwrap(), &owner).unwrap(),
+        batch
+    );
+    drop((a, b, c, f._owner));
+    // A missing model must degrade to the exact recorded outcome.
+    db.writer()
+        .unwrap()
+        .execute("UPDATE models SET enabled=0", [])
+        .unwrap();
+    wake::deliver(&db, &owner, true).await.unwrap();
+    let reports = report_messages(&db, &owner);
+    assert_eq!(reports.len(), 1);
+    for expected in ["已完成", "输出 A", "未完成", "失败 B", "已停止", "停止 C"] {
+        assert!(reports[0].contains(expected), "{reports:?}");
+    }
+    assert!(!wake::commit(&db, &owner, &batch, "不能重放", None).unwrap());
+    wake::deliver(&db, &owner, false).await.unwrap();
+    assert_eq!(report_messages(&db, &owner), reports);
+    assert_eq!(notices(&db).unwrap(), before);
+    let mut context = SandwichContext::new("sys".into(), "原题".into());
+    assert!(pending_updates(&db, &owner, &mut context)
+        .unwrap()
+        .is_empty());
+    let conn = db.reader().unwrap();
+    assert_eq!(
+        conn.query_row(
+            "SELECT count(*) FROM agent_run_traces WHERE session_id=?1",
+            [&owner],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        1
+    );
+    assert_eq!(
+        conn.query_row(
+            "SELECT message_count FROM chat_sessions WHERE id=?1",
+            [&owner],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn reports_revalidate_supersession_question_and_deletion_and_rollback_atomically() {
+    let f = Fixture::new();
+    let (id, l) = f.start(1, Workspace::Private);
+    let run = l.run.clone();
+    runtime::fail_unfinished(f.db(), &l.session, &run, "第一次失败").unwrap();
+    let old = views::reports(&f.db().reader().unwrap(), &f.parent).unwrap();
+    drop(l);
+    let (_, retry) = admit(
+        f.db(),
+        &f.src(2),
+        &Request::Resume {
+            work_id: id,
+            run_id: run,
+        },
+        settings(),
+    )
+    .unwrap();
+    let retry = retry.unwrap();
+    let db = f.db().clone();
+    let owner = f.parent.clone();
+    runtime::fail_unfinished(&db, &retry.session, &retry.run, "后来失败").unwrap();
+    let current = views::reports(&db.reader().unwrap(), &owner).unwrap();
+    assert_eq!(current.len(), 1);
+    let mut context = SandwichContext::new("system".into(), "不能代答".into());
+    context.history_task_id = f.task.clone();
+    let mut cp = AgentCheckpoint::new(owner.clone(), &context);
+    cp.wait_for_human("同意吗".into(), &context);
+    checkpoint::save_checkpoint(&db, &mut cp).unwrap();
+    drop(f._owner);
+    wake::deliver(&db, &owner, false).await.unwrap();
+    assert!(!wake::commit(&db, &owner, &current, "不代答", None).unwrap());
+    assert!(report_messages(&db, &owner).is_empty());
+    db.writer()
+        .unwrap()
+        .execute("DELETE FROM agent_checkpoints WHERE run_id=?1", [&owner])
+        .unwrap();
+    assert!(!wake::commit(&db, &owner, &old, "旧的", None).unwrap());
+    db.writer()
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER fail_insertion BEFORE INSERT ON chat_messages
+        BEGIN SELECT RAISE(ABORT,'test'); END;",
+        )
+        .unwrap();
+    assert!(wake::commit(&db, &owner, &current, "不丢事件", None).is_err());
+    assert_eq!(
+        views::reports(&db.reader().unwrap(), &owner).unwrap(),
+        current
+    );
+    db.writer()
+        .unwrap()
+        .execute_batch("DROP TRIGGER fail_insertion;")
+        .unwrap();
+    crate::db::delete_session_completely(&db.writer().unwrap(), &retry.session, None).unwrap();
+    assert!(!wake::commit(&db, &owner, &current, "已删除", None).unwrap());
+    assert!(report_messages(&db, &owner).is_empty());
+}
+
+#[tokio::test]
+async fn upgrading_skips_historical_reports_but_recovers_new_interruptions_only_once() {
+    let f = Fixture::new();
+    let (_, historical) = f.start(1, Workspace::Private);
+    let (id, running) = f.start(2, Workspace::Private);
+    run_trace::upsert_snapshot(
+        f.db(),
+        &historical.run,
+        &historical.session,
+        &historical.goal,
+        "succeeded",
+        &[],
+        Some(&json!({"summary":"旧版结束"})),
+    )
+    .unwrap();
+    let path = f.data.root.join("test.db");
+    let owner = f.parent.clone();
+    let run = running.run.clone();
+    let target = running.session.clone();
+    assert_eq!(f.status(&id)["can_supplement"], true);
+    let note = Request::Supplement {
+        work_id: id,
+        run_id: run.clone(),
+        message: "排队期间转达".into(),
+    };
+    admission::supplement(f.db(), &f.src(3), &note).unwrap();
+    let queued = channel::http::recent_agent_messages(&f.db().reader().unwrap(), &target).unwrap();
+    assert_eq!(queued.len(), 1);
+    assert_eq!(queued[0]["run_id"], run);
+    assert!(queued[0]["content"]
+        .as_str()
+        .unwrap()
+        .contains("排队期间转达"));
+    assert!(
+        channel::http::recent_agent_messages(&f.db().reader().unwrap(), &owner)
+            .unwrap()
+            .is_empty()
+    );
+    drop((historical, running, f._owner));
+    f.data
+        .db
+        .writer()
+        .unwrap()
+        .execute_batch("ALTER TABLE agent_works DROP COLUMN reported_run_id;")
+        .unwrap();
+    let conn = crate::db::init_db(&path).unwrap();
+    crate::agent::inbox::recover_pending(&conn).unwrap();
+    assert_eq!(
+        channel::http::recent_agent_messages(&conn, &target).unwrap(),
+        queued
+    );
+    assert!(views::reports(&conn, &owner).unwrap().is_empty());
+    crate::db::mark_orphan_running_traces_interrupted(&conn).unwrap();
+    let reports = views::reports(&conn, &owner).unwrap();
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0].run, run);
+    drop(conn);
+    // Reopening before delivery must not advance the acknowledgement.
+    let db = DbState(std::sync::Arc::new(std::sync::Mutex::new(
+        crate::db::init_db(&path).unwrap(),
+    )));
+    wake::deliver(&db, &owner, false).await.unwrap();
+    wake::deliver(&db, &owner, false).await.unwrap();
+    let messages = channel::http::recent_agent_messages(&db.reader().unwrap(), &owner).unwrap();
+    assert_eq!(messages.len(), 1);
+    assert!(messages[0]["run_id"].is_null());
+    assert_eq!(messages[0]["role"], "assistant");
+    assert!(messages[0]["content"].as_str().unwrap().contains("已停止"));
+    assert!(!messages[0]["content"]
+        .as_str()
+        .unwrap()
+        .contains("旧版结束"));
 }

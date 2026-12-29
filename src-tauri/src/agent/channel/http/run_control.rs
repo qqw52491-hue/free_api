@@ -183,20 +183,22 @@ pub(crate) async fn handler_run_supplement(
     if text.is_empty() {
         return Err(bad_request("补充内容不能为空"));
     }
-    let session_id = {
-        // 与交付关闭入口共用锁：关闭前成功落库的消息必须先导入，关闭后明确拒绝。
-        let runs = runs_store().lock().expect("runs store poisoned");
-        let run = runs.get(&run_id).ok_or_else(|| not_found("任务不存在"))?;
-        validate_supplement_target(run).map_err(|message| (
-            StatusCode::CONFLICT, Json(json!({"error": message})),
-        ))?;
-        let db = state.app.state::<DbState>();
-        crate::agent::conversation::append_human_intervention(db.inner(), &run.session_id, text)
-            .map_err(internal_error)?;
-        run.session_id.clone()
+    // A retry can outlive the in-memory run. The inbox checks the exact
+    // session, run and body against the saved receipt before accepting it.
+    let session_id = match req.session_id {
+        Some(id) => id,
+        None => runs_store()
+            .lock()
+            .expect("runs store poisoned")
+            .get(&run_id)
+            .map(|r| r.session_id.clone())
+            .ok_or_else(|| not_found("任务不存在"))?,
     };
-    notify_session_event(&session_id, "message");
-    Ok(Json(json!({"ok": true, "session_id": session_id})))
+    let message_id = req.message_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    let db = state.app.state::<DbState>();
+    crate::agent::inbox::send(db.inner(), &session_id, &run_id, &message_id, text)
+        .map(Json)
+        .map_err(|error| (StatusCode::CONFLICT, Json(json!({"error": error}))))
 }
 
 pub(crate) fn validate_supplement_target(run: &RunRecord) -> Result<(), &'static str> {
@@ -205,9 +207,6 @@ pub(crate) fn validate_supplement_target(run: &RunRecord) -> Result<(), &'static
     }
     if run.status != "running" {
         return Err("当前任务已结束，补充未发送，请作为新任务发送。");
-    }
-    if run.supplements_closed {
-        return Err("当前任务尚未进入执行步骤或正在核验交付，补充未发送，请稍后查状态再发送。");
     }
     Ok(())
 }
@@ -269,6 +268,8 @@ pub(crate) async fn handler_run_cancel(
 
 #[derive(Deserialize)]
 pub(crate) struct AnswerReq {
+    pub(crate) session_id: Option<String>,
+    pub(crate) message_id: Option<String>,
     pub(crate) text: String,
     pub(crate) wait_id: Option<String>,
 }
@@ -311,7 +312,7 @@ mod supplement_tests {
     use super::*;
 
     #[test]
-    fn supplements_only_enter_an_open_running_task() {
+    fn supplements_can_stage_during_verification_but_never_answer_or_reopen_a_task() {
         let mut run = RunRecord {
             run_id: "supplement-test".into(), session_id: "s".into(), goal_preview: "goal".into(),
             status: "running".into(), paused_reason: None, paused_form: None, paused_wait_id: None, last_progress: None,
@@ -321,7 +322,7 @@ mod supplement_tests {
         };
         assert!(validate_supplement_target(&run).is_ok());
         run.supplements_closed = true;
-        assert!(validate_supplement_target(&run).unwrap_err().contains("核验交付"));
+        assert!(validate_supplement_target(&run).is_ok());
         run.supplements_closed = false;
         for status in ["waiting_human", "done", "failed", "cancelled"] {
             run.status = status.into();

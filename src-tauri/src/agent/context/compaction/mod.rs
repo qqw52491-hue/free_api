@@ -54,8 +54,9 @@ fn summary_messages(
     msgs
 }
 
-/// 仅在实际归档时发送一次摘要请求。普通对话不附加摘要指令。
-async fn generate_llm_summary(
+/// Non-streaming summary with no tool dispatcher. Used by compaction and
+/// read-only Work reports, never added to normal planning requests.
+pub(crate) async fn generate_llm_summary(
     config: &ModelConfig,
     mut msgs: Vec<ChatMessage>,
     archive_budget: usize,

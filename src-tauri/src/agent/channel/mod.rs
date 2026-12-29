@@ -133,7 +133,7 @@ pub struct RunRecord {
     pub source: String,
     /// 调用方负责终态通知（微信桥或定时 watcher），应用守卫不重复推送。
     pub caller_notifies: bool,
-    /// 交付核验期间关闭补充入口，避免已接收的补充落在终态提交之后。
+    /// 启动和交付核验期间将新消息暂存，成功提交与待收消息在同一个事务里核对。
     #[serde(skip)]
     pub(crate) supplements_closed: bool,
 }

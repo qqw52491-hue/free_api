@@ -274,12 +274,16 @@ impl<R: tauri::Runtime> SessionRunGuard<R> {
         if missing_terminal || outcome.is_err() {
             eprintln!("[run-finish] run={} status={} host_result={:?}", self.run_id, status, outcome);
         }
+        if let Err(error) = crate::agent::inbox::on_exit(db.inner(), &self.session_id, &self.run_id) {
+            eprintln!("[inbox] 保存未消费的消息失败 {error}");
+        }
         // Receivers may start a replacement as soon as they see the terminal event.
         drop(owner);
         notify_session_event(&self.session_id, &status);
         let _ = self.app.emit("channel-run-done", json!({
             "run_id":self.run_id, "session_id":self.session_id, "status":status, "at":now_ts()
         }));
+        crate::agent::work::wake::on_idle(db.inner(), &self.session_id);
         let notify_terminal = existing.as_ref().is_some_and(RunRecord::application_notifies_terminal);
         if status != "cancelled" && notify_terminal {
             if let Ok(config) = load_channel_config() {

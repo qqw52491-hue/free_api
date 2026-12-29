@@ -86,6 +86,9 @@ pub fn run() {
                         if let Err(e) = crate::agent::child_task::external::interrupt_orphans(&conn) {
                             eprintln!("[cleanup] 清理中断的外部 Agent 执行失败: {e}");
                         }
+                        if let Err(e) = crate::agent::inbox::recover_pending(&conn) {
+                            eprintln!("[cleanup] 恢复待接收消息失败 {e}");
+                        }
                         match crate::db::mark_orphan_running_traces_interrupted(&conn) {
                             Ok(n) if n > 0 => println!("[cleanup] 已将 {n} 条遗留 running trace 标记为已中断"),
                             Ok(_) => {}
@@ -107,6 +110,7 @@ pub fn run() {
             }
             // 微信通道：本机 axum API（供 Node 桥调用），失败只打日志不阻断启动
             crate::agent::channel::spawn_channel_server(app.handle().clone());
+            crate::agent::work::wake::recover(app.state::<DbState>().inner());
             // 定时触发器：按计划自动派发任务，结果推微信
             // 隔离实例（测试/多开副本）设 FREE_API_DISABLE_SCHEDULER=1 停用，
             // 防止副本库里的历史定时任务被当成真实排程执行。
@@ -257,6 +261,7 @@ pub fn run() {
             agent::get_agent_checkpoint,
             agent::get_agent_execution_snapshot,
             agent::send_human_intervention,
+            agent::inbox::submit_agent_message,
             agent::child_task::control_child_task,
             agent::replace_agent_goal,
             agent::cancel_agent_execution,

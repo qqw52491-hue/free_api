@@ -5,6 +5,7 @@ mod runtime;
 #[cfg(test)]
 mod tests;
 mod views;
+pub(crate) mod wake;
 
 use crate::agent::{
     checkpoint::save_checkpoint,
@@ -25,6 +26,7 @@ pub(crate) enum Workspace {
     #[default]
     Private,
     CurrentProject,
+    Project,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -35,7 +37,16 @@ pub(crate) enum Request {
         title: Option<String>,
         #[serde(default)]
         workspace: Workspace,
+        // Keep the fingerprint of pre-project requests intact on replay.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        project_id: Option<String>,
         request_id: Option<String>,
+    },
+    Projects {
+        query: Option<String>,
+        #[serde(default)]
+        offset: u32,
+        limit: Option<u32>,
     },
     List {
         #[serde(default)]
@@ -89,7 +100,7 @@ pub(crate) fn parse(action: &str, params: &Value) -> Result<Request, String> {
         }
     }
     let req: Request = serde_json::from_value(Value::Object(args))
-        .map_err(|e| format!("work 参数错误（{e}）。action 可用 start/list/status/supplement/cancel/resume，未执行。"))?;
+        .map_err(|e| format!("work 参数错误（{e}）。action 可用 projects/start/list/status/supplement/cancel/resume，未执行。"))?;
     let check = |name: &str, s: &str| {
         if s.is_empty() {
             Err(format!("work 的 {name} 不能为空。"))
@@ -99,17 +110,33 @@ pub(crate) fn parse(action: &str, params: &Value) -> Result<Request, String> {
     };
     match &req {
         Request::Start {
-            goal, request_id, ..
+            goal,
+            request_id,
+            workspace,
+            project_id,
+            ..
         } => {
             check("goal", goal)?;
+            match (workspace, project_id.as_deref()) {
+                (Workspace::Project, Some(id)) => check("project_id", id)?,
+                (Workspace::Project, None) => {
+                    return Err("指定项目需要 project_id，可用 work.projects 查已登记项目。".into())
+                }
+                (_, Some(_)) => {
+                    return Err("project_id 仅与 workspace=project 一起使用，未创建 Work。".into())
+                }
+                _ => {}
+            }
             if let Some(key) = request_id {
                 check("request_id", key)?;
             }
         }
-        Request::List { limit: Some(n), .. } if !(1..=30).contains(n) => {
-            return Err("work.list 的 limit 范围是 1 到 30。".into())
+        Request::Projects { limit: Some(n), .. } | Request::List { limit: Some(n), .. }
+            if !(1..=30).contains(n) =>
+        {
+            return Err("work 列表的 limit 范围是 1 到 30。".into())
         }
-        Request::List { .. } => {}
+        Request::Projects { .. } | Request::List { .. } => {}
         Request::Status { work_id, .. } => check("work_id", work_id)?,
         Request::Supplement {
             work_id, run_id, ..
@@ -195,6 +222,16 @@ async fn execute(ctx: &DispatchCtx<'_>, req: Request) -> Result<Value, String> {
         Request::List { offset, limit } => {
             views::list(db, source.session, *offset, limit.unwrap_or(10))
         }
+        Request::Projects {
+            query,
+            offset,
+            limit,
+        } => views::projects(
+            db,
+            query.as_deref().unwrap_or_default(),
+            *offset,
+            limit.unwrap_or(10),
+        ),
         Request::Status { work_id, offset } => views::status(db, source.session, work_id, *offset),
         Request::Supplement { .. } => admission::supplement(db, &source, &req),
         Request::Cancel { work_id, run_id } => cancel(db, source.session, work_id, run_id).await,

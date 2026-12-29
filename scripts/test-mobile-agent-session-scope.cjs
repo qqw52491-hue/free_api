@@ -135,7 +135,7 @@ async function main() {
     page.input.value = '发给 B';
     await page.sendComposer();
     await page.stopRun();
-    assert(!page.requests.some(({ url }) => /\/run-A\/(goal|cancel)$/.test(url)), 'B 加载时不能修改或停止 A');
+    assert(!page.requests.some(({ url }) => /\/run-A\/(goal|cancel|supplement)$/.test(url)), 'B 加载时不能修改或停止 A');
     assert(page.requests.some(({ url }) => url === '/channel/session/B/traces'), 'B 的加载无需等待 A');
     slowB.resolve({ traces: [] });
     await openingB;
@@ -146,6 +146,14 @@ async function main() {
     await refreshA;
     assert.equal(page.liveState.flow.sessionId, 'B', 'A 的迟到回执不会覆盖 B');
     await page.sendComposer();
+    const supplement = page.requests.find(({ url }) => url === '/channel/run/run-B/supplement');
+    assert.equal(supplement.body.text,'发给 B');
+    assert.equal(supplement.body.session_id,'B');
+    assert.equal(supplement.body.message_id.length,36);
+    assert.equal(page.input.value,'');
+    assert(!page.requests.some(({ url }) => url.endsWith('/goal')));
+    page.input.value = '发给 B';
+    await page.sendComposer('interrupt');
     assert(page.requests.some(({ url, body }) => url === '/channel/run/run-B/goal' && body.goal === '发给 B'));
     assert.equal(page.input.value, '发给 B', '运行中的停止请求保留目标草稿，供下一轮明确提交');
 
@@ -307,7 +315,7 @@ async function main() {
     const concurrent = createPage(activeRuns);
     await concurrent.openSession('A');
     concurrent.input.value = 'A 的目标';
-    const aGoalUrl = '/channel/run/run-A/goal';
+    const aGoalUrl = '/channel/run/run-A/supplement';
     const pendingGoal = deferred();
     concurrent.pending.set(aGoalUrl, pendingGoal);
     const sendingGoal = concurrent.sendComposer();
@@ -318,11 +326,63 @@ async function main() {
     assert.equal(concurrent.getElementById('btnSend').disabled, false, 'A 提交时 B 可以独立发送');
     concurrent.input.value = 'B 的目标';
     await concurrent.sendComposer();
-    assert(concurrent.requests.some(({ url }) => url === '/channel/run/run-B/goal'));
+    assert(concurrent.requests.some(({ url }) => url === '/channel/run/run-B/supplement'));
     pendingGoal.resolve({});
     await Promise.all([sendingGoal, duplicateGoal]);
     await concurrent.openSession('A');
     assert.equal(concurrent.getElementById('btnSend').disabled, false, '请求结束重新允许发送');
+
+    const retryMessage = createPage(activeRuns);
+    await retryMessage.openSession('A');
+    retryMessage.input.value = '已发送但回执丢失';
+    const dropped = deferred();
+    retryMessage.pending.set(aGoalUrl, dropped);
+    const uncertain = retryMessage.sendComposer();
+    dropped.reject(Error('连接已中断'));
+    await uncertain;
+    assert.equal(retryMessage.input.value, '已发送但回执丢失');
+    retryMessage.pending.delete(aGoalUrl);
+    await retryMessage.sendComposer();
+    const ids = () => retryMessage.requests.filter(({url}) => url === aGoalUrl).map(r => r.body.message_id);
+    assert.equal(ids().length, 2);
+    assert.equal(ids()[0], ids()[1], '重试使用同一回执');
+    retryMessage.input.value = '已发送但回执丢失';
+    await retryMessage.sendComposer();
+    assert.notEqual(ids()[2], ids()[0], '再次主动发送相同正文保留新身份');
+
+    // Reload after a lost response. A later run is already waiting for human input.
+    const lostResponses = new Map();
+    const oldRun = createPage(activeRuns, lostResponses);
+    await oldRun.openSession('A');
+    oldRun.input.value = '原任务的补充';
+    const lost = deferred();
+    oldRun.pending.set(aGoalUrl, lost);
+    const posting = oldRun.sendComposer();
+    lost.reject(Error('响应丢失'));
+    await posting;
+    const originalCall = oldRun.requests.find(r => r.url === aGoalUrl);
+    const newRun = createPage([{session_id:'A',run_id:'run-next',status:'waiting_human',wait_id:'question'}], lostResponses);
+    await newRun.openSession('A');
+    assert.equal(newRun.getElementById('btnSend').title, '核对原提交');
+    assert.equal(newRun.input.value, '原任务的补充');
+    newRun.input.value = '新问题的草稿';
+    await newRun.sendComposer();
+    assert.deepEqual(newRun.requests.find(r => r.url === aGoalUrl), originalCall);
+    assert.equal(newRun.input.value, '新问题的草稿');
+    assert(!newRun.requests.some(r => r.url.endsWith('/answer') || r.url.endsWith('/mobile/task')));
+    await newRun.sendComposer();
+    assert.equal(newRun.requests.find(r => r.url.endsWith('/answer')).body.text, '新问题的草稿');
+
+    const rejectedMessage = createPage(activeRuns);
+    await rejectedMessage.openSession('A');
+    rejectedMessage.input.value = '尚未接受';
+    const rejectSend = deferred();
+    rejectedMessage.pending.set(aGoalUrl, rejectSend);
+    const sending = rejectedMessage.sendComposer();
+    rejectSend.reject(Object.assign(Error('任务切换'), {status:409}));
+    await sending;
+    assert.equal(rejectedMessage.input.value, '尚未接受');
+    assert.equal(rejectedMessage.getElementById('btnSend').title, '补充消息');
 
     const savedAdmissions = new Map();
     const weakRuns = [];
@@ -614,7 +674,7 @@ async function main() {
     });
     await busy.sendComposer();
     await busy.loadFlow('B');
-    assert.equal(busy.getElementById('btnSend').title, '发送', '明确未受理时解除核对状态');
+    assert.equal(busy.getElementById('btnSend').title, '补充消息', '明确未受理且有其他执行时，默认给正在运行的任务补充');
     assert.equal(busy.input.value, '草稿仍保留');
 
     const fresh = createPage([]);

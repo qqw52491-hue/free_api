@@ -21,6 +21,7 @@ pub mod control;
 pub(crate) mod review_control;
 pub(crate) mod review_visual;
 pub mod conversation;
+pub(crate) mod inbox;
 pub mod dispatcher;
 pub mod evaluation;
 pub mod events;

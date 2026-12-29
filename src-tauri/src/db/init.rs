@@ -67,6 +67,23 @@ fn migrate_project_external_agents(conn: &mut Connection) -> Result<()> {
     tx.commit()
 }
 
+pub(crate) fn init_agent_inbox(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "
+        -- 开场消息还未写好或已有交付核验在途时，按入库顺序暂存。
+        -- 转入 chat_messages 与删除暂存行在同一事务内完成，保留消息 ID。
+        CREATE TABLE IF NOT EXISTS agent_inbox_pending (
+            id TEXT PRIMARY KEY,
+            session_id TEXT NOT NULL REFERENCES chat_sessions(id) ON DELETE CASCADE,
+            run_id TEXT NOT NULL,
+            content TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_inbox_run ON agent_inbox_pending(session_id,run_id);
+        ",
+    )
+}
+
 pub fn init_db(path: &PathBuf) -> Result<Connection> {
     std::fs::create_dir_all(path.parent().unwrap()).ok();
     let mut conn = Connection::open(path)?;
@@ -188,6 +205,7 @@ pub fn init_db(path: &PathBuf) -> Result<Connection> {
 
         CREATE INDEX IF NOT EXISTS idx_models_platform ON models(platform_id);
         CREATE INDEX IF NOT EXISTS idx_messages_session ON chat_messages(session_id);
+
         CREATE INDEX IF NOT EXISTS idx_sessions_updated ON chat_sessions(updated_at DESC);
         CREATE INDEX IF NOT EXISTS idx_agent_project_sessions_project ON agent_project_sessions(project_id);
         CREATE INDEX IF NOT EXISTS idx_agent_project_resources_project ON agent_project_resources(project_id, created_at DESC);
@@ -450,7 +468,8 @@ pub fn init_db(path: &PathBuf) -> Result<Connection> {
             settings_json TEXT NOT NULL,
             created_at TEXT NOT NULL,
             seen_event TEXT,
-            dismissed_event TEXT
+            dismissed_event TEXT,
+            reported_run_id TEXT
         );
         CREATE INDEX IF NOT EXISTS idx_agent_works_owner ON agent_works(owner_session_id,created_at DESC);
         CREATE INDEX IF NOT EXISTS idx_agent_works_family ON agent_works(family_id);
@@ -634,6 +653,7 @@ pub fn init_db(path: &PathBuf) -> Result<Connection> {
     ",
     )?;
 
+    init_agent_inbox(&conn)?;
     migrate_project_external_agents(&mut conn)?;
 
     // 门禁触发遥测：每次拦截落一行，回答"哪些机制真实触发过、频率如何"，
@@ -850,6 +870,17 @@ pub fn init_db(path: &PathBuf) -> Result<Connection> {
          END;",
     )?;
     let _ = conn.execute("ALTER TABLE chat_messages ADD COLUMN run_id TEXT;", []);
+    // Only the current attempt can generate a report. On upgrade, old terminal
+    // attempts remain visible as notices without flooding the owner with chat.
+    if !conn.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('agent_works')
+        WHERE name='reported_run_id')", [], |row| row.get::<_, bool>(0))? {
+        let tx = conn.transaction()?;
+        tx.execute_batch("ALTER TABLE agent_works ADD COLUMN reported_run_id TEXT;
+            UPDATE agent_works SET reported_run_id=run_id WHERE EXISTS(
+                SELECT 1 FROM agent_run_traces t WHERE t.id=agent_works.run_id
+                AND t.session_id=agent_works.session_id AND t.status IN ('succeeded','failed','cancelled'));")?;
+        tx.commit()?;
+    }
     let _ = conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_messages_run ON chat_messages(run_id);",
         [],

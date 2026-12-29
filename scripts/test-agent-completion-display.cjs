@@ -35,11 +35,12 @@ function viewText(node) {
 }
 const ast = ts.createSourceFile('component.ts', source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
 const projection = ast.statements.find(n => ts.isFunctionDeclaration(n) && n.name?.text === 'currentTimeline');
+const byTurnTime = ast.statements.find(n => ts.isFunctionDeclaration(n) && n.name?.text === 'compareTurnEntries');
 const liveVisibility = ast.statements.find(n => ts.isVariableStatement(n)
     && n.declarationList.declarations.some(d => d.name.getText(ast) === 'showLiveTimeline'));
 assert(projection, 'test must execute the real currentTimeline');
 assert(liveVisibility, 'test must execute the real live timeline visibility rule');
-const code = ts.transpileModule(liveVisibility.getText(ast) + '\n' + projection.getText(ast) + '\ncurrentTimeline;', {
+const code = ts.transpileModule(liveVisibility.getText(ast) + '\n' + byTurnTime.getText(ast) + '\n' + projection.getText(ast) + '\ncurrentTimeline;', {
     compilerOptions: {module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022},
 }).outputText;
 function timeline(s, {historyTurns = [], liveRunId} = {}) {

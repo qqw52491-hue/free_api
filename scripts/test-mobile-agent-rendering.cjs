@@ -85,6 +85,21 @@ assert.doesNotMatch(first.children[1].innerHTML, /data-step-id="1"/, '折叠阶�
 assert.doesNotMatch(first.children[1].innerHTML, /example\.ts/, '折叠步骤不序列化详细参数');
 assert.match(first.children[1].innerHTML, /data-step-id="8"/, '仍展示默认展开阶段');
 assert.equal(last.children[2].innerHTML, '', '活动轮次不显示旧的最终结果');
+traces[0].started_at = '2026-01-01T11:01:00Z';
+traces[1].started_at = '2026-01-01T11:03:00Z';
+context.f.messages = [
+    {id:'inbox-a',role:'user',run_id:'run-0',content:'先查手机端'},
+    {id:'inbox-b',role:'user',run_id:'run-1',content:'后续要求'},
+    {id:'work-report-c',role:'assistant',created_at:'2026-01-01T11:02:00Z',content:'后台已完成'},
+];
+paint();
+assert.match(first.children[0].innerHTML, /先查手机端/);
+assert.doesNotMatch(first.children[0].innerHTML, /后续要求/);
+assert.match(second.children[0].innerHTML, /后续要求/);
+assert.match(first.children[2].innerHTML, /后台已完成/);
+assert.doesNotMatch(second.children[2].innerHTML, /后台已完成/);
+context.f.messages = [];
+paint();
 
 assert.doesNotMatch(first.children[2].innerHTML, /result-evidence/);
 traces[0].completion = {summary:"结论", details:"外部访问未测", finalization_receipt:"receipt",

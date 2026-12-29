@@ -23,6 +23,18 @@ pub(crate) fn active_execution_run_id(session_id: &str) -> Result<Option<String>
     Ok(execution_owners().lock().map_err(|error| error.to_string())?.get(session_id).cloned())
 }
 
+/// The caller already holds the DB writer. Keep session admission out of the
+/// short report commit only, never out of a model request or other async work.
+pub(crate) fn commit_while_idle(
+    session: &str,
+    commit: impl FnOnce() -> Result<(), String>,
+) -> Result<bool, String> {
+    let owners = execution_owners().lock().map_err(|e| e.to_string())?;
+    if owners.contains_key(session) { return Ok(false); }
+    commit()?;
+    Ok(true)
+}
+
 fn recovering_runs() -> &'static std::sync::Mutex<HashSet<String>> {
     static RUNS: OnceLock<std::sync::Mutex<HashSet<String>>> = OnceLock::new();
     RUNS.get_or_init(Default::default)
@@ -532,7 +544,10 @@ pub async fn cancel_agent_waiting_checkpoint(
 ) -> Result<(), String> {
     // Share admission with start and resume so an offline action cannot race a live executor.
     let _owner = SessionExecutionOwner::acquire(&session_id, &uuid::Uuid::new_v4().to_string())?;
-    crate::agent::checkpoint::cancel_waiting_checkpoint(state.inner(), &session_id, checkpoint_version)
+    let result = crate::agent::checkpoint::cancel_waiting_checkpoint(state.inner(), &session_id, checkpoint_version);
+    drop(_owner);
+    crate::agent::work::wake::on_idle(state.inner(), &session_id);
+    result
 }
 
 #[tauri::command]
