@@ -174,6 +174,13 @@ pub(super) fn commit(
         params![id, owner, text, now, model],
     )
     .map_err(|e| e.to_string())?;
+    if owner == crate::agent::dot::SESSION {
+        let links = items
+            .iter()
+            .map(|i| json!({"work_id":i.id, "run_id":i.run}))
+            .collect::<Vec<_>>();
+        crate::agent::dot::link(&tx, &id, &links)?;
+    }
     tx.execute(
         "UPDATE chat_sessions SET updated_at=?2,message_count=message_count+1 WHERE id=?1",
         params![owner, now],

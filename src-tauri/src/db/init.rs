@@ -203,6 +203,13 @@ pub fn init_db(path: &PathBuf) -> Result<Connection> {
             FOREIGN KEY (session_id) REFERENCES chat_sessions(id) ON DELETE CASCADE
         );
 
+        -- Dot 消息沿用聊天表。重试核对原动作，汇报和任务卡按工作及执行编号关联。
+        CREATE TABLE IF NOT EXISTS agent_dot_metadata (
+            message_id TEXT PRIMARY KEY REFERENCES chat_messages(id) ON DELETE CASCADE,
+            action_json TEXT,
+            links_json TEXT NOT NULL DEFAULT '[]'
+        );
+
         CREATE INDEX IF NOT EXISTS idx_models_platform ON models(platform_id);
         CREATE INDEX IF NOT EXISTS idx_messages_session ON chat_messages(session_id);
 

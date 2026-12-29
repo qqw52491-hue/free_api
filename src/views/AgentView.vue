@@ -64,6 +64,17 @@
                     <span>新建对话</span>
                 </button>
                 <button
+                    type="button" class="nav-row dot-entry" title="Dot" :class="{ active: currentNavView === 'dot' }"
+                    :aria-label="dotUnread ? 'Dot，有新消息' : 'Dot'" :aria-current="currentNavView === 'dot' ? 'page' : undefined"
+                    @click="openDot"
+                >
+                    <svg viewBox="0 0 24 24" aria-hidden="true">
+                        <path d="M12 3C17.8 3 21 7.1 21 12s-3.3 8.8-9 8.8c-1.9 0-3.2-.4-4.7-1.2L3 21l1.3-4.3A9 9 0 0 1 3 12c0-5 3.6-9 9-9Z"/>
+                        <path stroke-linecap="round" stroke-width="2.6" d="M9.3 10.6v2m5.4-2v2"/>
+                    </svg>
+                    <span>Dot</span><i v-if="dotUnread" class="dot-badge"></i>
+                </button>
+                <button
                     type="button"
                     class="nav-row"
                     :class="{ active: currentNavView === 'agent' }"
@@ -255,7 +266,10 @@
                     </svg>
                 </button>
             </header>
-            <WorkNotices ref="workNotices" @open="openTreeSession" />
+            <WorkNotices v-show="currentNavView !== 'dot'" ref="workNotices" @open="openTreeSession" />
+            <DotChat v-if="dotMounted" v-show="currentNavView === 'dot'"
+                :active="currentNavView === 'dot'" :models="allModels"
+                @open="openTreeSession" @models="currentNavView = 'llm'" />
             <!-- 1. 🤖 Agent 对话主面板（顶部会话 Tab + 可选左右双屏） -->
             <div
                 v-show="currentNavView === 'agent'"
@@ -419,6 +433,7 @@
                     </div>
                     <div class="drag-text-group">
                         <h3 v-if="currentNavView === 'project'">松开将数据文件添加至项目受管资源</h3>
+                        <h3 v-else-if="currentNavView === 'dot'">要添加文件，请先打开对应的后台工作</h3>
                         <h3 v-else>松开将文件附加至当前会话</h3>
                         <p>
                             <span class="hint-highlight">💡 无论何处，拖入文件夹将自动识别并创建/导入本地新项目</span>
@@ -482,7 +497,16 @@ interface ChatSessionRow { id: string; title: string; model_id: string; created_
 interface TabInfo { uid: string; id: string; label: string; running: boolean; projectId?: string; isDraft?: boolean; }
 interface FloatingToast { id: number; text: string; type: "success" | "info" | "warning"; }
 
-const currentNavView = ref<"agent" | "project" | "llm" | "roles" | "child-workflow" | "external-agents" | "plugins" | "scheduled" | "wechat">("agent");
+const DotChat = defineAsyncComponent(() => import("../components/dot/DotChat.vue"));
+const dotMounted = ref(false);
+const dotUnread = ref(false);
+const currentNavView = ref<"agent" | "dot" | "project" | "llm" | "roles" | "child-workflow" | "external-agents" | "plugins" | "scheduled" | "wechat">("agent");
+function openDot() {
+    dotMounted.value = true;
+    currentNavView.value = "dot";
+    dotUnread.value = false;
+    mobileSidebarOpen.value = false;
+}
 const selectedProjectId = ref<string>("");
 const externalAgentsOpenedFromProject = ref(false);
 const allModels = ref<ModelOption[]>([]);
@@ -746,6 +770,10 @@ async function handleGlobalDrop(paths: string[]) {
             }
         }
 
+        if (currentNavView.value === "dot") {
+            showToast("请打开要接收文件的后台工作，再拖入附件。", "info");
+            return;
+        }
         // 2c. 场景 C: 其他视图或无活跃会话，自动切回对话并附加
         currentNavView.value = "agent";
         if (!activeTabId.value) {
@@ -1358,6 +1386,10 @@ onMounted(async () => {
         });
         unlistenSessionChanged = await listen<{ session_id: string; kind: string }>("channel-session-event", ({ payload }) => {
             if (!mounted || !payload?.session_id) return;
+            if (payload.session_id === "dot-home" && payload.kind === "message") {
+                dotUnread.value = currentNavView.value !== "dot";
+                return;
+            }
             if (["waiting_human", "message", "start", "done", "failed", "cancelled", "deleted"].includes(payload.kind)) {
                 void workNotices.value?.refresh();
             }
@@ -1559,7 +1591,7 @@ onUnmounted(() => {
 
 /* 收放共用图标、行距与左边距，避免点击时改变对齐方式。 */
 .primary-nav {
-    max-height: 42%;
+    max-height: 49%;
     overflow-y: auto;
     overflow-x: hidden;
     display: flex;
@@ -1606,6 +1638,16 @@ onUnmounted(() => {
     color: var(--theme-text-primary, #f4f4f5);
     background: rgba(var(--theme-foreground-rgb), 0.05);
 }
+
+.dot-entry { position: relative; }
+.dot-badge {
+    margin-left: auto;
+    background: #0ca4f5;
+    border-radius: 50%;
+    width: 7px;
+    height: 7px;
+}
+.app-sidebar.collapsed .dot-badge { position: absolute; right: 3px; top: 4px; }
 
 .nav-row.active {
     color: var(--theme-text-primary, #ffffff);

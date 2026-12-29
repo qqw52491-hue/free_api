@@ -14,10 +14,12 @@ use crate::agent::{
     types::{AgentInstruction, DispatchResult},
 };
 use crate::db::DbState;
+pub(crate) use admission::Settings as WorkSettings;
 pub(crate) use runtime::{enter_workspace, opening_message};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+pub(crate) use views::dot_works;
 pub(crate) use views::{dismiss_notice, notices, pending_updates, record_entry};
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -199,29 +201,91 @@ fn target(conn: &Connection, owner: &str, id: &str, run: &str) -> Result<String,
 }
 
 async fn execute(ctx: &DispatchCtx<'_>, req: Request) -> Result<Value, String> {
-    let db = ctx.state.inner();
     let source = Source {
         session: ctx.final_session_id,
         run: ctx.parent_run_id,
         task: &ctx.context.history_task_id,
         step: ctx.step_id,
     };
+    execute_for(ctx.app, ctx.state.inner(), source, req, || {
+        admission::Settings::capture(ctx)
+    })
+    .await
+}
+
+/// Dot has its own foreground turn, with the same root ownership checks,
+/// recorded receipts, workspace locks and cancellation as any other owner.
+pub(super) async fn from_dot(
+    app: &tauri::AppHandle,
+    db: &DbState,
+    run: &str,
+    step: usize,
+    req: Request,
+    settings: WorkSettings,
+) -> Result<Value, String> {
+    let source = Source {
+        session: super::dot::SESSION,
+        run,
+        task: run,
+        step,
+    };
+    execute_for(app, db, source, req, || Ok(settings)).await
+}
+
+/// A message typed into a specific card has a human author. Keep it in the
+/// normal user inbox, separate from model-generated Work supplements.
+pub(super) fn dot_user_message(
+    db: &DbState,
+    work: &str,
+    run: &str,
+    id: &str,
+    text: &str,
+) -> Result<Value, String> {
+    let session = {
+        let conn = db.reader()?;
+        let session = target(&conn, super::dot::SESSION, work, run)?;
+        admission::verify_project(&conn, &session, run)?;
+        session
+    };
+    crate::agent::inbox::send(db, &session, run, id, text)?;
+    Ok(json!({"work_id":work, "run_id":run, "session_id":session, "accepted":true}))
+}
+
+async fn execute_for(
+    app: &tauri::AppHandle,
+    db: &DbState,
+    source: Source<'_>,
+    req: Request,
+    settings: impl FnOnce() -> Result<WorkSettings, String>,
+) -> Result<Value, String> {
     {
         let conn = db.0.lock().map_err(|e| e.to_string())?;
         source.verify(&conn)?;
     }
     match &req {
         Request::Start { .. } | Request::Resume { .. } => {
-            let settings = admission::Settings::capture(ctx)?;
+            let settings = settings()?;
             let (receipt, launch) = admission::admit(db, &source, &req, settings)?;
             if let Some(launch) = launch {
-                runtime::spawn(ctx.app.clone(), launch);
+                runtime::spawn(app.clone(), launch);
             }
             Ok(receipt)
         }
-        Request::List { offset, limit } => {
-            views::list(db, source.session, *offset, limit.unwrap_or(10))
-        }
+        Request::Supplement { .. } => admission::supplement(db, &source, &req),
+        Request::Cancel { work_id, run_id } => cancel(db, source.session, work_id, run_id).await,
+        _ => read_query(db, source.session, &req),
+    }
+}
+
+// Dot can read the same local projections without taking a root lease while
+// waiting for the chat model. A query cannot change or launch a Work.
+pub(super) fn dot_query(db: &DbState, req: &Request) -> Result<Value, String> {
+    read_query(db, super::dot::SESSION, req)
+}
+
+fn read_query(db: &DbState, session: &str, req: &Request) -> Result<Value, String> {
+    match req {
+        Request::List { offset, limit } => views::list(db, session, *offset, limit.unwrap_or(10)),
         Request::Projects {
             query,
             offset,
@@ -232,9 +296,8 @@ async fn execute(ctx: &DispatchCtx<'_>, req: Request) -> Result<Value, String> {
             *offset,
             limit.unwrap_or(10),
         ),
-        Request::Status { work_id, offset } => views::status(db, source.session, work_id, *offset),
-        Request::Supplement { .. } => admission::supplement(db, &source, &req),
-        Request::Cancel { work_id, run_id } => cancel(db, source.session, work_id, run_id).await,
+        Request::Status { work_id, offset } => views::status(db, session, work_id, *offset),
+        _ => Err("只读查询仅支持 projects、list 和 status，未执行操作。".into()),
     }
 }
 

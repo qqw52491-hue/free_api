@@ -104,6 +104,26 @@ pub(super) fn projects(
     Ok(json!({"projects": projects, "next_offset": more.then(||offset.saturating_add(limit))}))
 }
 
+/// A chat page can reference old jobs outside the recent tray. Resolve the
+/// live attempt by its registered owner, never by the displayed task title.
+pub(crate) fn dot_works(conn: &Connection, links: &[String]) -> Result<Vec<Value>, String> {
+    let mut stmt = conn.prepare(&format!("{SELECT}
+        WHERE w.owner_session_id=?1 AND (
+            t.status IN ('running','queued','waiting_human') OR saved_wait IS NOT NULL
+            OR w.id IN (SELECT value FROM json_each(?2))
+            OR w.id IN (SELECT id FROM agent_works WHERE owner_session_id=?1 ORDER BY created_at DESC LIMIT 30))
+        ORDER BY t.updated_at DESC,w.id")).map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map(
+            params![crate::agent::dot::SESSION, json!(links).to_string()],
+            summary,
+        )
+        .map_err(|e| e.to_string())?;
+    rows.map(|r| r.map(|item| json!(item)))
+        .collect::<Result<_, _>>()
+        .map_err(|e| e.to_string())
+}
+
 pub(super) fn list(db: &DbState, owner: &str, offset: u32, limit: u32) -> Result<Value, String> {
     let conn = db.reader()?;
     let mut stmt=conn.prepare(&format!("{SELECT} WHERE w.owner_session_id=?1 ORDER BY w.created_at DESC,w.id DESC LIMIT ?2 OFFSET ?3"))

@@ -49,6 +49,9 @@ pub(super) fn mobile_session_on(
     conn: &Connection,
     id: &str,
 ) -> rusqlite::Result<Option<MobileSession>> {
+    if id == crate::agent::dot::SESSION {
+        return Ok(None);
+    }
     conn.query_row(
         "SELECT s.id, s.title, s.model_id, p.id, p.name, p.root_path
          FROM chat_sessions s

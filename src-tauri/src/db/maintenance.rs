@@ -25,6 +25,8 @@ enum SessionKey {
     ViaTaskResources,
     /// 无会话键，经 agent_run_traces.id 桥接
     ViaRunTraces,
+    /// 消息附属记录的归属由原消息决定
+    ViaChatMessages,
 }
 
 impl SessionKey {
@@ -41,6 +43,9 @@ impl SessionKey {
             Self::ViaRunTraces => {
                 "run_id IN (SELECT id FROM agent_run_traces WHERE session_id=?1)"
             }
+            Self::ViaChatMessages => {
+                "message_id IN (SELECT id FROM chat_messages WHERE session_id=?1)"
+            }
         }
     }
 
@@ -51,6 +56,9 @@ impl SessionKey {
             Self::SessionId => "session_id NOT IN (SELECT id FROM chat_sessions)",
             Self::ParentSessionId => "parent_session_id NOT IN (SELECT id FROM chat_sessions)",
             Self::RunIdIsSessionId => "run_id NOT IN (SELECT id FROM chat_sessions)",
+            Self::ViaChatMessages => {
+                "NOT EXISTS (SELECT 1 FROM chat_messages m JOIN chat_sessions s ON s.id=m.session_id WHERE m.id=message_id)"
+            }
             Self::ViaTaskResources => {
                 "resource_id NOT IN (SELECT resource_id FROM agent_task_resources) \
                  OR resource_id IN (SELECT resource_id FROM agent_task_resources \
@@ -95,6 +103,7 @@ const SESSION_SCOPED_TABLES: &[(&str, SessionKey)] = &[
     ("agent_review_prefix_diagnostics", SessionKey::SessionId),
     ("agent_gate_fires", SessionKey::SessionId),
     ("agent_stage_marks", SessionKey::SessionId),
+    ("agent_dot_metadata", SessionKey::ViaChatMessages),
     ("chat_messages", SessionKey::SessionId),
     ("agent_project_sessions", SessionKey::SessionId),
     ("agent_session_directory_overrides", SessionKey::SessionId),
@@ -429,6 +438,7 @@ mod tests {
                 SessionKey::ParentSessionId => "parent_session_id",
                 SessionKey::RunIdIsSessionId | SessionKey::ViaRunTraces => "run_id",
                 SessionKey::ViaTaskResources => "resource_id",
+                SessionKey::ViaChatMessages => "message_id",
             };
             let cols: Vec<String> = {
                 let mut stmt = conn.prepare(&format!("PRAGMA table_info({name})")).unwrap();
@@ -455,6 +465,7 @@ mod tests {
              INSERT INTO chat_messages (id, session_id, role, content, created_at)
              VALUES ('m1', 's1', 'user', 'x', '2026-01-01'),
                     ('m2', 's2', 'user', 'y', '2026-01-01');
+             INSERT INTO agent_dot_metadata (message_id) VALUES ('m1'), ('m2');
              INSERT INTO agent_stage_marks (session_id, stage, updated_at)
              VALUES ('s1', 'done', '2026-01-01'), ('s2', 'done', '2026-01-01');
              INSERT INTO agent_card_sections (session_id, step_id, card_level, sections_json, total_bytes, created_at)
@@ -474,6 +485,10 @@ mod tests {
         .unwrap();
 
         delete_session_completely(&conn, "s1", None).unwrap();
+        assert_eq!(
+            conn.query_row("SELECT group_concat(message_id) FROM agent_dot_metadata", [], |r| r.get::<_,String>(0)).unwrap(),
+            "m2"
+        );
 
         for (name, key) in SESSION_SCOPED_TABLES {
             // 只数带本 session 谓词的行：其它会话（s2）的行应保留，不计入

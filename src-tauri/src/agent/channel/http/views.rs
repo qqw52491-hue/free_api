@@ -188,7 +188,7 @@ pub(crate) fn list_channel_sessions(
              WHERE t2.session_id = s.id
              ORDER BY t2.started_at DESC, t2.id DESC LIMIT 1
          )
-         WHERE {where_clause}
+         WHERE s.id<>:dot AND {where_clause}
          ORDER BY COALESCE(t.updated_at, s.updated_at) DESC
          LIMIT 200"
     );
@@ -196,6 +196,7 @@ pub(crate) fn list_channel_sessions(
     let mut query = statement
         .query_map(
             rusqlite::named_params! {
+                ":dot": crate::agent::dot::SESSION,
                 ":pid": project_id,
                 ":scratch": scratch_only as i64,
                 ":scratch_pid": scratch_project_id,

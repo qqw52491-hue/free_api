@@ -14,7 +14,7 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 #[derive(Clone, Serialize, Deserialize)]
-pub(super) struct Settings {
+pub(crate) struct Settings {
     pub routing: ModelRoutingConfig,
     pub auto_pilot: bool,
     pub plan_mode: PlanExecutionMode,
@@ -24,7 +24,7 @@ pub(super) struct Settings {
 }
 
 impl Settings {
-    pub fn capture(ctx: &DispatchCtx<'_>) -> Result<Self, String> {
+    pub(super) fn capture(ctx: &DispatchCtx<'_>) -> Result<Self, String> {
         let mut routing = ctx.model_routing.clone();
         routing.stages = ctx.checkpoint.stages.clone();
         let retries = channel::runs_store()

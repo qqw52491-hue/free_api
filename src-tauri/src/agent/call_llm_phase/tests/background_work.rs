@@ -12,6 +12,7 @@ fn desktop(db: &DbState) -> tauri::App {
     tauri::Builder::default()
         .any_thread()
         .manage(db.clone())
+        .manage(crate::agent::dot::Inbox::default())
         .manage(Arc::new(tokio::sync::Mutex::new(PluginRegistry::new())))
         .build(tauri::test::mock_context(tauri::test::noop_assets()))
         .unwrap()
@@ -611,5 +612,248 @@ fn desktop_mobile_inbox_uses_the_same_receipt_and_never_answers_a_question() {
         ).unwrap();
         assert_eq!(lengths, (3, 2049));
         server.abort();
+    });
+}
+
+fn dot_message(text: &str, action: Value) -> Value {
+    json!({"id":uuid::Uuid::new_v4().to_string(),"text":text,"action":action,"model":"mock",
+        "routing":{"flash":"mock","pro":"mock","vision":"mock",
+            "stages":{"plan":false,"plan_review":false,"stage_review":false,"final_review":false}},
+        "plan_mode":"auto","retries":1})
+}
+
+async fn send_dot(app: &tauri::App, input: &Value) -> Value {
+    crate::agent::dot::dot_send(
+        app.handle().clone(),
+        serde_json::from_value(input.clone()).unwrap(),
+    )
+    .await
+    .unwrap()
+}
+
+async fn dot_idle(app: &tauri::App) -> Value {
+    tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            let snapshot = crate::agent::dot::dot_snapshot(app.state(), app.state(), None, None)
+                .await
+                .unwrap();
+            if snapshot["busy"] == false {
+                break snapshot;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("Dot should never wait for Work or a stale model response")
+}
+
+#[test]
+#[ignore = "uses the desktop runtime; run explicitly with a Linux display"]
+fn desktop_dot_chat_replaces_slow_generation_and_keeps_work_and_approval_independent() {
+    use crate::agent::dot::SESSION;
+    tauri::async_runtime::block_on(async {
+        let fixture=Fixture::with_responder(move |index,body|{
+            let messages=&body["messages"];
+            if body["stream"]==false {
+                return json!({"fixture_json":{"choices":[{"message":{"content":"已验证返回 Dot-357"},"finish_reason":"stop"}]}});
+            }
+            let command=match index {
+                0=>return json!({"fixture_delay":true}),
+                1=>json!({"tool":"work","params":{"action":"projects","query":"移动端"}}),
+                2=>{
+                    let observed:Value=serde_json::from_str(messages[3]["content"].as_str().unwrap()).unwrap();
+                    json!({"tool":"work","params":{"action":"start","goal":"后台排查-639","title":"查重试",
+                        "workspace":"project","project_id":observed["result"]["projects"][0]["project_id"]}})
+                },
+                3=>json!({"route":"direct","reason":"后台任务"}),
+                4=>json!({"tool":"ask_human","params":{"message":"请确认测试范围-602"}}),
+                5=>{
+                    let context:Value=serde_json::from_str(messages[1]["content"].as_str().unwrap()).unwrap();
+                    json!({"tool":"work","params":{"action":"status","work_id":context["recent_work"]["works"][0]["work_id"]}})
+                },
+                6=>return response("还在等你确认，咱们可以继续聊。",Some("stop")),
+                _=>json!({"tool":"finish","params":{"summary":"只测移动端-476"}})
+            };
+            response(&command.to_string(),Some("stop"))
+        }).await;
+        let db = &fixture.data.db;
+        let path = fixture.data.root.join("mobile");
+        std::fs::create_dir_all(&path).unwrap();
+        let project =
+            projects::create_project_row(&db.writer().unwrap(), "移动端", path.to_str().unwrap())
+                .unwrap();
+        let app = desktop(db);
+        let first = dot_message("帮我排查重试-892", json!({"kind":"chat"}));
+        assert_eq!(send_dot(&app, &first).await["accepted"], true);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while fixture.requests.lock().unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let second = dot_message("就看移动端项目-398", json!({"kind":"chat"}));
+        send_dot(&app, &second).await;
+        assert_eq!(send_dot(&app, &second).await["replayed"], true);
+        let snap = dot_idle(&app).await;
+        assert_eq!(snap["messages"].as_array().unwrap().len(), 3, "{snap}");
+        assert_eq!(snap["works"].as_array().unwrap().len(), 1, "{snap}");
+        let work = &snap["works"][0];
+        assert_eq!(work["project_id"], project.id);
+        let target = work["session_id"].as_str().unwrap();
+        let run = work["run_id"].as_str().unwrap();
+        let reference = json!({"work_id":work["work_id"],"run_id":run});
+        assert_eq!(snap["messages"][2]["links"][0], reference);
+        assert_eq!(control::active_execution_run_id(SESSION).unwrap(), None);
+        let wait = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(wait) = control::current_human_wait(target, run) {
+                    break wait;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let request = dot_message("它还在跑吗-471", json!({"kind":"chat"}));
+        send_dot(&app, &request).await;
+        let snap = dot_idle(&app).await;
+        assert_eq!(snap["works"][0]["status"], "waiting_human");
+        assert_eq!(
+            snap["messages"][4]["content"], "还在等你确认，咱们可以继续聊。",
+            "{snap}"
+        );
+        let wrong = dot_message(
+            "不能代答-245",
+            json!({"kind":"supplement","work_id":work["work_id"],"run_id":run}),
+        );
+        send_dot(&app, &wrong).await;
+        let snap = dot_idle(&app).await;
+        assert!(
+            snap["messages"][6]["content"]
+                .as_str()
+                .unwrap()
+                .contains("等待人工回答"),
+            "{snap}"
+        );
+        assert_eq!(
+            control::current_human_wait(target, run).as_deref(),
+            Some(wait.as_str())
+        );
+        control::send_human_reply(db, target, "原始回答-425".into(), Some((run, &wait)))
+            .await
+            .unwrap();
+        wait_for_exit(target).await;
+        assert!(wait_for_report(db, SESSION)
+            .await
+            .contains("已验证返回 Dot-357"));
+        let done = dot_idle(&app).await;
+        assert_eq!(done["works"][0]["status"], "succeeded");
+        assert_eq!(done["messages"][7]["links"][0], reference);
+        assert_eq!(send_dot(&app, &first).await["replayed"], true);
+        let requests = fixture.requests.lock().unwrap();
+        assert_eq!(requests.len(), 9);
+        let prompt = |i: usize| requests[i]["messages"].to_string();
+        assert!(!prompt(0).contains("就看移动端项目-398"));
+        assert!(prompt(1).contains("帮我排查重试-892") && prompt(1).contains("就看移动端项目-398"));
+        assert!(prompt(2).contains(&project.id));
+        assert!(prompt(6).contains("waiting_human"));
+        assert!(!prompt(7).contains("不能代答-245") && prompt(7).contains("原始回答-425"));
+        assert!(!prompt(7).contains("它还在跑吗-471"));
+    });
+}
+
+#[test]
+#[ignore = "uses the desktop runtime; run explicitly with a Linux display"]
+fn desktop_dot_explicit_project_keeps_chat_live_while_queued_and_delivers_the_original_supplement_once(
+) {
+    use crate::agent::{dot::SESSION, workspace_lock};
+    tauri::async_runtime::block_on(async {
+        let fixture=Fixture::with_responder(move |index,body|{
+            if body["stream"]==false { return json!({"fixture_json":{"choices":[{"message":{"content":"工作已完成-196"}}]}}); }
+            match index {
+                0=> json!({"fixture_delay":true}),
+                1=> response("聊天没有等工作区。",Some("stop")),
+                2=> response(&json!({"route":"direct","reason":"项目任务"}).to_string(),Some("stop")),
+                _=> response(&json!({"tool":"finish","params":{"summary":"按补充执行"}}).to_string(),Some("stop")),
+            }
+        }).await;
+        let db = &fixture.data.db;
+        let app = desktop(db);
+        let path = fixture.data.root.join("busy");
+        std::fs::create_dir_all(&path).unwrap();
+        let project =
+            projects::create_project_row(&db.writer().unwrap(), "繁忙项目", path.to_str().unwrap())
+                .unwrap();
+        let guard = workspace_lock::acquire_workspace_lock(&path, "other", "outside", "占用项目")
+            .await
+            .unwrap();
+        send_dot(&app, &dot_message("慢回复-446", json!({"kind":"chat"}))).await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while fixture.requests.lock().unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let until_messages = |count: usize| {
+            let app = &app;
+            async move {
+                tokio::time::timeout(Duration::from_secs(4), async {
+                    loop {
+                        let snapshot =
+                            crate::agent::dot::dot_snapshot(app.state(), app.state(), None, None)
+                                .await
+                                .unwrap();
+                        if snapshot["messages"].as_array().unwrap().len() >= count {
+                            break snapshot;
+                        }
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .expect("explicit actions must not queue behind model latency")
+            }
+        };
+        let mut first = dot_message(
+            "排队的目标-383",
+            json!({"kind":"work","project_id":project.id}),
+        );
+        first["model"] = json!("unavailable-chat-model");
+        send_dot(&app, &first).await;
+        let snap = until_messages(3).await;
+        assert_eq!(snap["busy"], true);
+        let w = &snap["works"][0];
+        assert_eq!(w["status"], "queued", "{snap}");
+        let target = w["session_id"].as_str().unwrap();
+        let add = dot_message(
+            "补充原文-374",
+            json!({"kind":"supplement","work_id":w["work_id"],"run_id":w["run_id"]}),
+        );
+        send_dot(&app, &add).await;
+        assert_eq!(send_dot(&app, &add).await["replayed"], true);
+        let after = until_messages(5).await;
+        assert_eq!(
+            after["messages"][4]["links"][0]["work_id"], w["work_id"],
+            "{after}"
+        );
+        assert_eq!(fixture.requests.lock().unwrap().len(), 1);
+        send_dot(&app, &dot_message("聊点别的-268", json!({"kind":"chat"}))).await;
+        let reply = dot_idle(&app).await;
+        assert_eq!(reply["messages"][6]["content"], "聊天没有等工作区。");
+        assert_eq!(reply["works"][0]["status"], "queued");
+        assert_eq!(fixture.requests.lock().unwrap().len(), 2);
+        drop(guard);
+        wait_for_exit(target).await;
+        assert!(wait_for_report(db, SESSION)
+            .await
+            .contains("工作已完成-196"));
+        assert_eq!(db.writer().unwrap().query_row(
+            "SELECT count(*) FROM chat_messages WHERE session_id=?1 AND role='user' AND content='补充原文-374'",
+            [target],|r|r.get::<_,i64>(0)).unwrap(),1);
+        let requests = fixture.requests.lock().unwrap();
+        let last = requests.iter().rfind(|b| b["stream"] != false).unwrap()["messages"].to_string();
+        assert!(last.contains("排队的目标-383") && last.contains("补充原文-374"));
+        assert!(!last.contains("聊点别的-268"));
     });
 }

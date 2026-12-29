@@ -73,6 +73,7 @@ pub fn run() {
     let _database_lock = database_lock;
     builder
         .manage(db_state)
+        .manage(agent::dot::Inbox::default())
         .manage(registry)
         .manage(crash_session.clone())
         .setup(|app| {
@@ -262,6 +263,8 @@ pub fn run() {
             agent::get_agent_execution_snapshot,
             agent::send_human_intervention,
             agent::inbox::submit_agent_message,
+            agent::dot::dot_snapshot,
+            agent::dot::dot_send,
             agent::child_task::control_child_task,
             agent::replace_agent_goal,
             agent::cancel_agent_execution,

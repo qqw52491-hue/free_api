@@ -1,0 +1,174 @@
+import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch, type Ref } from "vue";
+import { invoke } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { createSerialRefresher } from "../agent/delegatedTaskState";
+import { useModelRoutingPreferences } from "../../composables/useModelRoutingPreferences";
+import { newDesktopId } from "../../utils/desktopId";
+
+export type WorkLink = { work_id: string; run_id: string };
+export type DotAction = { kind: "chat" } | { kind: "work"; project_id?: string }
+    | ({ kind: "supplement" } & WorkLink);
+export interface DotWork extends WorkLink {
+    title: string;
+    session_id: string;
+    project_id?: string;
+    status: "queued" | "running" | "waiting_human" | "succeeded" | "failed" | "cancelled";
+}
+export interface DotMessage {
+    id: string;
+    content: string;
+    role: "user" | "assistant";
+    created_at: string;
+    links: WorkLink[];
+    interrupted?: boolean;
+    failed?: string;
+}
+interface Snapshot {
+    messages: DotMessage[];
+    works: DotWork[];
+    next_before_id?: string;
+    busy: boolean;
+}
+
+export const workLabels: Record<DotWork["status"], string> = {
+    queued: "排队中", running: "进行中", waiting_human: "等你回答",
+    succeeded: "已完成", failed: "未完成", cancelled: "已停止",
+};
+export const ongoing = (work: DotWork) => ["queued", "running", "waiting_human"].includes(work.status);
+export const workName = (work: DotWork) => work.title.replace(/^Work · /, "");
+
+function submission(text: string, action: DotAction, model: string) {
+    const routing = useModelRoutingPreferences().value;
+    const saved = localStorage.getItem("free_api_plan_mode");
+    const planMode = saved === "cross_review" || saved === "plan_approval" || saved === "auto"
+        ? saved : localStorage.getItem("free_api_auto_pilot") === "false" ? "plan_approval" : "auto";
+    const retries = Number(localStorage.getItem("agent_llm_retries"));
+    return {
+        id: newDesktopId(), text, action: { ...action }, model, plan_mode: planMode,
+        retries: Number.isInteger(retries) && retries >= 0 && retries <= 100 ? Math.min(100, retries + 1) : 4,
+        routing: { ...routing, pro: routing.pro ?? "", flash: routing.flash ?? "", vision: routing.vision ?? "" },
+    };
+}
+
+export function useDotThread(active: Ref<boolean>, following: Ref<boolean>) {
+    const messages = shallowRef<DotMessage[]>([]);
+    const works = shallowRef<DotWork[]>([]);
+    const before = ref<string>();
+    const busy = ref(false);
+    const ready = ref(false);
+    const error = ref("");
+    const paging = ref(false);
+    const sending = new Map<string, ReturnType<typeof submission>>();
+    const byId = computed(() => new Map(works.value.map(w => [w.work_id, w])));
+    let disposed = false;
+    let loadOlder = false;
+    let newestSavedId: string | undefined;
+    let delivery = Promise.resolve();
+    const releases: UnlistenFn[] = [];
+
+    // A refresh reconciles server ids with optimistic ones. Keep older pages
+    // and newer unsaved bubbles, including a draft sent during this request.
+    const refresh = createSerialRefresher(async () => {
+        const cursor = loadOlder ? before.value : undefined;
+        loadOlder = false;
+        try {
+            const linkedWorkIds = [...new Set(messages.value.flatMap(m => m.links.map(link => link.work_id)))];
+            const data = await invoke<Snapshot>("dot_snapshot", { beforeId: cursor, linkedWorkIds });
+            if (disposed) return;
+            const incoming = new Set(data.messages.map(m => m.id));
+            for (const id of incoming) sending.delete(id);
+            const kept = messages.value.filter(row => !incoming.has(row.id));
+            if (cursor) {
+                messages.value = [...data.messages, ...kept];
+                before.value = data.next_before_id;
+            } else {
+                // More than a page may arrive while the thread is hidden. A gap
+                // must have a real pagination cursor, never splice across it.
+                const continuous = newestSavedId && incoming.has(newestSavedId);
+                const newest = data.messages.at(-1)?.id;
+                let earlier = continuous ? kept.filter(m => !sending.has(m.id)) : [];
+                // A permanent chat can be open for days. While following new
+                // messages, release a whole page at a time. Never prune while
+                // someone is reading history, paging or retrying an unsaved row.
+                if (!continuous || (following.value && !paging.value && newest !== newestSavedId
+                    && data.next_before_id && earlier.length >= data.messages.length)) {
+                    earlier = [];
+                    before.value = data.next_before_id;
+                }
+                messages.value = [...earlier, ...data.messages, ...kept.filter(m => sending.has(m.id))];
+                newestSavedId = newest;
+            }
+            works.value = data.works;
+            busy.value = data.busy;
+            ready.value = true;
+            error.value = "";
+        } catch (e) {
+            if (!disposed) error.value = String(e);
+        }
+    }).request;
+
+    async function older() {
+        if (paging.value || !before.value) return;
+        paging.value = loadOlder = true;
+        await refresh();
+        paging.value = false;
+    }
+
+    function deliver(id: string) {
+        const input = sending.get(id);
+        if (!input) return;
+        // Only serialize admission. Model generation and Work run outside IPC.
+        delivery = delivery.then(async () => {
+            try {
+                await invoke("dot_send", { input });
+                void refresh();
+            } catch (e) {
+                if (!sending.has(id)) return;
+                messages.value = messages.value.map(row =>
+                    row.id === id ? { ...row, failed: String(e) } : row);
+            }
+        });
+    }
+    function send(text: string, action: DotAction, model: string) {
+        const input = submission(text, action, model);
+        const id = "dot-user-" + input.id;
+        sending.set(id, input);
+        messages.value = [...messages.value, {
+            id, role: "user", content: text, created_at: new Date().toISOString(), links: [],
+        }];
+        deliver(id);
+        return id;
+    }
+    function retry(id: string) {
+        messages.value = messages.value.map(row => row.id === id ? { ...row, failed: undefined } : row);
+        deliver(id);
+    }
+
+    function onFocus() {
+        if (active.value && !document.hidden) void refresh();
+    }
+    onMounted(async () => {
+        window.addEventListener("focus", onFocus);
+        document.addEventListener("visibilitychange", onFocus);
+        try {
+            const stop = await listen<{session_id: string; kind: string}>("channel-session-event", ({ payload }) => {
+                if (!active.value || disposed || payload.kind === "progress" || payload.kind === "state") return;
+                if (payload.session_id === "dot-home" || works.value.some(w => w.session_id === payload.session_id)) {
+                    void refresh();
+                }
+            });
+            if (disposed) stop();
+            else releases.push(stop);
+        } finally {
+            if (!disposed) void refresh();
+        }
+    });
+    watch(active, visible => { if (visible) void refresh(); });
+    onBeforeUnmount(() => {
+        disposed = true;
+        releases.forEach(stop => stop());
+        window.removeEventListener("focus", onFocus);
+        document.removeEventListener("visibilitychange", onFocus);
+    });
+    return { messages, works, byId, ready, busy, error, before, paging, refresh, older, send, retry };
+}

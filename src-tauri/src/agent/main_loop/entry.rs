@@ -179,6 +179,9 @@ pub(crate) async fn run_agent_main_loop_in_workspace(
             .map(|d| d.as_millis().to_string())
             .unwrap_or_else(|_| "default".to_string())
     });
+    if final_session_id == crate::agent::dot::SESSION {
+        return Err("请从左侧 Dot 发送消息。项目操作在独立 Work 中执行。".into());
+    }
     // 极早期启动占位：覆盖附件搬迁等前置 I/O，保证刚启动即点停止也不会漏掉取消信号。
     let _starting_guard = crate::agent::control::StartingSessionGuard::enter(&final_session_id);
     let run_id = run_id_override.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
