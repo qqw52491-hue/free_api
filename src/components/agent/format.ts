@@ -156,6 +156,7 @@ export function cleanStepTitle(desc: string, tool: string, action: string): stri
         if (tool === "ask_human" || action === "ask_human") return "请求用户确认与输入";
         if (tool === "shell" || tool === "bash") return `执行命令: ${action}`;
         if (tool === "browser") return `浏览器操作: ${action}`;
+        if (tool === "task_store" && action === "sessions") return "查看其他对话";
         if (tool === "task_store") return `数据存储操作: ${action}`;
         return action && action !== tool ? `${tool}: ${action}` : tool || "执行步骤";
     }

@@ -99,6 +99,8 @@
                                     @preview-doc="openDocPreview"
                                 />
                             </div>
+                            <ConversationChips :items="parseUserMessageAttachments(message.content).references"
+                                @open="emit('inspect-conversation', $event)" />
                             <CollapsibleUserText
                                 v-if="parseUserMessageAttachments(message.content).cleanText"
                                 :text="parseUserMessageAttachments(message.content).cleanText"
@@ -159,6 +161,8 @@
                             />
                         </div>
                         <!-- 用户指令文本 -->
+                        <ConversationChips :items="parseUserMessageAttachments(entry.content).references"
+                            @open="emit('inspect-conversation', $event)" />
                         <CollapsibleUserText
                             v-if="parseUserMessageAttachments(entry.content).cleanText"
                             :text="parseUserMessageAttachments(entry.content).cleanText"
@@ -274,6 +278,8 @@
                                     @preview-doc="openDocPreview"
                                 />
                             </div>
+                            <ConversationChips :items="parseUserMessageAttachments(entry.content).references"
+                                @open="emit('inspect-conversation', $event)" />
                             <CollapsibleUserText
                                 v-if="parseUserMessageAttachments(entry.content).cleanText"
                                 :text="parseUserMessageAttachments(entry.content).cleanText"
@@ -1455,6 +1461,8 @@ import { copyPlainText } from "../../utils/clipboard";
 import { vDeferredHistory } from "../../directives/deferredHistory";
 import AttachmentCard from "./AttachmentCard.vue";
 import CollapsibleUserText from "./CollapsibleUserText.vue";
+import ConversationChips from "./ConversationChips.vue";
+import { splitConversationReferences, type ConversationReference } from "./conversationReferences";
 import AttachmentPreviewModal from "./AttachmentPreviewModal.vue";
 import type { AgentHumanForm, AgentHumanIntervention, AgentStepItem, AgentToolStatus, AgentTeamState, AgentWorkerItem, ParsedAttachment, FileChangeChip, FileDiffPayload, DeliveryFacts, ReviewerVerdict, StageRunningPreview, StageActionCapsule, AgentRunState } from "./types";
 import { diffPayloadFromChip, extractDiffFromStep, formatStepOperation, parseStepFileChanges, aggregateFileChips, formatStageTitle, formatStageDuration, formatTokenCount, getRunningStagePreview, extractStageChronologicalCapsules, extractActiveThoughtLineInfo } from "./diffUtils";
@@ -1486,11 +1494,12 @@ import { timelineRepeat } from "./timelineRepeats";
 import { deliveryLabel } from "./deliveryDisplay";
 import { animateContainerResize, prefersReducedMotion, smoothCollapseHooks } from "./smoothCollapse";
 
-const attachmentParseCache = new Map<string, { cleanText: string; attachments: ParsedAttachment[] }>();
+type UserMessageParts = { cleanText: string; attachments: ParsedAttachment[]; references: ConversationReference[] };
+const attachmentParseCache = new Map<string, UserMessageParts>();
 let attachmentCacheChars = 0;
 
-function parseUserMessageAttachments(content: string): { cleanText: string; attachments: ParsedAttachment[] } {
-    if (!content) return { cleanText: "", attachments: [] };
+function parseUserMessageAttachments(content: string): UserMessageParts {
+    if (!content) return { cleanText: "", attachments: [], references: [] };
     const cached = attachmentParseCache.get(content);
     if (cached) return cached;
     const parsed = parseUserMessageAttachmentsUncached(content);
@@ -1508,8 +1517,8 @@ function parseUserMessageAttachments(content: string): { cleanText: string; atta
     return parsed;
 }
 
-function parseUserMessageAttachmentsUncached(content: string): { cleanText: string; attachments: ParsedAttachment[] } {
-    if (!content) return { cleanText: "", attachments: [] };
+function parseUserMessageAttachmentsUncached(raw: string): UserMessageParts {
+    const { text: content, references } = splitConversationReferences(raw);
     const attRegex = /📎\s*\[附件:\s*([^\s()\]]+(?:\s+[^\s()\]]+)*?)(?:\s*\(([^)]+)\))?(?:\s*\|\s*路径:\s*([^\]]+))?\]/g;
     const attachments: ParsedAttachment[] = [];
     let match;
@@ -1539,7 +1548,7 @@ function parseUserMessageAttachmentsUncached(content: string): { cleanText: stri
         });
     }
     let cleanText = content.replace(attRegex, "").trim();
-    return { cleanText, attachments };
+    return { cleanText, attachments, references };
 }
 
 /// 人工干预标记行的摘要文本：剥掉附件标记与 HTML 注释型元数据
@@ -1868,6 +1877,7 @@ const emit = defineEmits<{
     "submit-human": [answer: string, waitKey?: string | null];
     "open-preview": [code: import("../../types/artifact").PreviewContent];
     "inspect-worker": [id: string, worker: AgentWorkerItem];
+    "inspect-conversation": [item: ConversationReference];
     "open-team-deck": [stepId?: string];
     "open-diff": [payload: FileDiffPayload];
     "fork": [payload: { messageId?: string; timestampMs?: number; upToMessageId?: string; upToTimestampMs?: number; promptSeed?: string }];

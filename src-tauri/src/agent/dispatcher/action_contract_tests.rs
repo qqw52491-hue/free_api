@@ -449,6 +449,29 @@ fn action_contract_fallback_tmp_exemption_rejects_escape_and_other_sessions() {
 }
 
 #[test]
+fn conversation_references_use_the_read_only_native_tool_without_switching_sessions() {
+    use crate::agent::checkpoint::{recovery_policy_for, RecoveryPolicy};
+    let f = Fixture::new();
+    f.db.0.lock().unwrap().execute_batch("
+        INSERT INTO chat_sessions(id,title,model_id,created_at,updated_at) VALUES('another','旧讨论','m','1','1');
+        INSERT INTO chat_messages(id,session_id,role,content,created_at)
+            VALUES ('original','another','user','当时只测了手机端','1');
+    ").unwrap();
+    let (inst, page) = f.execute(json!({"tool":"task_store","params":{"action":"sessions","query":"手机端"}}));
+    assert!(page.success, "{}", page.stderr);
+    assert_eq!(recovery_policy_for(&inst), RecoveryPolicy::SafeRetry);
+    let found: serde_json::Value = serde_json::from_str(&page.stdout).unwrap();
+    let id = &found["sessions"][0]["session_id"];
+    assert_eq!(id, "another");
+    let (_, detail) = f.execute(json!({"tool":"task_store","params":{"action":"sessions","session_id":id}}));
+    assert!(detail.success, "{}", detail.stderr);
+    let detail: serde_json::Value = serde_json::from_str(&detail.stdout).unwrap();
+    assert_eq!(detail["messages"][0]["text"], "当时只测了手机端");
+    let (_, current) = f.execute(json!({"tool":"task_store","params":{"action":"history","ref":"chat:original"}}));
+    assert!(!current.success);
+}
+
+#[test]
 fn preview_and_change_history_reach_native_dispatch() {
     let f = Fixture::new();
     let run = "run-preview-contract";

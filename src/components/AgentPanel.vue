@@ -209,6 +209,7 @@
                         @open-preview="handleOpenPreview"
                         @open-team-deck="handleOpenTeamDeck"
                         @inspect-worker="handleInspectWorker"
+                        @inspect-conversation="inspectConversation"
                         @open-diff="handleOpenDiff"
                         @fork="handleFork"
                     />
@@ -246,6 +247,7 @@
                     @open-roles="emit('open-roles')"
                     @refresh-models="emit('refresh-models')"
                     @attach-files="handleAttachFiles"
+                    @inspect-conversation="inspectConversation"
                     @submit="submitComposer"
                     @cancel-queue="session.removeQueuedGoal"
                     @stop="session.requestStop"
@@ -324,6 +326,7 @@
                     :llm-parse-errors="session.llmParseErrors.value"
                     :team-state="session.teamState.value"
                     @refresh-resources="session.refreshResources"
+                    @reference-conversation="referenceConversation"
                     @preview-resource="session.openResourcePreview"
                     @agent-submit="handleInspectorAgentSubmit"
                     @select-step="session.selectedStepId.value = $event || null"
@@ -377,6 +380,7 @@ import type { AgentModelOption, FileDiffPayload, AgentWorkerItem } from "./agent
 import { formatMs, formatTokens } from "./agent/formatUtils";
 import { useAgentSession } from "../composables/useAgentSession";
 import { stopReviewKey } from "./agent/reviewCancellation";
+import type { ConversationReference } from "./agent/conversationReferences";
 import { executionModelLabelKey, resolveExecutionModelLabel } from "./agent/executionModelDisplay";
 
 const props = withDefaults(defineProps<{
@@ -720,6 +724,14 @@ function handleOpenTeamDeck(stepId?: string) {
     inspectorCollapsed.value = false;
     inspectorRef.value?.switchTab("team");
 }
+function inspectConversation(item?: ConversationReference) {
+    inspectorCollapsed.value = false;
+    inspectorRef.value?.openConversation(item);
+}
+function referenceConversation(item: ConversationReference) {
+    if (layout.value.overlay || inspectorMaximized.value) inspectorCollapsed.value = true;
+    composerRef.value?.referenceConversation(item);
+}
 function handleInspectWorker(workerId: string, worker?: AgentWorkerItem) {
     teamStepId.value = null;
     inspectorCollapsed.value = false;
@@ -904,6 +916,7 @@ defineExpose({
         return session.runAgent(goal);
     },
     attachFiles: (paths: string[]) => composerRef.value?.attachFilePaths(paths),
+    referenceConversation,
 });
 </script>
 

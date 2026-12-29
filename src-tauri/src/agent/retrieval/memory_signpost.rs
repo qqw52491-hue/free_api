@@ -93,7 +93,7 @@ pub(super) fn search_filtered_memories(
            AND CASE WHEN n.level = 0 AND json_valid(n.metadata_json) THEN
                 lower(coalesce(json_extract(n.metadata_json,'$.tool'),'')) <> 'search'
                 AND NOT (lower(coalesce(json_extract(n.metadata_json,'$.tool'),'')) = 'task_store'
-                    AND lower(coalesce(json_extract(n.metadata_json,'$.action'),'')) = 'history')
+                    AND lower(coalesce(json_extract(n.metadata_json,'$.action'),'')) IN ('history','sessions'))
                 AND (?4 IS NULL OR json_extract(n.metadata_json,'$.outcome') = ?4 COLLATE NOCASE)
                ELSE ?4 IS NULL END
          ORDER BY n.confidence_score DESC, rank ASC LIMIT ?6",

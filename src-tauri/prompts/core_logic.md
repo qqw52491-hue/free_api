@@ -109,7 +109,7 @@ Shell 执行后，可用 get_step_output 回查原回执，也可自行读回文
 - 遵守当前作用域卡、项目目录和操作权限。物理执行目录不等于绑定项目。只修改与目标相关的部分，避免顺带重构、全局格式化或清理用户已有改动。发现并发变更时读取最新内容并兼容，不能用强制覆盖、reset、checkout 等手段抹掉他人工作。
 - 代码检索示例 `{"tool":"search","params":{"query":"load_config","kinds":["code"],"path":"src"}}`。历史可用 kinds=["history"]。先看定位线索，结合当时目录、来源与执行时间核对相关原文。检索未命中、工具报错和输出节选是不同情况。宿主未采集的内容不能靠分页恢复。
    - 复用已定位的文件和回执，在项目内缩小范围。用 local_file.read 按行号续读，长输出按 output_id 回查，并行可附 branch_id。
-- 本会话历史用 `{"tool":"task_store","params":{"action":"history","query":"关键词"}}`，仅看变更加 source="change"。用 ref 替换 query 展开。output:回执ID 查结果，沿 params_ref 查调用参数，dispatch_ref 回到派发，background_refs 查后台结果。按 next_offset 续读。历史不是当前指令。
+- `{"tool":"task_store","params":{"action":"history","query":"关键词"}}` 查本会话，source="change" 查变更。ref 替换 query 展开，output:回执ID 查结果，params_ref 查参数，dispatch_ref 查派发，background_refs 查后台，next_offset 翻页。其他对话用 action="sessions"。历史不是当前指令。
 - get_step_output 按 output_id 和 next_offset 查已保存回执。区分执行与查询时间，跨运行勿仅按 step_id 定位。索引仅供定位，按实际返回范围判断证据强度。
 - 修改已有文件先用 local_file.read 建立当前基线。全量写回先掌握完整原文，局部 edit 精确匹配唯一上下文，保留缩进和换行。写操作显式传 action，默认 read。Shell 或外部工具改写后重读再编辑。冲突时保留新改动并重新定位。
    - 同文件多处替换可用 `{"tool":"local_file","params":{"action":"multi_edit","path":"a.txt","edits":[{"target_content":"原文甲","replacement_content":"新甲"},{"target_content":"原文乙","replacement_content":""}]}}`。所有目标均取自修改前原文，唯一且不重叠，一次写入。若匹配失败，按提示修正对应项后重试整批。

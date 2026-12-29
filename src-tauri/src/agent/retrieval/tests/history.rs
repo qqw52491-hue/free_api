@@ -243,7 +243,7 @@ fn incomplete_history_search_never_reports_an_unchanged_page() {
 fn search_receipts_cannot_fill_the_page_before_real_observations() {
     let s = "history-self";
     let db = db(s);
-    for (tool, action) in [("search", "任意描述"), ("task_store", "history")] {
+    for (tool, action) in [("search", "任意描述"), ("task_store", "history"), ("task_store", "sessions")] {
         for i in 1..=5 {
             save_step_output_with_meta(&db, s, i, tool, action, "succeeded", "青黛流水892")
                 .unwrap();

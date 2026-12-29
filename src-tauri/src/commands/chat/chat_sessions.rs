@@ -259,6 +259,16 @@ mod tests {
         let visible_ids: Vec<_> = sessions.iter().map(|entry| entry.session.id.as_str()).collect();
         assert_eq!(visible_ids, ["task-unregistered", "chat-review-run", "parent"]);
 
+        let page = crate::commands::browse_agent_sessions(
+            app.state::<DbState>(), "parent".into(), json!({}),
+        ).await.unwrap();
+        let references: Vec<_> = page["sessions"].as_array().unwrap().iter()
+            .map(|item| item["session_id"].as_str().unwrap()).collect();
+        assert_eq!(references, visible_ids[..2]);
+        assert!(crate::commands::browse_agent_sessions(
+            app.state::<DbState>(), "parent".into(), json!({"session_id":"task-review-run"}),
+        ).await.is_err());
+
         let conn = db.0.lock().unwrap();
         let internal_count: i64 = conn
             .query_row(

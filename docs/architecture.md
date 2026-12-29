@@ -68,6 +68,20 @@ Agent 统一使用长程历史预算。宿主为模型输出、静态前缀和�
 
 相关入口：[`retrieval/`](../src-tauri/src/agent/retrieval/)、[`task_store.rs`](../src-tauri/src/agent/task_store.rs)、[`run_trace.rs`](../src-tauri/src/agent/run_trace.rs)、[`evidence_store.rs`](../src-tauri/src/agent/evidence_store.rs)。
 
+### 跨会话查看与引用
+
+从左栏把已保存的对话拖到另一个输入框，或点击输入框旁的「引用对话」按钮，可以在提问中引用多个对话。点击引用可在右侧只读预览，发送后仍能点开。引用随消息保存的是会话 ID 和标题。预览不会触发模型调用，原对话删除后也没有随引用保存的全文副本。
+
+Agent 可以自行调用 `task_store` 的 `sessions` 动作，无需先拖入引用。检索范围覆盖本机其他项目和独立对话，排除评测和已登记的内部子会话。Agent 实际读取的节选或原文会作为工具结果进入当前任务，后续模型请求可以看到这些内容。原会话的工作区、附件读取权限、审查和任务控制权不随引用转移。
+
+| 目的 | `sessions` 参数 | 续读方式 |
+|---|---|---|
+| 找对话 | 省略参数看最近列表，或用 `query` 查标题、项目名、会话 ID 和消息正文 | `next_offset` 传给 `offset` |
+| 看进度和消息 | `session_id`，可加 `query` 筛选原话 | 保持条件，`next_before_id` 传给 `before_id` 看更早消息 |
+| 展开单条原文 | 同一对话的 `session_id` 和 `message_id` | `next_offset` 传给 `offset`，按字符分页 |
+
+桌面命令 `browse_agent_sessions` 与 Agent 共用[查询实现](../src-tauri/src/agent/task_store/sessions.rs)。首屏优先定位当前运行，再回退到最近的记录。`recorded_status` 是保存的状态，`active_in_process` 标明进程是否还持有该次执行。进度只展示最近四步的简述。原会话内的 `history` 和工具回执仍按原归属读取。
+
 ## 工具执行与界面展示
 
 工具分发结果区分观察文本、成功状态、执行路由和可选结构化视图。模型接收适合上下文的观察，界面展示文件、命令或协作卡片，原始输出单独保留。缺少结构化视图时仍有文本回退。

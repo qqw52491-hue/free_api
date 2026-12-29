@@ -2,6 +2,7 @@
     <footer class="manus-composer-wrap">
         <div
             class="manus-composer"
+            :data-session-composer="sessionId"
             :class="{ waiting: isWaitingForHuman, 'is-dragging': isDraggingOver }"
             @click="handleComposerClick"
             @dragover.prevent="isDraggingOver = true"
@@ -10,6 +11,8 @@
         >
             <!-- 🌟 顶部槽位：文件改动预览栏 (Progress Deck) -->
             <slot name="deck" />
+            <ConversationChips :items="conversationRefs" removable
+                @open="emit('inspect-conversation', $event)" @remove="removeConversation" />
 
             <!-- 📎 附件缩略图与文件卡片预览托盘 (Attachment Tray) -->
             <div v-if="attachments.length > 0" class="composer-attachments-tray">
@@ -94,6 +97,10 @@
                             @click="promptAttachFiles"
                         >
                             <svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>
+                        </button>
+                        <button type="button" class="composer-tool-btn conversation-picker" aria-label="引用对话"
+                            title="查看并引用其他对话，也可从左栏拖入" @click.stop="emit('inspect-conversation')">
+                            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 14a3 3 0 0 1-3 3H9l-5 4V6a3 3 0 0 1 3-3h10a3 3 0 0 1 3 3zM8 8h8M8 12h5"/></svg>
                         </button>
 
                         <!-- 模型路由与工位装配浮层卡片 -->
@@ -1201,6 +1208,8 @@ import { invoke } from "@tauri-apps/api/core";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import ModelSelectDropdown from "../common/ModelSelectDropdown.vue";
 import AttachmentCard from "./AttachmentCard.vue";
+import ConversationChips from "./ConversationChips.vue";
+import { conversationPointer, withConversationReferences, type ConversationReference } from "./conversationReferences";
 import AttachmentPreviewModal from "./AttachmentPreviewModal.vue";
 import {
     DEFAULT_STATE_CARD_LEVEL,
@@ -1257,6 +1266,7 @@ const emit = defineEmits<{
     "open-roles": [];
     "refresh-models": [];
     "attach-files": [paths: string[]];
+    "inspect-conversation": [item?: ConversationReference];
 }>();
 
 const stoppedTaskMode = ref<"resume" | "new">("resume");
@@ -1396,6 +1406,18 @@ interface ParsedAttachment {
 }
 
 const attachments = ref<ParsedAttachment[]>([]);
+const conversationRefs = ref<ConversationReference[]>([]);
+
+function referenceConversation(item: ConversationReference) {
+    if (!item.session_id || item.session_id === props.sessionId) return;
+    if (!conversationRefs.value.some(ref => ref.session_id === item.session_id)) {
+        conversationRefs.value.push(conversationPointer(item));
+    }
+    nextTick(() => textareaRef.value?.focus());
+}
+function removeConversation(id: string) {
+    conversationRefs.value = conversationRefs.value.filter(item => item.session_id !== id);
+}
 const isDraggingOver = ref(false);
 const previewImageModal = ref<ParsedAttachment | null>(null);
 const previewDocModal = ref<ParsedAttachment | null>(null);
@@ -2388,7 +2410,8 @@ const placeholderText = computed(() => props.isRunning
         : (submitMode.value === "queue"
             ? "输入后续任务，将在当前任务执行完毕后自动开始…"
             : "输入新任务，立即中断当前任务并以此为新目标执行…")
-    : taskStartMode.value === "resume" ? "补充说明或输入继续，将保留原任务与审查状态…" : "想让 Agent 帮你做什么？",
+    : taskStartMode.value === "resume" ? "补充说明或输入继续，将保留原任务与审查状态…"
+    : conversationRefs.value.length ? "想让 Agent 结合引用的对话做什么？" : "想让 Agent 帮你做什么？",
 );
 const canSubmit = computed(() => {
     return !props.stopRequested && (props.isRunning || Boolean(selectedProModel.value && selectedFlashModel.value))
@@ -2400,6 +2423,8 @@ async function submit(explicitMode?: "interrupt" | "queue" | "new" | Event) {
     if (!canSubmit.value || props.isSending) return;
 
     const userText = props.draft.trim();
+    const references = conversationRefs.value;
+    conversationRefs.value = [];
     const replacing = explicitMode === "new";
     const humanWaitKey = !replacing && props.isWaitingForHuman ? props.humanWaitKey ?? null : undefined;
     const mode = typeof explicitMode === "string"
@@ -2421,6 +2446,7 @@ async function submit(explicitMode?: "interrupt" | "queue" | "new" | Event) {
     const currentAtts = [...attachments.value];
     const onRejected = () => {
         if (!props.draft.trim()) emit("update:draft", userText);
+        for (const item of references) referenceConversation(item);
         attachments.value = [...currentAtts, ...attachments.value];
     };
     const startMode = replacing ? "new" : taskStartMode.value;
@@ -2459,11 +2485,11 @@ async function submit(explicitMode?: "interrupt" | "queue" | "new" | Event) {
             promptParts.push(snippetBlocks);
         }
 
-        const visiblePrompt = promptParts.join("\n\n");
+        const visiblePrompt = withConversationReferences(promptParts.join("\n\n"), references);
         attachments.value = [];
         emit("submit", { text: visiblePrompt, attachments: realAttachments, mode, taskStartMode: startMode, humanWaitKey, onRejected });
     } else {
-        emit("submit", { text: userText, attachments: [], mode, taskStartMode: startMode, humanWaitKey, onRejected });
+        emit("submit", { text: withConversationReferences(userText, references), attachments: [], mode, taskStartMode: startMode, humanWaitKey, onRejected });
     }
 }
 
@@ -2518,11 +2544,18 @@ watch([() => props.sessionId, () => props.isRunning, () => props.telemetry?.tota
 
 defineExpose({
     attachFilePaths,
+    referenceConversation,
     attachments,
 });
 </script>
 
 <style scoped src="./agent-composer.css"></style>
 <style scoped>
+.manus-composer[data-drag-over] {
+    outline: 2px solid var(--v3-accent, #53ad99);
+    outline-offset: 2px;
+}
+.manus-composer > .conversation-chips { margin: 4px 10px 6px; max-height: 110px; overflow-y: auto; }
+.conversation-picker svg { fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linejoin: round; }
 .reviewer-backup-hint { font-size: 11px; color: var(--text-muted, #888); }
 </style>

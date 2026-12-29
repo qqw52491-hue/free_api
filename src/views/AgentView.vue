@@ -134,7 +134,7 @@
             </nav>
 
             <!-- 项目和任务共用滚动区域 -->
-            <SidebarSessionDrag @move="moveSidebarSession">
+            <SidebarSessionDrag @move="moveSidebarSession" @reference="referenceSidebarSession">
                 <!-- 1. 📁 项目树形区域 (Projects 树形折叠展开) -->
                 <div class="sidebar-section projects-tree-section">
                     <ProjectSidebarTree
@@ -171,6 +171,8 @@
                             :key="tab.id"
                             class="task-row"
                             :data-move-session="tab.running || renamingId === tab.id ? undefined : tab.id"
+                            :data-reference-session="tab.isDraft || renamingId === tab.id ? undefined : tab.id"
+                            :data-reference-title="tab.label"
                             :class="{
                                 active: currentNavView === 'agent' && activeTabId === tab.id,
                                 'split-visible': currentNavView === 'agent' && effectiveSplit && isTabDisplayed(tab.id) && activeTabId !== tab.id,
@@ -450,6 +452,7 @@ import { useElementSize, useStorage, useWindowSize } from "@vueuse/core";
 import { navigationDefault, navigationLayout, navigationMin, splitDividerWidth, splitPaneLayout } from "../components/agent/workbenchLayout";
 import { useSessionWorkbench, type WorkbenchPane } from "../components/agent/useSessionWorkbench";
 import SidebarSessionDrag from "../components/agent/SidebarSessionDrag.vue";
+import type { ConversationReference } from "../components/agent/conversationReferences";
 import AgentSessionTabBar, { type SessionTabBarItem } from "../components/agent/AgentSessionTabBar.vue";
 import { computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, reactive, ref, watch } from "vue";
 import { invoke } from "@tauri-apps/api/core";
@@ -1028,6 +1031,12 @@ function handleSessionPromoted(oldId: string, newId: string, title: string, proj
         delete panelRefs[oldId];
     }
     projectTreeRef.value?.refreshProjects();
+}
+
+function referenceSidebarSession(item: ConversationReference, destination: string) {
+    if (currentNavView.value !== "agent" || !isTabDisplayed(destination) || item.session_id === destination) return;
+    handlePanePointerFocus(destination);
+    panelRefs[destination]?.referenceConversation(item);
 }
 
 const movingSessions = new Set<string>();

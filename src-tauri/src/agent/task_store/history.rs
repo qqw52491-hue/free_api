@@ -10,7 +10,7 @@ const SOURCES: [&str; 7] = [
     "chat", "change", "evidence", "output", "group", "task", "memory",
 ];
 
-fn excerpt(text: &str, needle: &str) -> String {
+pub(super) fn excerpt(text: &str, needle: &str) -> String {
     let start = if needle.is_empty() {
         0
     } else {
@@ -131,7 +131,7 @@ fn lookup(
                 FROM agent_step_logs_fts f JOIN agent_step_logs l ON l.output_id=f.output_id AND l.session_id=f.session_id
                 LEFT JOIN agent_memory_nodes m ON m.session_id=l.session_id AND m.id='event-'||l.output_id
                 WHERE f.session_id=?1 AND {predicate}
-                AND NOT(f.tool='task_store' AND f.action IN ('history','change_history','get_work_group','get_step_output','search_step_output','get_output','evidence_inspect','evidence_find'))
+                AND NOT(lower(f.tool)='task_store' AND lower(f.action) IN ('history','sessions','change_history','get_work_group','get_step_output','search_step_output','get_output','evidence_inspect','evidence_find'))
                 AND f.tool NOT IN ('get_step_output','search')
                 ORDER BY l.created_at DESC,l.rowid DESC LIMIT ?3");
             &output_sql

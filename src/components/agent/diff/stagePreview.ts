@@ -356,6 +356,9 @@ export function formatCompletedStepDigest(step: AgentStepItem): {
     // 5.5 数据暂存
     if (tool.includes("task_store")) {
         const p = (step.params || step.rawParams) as any;
+        if ((p?.action || step.action) === "sessions") {
+            return { icon: "💬", text: formatStepOperation(step).actionText, duration, fullThought: step.thought };
+        }
         const label = p && typeof p === "object" ? String(p.label || p.resource_id || p.key || p.action || "") : "";
         return {
             icon: "💾",
@@ -644,6 +647,10 @@ export function getRunningStagePreview(
             line3Icon = "📦";
             line3Text = "正在生成并登记交付产物文档 …";
             line3Kind = "write";
+        } else if (tool.includes("task_store") && liveOp.badgeLabel === "对话") {
+            line3Icon = "💬";
+            line3Text = `正在${liveOp.actionText} …`;
+            line3Kind = "read";
         } else if (tool.includes("task_store")) {
             line3Icon = "💾";
             line3Text = "正在存取任务数据账本 …";

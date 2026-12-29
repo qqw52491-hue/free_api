@@ -91,6 +91,8 @@
             :key="session.id"
             class="child-leaf-row session-leaf"
             :data-move-session="isSessionRunning(session.id) || renamingId === session.id ? undefined : session.id"
+            :data-reference-session="session.isDraft || renamingId === session.id ? undefined : session.id"
+            :data-reference-title="session.title"
             :data-from-project="project.id"
             :class="{
               active: activeSessionId === session.id,

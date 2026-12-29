@@ -1,4 +1,5 @@
 mod history;
+pub(crate) mod sessions;
 use crate::agent::types::DispatchResult;
 use crate::db::DbState;
 use chrono::Utc;
@@ -138,6 +139,9 @@ pub fn dispatch_in_workspace(
     let result = (|| -> Result<Value, String> {
         if action == "history" {
             return history::dispatch(db, session_id, params_value);
+        }
+        if action == "sessions" {
+            return sessions::browse(db, session_id, params_value);
         }
         if action == "change_history" {
             let conn = db.reader()?;
@@ -287,7 +291,7 @@ pub fn dispatch_in_workspace(
             "update_resource" => update_resource(&mut conn, session_id, params_value),
             "mcp_dedup_stats" => mcp_dedup_stats(&conn, session_id),
             _ => Err(format!(
-                "task_store 不支持 action='{}'。可用动作：create_resource、upsert_records、list_resources、get_resource、list_records、get_record、update_resource, get_step_output, search_step_output, get_work_group, history, change_history, mcp_dedup_stats, evidence_record, evidence_find, evidence_inspect, evidence_compare",
+                "task_store 不支持 action='{}'。可用动作：create_resource、upsert_records、list_resources、get_resource、list_records、get_record、update_resource, get_step_output, search_step_output, get_work_group, history, sessions, change_history, mcp_dedup_stats, evidence_record, evidence_find, evidence_inspect, evidence_compare",
                 action
             )),
         }

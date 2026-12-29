@@ -38,6 +38,9 @@
                             <span>上下文</span>
                             <small v-if="contextTurnsCount">{{ contextTurnsCount }}</small>
                         </button>
+                        <button type="button" class="nav-menu-item" role="menuitem" @click="switchTab('conversations')">
+                            <span>其他对话</span>
+                        </button>
                         <button type="button" class="nav-menu-item" role="menuitem" @click="switchTab('resources')">
                             <span>资源</span>
                             <small>{{ resources.length }}</small>
@@ -354,6 +357,11 @@
                     :llm-parse-errors="llmParseErrors" :copied-key="copiedKey" @copy="copyText" />
             </section>
 
+            <InspectorConversationPane v-else-if="currentTab?.kind === 'conversations' && !collapsed" :key="activeKey"
+                :current-session-id="sessionId || ''" :target="currentTab.conversation" :initial-query="currentTab.conversationQuery"
+                @open="openConversation" @back="switchTab('conversations')"
+                @reference="emit('reference-conversation', $event)" />
+
             <!-- 4. 资源 Tab -->
             <section v-else-if="activeTab === 'resources'" ref="resourcesPane" class="inspector-scroll resources-pane" @scroll.passive="recordActiveScroll">
                 <InspectorResourcesPane :resources="resources" :is-resources-loading="isResourcesLoading" :resource-load-error="resourceLoadError"
@@ -399,6 +407,8 @@ import InspectorCanvasPreview from "./InspectorCanvasPreview.vue";
 import InspectorContextPane from "./InspectorContextPane.vue";
 import InspectorResourcesPane from "./InspectorResourcesPane.vue";
 import { useInspectorTabs } from "./useInspectorTabs";
+import InspectorConversationPane from "./InspectorConversationPane.vue";
+import type { ConversationReference } from "./conversationReferences";
 import type { AgentWorkerItem, WorkerTraceLoader } from "./types";
 import type { ChildTaskSnapshot } from "./delegatedTaskState";
 import type { AgentHumanIntervention, AgentRunState, AgentRunStateMeta, AgentStepItem, AgentTaskResource, AgentTeamState, AgentTokenUsage, AgentToolStatus, FileDiffPayload, FileChangeChip, LlmParseErrorItem } from "./types";
@@ -459,6 +469,7 @@ const props = withDefaults(
 
 const emit = defineEmits<{
     "refresh-resources": [];
+    "reference-conversation": [item: ConversationReference];
     "preview-resource": [resource: AgentTaskResource];
     "agent-submit": [data: any];
     "agent-cancel": [reason: string];
@@ -503,7 +514,7 @@ const previewPane = computed(() => canvasRef.value?.scrollEl);
 const {
     selectedAgentId, activeTab, opened, activeKey, currentTab, activeStep, selectedStep, selectedSubpart,
     currentStepSubagents, workerTabs, activeWorkerTab, childWorkers, tabs, focusedWorker,
-    recordActiveScroll, activate, pinTab, togglePinTab, reorderTab, switchTab, openStep, openDiff, openWorkerDiff,
+    recordActiveScroll, activate, pinTab, togglePinTab, reorderTab, switchTab, openStep, openDiff, openWorkerDiff, openConversation,
     handleDiffFileSelect, handleCloseDiff, selectWorker, closeTab, closeOtherTabs, closeAllTabs,
 } = useInspectorTabs({
     sessionId: () => props.sessionId,
@@ -592,6 +603,7 @@ function onTabDragEnd() {
 
 defineExpose({
     setTab: switchTab,
+    openConversation,
     switchTab,
     selectWorker,
     openStep,

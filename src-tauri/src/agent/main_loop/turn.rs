@@ -1044,8 +1044,12 @@ pub(super) async fn turn_main<'a, 'b>(
             id
         } else {
             // 检索入口的描述由模型自由填写，索引使用实际动作，避免检索回执反复命中自身。
-            let index_action = if instruction.get_tool().eq_ignore_ascii_case("task_store") && instruction.get_action().eq_ignore_ascii_case("history") {
-                "history"
+            let index_action = if instruction.get_tool().eq_ignore_ascii_case("task_store") {
+                match instruction.get_action().to_ascii_lowercase().as_str() {
+                    "history" => "history",
+                    "sessions" => "sessions",
+                    _ => &instruction.description,
+                }
             } else {
                 &instruction.description
             };

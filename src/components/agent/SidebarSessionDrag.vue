@@ -12,9 +12,11 @@
 
 <script setup lang="ts">
 import { onBeforeUnmount, shallowRef } from "vue";
+import type { ConversationReference } from "./conversationReferences";
 
 const emit = defineEmits<{
     move: [id: string, previous: string | undefined, target: string | undefined];
+    reference: [item: ConversationReference, destination: string];
 }>();
 const hint = shallowRef<{ x: number; y: number; text: string; ready: boolean }>();
 let cancel: (() => void) | undefined;
@@ -34,8 +36,8 @@ function start(event: PointerEvent) {
     dragged = false;
     if (event.pointerType === "touch" || !(event.target instanceof Element)
         || event.target.closest("button,input,select,textarea,a,[contenteditable]")) return;
-    const row = event.target.closest<HTMLElement>("[data-move-session]");
-    const id = row?.dataset.moveSession;
+    const row = event.target.closest<HTMLElement>("[data-move-session],[data-reference-session]");
+    const id = row?.dataset.moveSession ?? row?.dataset.referenceSession;
     if (!row || !id) return;
     track(event, row, id);
 }
@@ -53,7 +55,13 @@ function track(event: PointerEvent, row: HTMLElement, id: string) {
         e.preventDefault();
     }
     function hit() {
-        const zone = document.elementFromPoint(x, y)?.closest<HTMLElement>("[data-session-target]");
+        const el = document.elementFromPoint(x, y);
+        const composer = el?.closest<HTMLElement>("[data-session-composer]");
+        if (composer) {
+            return row.dataset.referenceSession === id && composer.dataset.sessionComposer !== id ? composer : null;
+        }
+        if (row.dataset.moveSession !== id) return null;
+        const zone = el?.closest<HTMLElement>("[data-session-target]");
         if (!zone || !list.contains(zone) || (zone.dataset.sessionTarget || undefined) === previous) return null;
         return zone;
     }
@@ -71,7 +79,10 @@ function track(event: PointerEvent, row: HTMLElement, id: string) {
             x: beside ? right + 8 : Math.max(4, Math.min(x + 14, window.innerWidth - 248)),
             y: Math.max(4, Math.min(y + (beside ? -16 : 14), window.innerHeight - 40)),
             ready: !!target,
-            text: target ? (name ? "移至 " + name : "移回 Tasks · 解除项目绑定") : "拖至目标" + (previous ? "项目或 Tasks" : "项目"),
+            text: target?.dataset.sessionComposer ? "松开引用对话" :
+                target ? (name ? "移至 " + name : "移回 Tasks · 解除项目绑定") :
+                !row.dataset.moveSession ? "拖至其他对话的输入框" :
+                !row.dataset.referenceSession ? "拖至目标项目" : "拖至输入框引用，拖至分组移动",
         };
     }
     function scroll() {
@@ -105,7 +116,10 @@ function track(event: PointerEvent, row: HTMLElement, id: string) {
         y = e.clientY;
         const zone = dragged && e.type === "pointerup" ? hit() : null;
         stop();
-        if (zone && row.isConnected && row.dataset.moveSession === id && row.dataset.fromProject === previous) {
+        if (!zone || !row.isConnected) return;
+        if (zone.dataset.sessionComposer && row.dataset.referenceSession === id) {
+            emit("reference", { session_id: id, title: row.dataset.referenceTitle || "" }, zone.dataset.sessionComposer);
+        } else if (zone.hasAttribute("data-session-target") && row.dataset.moveSession === id && row.dataset.fromProject === previous) {
             emit("move", id, previous, zone.dataset.sessionTarget || undefined);
         }
     }
@@ -141,7 +155,7 @@ onBeforeUnmount(() => cancel?.());
 </script>
 
 <style scoped>
-.sidebar-scrollable-body :deep([data-move-session]) { user-select: none; -webkit-user-select: none; }
+.sidebar-scrollable-body :deep([data-move-session]), .sidebar-scrollable-body :deep([data-reference-session]) { user-select: none; -webkit-user-select: none; }
 .sidebar-scrollable-body :deep([data-drag-source]) { opacity: .5; }
 .sidebar-scrollable-body :deep([data-drag-over]) {
     background: color-mix(in srgb, var(--v3-accent, #80d5bf) 14%, transparent);

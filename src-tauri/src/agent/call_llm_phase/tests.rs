@@ -1088,6 +1088,9 @@ fn desktop_history_rechecks_and_memory_requests_reach_next_decisions() {
             search,
             clear,
             probe,
+            json!({"tool":"task_store","params":{"action":"sessions","query":"historic-probe"}}),
+            json!({"tool":"task_store","params":{"action":"sessions","session_id":"remote-discussion"}}),
+            json!({"tool":"task_store","params":{"action":"sessions","session_id":"remote-discussion","message_id":"old-message"}}),
             json!({"tool":"finish","params":{"summary":"已核对"}}),
         ];
         let fixture = Fixture::new(
@@ -1105,6 +1108,14 @@ fn desktop_history_rechecks_and_memory_requests_reach_next_decisions() {
             .unwrap()
             .execute_batch("UPDATE mcp_plugins SET enabled=0")
             .unwrap();
+        {
+            let conn = fixture.data.db.writer().unwrap();
+            conn.execute("INSERT INTO chat_sessions(id,title,model_id,created_at,updated_at)
+                VALUES('remote-discussion','historic-probe','mock','1','1')", []).unwrap();
+            conn.execute("INSERT INTO chat_messages(id,session_id,role,content,created_at)
+                VALUES('old-message','remote-discussion','user',?1,'1')",
+                [format!("preview-only-989 {} original-only-728", "内容".repeat(250))]).unwrap();
+        }
         let workspace = fixture.data.root.join("workspace");
         std::fs::create_dir_all(&workspace).unwrap();
         std::fs::write(workspace.join("evidence.txt"), "existing evidence").unwrap();
@@ -1139,7 +1150,7 @@ fn desktop_history_rechecks_and_memory_requests_reach_next_decisions() {
             None,
             Some("auto".into()),
             Some(main_loop::AgentRunBudget {
-                max_steps: Some(9),
+                max_steps: Some(12),
                 ..Default::default()
             }),
             None,
@@ -1166,11 +1177,17 @@ fn desktop_history_rechecks_and_memory_requests_reach_next_decisions() {
             .iter()
             .map(|s| s.matches("【核心事实记忆库 (Memories)】").count())
             .collect();
-        assert_eq!(cards, [0, 0, 1, 0, 0, 0, 1, 0]); // 入口分流，然后七轮执行
+        assert_eq!(cards, [0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0]); // 入口分流，然后十轮执行
         assert!(bodies[2].contains("KM335fixture") && bodies[6].contains("KM335fixture"));
         assert!(bodies[2].contains("\"total_hits\": 0"));
         assert!(bodies[4].contains("\"total_hits\": 1"));
         assert!(bodies[5].contains("已重新检索"));
         assert!(!bodies[6].contains("已重新检索"));
+        // A directory lookup does not copy chat content. The next requests
+        // separately receive the preview and the explicitly opened original.
+        assert!(bodies[..8].iter().all(|s| !s.contains("remote-discussion")));
+        assert!(bodies[8].contains("remote-discussion") && !bodies[8].contains("preview-only-989"));
+        assert!(bodies[9].contains("preview-only-989") && !bodies[9].contains("original-only-728"));
+        assert!(bodies[10].contains("original-only-728"));
     });
 }

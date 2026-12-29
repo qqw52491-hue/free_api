@@ -158,7 +158,7 @@ pub fn search_history(
          WHERE {predicate}
            AND ((?2 <> '' AND session_id = ?2) OR (?2 = '' AND session_id NOT LIKE 'agent-evaluation-%'))
            AND lower(coalesce(tool,'')) <> 'search'
-           AND NOT (lower(coalesce(tool,'')) = 'task_store' AND lower(coalesce(action,'')) = 'history')
+           AND NOT (lower(coalesce(tool,'')) = 'task_store' AND lower(coalesce(action,'')) IN ('history','sessions'))
            AND (?3 IS NULL OR outcome = ?3 COLLATE NOCASE)
            AND (?4 IS NULL OR step_id >= ?4)
          ORDER BY {order} LIMIT ?5"

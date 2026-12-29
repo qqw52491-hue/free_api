@@ -4,6 +4,19 @@ use tauri::{AppHandle, Manager, State};
 
 // ==================== TASK STORE & TRACE COMMANDS ====================
 
+/// 和 Agent 共用只读会话投影。浏览不切换、不恢复目标会话。
+#[tauri::command]
+pub async fn browse_agent_sessions(
+    state: State<'_, DbState>,
+    current_session_id: String,
+    params: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let db = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move ||
+        task_store::sessions::browse(&db, &current_session_id, &params)
+    ).await.map_err(|e| e.to_string())?
+}
+
 /// 列出当前 session 的任务资源目录。资源记录本体不会混入 Agent prompt。
 #[tauri::command]
 pub async fn get_agent_task_resources(

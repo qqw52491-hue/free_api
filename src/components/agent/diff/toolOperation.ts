@@ -483,6 +483,10 @@ export function computeFormatStepOperation(step: AgentStepItem): StepOperationDi
     // 8.4 结构化任务数据暂存
     if (t.includes("task_store")) {
         const subAct = String(p.action || act || "").trim();
+        if (subAct === "sessions") {
+            const actionText = p.message_id ? "查看对话原文" : p.session_id ? "查看对话消息与进度" : "查找其他对话";
+            return { badgeIcon: "💬", badgeLabel: "对话", actionText, hasDiff: false };
+        }
         const label = String(p.label || p.resource_id || p.key || "").trim();
         let actionDesc = "存取任务结构化数据";
         if (subAct.includes("create")) actionDesc = label ? `创建数据区: ${label}` : "创建任务数据区";

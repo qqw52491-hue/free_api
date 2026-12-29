@@ -2,6 +2,7 @@ import { computed, ref, watch, type ComputedRef, type Ref } from "vue";
 import { historicalWorkerSnapshot, type ChildTaskSnapshot } from "./delegatedTaskState";
 import { formatStepOperation } from "./diffUtils";
 import { formatWorkerName, workerStatusText } from "./workerUtils";
+import type { ConversationReference } from "./conversationReferences";
 import type { AgentStepItem, AgentToolStatus, AgentWorkerItem, FileDiffPayload, WorkerTraceLoader } from "./types";
 
 export type WorkerTraceSnapshot = Awaited<ReturnType<WorkerTraceLoader>>;
@@ -33,11 +34,13 @@ export type StepTab = {
     touchedAt: number;
 };
 type PreviewContent = import("../../types/artifact").PreviewContent;
-export type PanelTabKind = "context" | "resources" | "team" | "preview" | "diff";
+export type PanelTabKind = "context" | "resources" | "team" | "preview" | "diff" | "conversations";
 export type PanelTab = {
     kind: PanelTabKind;
     key: string;
     label: string;
+    conversation?: ConversationReference;
+    conversationQuery?: string;
     diff?: FileDiffPayload;
     owner?: string;
     preview?: PreviewContent;
@@ -46,7 +49,7 @@ export type PanelTab = {
     touchedAt: number;
 };
 export type InspectorTab = WorkerTab | StepTab | PanelTab;
-export type InspectorActiveTab = "preview" | "detail" | "diff" | "team" | "context" | "resources";
+export type InspectorActiveTab = "detail" | PanelTabKind;
 
 export interface OpenTabOptions {
     preview?: boolean;
@@ -59,6 +62,7 @@ export const DIFF_SCROLL_SELECTOR = ".diff-all-files-scroll, .diff-viewport.unif
 const TAB_NAMES: Record<PanelTabKind, string> = {
     context: "上下文",
     resources: "资源",
+    conversations: "其他对话",
     team: "协作总览",
     preview: "成果预览",
     diff: "代码变更",
@@ -349,6 +353,14 @@ export function useInspectorTabs(opts: UseInspectorTabsOptions) {
         showTab({ kind: tab, key: tab, label: TAB_NAMES[tab], touchedAt: nextTouch() });
     }
 
+    function openConversation(item?: ConversationReference, query?: string) {
+        if (!item) return switchTab("conversations");
+        showTab({
+            kind: "conversations", key: "conversation-" + item.session_id,
+            label: item.title || "未命名对话", conversation: item, conversationQuery: query, touchedAt: nextTouch(),
+        });
+    }
+
     function openStep(
         step: AgentStepItem,
         part: StepTab["part"],
@@ -533,6 +545,7 @@ export function useInspectorTabs(opts: UseInspectorTabsOptions) {
         togglePinTab,
         reorderTab,
         switchTab,
+        openConversation,
         openStep,
         openDiff,
         openWorkerDiff,
