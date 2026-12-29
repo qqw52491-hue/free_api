@@ -1,14 +1,7 @@
 //! 长程模式的摘要与回执索引共用归档余额，近期原文独立保留。
 use super::{conservative_token_estimate as tokens, ChatMessage, RuleIndex};
 
-pub(super) fn summary_limit(model_limit: i64, archive_budget: Option<usize>) -> usize {
-    let Some(space) = archive_budget else {
-        return if model_limit > 0 {
-            2048.min(model_limit as usize)
-        } else {
-            2048
-        };
-    };
+pub(super) fn summary_limit(model_limit: i64, space: usize) -> usize {
     let limit = if model_limit > 0 {
         model_limit as usize
     } else {

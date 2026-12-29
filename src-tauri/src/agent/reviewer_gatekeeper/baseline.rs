@@ -7,7 +7,7 @@ use crate::agent::tools::role_manager::resolve_enabled_card;
 use crate::db::DbState;
 use crate::llm::{self, ModelConfig};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
     fs::File,
@@ -21,6 +21,14 @@ use tokio::sync::watch;
 
 const FILE_HASH_CHUNK_BYTES: usize = 64 * 1024;
 const FILE_PREVIEW_PREFIX_BYTES: usize = 64 * 1024;
+
+/// 同一次采集的只读视图。先交出已过滤、尚未截断的补丁，再逐个交出原有文件预览。
+/// 消费方不能用台账里的任意路径扩展 Git 取材范围。
+pub(crate) enum DiffInput<'a> {
+    Tracked { patch: &'a str, paths: &'a [String] },
+    Preview { path: &'a str, text: &'a str, hash: &'a str, truncated: bool },
+    Unavailable(&'a str),
+}
 
 /// 完整文件流式计算 SHA-256；只保留有限前缀用于预览，避免终审把大文件整体载入内存。
 fn stream_file_sha256(path: &Path, prefix_limit: usize) -> std::io::Result<(String, Vec<u8>, u64)> {
@@ -397,6 +405,51 @@ impl GitBaseline {
 
     /// Git 模式下的代码变更 Diff 提取
     pub fn collect_git_diff(&self, workspace: &Path) -> Option<(String, String)> {
+        self.collect_git_diff_with(workspace, |_| {})
+    }
+
+    pub(crate) fn collect_git_diff_with(
+        &self,
+        workspace: &Path,
+        inspect: impl FnMut(DiffInput<'_>),
+    ) -> Option<(String, String)> {
+        let (material, hash_hex) = self.git_diff_material(workspace, inspect)?;
+        let trimmed = material.trim();
+        // 4. 控制 Diff 尺寸上限
+        let final_diff = if trimmed.chars().count() > MAX_DIFF_CHARS {
+            format!(
+                "{}\n\n... [Diff 过长，已安全截断前 {} 字符进行审查]",
+                trimmed.chars().take(MAX_DIFF_CHARS).collect::<String>(),
+                MAX_DIFF_CHARS
+            )
+        } else {
+            trimmed.to_string()
+        };
+
+        Some((final_diff, hash_hex))
+    }
+
+    pub(crate) fn git_diff_page(&self, workspace: &Path, args: &Value) -> Result<Option<String>, String> {
+        crate::agent::review_tools::git_diff_page(args, || self.git_diff_material(workspace, |_| {}))
+    }
+
+    pub(crate) fn reviewer_diff_text(&self, workspace: &Path, args: &Value) -> String {
+        match self.git_diff_page(workspace, args) {
+            Ok(Some(page)) => page,
+            Err(error) => error,
+            Ok(None) => match self.collect_git_diff(workspace) {
+                Some((d, _)) => format!("（任务起点以来的改动；任务开始前就存在的用户未提交改动已排除）\n{d}"),
+                None => "（任务起点以来无 git 改动；任务开始前就存在的用户未提交改动已排除）".into(),
+            },
+        }
+    }
+
+    /// 在原有取材边界内生成材料。展示和按需翻页共用过滤、预览及完整内容指纹。
+    fn git_diff_material(
+        &self,
+        workspace: &Path,
+        mut inspect: impl FnMut(DiffInput<'_>),
+    ) -> Option<(String, String)> {
         // 非 git 基线（含自由会话 non_git() 降级态）不跑任何 git 命令——
         // 否则在"恰好是 repo 的事故 cwd"上会把宿主自己的脏 diff 误当任务改动。
         if !self.is_git {
@@ -436,6 +489,7 @@ impl GitBaseline {
             }
         }
 
+        inspect(DiffInput::Tracked { patch: &combined_diff, paths: &changed_paths });
         if !changed_paths.is_empty() {
             let mut untracked_chunks = Vec::new();
             for file_rel in &changed_paths {
@@ -448,18 +502,24 @@ impl GitBaseline {
                 let full_path = workspace.join(file_rel);
                 if full_path.is_file() {
                     if is_binary_file(file_rel) {
+                        inspect(DiffInput::Unavailable(file_rel));
                         let size_str = full_path.metadata().map(|m| format!("{} KB", m.len() / 1024)).unwrap_or_else(|_| "未知".to_string());
                         untracked_chunks.push(format!("【新增二进制产物】文件: {} (大小: {})", file_rel, size_str));
-                    } else if let Ok((_, prefix, _)) = stream_file_sha256(&full_path, FILE_PREVIEW_PREFIX_BYTES) {
+                    } else if let Ok((hash, prefix, size)) = stream_file_sha256(&full_path, FILE_PREVIEW_PREFIX_BYTES) {
                         let content = String::from_utf8_lossy(&prefix);
+                        inspect(DiffInput::Preview { path: file_rel, text: &content,
+                            hash: &hash, truncated: size > prefix.len() as u64 });
                         let sample = if content.chars().count() > 2000 {
                             format!("{}...\n[文件过长截断]", content.chars().take(2000).collect::<String>())
                         } else {
                             content.into_owned()
                         };
                         untracked_chunks.push(format!("--- 新增文件: {} ---\n{}", file_rel, sample));
+                    } else {
+                        inspect(DiffInput::Unavailable(file_rel));
                     }
                 } else {
+                    inspect(DiffInput::Unavailable(file_rel));
                     untracked_chunks.push(format!("--- 当前不存在/已删除: {file_rel} ---"));
                 }
             }
@@ -483,18 +543,7 @@ impl GitBaseline {
         Self::hash_changed_contents(&mut hasher, workspace, changed_paths);
         let hash_hex = format!("{:x}", hasher.finalize());
 
-        // 4. 控制 Diff 尺寸上限
-        let final_diff = if trimmed.chars().count() > MAX_DIFF_CHARS {
-            format!(
-                "{}\n\n... [Diff 过长，已安全截断前 {} 字符进行审查]",
-                trimmed.chars().take(MAX_DIFF_CHARS).collect::<String>(),
-                MAX_DIFF_CHARS
-            )
-        } else {
-            trimmed.to_string()
-        };
-
-        Some((final_diff, hash_hex))
+        Some((combined_diff, hash_hex))
     }
 
     /// 非 Git 环境下的工作区变更与产物提取（泛化支持各类脚本、Excel、文档等）

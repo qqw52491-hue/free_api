@@ -35,6 +35,8 @@ pub(crate) struct ReceiptEffects {
     pub application_deferred: bool,
     /// 给模型看的完整注入块（含标题横幅，投影已按类型收敛）
     pub model_text: String,
+    /// 仅在完整反馈先于首次请求被归档时使用，优先保留交接内容而非标题和成本。
+    handoff_excerpt: Option<String>,
     /// 触发了审查者故障转移重派（新子任务 run_id）——旧回执结论已被取代
     pub redispatched_to: Option<String>,
     /// 阶段审查 infra 失败待结算标记：调用方在批循环结束后统一调用
@@ -59,12 +61,11 @@ impl ReceiptEffects {
         } else {
             &receipt.status
         };
-        context.add_host_feedback(&receipt_feedback(
-            &receipt.child_run_id,
-            status,
-            &self.model_text,
-            self.application_deferred,
-        ));
+        context.add_child_feedback(
+            &receipt_feedback(&receipt.child_run_id, status, &self.model_text, self.application_deferred),
+            &receipt.child_run_id, &receipt.kind, status,
+            self.handoff_excerpt.as_deref().unwrap_or(&self.model_text), self.application_deferred,
+        );
         (!self.application_deferred).then(|| AppliedReceipt {
             run_id: receipt.child_run_id.clone(),
             verdict: self
@@ -127,6 +128,25 @@ fn task_handoff_text(body: &Value) -> String {
     format!("交接摘要：{preview}\n{}", crate::agent::child_task::projection(&rest))
 }
 
+/// Quote the reviewer's own structured fields. Batch decisions, withdrawals and
+/// approval still belong to the reducer, never to this bounded display excerpt.
+fn review_excerpt(receipt: &DeliveryReceipt, stage: &str) -> Option<String> {
+    if !receipt.is_success() {
+        return None;
+    }
+    let review = receipt.as_reviewer_delivery()?;
+    let verdict = review.get_extra_str("decision")
+        .or(review.routing.as_deref()).unwrap_or(&review.confidence);
+    let detail = if let Some(objection) = review.objection_verdicts.first() {
+        format!("{} {} {}", objection.finding_id, objection.verdict, objection.reason)
+    } else if !review.withdrawn_findings.is_empty() {
+        format!("撤回 {}", review.withdrawn_findings.join(", "))
+    } else {
+        review.findings.first().map(|finding| finding.display_line()).unwrap_or_default()
+    };
+    Some(format!("{stage}成员意见 {verdict} {detail}"))
+}
+
 /// Explicit child_task collections use the same visible handoff as automatic pickup.
 pub(crate) fn collect_task(
     db: &DbState,
@@ -171,9 +191,10 @@ pub(crate) fn collect_task_result(
         } else {
             task_handoff_text(&body)
         };
-        candidate.add_host_feedback(&receipt_feedback(
-            id, body["execution_status"].as_str().unwrap_or("unknown"), &text, false,
-        ));
+        let status = body["execution_status"].as_str().unwrap_or("unknown");
+        candidate.add_child_feedback(
+            &receipt_feedback(id, status, &text, false), id, "task", status, &text, false,
+        );
         crate::agent::checkpoint::save_checkpoint_and_consume(
             db,
             checkpoint,
@@ -287,6 +308,7 @@ pub(crate) async fn reduce_child_receipt(
             ""
         };
         return ReceiptEffects {
+            handoff_excerpt: review_excerpt(receipt, "主动审查"),
             model_text: format!("【主动审查结果 (child_run_id: {})】状态：{}；结论：{}\n发现：{}\n原始结果{}：{}{}\n可用 child_task.read_agent_result 按任务 ID 分页回查完整结果。",
                 receipt.child_run_id, receipt.status, receipt.confidence(),
                 if findings.is_empty() { "（无）".to_string() } else { format_findings(&findings) },
@@ -356,6 +378,7 @@ pub(crate) async fn reduce_child_receipt(
             outcome.note.push_str(&review_cost_notice(env, checkpoint, true));
         }
         return ReceiptEffects {
+            handoff_excerpt: review_excerpt(receipt, "阶段审查"),
             model_text: format!(
                 "【📋 阶段审查 (child_run_id: {})】\n{}{}",
                 receipt.child_run_id, outcome.note,
@@ -375,6 +398,7 @@ pub(crate) async fn reduce_child_receipt(
         "writer" => {
             let mut writer_res = receipt.as_writer_result();
             if let Some(ref mut wr) = writer_res {
+                effects.handoff_excerpt = wr.findings.first().cloned();
                 // 消费回执的瞬间现算主工作区指纹，闭合 TOCTOU 竞争窗口
                 let git_available =
                     crate::agent::child_writer::is_git_available(env.workspace_dir).await;
@@ -400,6 +424,7 @@ pub(crate) async fn reduce_child_receipt(
         }
         "worker" => {
             if let Some(ref wrk) = receipt.as_worker_result() {
+                effects.handoff_excerpt = wrk.findings.first().cloned();
                 effects.model_text = format!(
                     "【🕵️ 只读侦察任务已完成 (child_run_id: {})】\n{}",
                     receipt.child_run_id,
@@ -415,6 +440,7 @@ pub(crate) async fn reduce_child_receipt(
             }
         }
         "review" => {
+            effects.handoff_excerpt = review_excerpt(receipt, "审查");
             effects.model_text = reduce_reviewer_receipt(env, checkpoint, context, receipt, &mut effects).await;
             if checkpoint.plan_reviewer_retry_count >= crate::agent::checkpoint::MAX_PLAN_REVIEWER_RETRIES {
                 effects.model_text.push_str(&review_cost_notice(env, checkpoint, false));
@@ -705,12 +731,17 @@ mod tests {
             "evidence_refs":[], "missing_evidence":[], "duration_ms":10, "completion_tokens":5,
             "scorecard":{"correctness":85,"risk":75,"style":85,"test_coverage":null}
         }));
-        let mut effects = ReceiptEffects::default();
-        let text = reduce_reviewer_receipt(&env, &mut cp, &mut ctx, &delivery, &mut effects).await;
+        let effects = reduce_child_receipt(&env, &mut cp, &mut ctx, &delivery).await;
+        let text = &effects.model_text;
         assert!(text.contains("建议路由: [blocked]"), "{}", text);
         assert!(text.contains("仅供参考，不作为放行条件"), "{}", text);
         assert!(text.contains("真实阻塞项"), "{}", text);
         assert!(!text.contains("合格放行"), "{}", text);
+        assert!(effects.deliver(&mut ctx, &delivery).is_some());
+        ctx.turns_history.clear();
+        let recap = json!(ctx.assemble_messages()).to_string();
+        assert!(recap.contains("blocked") && recap.contains("真实阻塞项"));
+        assert!(!recap.contains("合格放行"));
         std::fs::remove_dir_all(base).unwrap();
     }
 
@@ -1325,6 +1356,16 @@ mod tests {
             let effects = reduce_child_receipt(&env, &mut cp, &mut context, &r).await;
             let text = &effects.model_text;
             assert!(text.contains(id), "回执必须标明来源");
+            let mut first_request = context.clone();
+            effects.deliver(&mut first_request, &r).unwrap();
+            first_request.turns_history.clear();
+            let recap = json!(first_request.assemble_messages()).to_string();
+            assert!(recap.contains(id) && recap.contains("needs_alignment"));
+            if purpose == "rebuttal" {
+                assert!(recap.contains("maintain") && recap.contains("未回答 L54/L76"));
+            } else {
+                assert!(recap.contains("F1") && recap.contains("AuditLogAspect.java:54,76"));
+            }
             for f in body["findings"].as_array().unwrap() {
                 for key in ["id", "severity", "finality", "location", "current", "why", "suggestion", "evidence_strength"] {
                     if let Some(value) = f[key].as_str().filter(|v| !v.is_empty()) {

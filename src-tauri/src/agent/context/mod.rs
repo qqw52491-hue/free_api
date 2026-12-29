@@ -4,6 +4,7 @@ pub mod budget;
 pub mod cache_policy;
 pub mod compaction;
 pub mod determinism;
+pub(crate) mod handoffs;
 pub mod memory;
 pub(crate) mod receipt_refs;
 pub mod render;

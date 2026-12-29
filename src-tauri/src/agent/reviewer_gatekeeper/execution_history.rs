@@ -1,8 +1,22 @@
 //! Bounded, paginated navigation of host records. Membership comes from the
 //! persisted parent-run chain, never from a session supplied by the model.
 use crate::db::DbState;
+use rusqlite::OptionalExtension;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+
+// 续跑只扩展到同一逻辑父任务的其他执行，再沿登记关系向下遍历。
+// 父任务自身也可能是子任务，不能把它的其他执行当成本次审查的子结果。
+macro_rules! review_tree {
+    () => {
+        concat!(
+            "WITH RECURSIVE roots(id) AS (", crate::agent::run_trace::task_run_ids!("?1"), "),
+             tree(id) AS (SELECT id FROM roots UNION SELECT c.id FROM agent_child_runs c
+               JOIN tree t ON c.parent_run_id=t.id)
+             "
+        )
+    };
+}
 
 fn number(req: &Value, key: &str, default: u64) -> Result<u64, String> {
     match req.get(key) {
@@ -14,11 +28,9 @@ fn number(req: &Value, key: &str, default: u64) -> Result<u64, String> {
 }
 
 pub(crate) fn review_run_session(db: &DbState, parent: &str, run: &str) -> Result<String, String> {
-    use rusqlite::OptionalExtension;
     let conn = db.reader()?;
     let session: Option<String> = conn.query_row(
-        "WITH RECURSIVE tree(id) AS (SELECT ?1 UNION SELECT c.id FROM agent_child_runs c JOIN tree t ON c.parent_run_id=t.id)
-         SELECT r.session_id FROM agent_run_traces r JOIN tree t ON t.id=r.id WHERE r.id=?2",
+        concat!(review_tree!(), "SELECT r.session_id FROM agent_run_traces r JOIN tree t ON t.id=r.id WHERE r.id=?2"),
         rusqlite::params![parent, run], |r| r.get(0),
     ).optional().map_err(|e| e.to_string())?;
     session.ok_or_else(|| "未找到本次父任务或其后代的执行轨迹；不能读取其他任务的回执".into())
@@ -44,22 +56,36 @@ pub(crate) fn review_history_tool(
             return Err(format!("{field} 必须是非空字符串"));
         }
     }
-    let conn = db.reader()?;
     if name == "list_execution_steps" {
         let run = req["run_id"].as_str().unwrap_or(parent);
-        drop(conn);
         review_run_session(db, parent, run)?;
-        return execution_steps_page(db, run, req).map(|page| page.to_string());
+        let mut page = execution_steps_page(db, run, req)?;
+        // seq 只在一个运行内有序。即使上次执行没有派发子任务，也要能找到其步骤。
+        let conn = db.reader()?;
+        let previous: Option<String> = conn.query_row(concat!(
+            "WITH roots(id) AS (", crate::agent::run_trace::task_run_ids!("?1"), ")
+             SELECT prior.id FROM agent_run_traces prior JOIN agent_run_traces focus ON focus.id=?2
+             WHERE focus.id IN roots AND prior.id IN roots AND prior.rowid<focus.rowid
+             ORDER BY prior.rowid DESC LIMIT 1"
+        ), rusqlite::params![parent,run], |row| row.get(0)).optional().map_err(|e| e.to_string())?;
+        if let Some(previous) = previous {
+            page["previous_parent_run_id"] = json!(previous);
+            page["previous_parent_request"] = json!({"run_id":previous,"after_seq":-1,"limit":limit});
+        } else if run == parent {
+            crate::agent::run_trace::disclose_unlinked_history(&conn, parent, &mut page)?;
+        }
+        return Ok(page.to_string());
     }
+    let conn = db.reader()?;
     if name == "read_child_result" {
         let id = req["child_run_id"]
             .as_str()
             .ok_or("child_run_id 缺失或类型错误")?;
         let offset = number(req, "offset", 0)? as usize;
         // Full result text is paginated separately from the directory.
-        let mut stmt = conn.prepare("WITH RECURSIVE tree(id) AS (SELECT ?1 UNION SELECT c.id FROM agent_child_runs c JOIN tree t ON c.parent_run_id=t.id)
-            SELECT c.result_json,c.status,c.consumed_at FROM agent_child_runs c JOIN tree t ON t.id=c.id WHERE c.id=?2 AND c.id!=?1").map_err(|e|e.to_string())?;
-        use rusqlite::OptionalExtension;
+        let mut stmt = conn.prepare(concat!(review_tree!(),
+            "SELECT c.result_json,c.status,c.consumed_at FROM agent_child_runs c JOIN tree t ON t.id=c.id
+             WHERE c.id=?2 AND c.id NOT IN roots")).map_err(|e|e.to_string())?;
         let row = stmt
             .query_row(rusqlite::params![parent, id], |r| {
                 Ok((
@@ -82,9 +108,10 @@ pub(crate) fn review_history_tool(
         return Err("未知执行目录查询".into());
     }
     let after = req["after_id"].as_str().unwrap_or("");
-    let mut stmt = conn.prepare("WITH RECURSIVE tree(id) AS (SELECT ?1 UNION SELECT c.id FROM agent_child_runs c JOIN tree t ON c.parent_run_id=t.id)
-        SELECT c.id,c.parent_run_id,c.kind,c.purpose,c.status,c.started_at,c.finished_at,c.consumed_at,c.error_kind,c.result_json IS NOT NULL
-        FROM agent_child_runs c JOIN tree t ON t.id=c.id WHERE c.id!=?1 AND c.id>?2 AND COALESCE(c.purpose,'')!='final_review' ORDER BY c.id LIMIT ?3").map_err(|e|e.to_string())?;
+    let mut stmt = conn.prepare(concat!(review_tree!(),
+        "SELECT c.id,c.parent_run_id,c.kind,c.purpose,c.status,c.started_at,c.finished_at,c.consumed_at,c.error_kind,c.result_json IS NOT NULL
+         FROM agent_child_runs c JOIN tree t ON t.id=c.id WHERE c.id NOT IN roots AND c.id>?2
+         AND COALESCE(c.purpose,'')!='final_review' ORDER BY c.id LIMIT ?3")).map_err(|e|e.to_string())?;
     let rows = stmt.query_map(rusqlite::params![parent,after,limit+1], |r| Ok(json!({"child_run_id":r.get::<_,String>(0)?,"parent_run_id":r.get::<_,String>(1)?,
         "kind":r.get::<_,Option<String>>(2)?,"purpose":r.get::<_,Option<String>>(3)?,"status":r.get::<_,String>(4)?,"started_at":r.get::<_,String>(5)?,
         "finished_at":r.get::<_,Option<String>>(6)?,"consumed_at":r.get::<_,Option<String>>(7)?,"error_kind":r.get::<_,Option<String>>(8)?,"result_available":r.get::<_,bool>(9)?}))).map_err(|e|e.to_string())?;
@@ -96,9 +123,9 @@ pub(crate) fn review_history_tool(
     // Fingerprint the complete tree, including results outside the first page.
     // The final reviewer itself is excluded so its registration does not churn caches.
     let mut state = Sha256::new();
-    let mut stmt = conn.prepare("WITH RECURSIVE tree(id) AS (SELECT ?1 UNION SELECT c.id FROM agent_child_runs c JOIN tree t ON c.parent_run_id=t.id)
-        SELECT c.id,c.status,c.consumed_at,c.result_json,c.error_kind FROM agent_child_runs c JOIN tree t ON t.id=c.id
-        WHERE c.id!=?1 AND COALESCE(c.purpose,'')!='final_review' ORDER BY c.id").map_err(|e|e.to_string())?;
+    let mut stmt = conn.prepare(concat!(review_tree!(),
+        "SELECT c.id,c.status,c.consumed_at,c.result_json,c.error_kind FROM agent_child_runs c JOIN tree t ON t.id=c.id
+         WHERE c.id NOT IN roots AND COALESCE(c.purpose,'')!='final_review' ORDER BY c.id")).map_err(|e|e.to_string())?;
     let rows = stmt
         .query_map([parent], |r| {
             Ok((
@@ -116,7 +143,9 @@ pub(crate) fn review_history_tool(
         );
     }
     let fingerprint = format!("{:x}", state.finalize());
-    Ok(json!({"scope_notice":"本任务树登记状态；省略终审自身的 final_review 执行。完整结果按 child_run_id 查询。","state_fingerprint":fingerprint,"children":children,"has_more":more,"next_after_id":children.last().map(|c|c["child_run_id"].clone())}).to_string())
+    let mut page = json!({"scope_notice":"本任务树登记状态。省略终审自身的 final_review 执行。完整结果按 child_run_id 查询。","state_fingerprint":fingerprint,"children":children,"has_more":more,"next_after_id":children.last().map(|c|c["child_run_id"].clone())});
+    crate::agent::run_trace::disclose_unlinked_history(&conn, parent, &mut page)?;
+    Ok(page.to_string())
 }
 
 /// Shared step projection for a run already authorized by the caller.

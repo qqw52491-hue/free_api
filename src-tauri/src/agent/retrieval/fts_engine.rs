@@ -118,7 +118,7 @@ fn rebuild_fts_from_step_logs(conn: &Connection) -> Result<usize, String> {
     Ok(indexed)
 }
 
-/// 基于 SQLite FTS5 (trigram 分词) 的历史执行记录全文检索
+/// 长查询与短词回退先按同一口径过滤，再截取当前页。
 pub fn search_history(
     conn: &Connection,
     session_id: &str,
@@ -127,187 +127,88 @@ pub fn search_history(
     since_step: Option<usize>,
     limit: usize,
 ) -> Result<Vec<SearchHit>, String> {
-    let clean_query = query.trim();
-    if clean_query.is_empty() {
+    let query = query.trim();
+    if query.is_empty() {
         return Ok(Vec::new());
     }
-    if clean_query.chars().count() < 3 {
-        return search_history_short_like(
-            conn,
-            session_id,
-            clean_query,
-            outcome_filter,
-            since_step,
-            limit,
-        );
-    }
-
-    let escaped_query = clean_query.replace('"', "\"\"");
-    let match_pattern = format!("\"{}\"", escaped_query);
-
-    let mut sql = String::from(
-        "SELECT output_id, step_id, tool, action, outcome, snippet(agent_step_logs_fts, 6, '<b>', '</b>', '...', 25), rank
-         FROM agent_step_logs_fts
-         WHERE agent_step_logs_fts MATCH ?1",
-    );
-
-    let mut params_vec: Vec<rusqlite::types::Value> = vec![match_pattern.into()];
-
-    if !session_id.is_empty() {
-        sql.push_str(" AND session_id = ?2");
-        params_vec.push(session_id.to_string().into());
+    let short = query.chars().count() < 3;
+    let (pattern, projection, predicate, order) = if short {
+        let literal = query
+            .replace('!', "!!")
+            .replace('%', "!%")
+            .replace('_', "!_");
+        (
+            format!("%{literal}%"),
+            "content",
+            "(content LIKE ?1 ESCAPE '!' OR action LIKE ?1 ESCAPE '!' OR tool LIKE ?1 ESCAPE '!')",
+            "step_id DESC",
+        )
     } else {
-        // 全局域：排除评测会话产生的历史，防止考题/演练数据污染真实排查
-        sql.push_str(" AND session_id NOT LIKE 'agent-evaluation-%'");
-    }
-
-    let normalized_outcome = outcome_filter
-        .map(str::trim)
-        .filter(|o| !o.is_empty() && !o.eq_ignore_ascii_case("any"))
-        .map(str::to_lowercase);
-    if let Some(outcome) = normalized_outcome {
-        let next_idx = params_vec.len() + 1;
-        sql.push_str(&format!(" AND outcome = ?{}", next_idx));
-        params_vec.push(outcome.into());
-    }
-
-    if let Some(since) = since_step {
-        let next_idx = params_vec.len() + 1;
-        sql.push_str(&format!(" AND step_id >= ?{}", next_idx));
-        params_vec.push((since as i64).into());
-    }
-
-    let next_idx = params_vec.len() + 1;
-    sql.push_str(&format!(" ORDER BY rank ASC LIMIT ?{}", next_idx));
-    params_vec.push((limit as i64).into());
-
+        (
+            format!("\"{}\"", query.replace('"', "\"\"")),
+            "snippet(agent_step_logs_fts, 6, '<b>', '</b>', '...', 25)",
+            "agent_step_logs_fts MATCH ?1",
+            "rank ASC",
+        )
+    };
+    // 搜索回执含原查询词，不能让它们占据命中名额。仍可按 output_id 读取原文。
+    let sql = format!(
+        "SELECT output_id, step_id, tool, action, outcome, {projection}
+         FROM agent_step_logs_fts
+         WHERE {predicate}
+           AND ((?2 <> '' AND session_id = ?2) OR (?2 = '' AND session_id NOT LIKE 'agent-evaluation-%'))
+           AND lower(coalesce(tool,'')) <> 'search'
+           AND NOT (lower(coalesce(tool,'')) = 'task_store' AND lower(coalesce(action,'')) = 'history')
+           AND (?3 IS NULL OR outcome = ?3 COLLATE NOCASE)
+           AND (?4 IS NULL OR step_id >= ?4)
+         ORDER BY {order} LIMIT ?5"
+    );
     let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
-
-    let rusqlite_params = rusqlite::params_from_iter(params_vec);
     let rows = stmt
-        .query_map(rusqlite_params, |row| {
-            let output_id: String = row.get(0)?;
-            let step_id: i64 = row.get(1)?;
-            let tool: String = row.get(2)?;
-            let action: String = row.get(3)?;
-            let outcome: String = row.get(4)?;
-            let snippet: String = row.get(5)?;
-            Ok(SearchHit {
-                kind: "history".to_string(),
-                id_or_path: output_id,
-                parent_id: None,
-                level: Some(0),
-                step_id: Some(step_id as usize),
-                tool: Some(tool),
-                action: Some(action),
-                outcome: Some(outcome),
-                snippet,
-                evidence: Vec::new(),
-            })
-        })
+        .query_map(
+            params![
+                pattern,
+                session_id,
+                super::execution_outcome(outcome_filter),
+                since_step,
+                limit
+            ],
+            |row| {
+                let content: String = row.get(5)?;
+                Ok(SearchHit {
+                    kind: "history".to_string(),
+                    id_or_path: row.get(0)?,
+                    parent_id: None,
+                    level: Some(0),
+                    step_id: Some(row.get(1)?),
+                    tool: Some(row.get(2)?),
+                    action: Some(row.get(3)?),
+                    outcome: Some(row.get(4)?),
+                    snippet: if short {
+                        short_excerpt(&content, query)
+                    } else {
+                        content
+                    },
+                    evidence: Vec::new(),
+                })
+            },
+        )
         .map_err(|e| e.to_string())?;
-
-    let mut hits = Vec::new();
-    for r in rows {
-        if let Ok(hit) = r {
-            hits.push(hit);
-        }
-    }
-
-    Ok(hits)
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())
 }
 
-/// 针对 < 3 字符的短查询降级走 SQL LIKE
-fn search_history_short_like(
-    conn: &Connection,
-    session_id: &str,
-    clean_query: &str,
-    outcome_filter: Option<&str>,
-    since_step: Option<usize>,
-    limit: usize,
-) -> Result<Vec<SearchHit>, String> {
-    // 与长查询的字面子串语义一致。先转义 ESCAPE 字符自身。
-    let literal = clean_query.replace('!', "!!").replace('%', "!%").replace('_', "!_");
-    let like_pattern = format!("%{literal}%");
-    let mut sql = String::from(
-        "SELECT output_id, step_id, tool, action, outcome, content
-         FROM agent_step_logs_fts
-         WHERE (content LIKE ?1 ESCAPE '!' OR action LIKE ?1 ESCAPE '!' OR tool LIKE ?1 ESCAPE '!')",
-    );
-
-    let mut params_vec: Vec<rusqlite::types::Value> = vec![like_pattern.into()];
-
-    if !session_id.is_empty() {
-        let next_idx = params_vec.len() + 1;
-        sql.push_str(&format!(" AND session_id = ?{}", next_idx));
-        params_vec.push(session_id.to_string().into());
+fn short_excerpt(content: &str, query: &str) -> String {
+    let chars: Vec<char> = content.chars().collect();
+    let needle: Vec<char> = query.chars().collect();
+    if let Some(pos) = chars
+        .windows(needle.len())
+        .position(|w| w == needle.as_slice())
+    {
+        let start = pos.saturating_sub(15);
+        let end = (pos + needle.len() + 25).min(chars.len());
+        format!("...{}...", chars[start..end].iter().collect::<String>())
     } else {
-        // 全局域：排除评测会话产生的历史
-        sql.push_str(" AND session_id NOT LIKE 'agent-evaluation-%'");
+        chars.iter().take(60).collect()
     }
-
-    let normalized_outcome = outcome_filter
-        .map(str::trim)
-        .filter(|o| !o.is_empty() && !o.eq_ignore_ascii_case("any"))
-        .map(str::to_lowercase);
-    if let Some(outcome) = normalized_outcome {
-        let next_idx = params_vec.len() + 1;
-        sql.push_str(&format!(" AND outcome = ?{}", next_idx));
-        params_vec.push(outcome.into());
-    }
-
-    if let Some(since) = since_step {
-        let next_idx = params_vec.len() + 1;
-        sql.push_str(&format!(" AND step_id >= ?{}", next_idx));
-        params_vec.push((since as i64).into());
-    }
-
-    let next_idx = params_vec.len() + 1;
-    sql.push_str(&format!(" ORDER BY step_id DESC LIMIT ?{}", next_idx));
-    params_vec.push((limit as i64).into());
-
-    let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
-    let rusqlite_params = rusqlite::params_from_iter(params_vec);
-    let rows = stmt
-        .query_map(rusqlite_params, |row| {
-            let output_id: String = row.get(0)?;
-            let step_id: i64 = row.get(1)?;
-            let tool: String = row.get(2)?;
-            let action: String = row.get(3)?;
-            let outcome: String = row.get(4)?;
-            let content: String = row.get(5)?;
-            let chars: Vec<char> = content.chars().collect();
-            let query_chars: Vec<char> = clean_query.chars().collect();
-            let snippet = if let Some(char_idx) = chars
-                .windows(query_chars.len())
-                .position(|w| w == query_chars.as_slice())
-            {
-                let start = char_idx.saturating_sub(15);
-                let end = (char_idx + query_chars.len() + 25).min(chars.len());
-                format!("...{}...", chars[start..end].iter().collect::<String>())
-            } else {
-                chars.iter().take(60).collect::<String>()
-            };
-            Ok(SearchHit {
-                kind: "history".to_string(),
-                id_or_path: output_id,
-                parent_id: None,
-                level: Some(0),
-                step_id: Some(step_id as usize),
-                tool: Some(tool),
-                action: Some(action),
-                outcome: Some(outcome),
-                snippet,
-                evidence: Vec::new(),
-            })
-        })
-        .map_err(|e| e.to_string())?;
-
-    let mut hits = Vec::new();
-    for r in rows {
-        if let Ok(hit) = r {
-            hits.push(hit);
-        }
-    }
-    Ok(hits)
 }

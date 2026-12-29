@@ -27,13 +27,6 @@ const S = {
   },
 };
 
-const BUDGETS = [
-  { value: "", label: "长程编码 (默认)", sub: "保留完整历史与详细上下文" },
-  { value: "deep_coding", label: "长程编码 (Deep Coding)", sub: "保留完整上下文" },
-  { value: "cost_saving", label: "省流紧凑 (Cost Saving)", sub: "高压缩比裁剪" },
-  { value: "ultra_fast", label: "极速模式 (Ultra Fast)", sub: "最小化上下文极速响应" },
-];
-
 function $(id) { return document.getElementById(id); }
 function esc(s) {
   return String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
@@ -1633,7 +1626,7 @@ function composerOptionsKey(sessionId) {
 
 function composerOptions(sessionId) {
   if (!composerOptionsBySession.has(sessionId)) {
-    const options = { model_id: "", context_budget_mode: "", role_card: "" };
+    const options = { model_id: "", role_card: "" };
     try {
       const saved = JSON.parse(sessionStorage.getItem(composerOptionsKey(sessionId)));
       for (const key of Object.keys(options)) {
@@ -1657,16 +1650,12 @@ function renderComposerOptions(flow = currentFlow()) {
   const options = flow?.session ? composerOptions(flow.sessionId) : {};
   const model = options.model_id;
   const sessionModel = modelName(flow?.session?.model_id);
-  const budget = options.context_budget_mode;
-  const budgetName = BUDGETS.find(option => option.value === budget)?.label ?? BUDGETS[0].label;
-  const budgetChip = { deep_coding: "长程", cost_saving: "省流", ultra_fast: "极速" }[budget] ?? "长程";
   const role = options.role_card;
   const roleCard = S.roleCards.find(card => card.name === role);
   const roleLabel = roleCard?.label || role;
   const roleTitle = role ? `角色卡 · ${roleLabel}${roleCard?.enabled === false ? "（已停用）" : ""}` : "默认角色";
   const chips = [
     ["Model", model ? short(modelName(model), 6) : "跟随", model ? `任务模型 · ${modelName(model)}` : `跟随会话模型${sessionModel ? ` · ${sessionModel}` : ""}`, model],
-    ["Budget", budgetChip, `上下文预算 · ${budgetName}`, budget],
     ["Roles", role ? short(roleLabel, 5) : "默认", roleTitle, role],
   ];
   for (const [key, label, title, value] of chips) {
@@ -1932,7 +1921,6 @@ async function sendComposer() {
         const options = composerOptions(f.sessionId);
         const routing = {};
         if (options.model_id) routing.pro = options.model_id;
-        if (options.context_budget_mode) routing.context_budget_mode = options.context_budget_mode;
         const body = {
           request_id: attempt?.body.request_id ?? mobileRequestId(),
           session_id: f.sessionId,
@@ -2113,7 +2101,6 @@ function bindOptChips() {
     { value: "", label: "跟随会话模型", sub: modelName(currentFlow()?.session?.model_id) },
     ...S.models.map(m => ({ value: m.id, label: m.display_name || m.name, sub: m.platform_name || "" })),
   ]);
-  $("optBudget").onclick = () => openComposerOption("context_budget_mode", "上下文压缩模式", BUDGETS);
   $("optRoles").onclick = () => openComposerOption("role_card", "选择角色卡", [
     { value: "", label: "默认角色" },
     ...S.roleCards.filter(c => c.enabled !== false)

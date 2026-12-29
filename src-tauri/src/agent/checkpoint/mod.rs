@@ -252,6 +252,9 @@ pub struct AgentCheckpoint {
     pub review_finding_todos: std::collections::BTreeMap<usize, ReviewFindingTodo>,
     #[serde(default)]
     pub stage_review_batch_id: Option<String>,
+    /// 派发时的材料索引。仅在同批所有逻辑成员的有效回执收齐后供下次取材比较。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) stage_review_input: Option<Box<crate::agent::stage_review::StageInput>>,
     /// Host-recorded todo completion events not yet covered by a successful batch.
     #[serde(default)]
     pub stage_review_pending_milestones: Vec<(usize, Vec<crate::agent::types::TodoItem>)>,
@@ -474,6 +477,7 @@ impl AgentCheckpoint {
             review_delivery_sources: Default::default(),
             review_finding_todos: Default::default(),
             stage_review_batch_id: None,
+            stage_review_input: None,
             stage_review_pending_milestones: Vec::new(),
             stage_review_milestone_cutoff: None,
             plan_escalation_required: None,

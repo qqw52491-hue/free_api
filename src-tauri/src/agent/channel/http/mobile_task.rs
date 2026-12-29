@@ -536,7 +536,7 @@ mod tests {
             "session_id": session,
             "project_id": project,
             "goal": "本地验证",
-            "model_routing": { "pro": "test-model", "context_budget_mode": "deep_coding" },
+            "model_routing": { "pro": "test-model" },
         })
     }
 
@@ -592,12 +592,14 @@ mod tests {
             );
         }
 
-        let (_, launch) = submit(json!({"context_budget_mode": "cost_saving", "role_models": {"executor": "flash"}}));
+        let (_, launch) = submit(json!({"context_budget_mode": "cost_saving", "state_card_level": "full", "role_models": {"executor": "flash"}}));
         let (owner, launch) = launch.unwrap();
         assert_eq!(launch.routing.pro, "alternate-model");
         assert_eq!(launch.routing.flash, "channel-flash");
         assert_eq!(launch.routing.vision, "channel-vision");
-        assert_eq!(launch.routing.context_budget_mode, "cost_saving");
+        assert_eq!(launch.routing.state_card_level, "full");
+        assert_eq!(launch.routing.role_models["executor"], "flash");
+        assert!(serde_json::to_value(&launch.routing).unwrap().get("context_budget_mode").is_none());
         let mut context = SandwichContext::new("system".into(), "goal".into());
         context.turns_history.push(ChatMessage {role: "assistant".into(), content: json!("an older step")});
         let decision = AgentRouter::route_for_step(&context, &launch.routing, 3);
@@ -697,7 +699,7 @@ mod tests {
         })).unwrap();
         let mut input = request(None, None);
         input["model_id"] = json!("alternate-model");
-        input["model_routing"] = json!({"context_budget_mode": "cost_saving"});
+        input["model_routing"] = json!({"context_budget_mode": "ultra_fast"});
         input["role_card"] = json!("local_handoff");
         let (receipt, launch) = admit(&db, &input).unwrap();
         let (_owner, launch) = launch.unwrap();
@@ -904,6 +906,36 @@ mod tests {
         let (replayed, launch) = admit(&db, &request).unwrap();
         assert_eq!(replayed, receipt);
         assert!(launch.is_none());
+    }
+
+    #[test]
+    fn mobile_budget_upgrade_preserves_previously_submitted_request_identity() {
+        let db = memory_db();
+        // 固定升级前提交的字节形状。仅传了模型时，旧客户端的压缩字段也会序列化为 null。
+        for mode in [Value::Null, json!("cost_saving"), json!("ultra_fast"), json!("deep_coding")] {
+            let mut input = request(None, None);
+            if !mode.is_null() {
+                input["model_routing"]["context_budget_mode"] = mode.clone();
+            }
+            let (receipt, launch) = admit(&db, &input).unwrap();
+            let (owner, task) = launch.unwrap();
+            assert_eq!(task.routing.pro, "test-model");
+            assert!(serde_json::to_value(&task.routing).unwrap().get("context_budget_mode").is_none());
+            drop(owner);
+
+            let old_bytes = format!(
+                r#"{{"request_id":{},"session_id":null,"project_id":null,"goal":"本地验证","title":null,"model_id":null,"model_routing":{{"pro":"test-model","flash":null,"vision":null,"context_budget_mode":{},"state_card_level":null,"routing_mode":null,"role_models":null,"auto_cross_family_reviewer":null}}}}"#,
+                input["request_id"], mode,
+            );
+            let old_hash = format!("{:x}", Sha256::digest(old_bytes.as_bytes()));
+            db.0.lock().unwrap().execute(
+                "UPDATE channel_mobile_submissions SET request_hash=?1 WHERE run_id=?2",
+                params![old_hash, receipt.run_id],
+            ).unwrap();
+            let (replayed, launch) = admit(&db, &input).unwrap();
+            assert_eq!(replayed, receipt);
+            assert!(launch.is_none());
+        }
     }
 
     #[test]

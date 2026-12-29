@@ -26,11 +26,8 @@ fn claim(db: &DbState) -> Result<Vec<Ticket>, String> {
             "SELECT m.target_run_id,m.target_session_id,m.root_run_id,active.id,active.session_id,
                     c.model_id,c.workspace_root,COALESCE(c.result_json,'')
              FROM agent_messages m JOIN agent_child_runs c ON c.id=m.target_run_id
-             JOIN agent_run_traces active ON active.id=(
-                 SELECT CASE WHEN COUNT(*)=1 THEN MIN(candidate.id) END
-                 FROM agent_run_traces candidate WHERE candidate.id IN (",
-                 crate::agent::run_trace::task_run_ids!("m.root_run_id"), ")
-                   AND candidate.status IN ('running','waiting_human'))
+             JOIN agent_run_traces active ON active.id=(",
+                 crate::agent::run_trace::unique_active_task_run!("m.root_run_id"), ")
              WHERE m.sender_kind IN ('agent_material','peer_answer') AND m.delivered_at IS NULL
                AND m.claimed_run_id IS NULL AND c.status='succeeded'
              GROUP BY m.target_run_id,m.root_run_id,active.id ORDER BY MIN(m.rowid)",
@@ -111,12 +108,23 @@ pub(crate) fn list(db: &DbState, actor: &Actor, offset: u64) -> Result<Value, St
     let conn = db.0.lock().map_err(|e| e.to_string())?;
     let owner = root(&conn, actor)?;
     let mut stmt = conn.prepare(concat!(
-        "SELECT m.id,m.sender_run_id,m.target_run_id,m.claimed_run_id,m.created_at,m.delivered_at,c.status
-         FROM agent_messages m LEFT JOIN agent_child_runs c ON c.id=COALESCE(m.claimed_run_id,m.target_run_id)
+        "SELECT m.id,m.sender_run_id,m.target_run_id,m.claimed_run_id,m.created_at,m.delivered_at,
+                COALESCE(c.status,live.status),live.id
+         FROM agent_messages m ", delivery_status_joins!(), "
          WHERE m.root_run_id IN (", crate::agent::run_trace::task_run_ids!("?1"), ")
-           AND m.sender_kind IN ('agent_material','peer_answer') ORDER BY m.rowid LIMIT 101 OFFSET ?2",
+           AND (m.sender_kind IN ('agent_material','peer_answer')
+             OR (m.sender_kind IN ('user_material','agent') AND m.target_session_id=?4
+               AND m.target_run_id IN (", crate::agent::run_trace::task_run_ids!("?3", "?4"), ")))
+         ORDER BY m.rowid LIMIT 101 OFFSET ?2",
     )).map_err(|e|e.to_string())?;
-    let rows=stmt.query_map(params![owner.run,offset.min(i64::MAX as u64)],|r|Ok(json!({"message_id":r.get::<_,String>(0)?,"sender_run_id":r.get::<_,String>(1)?,"recipient_run_id":r.get::<_,String>(2)?,"execution_run_id":r.get::<_,Option<String>>(3)?,"created_at":r.get::<_,String>(4)?,"received_at":r.get::<_,Option<String>>(5)?,"execution_status":r.get::<_,Option<String>>(6)?}))).map_err(|e|e.to_string())?;
+    let rows = stmt.query_map(params![owner.run, offset.min(i64::MAX as u64), actor.run, actor.session], |r| {
+        Ok(json!({
+            "message_id":r.get::<_,String>(0)?, "sender_run_id":r.get::<_,String>(1)?,
+            "recipient_run_id":r.get::<_,String>(2)?, "execution_run_id":r.get::<_,Option<String>>(3)?,
+            "created_at":r.get::<_,String>(4)?, "received_at":r.get::<_,Option<String>>(5)?,
+            "execution_status":r.get::<_,Option<String>>(6)?, "active_target_run_id":r.get::<_,Option<String>>(7)?
+        }))
+    }).map_err(|e|e.to_string())?;
     let mut items = rows
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| e.to_string())?;
@@ -125,6 +133,8 @@ pub(crate) fn list(db: &DbState, actor: &Actor, offset: u64) -> Result<Value, St
     for item in &mut items {
         item["delivery_status"] = json!(if !item["received_at"].is_null() {
             "in_context"
+        } else if !item["active_target_run_id"].is_null() {
+            "queued"
         } else {
             match item["execution_status"].as_str() {
                 Some("queued") => "queued",

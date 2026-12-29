@@ -28,6 +28,7 @@ impl Fixture {
         let app = axum::Router::new().route(
             "/{*path}",
             axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
+                let summary = body["stream"] == false;
                 let index = {
                     let mut requests = captured.lock().unwrap();
                     requests.push(body);
@@ -35,13 +36,17 @@ impl Fixture {
                 };
                 let frame = frames[index.min(frames.len() - 1)].clone();
                 async move {
+                    use axum::response::IntoResponse;
+                    if summary {
+                        return axum::Json(json!({"choices":[{"finish_reason":"stop","message":{"content":"已核对旧文字"}}]})).into_response();
+                    }
                     if frame["fixture_delay"] == true {
                         tokio::time::sleep(std::time::Duration::from_secs(30)).await;
                     }
                     (
                         [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
                         format!("data: {frame}\n\ndata: [DONE]\n\n"),
-                    )
+                    ).into_response()
                 }
             }),
         );
@@ -270,7 +275,65 @@ async fn failed_or_truncated_observation_keeps_images_and_does_not_repeat_on_res
             AgentRouter::route_for_step(&restored, &f.routing(), 5).tier,
             RoutingTier::Vision
         );
+        // A new task after an interrupted attempt inherits a historical reference,
+        // not the previous task's obligation to send the pixels.
+        let mut fresh = SandwichContext::new("sys".into(), "新任务".into());
+        cp.data.inherit_filling_into(&mut fresh);
+        assert!(!history_requires_vision(&fresh));
+        assert_eq!(image_count(&fresh.assemble_messages()), 0);
+        let text = json!(fresh.assemble_messages()).to_string();
+        assert!(text.contains("上一任务的附件") && text.contains("view_image"));
+        assert!(!text.contains("已随此前的决策请求发送"));
+        assert_eq!(image_count(&restored.assemble_messages()), 2);
     }
+}
+
+#[tokio::test]
+async fn failed_images_cross_archive_and_restore_only_until_the_primary_request_succeeds() {
+    let instruction = json!({"tool":"local_file","params":{"action":"list","path":"."}});
+    let f = Fixture::new(vec![frame("未完成", "length"), frame(&instruction.to_string(), "stop")]).await;
+    let mut ctx = context();
+    ctx.route_limits = vec![(32_000,8192)];
+    ctx.compaction_model_config = Some(ModelConfig::from_db_state(&f.data.db, "pro").unwrap());
+    for n in 0..50 {
+        ctx.turns_history.push(ChatMessage {
+            role: "assistant".into(), content: json!(format!("step {n} {}", "x".repeat(2000))),
+        });
+    }
+    assert!(f.prepare(&mut ctx).await.unwrap());
+    ctx.compact_before_request(None).await;
+    assert_eq!(image_count(&ctx.assemble_messages()), 2);
+    let mut cp = AgentCheckpoint::new("fixture".into(), &ctx);
+    save_checkpoint(&f.data.db, &mut cp).unwrap();
+    let mut resumed = SandwichContext::new("sys".into(), "继续".into());
+    load_checkpoint(&f.data.db, "fixture").unwrap().unwrap().restore_context(&mut resumed);
+    assert!(!f.prepare(&mut resumed).await.unwrap());
+    let route = AgentRouter::route_for_step(&resumed, &f.routing(), 1);
+    assert_eq!(route.tier, RoutingTier::Vision);
+    let app = tauri::test::mock_app();
+    app.manage(f.data.db.clone());
+    let (_tx, mut interrupt) = watch::channel(0);
+    crate::agent::utils::call_llm(
+        &resumed, &app.state::<DbState>(), route.model_id, &route.tier.to_string(),
+        None, 1, "fixture", None, false, 0, "auto", false, &mut interrupt,
+    ).await.unwrap();
+    let calls = f.requests.lock().unwrap();
+    assert_eq!(calls.len(), 3);
+    assert_eq!(calls[1]["stream"], false);
+    assert!(!calls[1].to_string().contains("data:image"));
+    for url in ["data:image/png;base64,QUJD", "data:image/png;base64,REVG"] {
+        assert!(calls[0].to_string().contains(url));
+        assert!(calls[2].to_string().contains(url));
+    }
+    assert!(mark_originals_forwarded(&mut resumed));
+    assert!(!mark_originals_forwarded(&mut resumed));
+    cp.refresh_context(&resumed);
+    save_checkpoint(&f.data.db, &mut cp).unwrap();
+    load_checkpoint(&f.data.db, "fixture").unwrap().unwrap().restore_context(&mut ctx);
+    assert!(!history_requires_vision(&ctx));
+    let prompt = ctx.assemble_messages();
+    assert_eq!(image_count(&prompt), 0);
+    assert!(json!(prompt).to_string().contains("原图回看副本"));
 }
 
 #[tokio::test]

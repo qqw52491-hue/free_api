@@ -246,6 +246,8 @@ pub async fn run_call_llm_and_run_tool_phases(
         if crate::agent::child_reviewer::main_executor::load(state.inner(),run_id)?.is_some() {
             inst=crate::agent::child_reviewer::main_executor::restrict_instruction(inst);
         }
+        // 恢复工具或宿主代发指令没有请求模型，不能消费上次尚未送达的事实卡。
+        context.carry_memories |= inst.require_memory.unwrap_or(false);
         let patch_error = crate::agent::finalization::expand_finish_patch(
             state.inner(), final_session_id, checkpoint, &mut inst,
         ).err();
@@ -587,6 +589,12 @@ pub async fn run_call_llm_and_run_tool_phases(
             Ok(r) => r,
         };
 
+        let recap_moved = context.mark_handoffs_forwarded();
+        let originals_forwarded = crate::agent::attachment_vision::mark_originals_forwarded(context);
+        let projection_changed = originals_forwarded || recap_moved;
+        if projection_changed {
+            context.invalidate_history_calibration();
+        }
         context.last_execution_model = Some(routing.model_id.clone());
         context.last_execution_model_name = Some(request.model_name);
         context.last_request_usage = Some(request.usage);
@@ -641,12 +649,14 @@ pub async fn run_call_llm_and_run_tool_phases(
             context.run_completion_tokens = context
                 .run_completion_tokens
                 .saturating_add(token_usage.completion_tokens.max(0) as u64);
-            if let Some(history_tokens) = history_estimate_at_request {
+            if let Some(history_tokens) = history_estimate_at_request.filter(|_| !projection_changed) {
                 context.last_reported_prompt_tokens = Some(token_usage.prompt_tokens as usize);
                 context.last_reported_history_estimate_tokens = Some(history_tokens);
                 context.last_reported_fixed_tokens = Some(fixed_at_request);
             }
         }
+        // 只有拿到新决策才消费旧请求。新指令可连续请求，工具失败后重新规划也能拿到。
+        context.carry_memories = inst.require_memory.unwrap_or(false);
         // LLM 的结构化决策已经完整到达；在任何 UI 通知或工具调用之前提交它。
         checkpoint.record_instruction(inst.clone(), context);
         save_checkpoint(state.inner(), checkpoint)?;

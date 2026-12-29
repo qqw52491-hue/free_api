@@ -640,27 +640,13 @@ pub(crate) async fn run_agent_main_loop_in_workspace_inner(
     } else {
         context.context_window_tokens = crate::agent::context::budget::ContextBudget::DEFAULT_WINDOW_TOKENS;
     }
-    context.budget_config = match model_routing.context_budget_mode.as_str() {
-        "cost_saving" => crate::agent::context::budget::ContextBudgetConfig::cost_saving(),
-        "ultra_fast" => crate::agent::context::budget::ContextBudgetConfig::ultra_fast(),
-        _ => crate::agent::context::budget::ContextBudgetConfig::deep_coding(),
+    // 历史统一按长程预算归档，状态卡仍由用户独立选择。
+    use crate::agent::context::budget::StateCardLevel;
+    context.budget_config.state_card_level = match model_routing.state_card_level.as_str() {
+        "off" => StateCardLevel::Off,
+        "full" => StateCardLevel::Full,
+        _ => StateCardLevel::default(),
     };
-    // 状态卡携带量独立覆盖：显式指定时压过预算模式自带的档位
-    match model_routing.state_card_level.as_str() {
-        "off" => {
-            context.budget_config.state_card_level =
-                crate::agent::context::budget::StateCardLevel::Off
-        }
-        "minimal" => {
-            context.budget_config.state_card_level =
-                crate::agent::context::budget::StateCardLevel::Minimal
-        }
-        "full" => {
-            context.budget_config.state_card_level =
-                crate::agent::context::budget::StateCardLevel::Full
-        }
-        _ => {}
-    }
     let resumed_question = existing_checkpoint.as_mut().filter(|_| is_resuming_existing)
         .and_then(|cp| crate::agent::human_reply::exchange::Question::resume(
             cp, &mut context, goal_message.as_ref(),
@@ -798,6 +784,7 @@ pub(crate) async fn run_agent_main_loop_in_workspace_inner(
         checkpoint.invalidate_delivery_after_supplement(&context);
     }
     if let Some(reference) = entry_history.legacy_reference {
+        for slot in &mut context.goal_history_slots { *slot += 1; }
         context.turns_history.insert(0, reference);
         context.maybe_compact_history();
         checkpoint.refresh_context(&context);

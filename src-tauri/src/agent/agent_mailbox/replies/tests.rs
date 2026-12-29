@@ -130,6 +130,34 @@ fn output() -> crate::agent::execution::actions::Output {
 }
 
 #[test]
+fn continued_root_can_question_prior_member_without_duplicate_owner_notifications() {
+    let f = Fixture::new();
+    let active = Actor::new("continued", &f.root.session);
+    crate::agent::run_trace::upsert_snapshot(
+        &f.db, &active.run, &active.session, "goal", "running", &[], None,
+    ).unwrap();
+    {
+        let conn = f.db.0.lock().unwrap();
+        conn.execute("UPDATE agent_run_traces SET history_task_id='same-task',status=CASE WHEN id=?1 THEN 'running' ELSE 'failed' END WHERE session_id=?2",
+            params![active.run, active.session]).unwrap();
+    }
+    let (_, ticket) = register(&f.db, &active, &f.question(), "from-new-root").unwrap();
+    let ticket = ticket.unwrap();
+    assert_eq!(ticket.root.run, active.run);
+    assert_eq!(ticket.responsible, f.root.run);
+    finish(&f.db, &ticket, output(), vec![], 12).unwrap();
+    let items = super::super::pending(&f.db, &active).unwrap();
+    assert_eq!(items.len(), 2, "same logical owner receives only start and answer");
+    assert_eq!(items[1]["payload"]["data"]["original_responsible_run_id"], f.root.run);
+    let (_, ticket) = register(&f.db, &f.c, &f.question(), "from-live-child").unwrap();
+    let ticket = ticket.unwrap();
+    assert_eq!(ticket.root.run, active.run);
+    finish(&f.db, &ticket, output(), vec![], 12).unwrap();
+    assert_eq!(super::super::pending(&f.db, &f.c).unwrap().len(), 1);
+    assert_eq!(super::super::pending(&f.db, &active).unwrap().len(), 4);
+}
+
+#[test]
 fn admission_completion_and_receipt_consumption_share_one_authoritative_ledger() {
     let f = Fixture::new();
     db_status(&f.db, &f.b.run, "running");

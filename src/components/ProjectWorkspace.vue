@@ -340,51 +340,6 @@
                   </div>
                 </Teleport>
               </div>
-
-              <!-- ⚡ 上下文模式与压缩策略选择 -->
-              <div class="budget-mode-picker" ref="budgetPickerRef">
-                <button
-                  class="budget-chip"
-                  type="button"
-                  :class="{ active: budgetMenuOpen }"
-                  :title="currentBudgetTooltip"
-                  @click="toggleBudgetMenu"
-                >
-                  <span class="budget-icon">{{ currentBudgetIcon }}</span>
-                  <span class="budget-label">{{ currentBudgetLabel }}</span>
-                  <svg viewBox="0 0 24 24" class="chevron-icon"><path d="m8 10 4 4 4-4"/></svg>
-                </button>
-
-                <Teleport to="body">
-                  <div
-                    v-if="budgetMenuOpen"
-                    class="budget-dropdown-menu is-teleported"
-                    :class="`placement-${budgetPlacement}`"
-                    :style="budgetFixedStyle"
-                    @click.stop
-                  >
-                    <div class="budget-menu-header">上下文与压缩策略</div>
-                    <button
-                      v-for="opt in budgetModes"
-                      :key="opt.id"
-                      type="button"
-                      class="budget-menu-item"
-                      :class="{ selected: opt.id === (modelRouting.context_budget_mode || 'deep_coding') }"
-                      @click="selectBudgetMode(opt.id)"
-                    >
-                      <span class="opt-icon">{{ opt.icon }}</span>
-                      <div class="opt-text">
-                        <div class="opt-title">
-                          <strong>{{ opt.description }}</strong>
-                          <span class="opt-tag">{{ opt.tag }}</span>
-                        </div>
-                        <small class="opt-sub">{{ opt.tooltip }}</small>
-                      </div>
-                      <svg v-if="opt.id === (modelRouting.context_budget_mode || 'deep_coding')" class="check-icon" viewBox="0 0 24 24"><path d="M20 6 9 17l-5-5"/></svg>
-                    </button>
-                  </div>
-                </Teleport>
-              </div>
             </div>
 
             <div class="pw-input-right-actions">
@@ -627,9 +582,7 @@ import ProjectExternalAgent from "./ProjectExternalAgent.vue";
 import ModelSelectDropdown from "./common/ModelSelectDropdown.vue";
 import RichContentRenderer from "./charts/RichContentRenderer.vue";
 import {
-  CONTEXT_BUDGET_MODES,
   type AgentModelOption,
-  type ContextBudgetMode,
   type ReasoningEffort,
 } from "./agent/types";
 
@@ -694,9 +647,7 @@ const copiedPath = ref(false);
 const showDeleteConfirm = ref(false);
 const resourceFilter = ref("");
 const modelMenuOpen = ref(false);
-const budgetMenuOpen = ref(false);
 const modelPickerRef = ref<HTMLElement | null>(null);
-const budgetPickerRef = ref<HTMLElement | null>(null);
 
 const popoverPlacement = ref<"top" | "bottom">("top");
 const popoverAlignRight = ref(false);
@@ -706,14 +657,6 @@ const popoverCoords = ref<{ top: number; left: number; width: number; maxHeight:
   left: 0,
   width: 520,
   maxHeight: 480,
-});
-
-const budgetPlacement = ref<"top" | "bottom">("top");
-const budgetCoords = ref<{ top: number; left: number; width: number; maxHeight: number }>({
-  top: 0,
-  left: 0,
-  width: 260,
-  maxHeight: 400,
 });
 
 function calculatePopoverPosition(triggerEl: HTMLElement | null) {
@@ -769,91 +712,14 @@ const popoverFixedStyle = computed(() => {
   };
 });
 
-function calculateBudgetPosition(triggerEl: HTMLElement | null) {
-  if (!triggerEl) return;
-  const rect = triggerEl.getBoundingClientRect();
-  const spaceAbove = rect.top;
-  const spaceBelow = window.innerHeight - rect.bottom;
-  const targetWidth = 260;
-
-  let left = rect.left;
-  if (left + targetWidth > window.innerWidth - 12) {
-    left = Math.max(12, window.innerWidth - targetWidth - 12);
-  }
-  left = Math.max(12, left);
-
-  let placement: "top" | "bottom" = "top";
-  let top = 0;
-  let maxHeight = 400;
-
-  if (spaceAbove < 360 && spaceBelow > spaceAbove) {
-    placement = "bottom";
-    top = rect.bottom + 8;
-    maxHeight = Math.max(200, Math.min(420, spaceBelow - 20));
-  } else {
-    placement = "top";
-    top = rect.top - 8;
-    maxHeight = Math.max(200, Math.min(420, spaceAbove - 20));
-  }
-
-  budgetPlacement.value = placement;
-  budgetCoords.value = { top, left, width: targetWidth, maxHeight };
-}
-
-const budgetFixedStyle = computed(() => {
-  if (budgetPlacement.value === "top") {
-    return {
-      position: "fixed" as const,
-      bottom: `${Math.max(10, window.innerHeight - budgetCoords.value.top)}px`,
-      left: `${budgetCoords.value.left}px`,
-      width: `${budgetCoords.value.width}px`,
-      maxHeight: `${budgetCoords.value.maxHeight}px`,
-      zIndex: 99999,
-    };
-  }
-  return {
-    position: "fixed" as const,
-    top: `${budgetCoords.value.top}px`,
-    left: `${budgetCoords.value.left}px`,
-    width: `${budgetCoords.value.width}px`,
-    maxHeight: `${budgetCoords.value.maxHeight}px`,
-    zIndex: 99999,
-  };
-});
-
 function toggleModelMenu() {
   if (!modelMenuOpen.value) {
     emit("refresh-models");
     calculatePopoverPosition(modelPickerRef.value);
-    budgetMenuOpen.value = false;
     modelMenuOpen.value = true;
   } else {
     modelMenuOpen.value = false;
   }
-}
-
-function toggleBudgetMenu() {
-  if (!budgetMenuOpen.value) {
-    calculateBudgetPosition(budgetPickerRef.value);
-    modelMenuOpen.value = false;
-    budgetMenuOpen.value = true;
-  } else {
-    budgetMenuOpen.value = false;
-  }
-}
-
-const budgetModes = CONTEXT_BUDGET_MODES;
-const currentBudgetModeObj = computed(() => {
-  const mode = modelRouting.value.context_budget_mode || "deep_coding";
-  return budgetModes.find((item) => item.id === mode) || budgetModes[0];
-});
-const currentBudgetIcon = computed(() => currentBudgetModeObj.value.icon);
-const currentBudgetLabel = computed(() => currentBudgetModeObj.value.label);
-const currentBudgetTooltip = computed(() => currentBudgetModeObj.value.tooltip);
-
-function selectBudgetMode(mode: ContextBudgetMode) {
-  modelRouting.value.context_budget_mode = mode;
-  budgetMenuOpen.value = false;
 }
 
 // 模型路由
@@ -1107,9 +973,6 @@ function handleClickOutside(e: MouseEvent) {
   if (target instanceof Element && (target.closest('.model-dropdown-popover') || target.closest('.is-teleported'))) {
     return;
   }
-  if (budgetPickerRef.value && !budgetPickerRef.value.contains(target)) {
-    budgetMenuOpen.value = false;
-  }
   if (modelPickerRef.value && !modelPickerRef.value.contains(target)) {
     modelMenuOpen.value = false;
   }
@@ -1118,13 +981,11 @@ function handleClickOutside(e: MouseEvent) {
 function handleKeyDown(e: KeyboardEvent) {
   if (e.key === "Escape") {
     if (modelMenuOpen.value) modelMenuOpen.value = false;
-    if (budgetMenuOpen.value) budgetMenuOpen.value = false;
   }
 }
 
 function handleScrollOrResize() {
   if (modelMenuOpen.value) calculatePopoverPosition(modelPickerRef.value);
-  if (budgetMenuOpen.value) calculateBudgetPosition(budgetPickerRef.value);
 }
 
 watch(() => props.projectId, () => {
@@ -1966,103 +1827,6 @@ defineExpose({
   color: var(--theme-status-success, #6ee7b7) !important;
   box-shadow: 0 1px 4px rgba(16, 185, 129, 0.2);
 }
-
-.budget-mode-picker {
-  position: relative;
-  display: inline-flex;
-  align-items: center;
-}
-
-.budget-chip {
-  width: auto !important;
-  height: 28px !important;
-  padding: 0 10px !important;
-  display: inline-flex !important;
-  align-items: center !important;
-  gap: 6px !important;
-  font-size: 12px !important;
-  font-weight: 500 !important;
-  color: var(--theme-text-primary, #e4e4e7) !important;
-  background: rgba(var(--theme-foreground-rgb), 0.05) !important;
-  border: 1px solid rgba(var(--theme-foreground-rgb), 0.1) !important;
-  border-radius: 6px !important;
-  cursor: pointer;
-  transition: all 0.15s ease;
-}
-
-.budget-chip:hover {
-  background: rgba(var(--theme-foreground-rgb), 0.09) !important;
-  border-color: rgba(var(--theme-foreground-rgb), 0.18) !important;
-}
-
-.budget-chip.active {
-  background: rgba(59, 130, 246, 0.15) !important;
-  border-color: rgba(59, 130, 246, 0.4) !important;
-  color: var(--theme-status-info, #93c5fd) !important;
-}
-
-.budget-dropdown-menu {
-  box-sizing: border-box;
-  background: var(--theme-bg-panel, #1e1e24);
-  border: 1px solid rgba(var(--theme-foreground-rgb), 0.14);
-  border-radius: 10px;
-  box-shadow: var(--theme-shadow, 0 20px 48px rgba(0, 0, 0, 0.8), 0 0 0 1px rgba(255, 255, 255, 0.08));
-  padding: 6px;
-  z-index: 99999 !important;
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  backdrop-filter: blur(16px);
-  animation: popIn 0.15s cubic-bezier(0.16, 1, 0.3, 1);
-}
-
-.budget-dropdown-menu.placement-top {
-  transform-origin: bottom left;
-}
-
-.budget-dropdown-menu.placement-bottom {
-  transform-origin: top left;
-}
-
-.budget-menu-header {
-  font-size: 11px;
-  font-weight: 600;
-  color: var(--theme-text-muted, #71717a);
-  padding: 4px 8px 6px;
-  text-transform: uppercase;
-}
-
-.budget-menu-item {
-  display: flex;
-  align-items: flex-start;
-  gap: 8px;
-  padding: 8px;
-  border: 1px solid transparent;
-  border-radius: 6px;
-  background: transparent;
-  color: var(--theme-text-primary, #d4d4d8);
-  cursor: pointer;
-  text-align: left;
-  transition: all 0.12s ease;
-}
-
-.budget-menu-item:hover {
-  background: rgba(var(--theme-foreground-rgb), 0.06);
-  color: var(--theme-text-primary, #ffffff);
-}
-
-.budget-menu-item.selected {
-  background: rgba(59, 130, 246, 0.12);
-  border-color: rgba(59, 130, 246, 0.3);
-  color: var(--theme-status-info, #93c5fd);
-}
-
-.budget-menu-item .opt-icon { font-size: 14px; margin-top: 1px; }
-.budget-menu-item .opt-text { display: flex; flex-direction: column; gap: 2px; flex: 1; min-width: 0; }
-.budget-menu-item .opt-title { display: flex; align-items: center; gap: 6px; font-size: 12px; }
-.budget-menu-item .opt-tag { font-size: 10px; padding: 1px 4px; border-radius: 3px; background: rgba(var(--theme-foreground-rgb), 0.08); color: var(--theme-text-secondary, #a1a1aa); }
-.budget-menu-item .opt-sub { font-size: 10.5px; color: var(--theme-text-muted, #71717a); line-height: 1.3; }
-.budget-menu-item .check-icon { width: 14px; height: 14px; stroke: var(--theme-status-info, #3b82f6); stroke-width: 2.2; fill: none; margin-top: 2px; }
 
 .pw-input-right-actions {
   display: flex;

@@ -25,19 +25,38 @@ pub(crate) fn review_goal(messages: &[Value]) -> String {
     }
     text
 }
-/// Total stays below the existing 6000-character transport limit, including notices.
+#[cfg(test)]
 pub(crate) fn stage(
     todos: &str,
     extras: &[String],
     focus: Option<&str>,
     diff: &str,
 ) -> String {
+    stage_with_changes(todos, extras, focus, diff, "", "", false)
+}
+
+/// Total stays below the existing 6000-character transport limit, including notices.
+pub(crate) fn stage_with_changes(
+    todos: &str,
+    extras: &[String],
+    focus: Option<&str>,
+    diff: &str,
+    changes: &str,
+    open: &str,
+    compact_diff: bool,
+) -> String {
     let placeholder = "尚未到达阶段的预生成存根不构成当前阻塞；按当前阶段目标审查。";
     let mut blocks = vec![
-        ("阶段计划（中间态，非最终形态）".into(), todos, 900, false),
+        ("阶段计划（中间态，非最终形态）".into(), todos, 600, false),
         ("未来阶段占位存根".into(), placeholder, 100, false),
     ];
-    let per_extra = 2000 / extras.len().max(1);
+    if !changes.is_empty() {
+        blocks.push(("本轮变化线索（按路径节选）".into(), changes, 2050, false));
+    }
+    if !open.is_empty() {
+        blocks.push(("跨批次仍待核验".into(), open, 750, false));
+    }
+    let per_extra = 1200 / extras.len().max(1);
     blocks.extend(extras.iter().enumerate().map(|(i, s)| {
         (
             format!("执行证据目录/补充材料 {}", i + 1),
@@ -49,18 +68,21 @@ pub(crate) fn stage(
     blocks.push((
         "审查专家专项关注材料".into(),
         focus.unwrap_or("（无）"),
-        500,
+        400,
         false,
     ));
     blocks.push((
-        "当前累计变更 diff（完整内容用 git_diff 回查）".into(),
+        "当前累计变更 diff（节选）".into(),
         diff,
-        1100,
+        800,
         true,
     ));
     let demands: Vec<_> = blocks
         .iter()
-        .map(|(title, body, _, _)| title.chars().count() + body.chars().count() + 4)
+        .map(|(title, body, _, cumulative)| {
+            let full = title.chars().count() + body.chars().count() + 4;
+            if *cumulative && compact_diff { full.min(1100) } else { full }
+        })
         .collect();
     let reserved: Vec<_> = blocks.iter().map(|(_, _, floor, _)| *floor).collect();
     let allocated = super::budget::shares(&demands, &reserved, 6000);

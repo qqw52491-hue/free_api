@@ -44,7 +44,7 @@ fn canonical_search_fingerprint(params_value: &Value) -> Option<String> {
 /// 会话级检索步索引：steps 改为逐行持久化（agent_run_steps）后，
 /// 去重不再整载 steps_json 做 O(n) 反序列化——同步只解析
 /// seq ≥ next_seq 的新行（O(delta)），索引在 run 生命周期内常驻内存。
-/// 语义与原全量扫描严格等价：edit/write 使之前的缓存命中失效。
+/// 纯代码搜索遇到写步失效。历史搜索只用这里定位上次完整回执，始终查询当前索引。
 struct SessionSearchIndex {
     run_id: String,
     next_seq: i64,
@@ -58,7 +58,6 @@ struct IndexedSearch {
     step_id: i64,
     fingerprint: Option<String>,
     output_id: Option<String>,
-    output_nonempty: bool,
 }
 
 const MAX_CACHED_SESSION_INDEXES: usize = 128;
@@ -80,10 +79,19 @@ pub fn clear_session_search_index(session_id: &str) {
     }
 }
 
+fn full_search_step(step: &Value) -> bool {
+    step.get("status").and_then(Value::as_str) == Some("succeeded")
+        && step.pointer("/view/kind").and_then(Value::as_str) != Some("search-cache")
+        && step
+            .get("output")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty())
+}
+
 fn index_step(idx: &mut SessionSearchIndex, seq: i64, step: &Value) {
     match step.get("action").and_then(Value::as_str) {
         Some("search") => {
-            if step.get("status").and_then(Value::as_str) != Some("succeeded") {
+            if !full_search_step(step) {
                 return;
             }
             idx.searches.push(IndexedSearch {
@@ -95,15 +103,9 @@ fn index_step(idx: &mut SessionSearchIndex, seq: i64, step: &Value) {
                     .and_then(Value::as_str)
                     .filter(|v| !v.is_empty())
                     .map(|v| v.to_string()),
-                output_nonempty: step
-                    .get("output")
-                    .and_then(Value::as_str)
-                    .map(|s| !s.is_empty())
-                    .unwrap_or(false),
             });
         }
-        // edit/write 步（不论成败）使此前的缓存命中失效——与原全量扫描的
-        // INVALIDATING_ACTIONS 语义一致：cached 在写步之后清零。
+        // 写步使先前的纯代码搜索失效。历史检索始终用当前结果核对。
         Some("edit" | "multi_edit") | Some("write") => {
             idx.last_write_seq = Some(idx.last_write_seq.map_or(seq, |w| w.max(seq)));
         }
@@ -202,20 +204,19 @@ fn sync_search_index(conn: &rusqlite::Connection, session_id: &str) -> bool {
     true
 }
 
-/// 索引版 find_cached_search：最近一次同参且非空输出的成功检索，
-/// 其 seq 须大于最后一次 edit/write（等价原扫描"写步后 cached 清零"）。
+/// 最近的同参完整回执。纯代码检索只允许直接复用最后写步之后的回执。
 /// 命中时按 seq 单行回取 step_json 拿 output 文本（O(1) 解析单步）。
 fn indexed_find_cached_search(
     conn: &rusqlite::Connection,
     session_id: &str,
     fp: &str,
+    recheck: bool,
 ) -> Option<(i64, String, Option<String>)> {
     let map = search_step_index().lock().ok()?;
     let idx = map.get(session_id)?;
     let candidate = idx.searches.iter().rev().find(|s| {
         s.fingerprint.as_deref() == Some(fp)
-            && s.output_nonempty
-            && s.seq > idx.last_write_seq.unwrap_or(-1)
+            && (recheck || s.seq > idx.last_write_seq.unwrap_or(-1))
     })?;
     let raw: String = conn
         .query_row(
@@ -249,52 +250,36 @@ fn load_latest_run_steps(conn: &rusqlite::Connection, session_id: &str) -> Vec<V
     .unwrap_or_default()
 }
 
-/// 在 steps 快照中定位最近一次同参成功检索（期间有 edit/write 则缓存失效）。
-/// 返回 (step_id, 原输出文本, output_id)。
+/// 旧快照与行索引使用同一套完整回执判定，避免短回执形成引用链。
 fn find_cached_search(
     steps: &[Value],
     fp: &str,
+    recheck: bool,
 ) -> Option<(i64, String, Option<String>)> {
-    const INVALIDATING_ACTIONS: &[&str] = &["edit", "multi_edit", "write"];
-    let mut cached: Option<(i64, String, Option<String>)> = None;
-    for s in steps {
-        match s.get("action").and_then(Value::as_str) {
-            Some("search") => {
-                if s.get("status").and_then(Value::as_str) != Some("succeeded") {
-                    continue;
-                }
-                let same = s
-                    .get("params")
-                    .and_then(canonical_search_fingerprint)
-                    .map(|p| p == fp)
-                    .unwrap_or(false);
-                if same {
-                    let id = s.get("id").and_then(Value::as_i64).unwrap_or(0);
-                    let out = s
-                        .get("output")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_string();
-                    let out_id = s
-                        .get("output_id")
-                        .and_then(Value::as_str)
-                        .filter(|v| !v.is_empty())
-                        .map(|v| v.to_string());
-                    if !out.is_empty() {
-                        cached = Some((id, out, out_id));
-                    }
-                }
+    for step in steps.iter().rev() {
+        match step.get("action").and_then(Value::as_str) {
+            Some("edit" | "multi_edit" | "write") if !recheck => return None,
+            Some("search")
+                if full_search_step(step)
+                    && step
+                        .get("params")
+                        .and_then(canonical_search_fingerprint)
+                        .as_deref()
+                        == Some(fp) =>
+            {
+                return Some((
+                    step["id"].as_i64().unwrap_or(0),
+                    step["output"].as_str()?.to_owned(),
+                    step["output_id"]
+                        .as_str()
+                        .filter(|id| !id.is_empty())
+                        .map(str::to_owned),
+                ));
             }
-            other => {
-                if cached.is_some()
-                    && other.map(|a| INVALIDATING_ACTIONS.contains(&a)).unwrap_or(false)
-                {
-                    cached = None;
-                }
-            }
+            _ => {}
         }
     }
-    cached
+    None
 }
 
 /// 同参命中后的去重回执：只投「锚点 + output_id 句柄」，绝不二次灌全量
@@ -384,6 +369,97 @@ fn resolve_search_root(
     }
 }
 
+fn execution_outcome(value: Option<&str>) -> Option<&str> {
+    value
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("any"))
+}
+
+/// 两个索引与所属工作组读同一份快照，避免并发写入夹在两次查询中间。
+/// 任一分支失败仍展示另一支的结果，错误随页返回，不参与去重。
+fn current_history_page(
+    db: &DbState,
+    session_id: &str,
+    params: &SearchParams,
+    limit: usize,
+    errors: &mut Vec<String>,
+) -> Result<(Vec<SearchHit>, bool), String> {
+    let scope = params.scope.as_deref().unwrap_or("session").to_lowercase();
+    let session = if matches!(scope.as_str(), "global" | "all") {
+        ""
+    } else {
+        session_id
+    };
+    let outcome = params.outcome.as_deref();
+    let take = limit + 1;
+    let conn = db.reader()?;
+    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    let mut raw = search_history(
+        &tx,
+        session,
+        &params.query,
+        outcome,
+        params.since_step,
+        take,
+    )
+    .unwrap_or_else(|err| {
+        errors.push(format!("历史回执查询失败: {err}"));
+        Vec::new()
+    });
+    let events = memory_signpost::search_filtered_memories(
+        &tx,
+        session,
+        &params.query,
+        None,
+        outcome,
+        params.since_step,
+        take,
+    )
+    .unwrap_or_else(|err| {
+        errors.push(format!("记忆索引查询失败: {err}"));
+        Vec::new()
+    });
+    memory_signpost::enrich_history_groups(&tx, &mut raw);
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(memory_signpost::merge_history_hits(raw, events, limit))
+}
+
+/// 只折叠重新查到且原文仍可读的同一页。编号、命中数相同也可能已经换了正文或截断状态。
+fn verified_page(
+    db: &DbState,
+    session: &str,
+    original: (i64, String, String),
+    body: &str,
+    hits: &[SearchHit],
+    has_more: bool,
+) -> Option<DispatchResult> {
+    let (step_id, output_id, previous) = original;
+    if previous != body
+        || crate::agent::run_trace::get_step_output(db, session, &output_id).ok()? != body
+    {
+        return None;
+    }
+    let count = hits.len();
+    // 空页本身很短，仍保留原文编号。limit=0 的截断页不能报成没搜到。
+    let stdout = if count == 0 && !has_more {
+        format!("已重新检索，0 条。output_id={output_id}")
+    } else {
+        let more = if has_more { "（已截断）" } else { "" };
+        format!("已重新检索，本页 {count} 条{more}与第 {step_id} 步相同。原文 output_id={output_id}")
+    };
+    let paths: Vec<_> = hits.iter().take(3).map(|h| &h.id_or_path).collect();
+    Some(DispatchResult {
+        view: Some(json!({
+            "kind":"search-cache", "rechecked":true, "step_id":step_id, "output_id":output_id,
+            "total_hits":count, "has_more":has_more, "top_paths":paths,
+        })),
+        stdout,
+        stderr: String::new(),
+        success: true,
+        route: "retrieval-verified".into(),
+    })
+}
+
 /// 统一联邦检索调度入口
 pub fn dispatch_search(
     db: &DbState,
@@ -465,15 +541,7 @@ pub fn dispatch_search(
 
     let mut all_hits = Vec::new();
     let mut errors = Vec::new();
-    let mut notes = Vec::new();
-
-    let trimmed_query = params.query.trim();
-    if !trimmed_query.is_empty() && trimmed_query.chars().count() < 3 {
-        notes.push(
-            "查询词少于 3 个字符：trigram 分词下限为 3 字符，请输入更长的子串（如「数据库连接」而非「库」）"
-                .to_string(),
-        );
-    }
+    let mut notes = Vec::<String>::new();
 
     let wants_history = kinds.iter().any(|k| k == "history" || k == "all");
     let wants_code = kinds.iter().any(|k| k == "code" || k == "all");
@@ -488,66 +556,39 @@ pub fn dispatch_search(
         }
     }
 
-    // 会话内去重：同参成功检索直接复用（edit/write 会使其失效，见 find_cached_search）。
-    // 快路径走每会话步索引（agent_run_steps 增量同步，只解析新行）；
-    // 行表为空（旧快照/测试直接播种 steps_json）回退整载——两条路径语义等价。
-    // conn 作用域必须收窄到此块内：reader() 在连接池缺省时降级为 db.0 同一把
-    // 互斥锁，跨块存活会让下方 history 分支的 db.0.lock() 自锁死。
+    // reader 在无连接池时与 get_step_output 使用同一互斥锁，离开本块再取原文。
+    let mut prior_page = None;
     if let (Ok(conn), Some(fp)) = (db.reader(), canonical_search_fingerprint(params_value)) {
-        let cached = if sync_search_index(&conn, session_id) {
-            indexed_find_cached_search(&conn, session_id, &fp)
+        let previous = if sync_search_index(&conn, session_id) {
+            indexed_find_cached_search(&conn, session_id, &fp, wants_history)
         } else {
-            find_cached_search(&load_latest_run_steps(&conn, session_id), &fp)
+            find_cached_search(&load_latest_run_steps(&conn, session_id), &fp, wants_history)
         };
-        if let Some((step_id, output, out_id)) = cached {
-            return cached_search_dispatch_result(&conn, session_id, step_id, output, out_id);
+        if let Some((step, output, id)) = previous {
+            if !wants_history {
+                return cached_search_dispatch_result(&conn, session_id, step, output, id);
+            }
+            prior_page = id.map(|id| (step, id, output));
         }
     }
 
-    let mut history_ok = !wants_history;
     let mut history_truncated = false;
     if wants_history {
-        // 作用域解析：session(默认)=本会话围栏；global/all=跨会话检索。
-        // 空 session_id 走引擎全局分支，该分支自动排除 agent-evaluation-* 评测会话的节点。
-        let scope = params.scope.as_deref().unwrap_or("session").to_lowercase();
-        let global_scope = scope == "global" || scope == "all";
-        let history_session_id = if global_scope { "" } else { session_id };
-        if let Ok(conn) = db.0.lock() {
-            let mut history_branch_hits = Vec::new();
-            let mut memory_hits = Vec::new();
-            if let Ok(mut hits) = search_history(
-                &conn,
-                history_session_id,
-                &params.query,
-                params.outcome.as_deref(),
-                params.since_step,
-                limit.saturating_add(1),
-            ) {
-                memory_signpost::enrich_history_groups(&conn, &mut hits);
-                history_branch_hits.extend(hits);
+        if params.query.trim().chars().count() < 3 {
+            notes.push("历史词少于 3 个字符，仅按工具回执做字面匹配。记忆索引需要至少 3 个字符。".into());
+        }
+        if execution_outcome(params.outcome.as_deref()).is_some() || params.since_step.is_some() {
+            notes.push("历史筛选只列能核对所选条件的执行记录。目录、经验可取消筛选后查询。".into());
+        }
+        match current_history_page(db, session_id, &params, limit, &mut errors) {
+            Ok((hits, truncated)) => {
+                history_truncated = truncated;
+                all_hits.extend(hits);
             }
-
-            // 联动查询三级记忆节点库 (Level 0~2 知识、Episode 与 Lesson)
-            if let Ok(mem_hits) = search_memory_nodes_enriched(
-                &conn,
-                history_session_id,
-                &params.query,
-                None,
-                limit.saturating_add(1),
-            ) {
-                memory_hits = mem_hits;
-            }
-
-            let (hits, truncated) = memory_signpost::merge_history_hits(history_branch_hits, memory_hits, limit);
-            history_truncated = truncated;
-            all_hits.extend(hits);
-            history_ok = true;
-        } else {
-            errors.push("history 检索失败: 数据库锁获取失败".to_string());
+            Err(err) => errors.push(format!("历史检索失败: {err}")),
         }
     }
 
-    let mut code_ok = !wants_code;
     let mut code_truncated = false;
     let mut resolved_root: Option<String> = None;
     if wants_code {
@@ -595,7 +636,6 @@ pub fn dispatch_search(
                                     "代码命中已按 limit={limit} 被截断。可缩小范围或调整 limit（上限 {MAX_SEARCH_LIMIT}）。"
                                 ));
                             }
-                            code_ok = true;
                         }
                         Err(e) => errors.push(format!("code 检索失败: {}", e)),
                     }
@@ -604,7 +644,7 @@ pub fn dispatch_search(
         }
     }
 
-    let success = history_ok && code_ok;
+    let success = errors.is_empty();
 
     let mut result_payload = json!({
         "query": params.query,
@@ -622,6 +662,16 @@ pub fn dispatch_search(
         result_payload["notes"] = json!(notes);
     }
 
+    let stdout = serde_json::to_string_pretty(&result_payload)
+        .unwrap_or_else(|_| result_payload.to_string());
+    if success {
+        if let Some(verified) = prior_page.and_then(|original| {
+            verified_page(db, session_id, original, &stdout, &all_hits, history_truncated || code_truncated)
+        }) {
+            return verified;
+        }
+    }
+
     // UI 结构化视图：模型拿 pretty JSON（上文 result_payload），前端拿类型化卡片数据。
     // 同一事实两路投影——hits 截断到 12 条、snippet 收敛到 160 字符防卡片膨胀。
     let view = json!({
@@ -629,7 +679,7 @@ pub fn dispatch_search(
         "query": params.query,
         "resolved_root": result_payload.get("resolved_root").cloned().unwrap_or(Value::Null),
         "total_hits": all_hits.len(),
-        "truncated": all_hits.len() > 12,
+        "truncated": code_truncated || history_truncated || all_hits.len() > 12,
         "hits": all_hits.iter().take(12).map(|h| json!({
             "kind": h.kind,
             "path": h.id_or_path,
@@ -640,8 +690,7 @@ pub fn dispatch_search(
     });
 
     DispatchResult { view: Some(view),
-        stdout: serde_json::to_string_pretty(&result_payload)
-            .unwrap_or_else(|_| result_payload.to_string()),
+        stdout,
         stderr: if errors.is_empty() {
             String::new()
         } else {

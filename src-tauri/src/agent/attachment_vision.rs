@@ -25,20 +25,45 @@ pub(crate) struct ImageObservation {
     summary: String,
     error: Option<String>,
     references: Vec<String>,
+    /// 整理失败时，原图仍要随一次成功的主请求发送。与观察是否成功分开记录。
+    #[serde(default)]
+    original: OriginalDelivery,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+enum OriginalDelivery {
+    #[default]
+    Pending,
+    Forwarded,
+    Historical,
+}
+
+impl ImageObservation {
+    fn needs_original(&self) -> bool {
+        self.original == OriginalDelivery::Pending
+            && (self.error.is_some() || self.summary.trim().is_empty())
+    }
+
+    pub(crate) fn for_history(&self) -> Self {
+        let mut inherited = self.clone();
+        if inherited.needs_original() {
+            inherited.original = OriginalDelivery::Historical;
+        }
+        inherited
+    }
+}
+
+pub(crate) fn contains_image(message: &ChatMessage) -> bool {
+    message.content.as_array().is_some_and(|parts| parts.iter().any(|p| p["type"] == "image_url"))
 }
 
 fn source_key(context: &SandwichContext, message: &ChatMessage) -> Option<String> {
-    message
-        .content
-        .as_array()?
-        .iter()
-        .any(|part| part["type"] == "image_url")
-        .then(|| {
-            let mut hash = Sha256::new();
-            hash.update(message.role.as_bytes());
-            hash.update(message.content.to_string().as_bytes());
-            format!("{}:{:x}", context.history_task_id, hash.finalize())
-        })
+    contains_image(message).then(|| {
+        let mut hash = Sha256::new();
+        hash.update(message.role.as_bytes());
+        hash.update(message.content.to_string().as_bytes());
+        format!("{}:{:x}", context.history_task_id, hash.finalize())
+    })
 }
 
 fn observation<'a>(
@@ -50,13 +75,28 @@ fn observation<'a>(
         .get(&source_key(context, message)?)
 }
 
+pub(crate) fn needs_original(context: &SandwichContext, message: &ChatMessage) -> bool {
+    contains_image(message) && observation(context, message).is_none_or(ImageObservation::needs_original)
+}
+
 pub(crate) fn history_requires_vision(context: &SandwichContext) -> bool {
-    context.turns_history.iter().any(|message| {
-        source_key(context, message).is_some()
-            && observation(context, message).map_or(true, |record| {
-                record.error.is_some() || record.summary.trim().is_empty()
-            })
-    })
+    context.turns_history.iter().any(|m| needs_original(context, m))
+}
+
+/// 仅在主决策成功返回后核销。归档、预算预览、请求中断均不得消费原图。
+pub(crate) fn mark_originals_forwarded(context: &mut SandwichContext) -> bool {
+    if !context.image_observations.values().any(ImageObservation::needs_original) {
+        return false;
+    }
+    let mut changed = false;
+    for message in &context.turns_history {
+        let Some(key) = source_key(context, message) else { continue };
+        if let Some(record) = context.image_observations.get_mut(&key).filter(|r| r.needs_original()) {
+            record.original = OriginalDelivery::Forwarded;
+            changed = true;
+        }
+    }
+    changed
 }
 
 pub(crate) fn has_unobserved_images(context: &SandwichContext) -> bool {
@@ -74,13 +114,17 @@ fn observation_note(record: &ImageObservation, source_present: bool) -> String {
         format!(
             "【附件图片观察未完成】{}。{}本次整理不自动反复重发。",
             record.error.as_deref().unwrap_or("未取得观察正文"),
-            if source_present {
-                "原图保留，本次请求仍含图片；"
-            } else {
-                "原始消息已归档；"
+            match record.original {
+                OriginalDelivery::Forwarded => "原图已随此前的决策请求发送。",
+                OriginalDelivery::Historical => "这是上一任务的附件，本次未自动携带原图。",
+                OriginalDelivery::Pending if source_present => "原图保留，本次请求仍含图片。",
+                OriginalDelivery::Pending => "原始消息已归档。",
             }
         )
     };
+    if record.references.is_empty() {
+        return body;
+    }
     format!(
         "{body}\n原图回看副本（可用 view_image）：\n{}",
         record.references.join("\n")
@@ -128,10 +172,9 @@ pub(crate) fn project_messages(
             let Some(parts) = message.content.as_array() else {
                 return message.clone();
             };
-            let successful = record.error.is_none() && !record.summary.trim().is_empty();
             let mut parts: Vec<Value> = parts
                 .iter()
-                .filter(|part| !successful || part["type"] != "image_url")
+                .filter(|part| record.needs_original() || part["type"] != "image_url")
                 .cloned()
                 .collect();
             if first {
@@ -439,6 +482,7 @@ pub(crate) async fn prepare(
         summary,
         error: result.err(),
         references,
+        original: OriginalDelivery::Pending,
     };
     for (key, _) in sources {
         context.image_observations.insert(key, record.clone());

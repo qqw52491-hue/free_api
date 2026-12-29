@@ -727,8 +727,9 @@ pub(super) async fn turn_main<'a, 'b>(
         if instruction.clear_history.unwrap_or(false) {
             println!("🧹 AI 主动触发了历史清理 (clear_history: true)!");
             context.turns_history.clear();
+            context.goal_history_slots.clear();
             context.receipt_refs = Default::default();
-            context.dehydration_rearm_tokens = 0;
+            context.carry_memories = true;
         }
         if let Some(note) = crate::agent::stage_review::reminder(
             &checkpoint, state.inner(), &context, &instruction, &model_routing,
@@ -736,11 +737,6 @@ pub(super) async fn turn_main<'a, 'b>(
         ) {
             context.add_host_feedback(&note);
         }
-
-        // --- 核心增强：Token 优化与冷存储检索 ---
-        // AI 在本轮请求 "require_memory: true" 或触发了清空历史，下一轮组装消息时就会塞入全部 Fact 内容
-        context.carry_memories = instruction.require_memory.unwrap_or(false)
-            || instruction.clear_history.unwrap_or(false);
 
         // --- 预加载下一轮工具说明书 ---
         let next_tool = instruction

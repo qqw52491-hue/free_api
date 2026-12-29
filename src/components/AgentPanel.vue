@@ -240,7 +240,6 @@
                     :plan-mode="session.planMode.value"
                     @update:draft="composerDraft = $event"
                     @update:model-routing="session.updateModelRouting"
-                    @update:budget-mode="session.updateBudgetMode($event)"
                     @update:auto-pilot="session.setAutoPilot($event)"
                     @update:plan-mode="session.setPlanMode($event)"
                     @open-settings="openSettings"

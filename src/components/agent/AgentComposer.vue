@@ -931,54 +931,37 @@
                         </Teleport>
                     </div>
                     
-                    <!-- 🚀 上下文压缩模式胶囊 (左下角与模型并排) -->
-                    <div class="budget-mode-picker" ref="budgetPickerRef">
+                    <!-- 状态卡只调整随请求携带的任务信息，历史归档由宿主统一处理。 -->
+                    <div class="state-card-picker" ref="cardPickerRef">
                         <button
-                            class="budget-chip"
+                            class="state-card-chip"
                             type="button"
-                            :class="{ active: budgetMenuOpen }"
+                            :class="{ active: cardMenuOpen }"
                             :disabled="isRunning"
-                            :title="currentBudgetTooltip"
-                            @click="toggleBudgetMenu"
+                            :title="`状态卡 · ${currentCardLevel.label}，${currentCardLevel.description}`"
+                            :aria-label="`状态卡 · ${currentCardLevel.label}`"
+                            :aria-expanded="cardMenuOpen"
+                            @click="toggleCardMenu"
                         >
-                                                        <span class="budget-label">{{ currentBudgetLabel }}</span>
+                            <span>状态卡<span class="state-card-level"> · {{ currentCardLevel.label }}</span></span>
                             <svg viewBox="0 0 24 24" class="chevron-icon"><path d="m7 14 5-5 5 5"/></svg>
                         </button>
 
                         <Teleport to="body">
                             <div
-                                v-if="budgetMenuOpen"
-                                class="budget-dropdown-menu is-teleported"
-                                :class="`placement-${budgetPlacement}`"
-                                :style="budgetFixedStyle"
+                                v-if="cardMenuOpen"
+                                class="state-card-dropdown-menu is-teleported"
+                                :class="`placement-${cardPlacement}`"
+                                :style="cardFixedStyle"
                                 @click.stop
                             >
-                                <div class="budget-menu-header">上下文与压缩策略</div>
-                                <button
-                                    v-for="opt in budgetModes"
-                                    :key="opt.id"
-                                    type="button"
-                                    class="budget-menu-item"
-                                    :class="{ selected: opt.id === (modelRouting.context_budget_mode || 'deep_coding') }"
-                                    @click="selectBudgetMode(opt.id)"
-                                >
-                                    <span class="opt-icon">{{ opt.icon }}</span>
-                                    <div class="opt-text">
-                                        <div class="opt-title">
-                                            <strong>{{ opt.description }}</strong>
-                                            <span class="opt-tag">{{ opt.tag }}</span>
-                                        </div>
-                                        <small class="opt-sub">{{ opt.tooltip }}</small>
-                                    </div>
-                                    <svg v-if="opt.id === (modelRouting.context_budget_mode || 'deep_coding')" class="check-icon" viewBox="0 0 24 24"><path d="M20 6 9 17l-5-5"/></svg>
-                                </button>
-                                <div class="budget-menu-header" style="margin-top:6px;border-top:1px solid var(--border-color,rgba(128,128,128,.2));padding-top:6px;">状态卡携带量</div>
+                                <div class="state-card-menu-header">状态卡携带量</div>
                                 <button
                                     v-for="opt in cardLevels"
                                     :key="opt.id"
                                     type="button"
-                                    class="budget-menu-item"
-                                    :class="{ selected: opt.id === (modelRouting.state_card_level || DEFAULT_STATE_CARD_LEVEL) }"
+                                    class="state-card-menu-item"
+                                    :class="{ selected: opt.id === currentCardLevel.id }"
                                     @click="selectCardLevel(opt.id)"
                                 >
                                     <div class="opt-text">
@@ -987,7 +970,7 @@
                                         </div>
                                         <small class="opt-sub">{{ opt.description }}</small>
                                     </div>
-                                    <svg v-if="opt.id === (modelRouting.state_card_level || DEFAULT_STATE_CARD_LEVEL)" class="check-icon" viewBox="0 0 24 24"><path d="M20 6 9 17l-5-5"/></svg>
+                                    <svg v-if="opt.id === currentCardLevel.id" class="check-icon" viewBox="0 0 24 24"><path d="M20 6 9 17l-5-5"/></svg>
                                 </button>
                             </div>
                         </Teleport>
@@ -1220,13 +1203,11 @@ import ModelSelectDropdown from "../common/ModelSelectDropdown.vue";
 import AttachmentCard from "./AttachmentCard.vue";
 import AttachmentPreviewModal from "./AttachmentPreviewModal.vue";
 import {
-    CONTEXT_BUDGET_MODES,
     DEFAULT_STATE_CARD_LEVEL,
     STATE_CARD_LEVELS,
     type AgentHumanForm,
     type AgentModelOption,
     type AgentSessionTelemetry,
-    type ContextBudgetMode,
     type ModelRouting,
     type PlanExecutionMode,
     type ReasoningEffort,
@@ -1265,7 +1246,6 @@ const props = defineProps<{
 const emit = defineEmits<{
     "update:draft": [value: string];
     "update:model-routing": [routing: ModelRouting];
-    "update:budget-mode": [mode: ContextBudgetMode];
     "update:autoPilot": [value: boolean];
     "update:planMode": [mode: PlanExecutionMode];
     submit: [payload?: { text: string; attachments: ParsedAttachment[]; mode?: "interrupt" | "queue" | "new"; taskStartMode?: "resume" | "new"; humanWaitKey?: string | null; onRejected?: () => void }];
@@ -1765,8 +1745,8 @@ function updateSnippet(item: ParsedAttachment, newText: string) {
 const modelPickerRef = ref<HTMLElement | null>(null);
 const modelMenuOpen = ref(false);
 const activeRoutingTab = ref<"brain" | "writer" | "reviewer" | "scout">("brain");
-const budgetPickerRef = ref<HTMLElement | null>(null);
-const budgetMenuOpen = ref(false);
+const cardPickerRef = ref<HTMLElement | null>(null);
+const cardMenuOpen = ref(false);
 const planPickerRef = ref<HTMLElement | null>(null);
 const planMenuOpen = ref(false);
 const planPlacement = ref<"top" | "bottom">("top");
@@ -2031,14 +2011,11 @@ function setConcurrencyMode(mode: "adaptive" | "committee") {
     });
 }
 
-const budgetModes = CONTEXT_BUDGET_MODES;
 const cardLevels = STATE_CARD_LEVELS;
-const currentBudgetModeObj = computed(() => {
-    const mode = props.modelRouting?.context_budget_mode || "deep_coding";
-    return budgetModes.find((item) => item.id === mode) || budgetModes[0];
-});
-const currentBudgetLabel = computed(() => currentBudgetModeObj.value.label);
-const currentBudgetTooltip = computed(() => currentBudgetModeObj.value.tooltip);
+const currentCardLevel = computed(() =>
+    cardLevels.find(item => item.id === props.modelRouting?.state_card_level)
+    ?? cardLevels.find(item => item.id === DEFAULT_STATE_CARD_LEVEL)!
+);
 
 const popoverPlacement = ref<"top" | "bottom">("top");
 const popoverCoords = ref<{ top: number; left: number; width: number; maxHeight: number }>({
@@ -2048,8 +2025,8 @@ const popoverCoords = ref<{ top: number; left: number; width: number; maxHeight:
     maxHeight: 480,
 });
 
-const budgetPlacement = ref<"top" | "bottom">("top");
-const budgetCoords = ref<{ top: number; left: number; width: number; maxHeight: number }>({
+const cardPlacement = ref<"top" | "bottom">("top");
+const cardCoords = ref<{ top: number; left: number; width: number; maxHeight: number }>({
     top: 0,
     left: 0,
     width: 260,
@@ -2120,7 +2097,7 @@ const popoverFixedStyle = computed(() => {
     };
 });
 
-function calculateBudgetPosition(triggerEl: HTMLElement | null) {
+function calculateCardPosition(triggerEl: HTMLElement | null) {
     if (!triggerEl) return;
     const rect = triggerEl.getBoundingClientRect();
     const spaceAbove = rect.top;
@@ -2147,27 +2124,27 @@ function calculateBudgetPosition(triggerEl: HTMLElement | null) {
         maxHeight = Math.max(200, Math.min(420, spaceAbove - 20));
     }
 
-    budgetPlacement.value = placement;
-    budgetCoords.value = { top, left, width: targetWidth, maxHeight };
+    cardPlacement.value = placement;
+    cardCoords.value = { top, left, width: targetWidth, maxHeight };
 }
 
-const budgetFixedStyle = computed(() => {
-    if (budgetPlacement.value === "top") {
+const cardFixedStyle = computed(() => {
+    if (cardPlacement.value === "top") {
         return {
             position: "fixed" as const,
-            bottom: `${Math.max(10, window.innerHeight - budgetCoords.value.top)}px`,
-            left: `${budgetCoords.value.left}px`,
-            width: `${budgetCoords.value.width}px`,
-            maxHeight: `${budgetCoords.value.maxHeight}px`,
+            bottom: `${Math.max(10, window.innerHeight - cardCoords.value.top)}px`,
+            left: `${cardCoords.value.left}px`,
+            width: `${cardCoords.value.width}px`,
+            maxHeight: `${cardCoords.value.maxHeight}px`,
             zIndex: 99999,
         };
     }
     return {
         position: "fixed" as const,
-        top: `${budgetCoords.value.top}px`,
-        left: `${budgetCoords.value.left}px`,
-        width: `${budgetCoords.value.width}px`,
-        maxHeight: `${budgetCoords.value.maxHeight}px`,
+        top: `${cardCoords.value.top}px`,
+        left: `${cardCoords.value.left}px`,
+        width: `${cardCoords.value.width}px`,
+        maxHeight: `${cardCoords.value.maxHeight}px`,
         zIndex: 99999,
     };
 });
@@ -2230,7 +2207,7 @@ function toggleModelMenu() {
         emit("refresh-models");
         void loadAllRoleCards();
         calculatePopoverPosition(modelPickerRef.value);
-        budgetMenuOpen.value = false;
+        cardMenuOpen.value = false;
         planMenuOpen.value = false;
         modelMenuOpen.value = true;
     } else {
@@ -2244,22 +2221,22 @@ function handleComposerClick(e: MouseEvent) {
         target &&
         !target.closest("button") &&
         !target.closest(".model-routing-popover") &&
-        !target.closest(".budget-dropdown-menu") &&
+        !target.closest(".state-card-dropdown-menu") &&
         !target.closest(".plan-dropdown-menu")
     ) {
         textareaRef.value?.focus();
     }
 }
 
-function toggleBudgetMenu() {
+function toggleCardMenu() {
     if (props.isRunning) return;
-    if (!budgetMenuOpen.value) {
-        calculateBudgetPosition(budgetPickerRef.value);
+    if (!cardMenuOpen.value) {
+        calculateCardPosition(cardPickerRef.value);
         modelMenuOpen.value = false;
         planMenuOpen.value = false;
-        budgetMenuOpen.value = true;
+        cardMenuOpen.value = true;
     } else {
-        budgetMenuOpen.value = false;
+        cardMenuOpen.value = false;
     }
 }
 
@@ -2268,7 +2245,7 @@ function togglePlanMenu() {
     if (!planMenuOpen.value) {
         calculatePlanPosition(planPickerRef.value);
         modelMenuOpen.value = false;
-        budgetMenuOpen.value = false;
+        cardMenuOpen.value = false;
         planMenuOpen.value = true;
     } else {
         planMenuOpen.value = false;
@@ -2315,21 +2292,12 @@ function syncAllToPro() {
     });
 }
 
-function selectBudgetMode(mode: ContextBudgetMode) {
-    emit("update:budget-mode", mode);
-    emit("update:model-routing", {
-        ...props.modelRouting,
-        context_budget_mode: mode,
-    });
-    budgetMenuOpen.value = false;
-}
-
 function selectCardLevel(level: StateCardLevel) {
     emit("update:model-routing", {
         ...props.modelRouting,
         state_card_level: level,
     });
-    budgetMenuOpen.value = false;
+    cardMenuOpen.value = false;
 }
 
 function handleClickOutside(e: MouseEvent) {
@@ -2341,8 +2309,8 @@ function handleClickOutside(e: MouseEvent) {
     if (target instanceof Element && (target.closest('.model-dropdown-popover') || target.closest('.is-teleported'))) {
         return;
     }
-    if (budgetPickerRef.value && !budgetPickerRef.value.contains(target)) {
-        budgetMenuOpen.value = false;
+    if (cardPickerRef.value && !cardPickerRef.value.contains(target)) {
+        cardMenuOpen.value = false;
     }
     if (modelPickerRef.value && !modelPickerRef.value.contains(target)) {
         modelMenuOpen.value = false;
@@ -2359,14 +2327,14 @@ function handleKeyDown(e: KeyboardEvent) {
             resumeReviewMenuRef.value?.querySelector("button")?.focus();
         }
         if (modelMenuOpen.value) modelMenuOpen.value = false;
-        if (budgetMenuOpen.value) budgetMenuOpen.value = false;
+        if (cardMenuOpen.value) cardMenuOpen.value = false;
         if (planMenuOpen.value) planMenuOpen.value = false;
     }
 }
 
 function handleScrollOrResize() {
     if (modelMenuOpen.value) calculatePopoverPosition(modelPickerRef.value);
-    if (budgetMenuOpen.value) calculateBudgetPosition(budgetPickerRef.value);
+    if (cardMenuOpen.value) calculateCardPosition(cardPickerRef.value);
     if (planMenuOpen.value) calculatePlanPosition(planPickerRef.value);
 }
 

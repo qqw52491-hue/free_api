@@ -1,6 +1,5 @@
 import { effectScope, ref, watch } from "vue";
 import {
-    CONTEXT_BUDGET_MODES,
     DEFAULT_STATE_CARD_LEVEL,
     STATE_CARD_LEVELS,
     type AgentModelOption,
@@ -24,7 +23,6 @@ function loadPreferences(): ModelRouting {
         pro_reasoning_effort: "auto",
         flash_reasoning_effort: "auto",
         vision_reasoning_effort: "auto",
-        context_budget_mode: "deep_coding",
         state_card_level: DEFAULT_STATE_CARD_LEVEL,
         routing_mode: "rules",
         role_models: {},
@@ -43,7 +41,6 @@ function loadPreferences(): ModelRouting {
             pro_reasoning_effort: migrateEffort(stored.pro_reasoning_effort, sharedEffort, legacy),
             flash_reasoning_effort: migrateEffort(stored.flash_reasoning_effort, sharedEffort, legacy),
             vision_reasoning_effort: migrateEffort(stored.vision_reasoning_effort, sharedEffort, legacy),
-            context_budget_mode: CONTEXT_BUDGET_MODES.find(mode => mode.id === stored.context_budget_mode)?.id ?? defaults.context_budget_mode,
             state_card_level: STATE_CARD_LEVELS.find(level => level.id === stored.state_card_level)?.id ?? defaults.state_card_level,
             routing_mode: stored.routing_mode === "scored" ? "scored" : "rules",
             role_models: stored.role_models && typeof stored.role_models === "object" && !Array.isArray(stored.role_models)

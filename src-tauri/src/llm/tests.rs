@@ -121,6 +121,27 @@
     }
 
     #[test]
+    fn summary_keeps_vendor_fields_but_has_its_own_non_streaming_limit() {
+        let mut cfg = with_capabilities(r#"{
+            "max_tokens_field":"max_output_tokens",
+            "base":{"max_tokens":16384,"thinking":{"type":"enabled","budget_tokens":12000}},
+            "remove_fields":["temperature"]
+        }"#);
+        let body = cfg.summary_request(&[], 750);
+        assert_eq!(body["max_output_tokens"], 750);
+        assert_eq!(body["stream"], false);
+        for key in ["max_tokens", "temperature", "response_format", "stream_options", "thinking"] {
+            assert!(body.get(key).is_none(), "{key}");
+        }
+        assert_eq!(cfg.agent_request(&[], "auto").0["max_output_tokens"], 16384);
+        cfg.provider_capabilities = "{}".into();
+        cfg.is_ollama = true;
+        let local = cfg.summary_request(&[], 128);
+        assert_eq!(local["options"]["num_predict"], 128);
+        assert_eq!(local["max_tokens"], 128);
+    }
+
+    #[test]
     fn configured_profile_maps_effort_and_removes_sampling_when_enabled() {
         let profile = r#"{
             "thinking": {

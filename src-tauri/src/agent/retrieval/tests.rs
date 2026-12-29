@@ -1,3 +1,5 @@
+mod history;
+
     use super::*;
     use rusqlite::Connection;
     use std::sync::{Arc, Mutex};
@@ -453,7 +455,8 @@
     fn test_indexed_dedup_hit_and_incremental_sync() {
         let conn = setup_index_db();
         let session = "sess-idx-dedup";
-        seed_trace(&conn, session, "run-i1");
+        seed_trace(&conn, session, session);
+        index_step_fts(&conn, "trace-i1", session, 0, "shell", "run", "succeeded", "数据库连接池").unwrap();
         let db = crate::db::DbState(Arc::new(Mutex::new(conn)));
 
         // 第一次派发：行表无任何步 → 正常检索路径（索引同步成功但无命中）
@@ -461,25 +464,12 @@
         let first = dispatch_search(&db, session, &params, None);
         assert_eq!(first.route, "retrieval", "无历史步时应正常检索而非命中缓存");
 
-        // 落一步"同参成功检索"行 → 第二次派发应经增量索引命中去重锚点
-        {
-            let conn = db.0.lock().unwrap();
-            insert_run_step(
-                &conn,
-                "run-i1",
-                0,
-                &json!({
-                    "id": 1, "action": "search", "status": "succeeded",
-                    "params": params,
-                    "output": "{\"query\":\"数据库连接池\",\"total_hits\":3,\"hits\":[]}",
-                    "output_id": "out-dedup-1"
-                }),
-            );
-        }
+        // 只有本会话可回查且实时查询内容一致的完整回执才可折叠。
+        let id = history::record(&db, session, 1, &params, &first, false);
         let second = dispatch_search(&db, session, &params, None);
-        assert_eq!(second.route, "retrieval-cache", "同参重搜应命中增量索引去重");
-        assert!(second.stdout.contains("检索去重"));
-        assert!(second.stdout.contains("out-dedup-1"), "锚点应携带 output_id 句柄");
+        assert_eq!(second.route, "retrieval-verified");
+        assert!(second.stdout.contains("已重新检索"));
+        assert!(second.stdout.contains(&id), "锚点应携带 output_id 句柄");
     }
 
     #[test]
@@ -487,7 +477,8 @@
         let conn = setup_index_db();
         let session = "sess-idx-inval";
         seed_trace(&conn, session, "run-i2");
-        let params = json!({"query": "配置项", "kinds": ["history"]});
+        let (_dir, file) = seed_search_file("idx-edit", "indexed.rs");
+        let params = json!({"query": "配置项", "kinds": ["code"],"path":file});
         insert_run_step(
             &conn,
             "run-i2",
@@ -517,7 +508,7 @@
     #[test]
     fn test_indexed_dedup_binds_to_latest_run_by_started_at() {
         let conn = setup_index_db();
-        let session = "sess-idx-latest-run";
+        let session = "run-aaa-new";
         // 旧 run：已完成，id 字典序更大；新 run：进行中，id 字典序更小
         conn.execute(
             "INSERT INTO agent_run_traces (id, session_id, goal, status, steps_json, started_at, updated_at)
@@ -533,24 +524,16 @@
         .unwrap();
         let params = json!({"query": "去重锚点", "kinds": ["history"]});
         // 同参检索步落在进行中的新 run 里：绑错到旧 run 时索引内无此步，去重必失
-        insert_run_step(
-            &conn,
-            "run-aaa-new",
-            0,
-            &json!({
-                "id": 1, "action": "search", "status": "succeeded",
-                "params": params,
-                "output": "{\"total_hits\":1}", "output_id": "o-latest"
-            }),
-        );
         let db = crate::db::DbState(Arc::new(Mutex::new(conn)));
+        let first = dispatch_search(&db, session, &params, None);
+        let id = history::record(&db, session, 1, &params, &first, false);
         let result = dispatch_search(&db, session, &params, None);
         assert_eq!(
-            result.route, "retrieval-cache",
+            result.route, "retrieval-verified",
             "索引须绑定 started_at 最新的 run 而非字典序最大的 run，实际: {}",
             result.stdout
         );
-        assert!(result.stdout.contains("o-latest"));
+        assert!(result.stdout.contains(&id));
     }
 
     #[test]
@@ -581,25 +564,21 @@
         // 语义对齐 find_cached_search：空输出的同参匹配不覆盖更早的非空命中
         let conn = setup_index_db();
         let session = "sess-idx-emptyout";
-        seed_trace(&conn, session, "run-i4");
+        seed_trace(&conn, session, session);
+        index_step_fts(&conn, "nonempty", session, 1, "shell", "run", "succeeded", "重试策略").unwrap();
         let params = json!({"query": "重试策略", "kinds": ["history"]});
+        let db = crate::db::DbState(Arc::new(Mutex::new(conn)));
+        let first = dispatch_search(&db, session, &params, None);
+        history::record(&db, session, 7, &params, &first, false);
         insert_run_step(
-            &conn,
-            "run-i4",
-            0,
-            &json!({"id": 7, "action": "search", "status": "succeeded",
-                    "params": params, "output": "{\"total_hits\":2}", "output_id": "o7"}),
-        );
-        insert_run_step(
-            &conn,
-            "run-i4",
-            1,
+            &db.0.lock().unwrap(),
+            session,
+            7,
             &json!({"id": 8, "action": "search", "status": "succeeded",
                     "params": params, "output": ""}),
         );
-        let db = crate::db::DbState(Arc::new(Mutex::new(conn)));
         let result = dispatch_search(&db, session, &params, None);
-        assert_eq!(result.route, "retrieval-cache");
+        assert_eq!(result.route, "retrieval-verified");
         assert!(result.stdout.contains("第 7 步"), "应锚定更早的非空命中: {}", result.stdout);
     }
 

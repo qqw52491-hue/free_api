@@ -17,9 +17,11 @@ pub(crate) struct PartialRouting {
     pub(crate) pro: Option<String>,
     pub(crate) flash: Option<String>,
     pub vision: Option<String>,
-    /// 上下文压缩策略：deep_coding（长程）| cost_saving（省流）| ultra_fast（极速）
-    pub(crate) context_budget_mode: Option<String>,
-    /// 状态卡携带量覆盖："auto"/缺省=跟随预算模式 | "off"/"minimal"/"full"
+    // 旧手机端提交用序列化后的整个请求计算重试指纹，须保留原键名、位置和空值。
+    // 此字段不再进入执行路由。
+    #[serde(rename = "context_budget_mode")]
+    legacy_context_budget_mode: Option<String>,
+    /// 状态卡携带量，auto 或缺省使用精简卡。
     pub(crate) state_card_level: Option<String>,
     /// 路由模式：rules | scored
     pub(crate) routing_mode: Option<String>,
@@ -355,11 +357,7 @@ pub(super) fn channel_task_routing(
         if let Some(vision) = overrides.vision.clone() {
             routing.vision = vision;
         }
-        if let Some(mode) = overrides.context_budget_mode.clone() {
-            routing.context_budget_mode = mode;
-        }
         if let Some(level) = overrides.state_card_level.clone() {
-            // "auto" 归一化为空串 = 跟随预算模式档位
             routing.state_card_level =
                 if level == "auto" { String::new() } else { level };
         }

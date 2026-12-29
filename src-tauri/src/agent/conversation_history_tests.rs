@@ -495,6 +495,82 @@ fn changed_goal_is_labeled_once_without_rewriting_the_starting_prefix() {
 }
 
 #[test]
+fn archive_promotes_long_opening_once_across_checkpoint_and_budget_change() {
+    let db = db();
+    let system = "s".repeat(8400);
+    begin_turn(&db, "s", "m", "早上好").unwrap();
+    let mut prior = enter(&db, None, "早上好");
+    prior.system_prompt = system.clone();
+    for i in 0..20 {
+        prior.turns_history.push(ChatMessage {
+            role: "assistant".into(), content: json!(format!("第{i}步 {}", "x".repeat(2000))),
+        });
+    }
+    let cp = checkpoint(&prior);
+    let goal = format!("这次只要列表{}", "很长的内容".repeat(2550));
+    let current = begin_turn_for_run(&db, "s", "m", &goal, "r2").unwrap();
+    let mut incoming = history_for_entry(&db, "s", Some(&cp)).unwrap();
+    incoming.mark_new_goal(&current);
+    let mut next = SandwichContext::new(system.clone(), goal.clone());
+    next.turns_history = incoming.messages;
+    next.conversation_cursor = incoming.cursor;
+    cp.data.inherit_filling_into(&mut next);
+    assert_eq!(next.user_goal, "早上好");
+    assert_eq!(json!(next.assemble_messages()).to_string().matches(&goal).count(), 1);
+
+    // 恢复后才触发归档，保持原消息 ID，并用更新后的前缀核算预算。
+    let mut resumed = SandwichContext::new(system.clone(), goal.clone());
+    resumed.route_limits = vec![(32_000, 8192)];
+    checkpoint(&next).restore_context(&mut resumed);
+    assert_eq!(resumed.user_goal, goal);
+    assert!(resumed.history_estimated_tokens() <= resumed.current_budget().max_allowed_history_tokens);
+    let mut again = SandwichContext::new(system, goal.clone());
+    again.route_limits = resumed.route_limits.clone();
+    checkpoint(&resumed).restore_context(&mut again);
+    let prompt = json!(again.assemble_messages()).to_string();
+    assert_eq!(prompt.matches(&goal).count(), 1);
+    assert!(!prompt.contains("顶部【任务目标】为历史起点"));
+    assert_eq!(again.conversation_cursor, Some(current));
+    assert!(history_for_entry(&db, "s", Some(&checkpoint(&again))).unwrap().messages.is_empty());
+
+    // A short live correction must not copy the promoted long goal back into the tail.
+    append_human_intervention(&db, "s", "列表按时间倒排").unwrap();
+    assert_eq!(import_live_messages(&db, "s", &mut again).unwrap(), 1);
+    let corrected = json!(again.assemble_messages()).to_string();
+    assert_eq!(corrected.matches(&goal).count(), 1);
+    assert_eq!(corrected.matches("列表按时间倒排").count(), 1);
+    assert!(again.current_budget().tail_state_tokens < 2000);
+    let mut missing = again.clone();
+    missing.turns_history.clear();
+    assert!(json!(missing.assemble_messages()).to_string().contains("列表按时间倒排"));
+}
+
+#[test]
+fn archive_folds_only_recorded_live_goal_events() {
+    let db = db();
+    begin_turn(&db, "s", "m", "原始目标").unwrap();
+    let mut ctx = enter(&db, None, "原始目标");
+    for _ in 0..60 {
+        ctx.turns_history.push(ChatMessage { role:"assistant".into(), content:json!("x".repeat(1600)) });
+    }
+    // 同文的历史发言是独立事实，不应被按正文内容移除。
+    ctx.turns_history.push(ChatMessage { role:"user".into(), content:json!("蓝色") });
+    append_human_intervention(&db, "s", "蓝色").unwrap();
+    append_human_intervention(&db, "s", "保留导出").unwrap();
+    assert_eq!(import_live_messages(&db, "s", &mut ctx).unwrap(), 2);
+    let visible = json!(ctx.assemble_messages()).to_string();
+    assert_eq!(visible.matches("蓝色").count(), 2);
+    assert_eq!(visible.matches("保留导出").count(), 1);
+    ctx.route_limits = vec![(32_000, 8192)];
+    ctx.maybe_compact_history();
+    assert!(ctx.user_goal.ends_with("保留导出"));
+    assert_eq!(exact_count(&ctx, "蓝色"), 1);
+    assert_eq!(exact_count(&ctx, "保留导出"), 0);
+    assert_eq!(json!(ctx.assemble_messages()).to_string().matches("保留导出").count(), 1);
+    assert!(ctx.goal_history_slots.is_empty());
+}
+
+#[test]
 fn unchanged_stage_notice_survives_resume_and_reappears_after_compaction() {
     let mut ctx = SandwichContext::new("sys".into(), "goal".into());
     let mut settings = crate::agent::stage_settings::StageSettings::default();

@@ -4,8 +4,12 @@
             <button v-if="hasBody" class="view-chevron" :class="{ open: effectiveExpanded }" @click.stop="toggle" title="展开/收起">
                 <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3"><polyline points="6 9 12 15 18 9"></polyline></svg>
             </button>
-            <span class="tool-view-badge cache">去重锚点</span>
-            <span class="tool-view-query">复用第 {{ view.step_id }} 步结果 · {{ view.total_hits }} 条命中</span>
+            <span class="tool-view-badge cache">{{ view.rechecked ? "已重新检索" : "去重锚点" }}</span>
+            <span class="tool-view-query">
+                <template v-if="view.rechecked">同第 {{ view.step_id }} 步</template>
+                <template v-else>复用第 {{ view.step_id }} 步结果</template>
+            </span>
+            <em class="tool-view-count">{{ view.total_hits }} 条命中<template v-if="view.has_more">（已截断）</template></em>
         </div>
         <div v-show="effectiveExpanded" class="view-body">
             <ul class="tool-view-hits">

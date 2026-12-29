@@ -3,7 +3,7 @@
 pub(crate) fn section(title: &str, body: &str, budget: usize, tail: bool) -> String {
     let header = format!("【{title}】\n");
     let notice = if tail {
-        "\n[前段截断；完整内容用 git_diff 回查]\n"
+        "\n[前段截断。git_diff(offset=0,limit=6000) 可按 next_offset 和 diff_hash 续读，现状用 read_file(path,start_line) 核对]\n"
     } else {
         "\n[本节有省略；完整内容请按证据目录/原文入口回查]\n"
     };

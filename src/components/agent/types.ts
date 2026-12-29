@@ -178,6 +178,8 @@ export interface SearchCacheToolView {
     output_id?: string | null;
     total_hits: number;
     top_paths: string[];
+    rechecked?: boolean;
+    has_more?: boolean;
 }
 
 export interface ReadToolView {
@@ -344,44 +346,6 @@ export const AGENT_TASK_PRESETS = [
     { label: "系统信息", goal: "获取系统版本、主机名、当前用户名和 IP 地址。" },
 ] as const;
 
-export type ContextBudgetMode = "deep_coding" | "cost_saving" | "ultra_fast";
-
-export interface ContextBudgetModeOption {
-    id: ContextBudgetMode;
-    label: string;
-    icon: string;
-    tag: string;
-    description: string;
-    tooltip: string;
-}
-
-export const CONTEXT_BUDGET_MODES: ContextBudgetModeOption[] = [
-    {
-        id: "deep_coding",
-        label: "长程",
-        icon: "🚀",
-        tag: "历史上限 300K",
-        description: "长程沉浸 (推荐)",
-        tooltip: "历史预算为窗口的 75%，最高 300K。达到预算上限的 85% 时归档（最高档约为 255K），满额配置下归档目标约 35K，优先保留最近约 20K 原文，其余用于摘要和回执索引。系统提示词和状态卡另计，小窗口按比例缩放。",
-    },
-    {
-        id: "cost_saving",
-        label: "省流",
-        icon: "💰",
-        tag: "50% 窗口",
-        description: "省流均衡",
-        tooltip: "💰 省流均衡模式：50% 窗口 / 75% 触发 / 35% 回落，默认使用精简状态卡",
-    },
-    {
-        id: "ultra_fast",
-        label: "极速",
-        icon: "🏎️",
-        tag: "35% 窗口",
-        description: "极致响应",
-        tooltip: "🏎️ 极致响应模式：35% 窗口 / 65% 触发 / 25% 回落，默认使用精简状态卡",
-    },
-];
-
 export type ReasoningEffort = "auto" | "off" | "low" | "medium" | "high";
 
 export type RoutingMode = "rules" | "scored";
@@ -398,7 +362,7 @@ export interface StateCardLevelOption {
 }
 
 export const STATE_CARD_LEVELS: StateCardLevelOption[] = [
-    { id: "auto", label: "跟随模式", description: "跟随压缩策略，当前三种模式均使用精简卡" },
+    { id: "auto", label: "自动", description: "使用系统默认状态卡，当前为精简" },
     { id: "off", label: "极简", description: "保留目标变更、路径边界、契约、验证和审批等必要信息" },
     { id: "minimal", label: "精简", description: "默认档位，另含当前计划、目标块、定位线索和待办" },
     { id: "full", label: "全量", description: "适合需要更多提示的模型，增加失败记录、台账、记忆和资源" },
@@ -414,8 +378,7 @@ export interface ModelRouting {
     pro_reasoning_effort: ReasoningEffort;
     flash_reasoning_effort: ReasoningEffort;
     vision_reasoning_effort: ReasoningEffort;
-    context_budget_mode: ContextBudgetMode;
-    /** 状态卡携带量覆盖：undefined/"auto" = 跟随预算模式；off/minimal/full = 显式档位 */
+    /** 状态卡独立设置，缺省或 auto 使用精简卡。 */
     state_card_level?: StateCardLevel;
     /** 路由模式：rules = 规则分流（默认）；scored = 难度打分制 */
     routing_mode: RoutingMode;

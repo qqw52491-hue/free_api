@@ -398,41 +398,17 @@ fn read_tool(
                     .and_then(|cp| cp.task_started_at),
             )
             .ok_or("未取得父任务时间边界，无法核对证据范围。")?;
-        if params.get("run_id").is_some_and(|v|v.as_str().is_none_or(|s|s.trim().is_empty())) {
-            return Err("run_id 必须是非空字符串；未读取回执。".into());
-        }
-        let evidence_session = if let Some(run) = params["run_id"].as_str() {
-            crate::agent::reviewer_gatekeeper::review_run_session(db, &parent, run)?
-        } else { program.parent_session.clone() };
-        return match name {
-            "read_step_output" => crate::agent::reviewer_gatekeeper::read_review_step_output(
-                db,
-                &evidence_session,
-                &params,
-                since,
-            ),
-            "search_step_output" => {
-                crate::agent::reviewer_gatekeeper::search_review_step_output(
-                    db,
-                    &evidence_session,
-                    &params,
-                    since,
-                )
-            }
-            _ => crate::agent::reviewer_gatekeeper::read_registered_evidence(
-                db,
-                &evidence_session,
-                name,
-                &params,
-                &program.workspace,
-                since,
-            ),
-        };
+        return crate::agent::reviewer_gatekeeper::review_evidence_tool(
+            db, Some(&parent), &program.parent_session, &program.workspace, name, &params, since,
+        );
     }
     if name == "git_diff" {
         if let Some(baseline) = crate::agent::reviewer_gatekeeper::GitBaseline::git_for_session(
             &program.parent_session,
         ) {
+            if let Some(page) = baseline.git_diff_page(&program.workspace, &params)? {
+                return Ok(page);
+            }
             return Ok(baseline
                 .collect_git_diff(&program.workspace)
                 .map(|(diff, _)| diff)

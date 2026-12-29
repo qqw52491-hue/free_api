@@ -1038,3 +1038,40 @@ async fn reviewer_replays_only_authorized_mcp_receipts_with_original_time() {
         images.clear();
     }
 }
+
+#[tokio::test]
+async fn reviewer_can_request_late_git_diff_pages_through_the_tool_adapter() {
+    use crate::agent::reviewer_gatekeeper::GitBaseline;
+    let f = Fixture::new();
+    let mut program = f.program.clone();
+    program.parent_session = format!("stage-page-{}", f.id);
+    program.workspace = f.root.join("project");
+    let dir = &program.workspace;
+    std::fs::create_dir_all(dir).unwrap();
+    std::fs::write(dir.join("main.rs"), "initial\n").unwrap();
+    for args in [
+        vec!["init", "-q"],
+        vec!["add", "--", "main.rs"],
+        vec![
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "user.email=t@t",
+            "-c",
+            "user.name=test",
+            "commit",
+            "-qm",
+            "init",
+        ],
+    ] {
+        assert!(std::process::Command::new("git").args(args).current_dir(dir).status().unwrap().success());
+    }
+    GitBaseline::capture(dir).register_for_session(&program.parent_session);
+    std::fs::write(dir.join("main.rs"), format!("{}\nAFTER_THE_CAP\n", "改".repeat(25500))).unwrap();
+    let instruction =
+        serde_json::from_value(json!({"tool":"git_diff","params":{"offset":25000,"limit":1000}})).unwrap();
+    let (_tx, mut stop) = watch::channel(0);
+    let result = tool(&f.db, &f.id, &program, &instruction, &mut stop).await;
+    assert!(result.success, "{}", result.stderr);
+    assert!(result.stdout.contains("AFTER_THE_CAP") && result.stdout.contains("next_offset"));
+}

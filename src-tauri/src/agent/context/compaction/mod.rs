@@ -34,7 +34,6 @@ fn summary_messages(
     mut msgs: Vec<ChatMessage>,
     user_goal: &str,
     history_messages: &[ChatMessage],
-    detailed: bool,
 ) -> Vec<ChatMessage> {
     // 复刻 M1/历史首条去重：首条历史 == user_goal 时跳过（同 assemble_messages）
     let history_slice = if let Some(first) = history_messages.first() {
@@ -49,17 +48,7 @@ fn summary_messages(
     msgs.extend(history_slice.iter().cloned());
     msgs.push(ChatMessage {
         role: "user".to_string(),
-        content: if detailed { json!(DETAILED_SUMMARY) } else { json!("【上下文压缩指令】以上是本 Agent 的历史材料（可能含归档摘要和输出节选，不保证覆盖完整原始记录）。\n\
-        请提取并生成一份高度凝练的【阶段性任务继续摘要】，严格包含以下 4 个结构化板块：\n\n\
-        ## 1. 已完成事项与关键产物\n\
-        - 简明列出已成功完成的阶段、生成的文件路径、创建的数据表等\n\n\
-        ## 2. 关键事实与架构决策\n\
-        - 列出执行中确认的关键环境信息、配置项、发现的约束条件\n\n\
-        ## 3. 踩坑记录与教训\n\
-        - 列出失败过的操作、错误的参数/action、服务端报错及后续如何纠正的（避免后续步骤重蹈覆辙）\n\n\
-        ## 4. 未完成事项与下一步建议\n\
-        - 基于前面的进展，明确指出当前尚未完成的工作点与建议方向\n\n\
-        ⚠️ 注意：禁止流水账重复，保留可追溯观察及其来源，区分模型自述、已验证结果与尚未核实事项，不把未验证写成通过；如有 output_id 引用、文件路径或行号请准确保留。") },
+        content: json!(DETAILED_SUMMARY),
     });
 
     msgs
@@ -69,7 +58,7 @@ fn summary_messages(
 async fn generate_llm_summary(
     config: &ModelConfig,
     mut msgs: Vec<ChatMessage>,
-    archive_budget: Option<usize>,
+    archive_budget: usize,
 ) -> Result<String, String> {
     // 保持与执行请求相同的角色合并规则。已节选的历史仍可能改变缓存命中范围。
     if crate::agent::utils::llm_client::provider_requires_alternating_roles(config) {
@@ -80,14 +69,7 @@ async fn generate_llm_summary(
         .map(|m| serde_json::to_value(m).unwrap_or_else(|_| json!({"role": m.role, "content": ""})))
         .collect();
 
-    let effective_max_tokens = summary_limit(config.max_tokens, archive_budget);
-    let body = json!({
-        "model": config.model_name,
-        "messages": messages,
-        "max_tokens": effective_max_tokens,
-        "temperature": 0.3,
-        "stream": false
-    });
+    let body = config.summary_request(&messages, summary_limit(config.max_tokens, archive_budget));
 
     // send + body 读取整体限时：仅包 send() 时，端点收下连接不吐 body 会让
     // resp.json() 无限挂起（实测整轮评测卡死在压缩路径）
@@ -112,37 +94,31 @@ async fn generate_llm_summary(
     .await
     .map_err(|_| "LLM 摘要请求超时 (超过 90s，含响应体读取)".to_string())??;
 
-    let extracted_content = json_resp["choices"][0]["message"]["content"]
-        .as_str()
-        .map(|s| s.to_string())
-        .or_else(|| {
-            json_resp["choices"][0]["text"]
-                .as_str()
-                .map(|s| s.to_string())
-        })
-        .or_else(|| {
-            if let Some(arr) = json_resp["choices"][0]["message"]["content"].as_array() {
-                let parts: Vec<String> = arr
-                    .iter()
-                    .filter_map(|item| item["text"].as_str().map(|s| s.to_string()))
-                    .collect();
-                if !parts.is_empty() {
-                    Some(parts.join("\n"))
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        })
-        .or_else(|| {
-            json_resp["choices"][0]["message"]["reasoning_content"]
-                .as_str()
-                .map(|s| s.to_string())
-        })
-        .ok_or_else(|| "LLM 摘要返回 JSON 中未找到有效的 content 字段".to_string())?;
+    summary_text(&json_resp)
+}
 
-    let trimmed = extracted_content.trim();
+/// 截断正文、思考草稿不能替代上一轮有效摘要。旧端点可以没有 finish_reason。
+fn summary_text(response: &serde_json::Value) -> Result<String, String> {
+    let choice = &response["choices"][0];
+    if let Some(reason) = choice["finish_reason"].as_str() {
+        if matches!(reason, "length" | "max_tokens" | "max_output_tokens" | "content_filter" | "error") {
+            return Err(format!("LLM 摘要未完成，finish_reason={reason}"));
+        }
+    }
+    if response["status"] == "incomplete" || !response["error"].is_null() {
+        return Err("LLM 摘要响应标记为未完成或出错".into());
+    }
+    let content = &choice["message"]["content"];
+    let text = if let Some(parts) = content.as_array() {
+        parts.iter()
+            .filter(|part| matches!(part["type"].as_str(), None | Some("text" | "output_text")))
+            .filter_map(|part| part["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+    } else {
+        content.as_str().or_else(|| choice["text"].as_str()).unwrap_or_default().to_owned()
+    };
+    let trimmed = text.trim();
     if trimmed.is_empty() {
         return Err("LLM 摘要返回为空文本".to_string());
     }
@@ -158,15 +134,14 @@ pub struct HybridSummarizer<'a> {
     pub prefix: Vec<ChatMessage>,
     pub user_goal: &'a str,
     /// 长程根据实际剩余空间控制摘要和回执索引的合计占用。
-    pub archive_budget: Option<usize>,
+    pub archive_budget: usize,
 }
 
 impl HybridSummarizer<'_> {
     async fn semantic_summary(&self, messages: &[ChatMessage]) -> Option<String> {
+        if messages.is_empty() { return None; }
         let cfg = self.model_config?;
-        let msgs = summary_messages(
-            self.prefix.clone(), self.user_goal, messages, self.archive_budget.is_some(),
-        );
+        let msgs = summary_messages(self.prefix.clone(), self.user_goal, messages);
         match generate_llm_summary(cfg, msgs, self.archive_budget).await {
             Ok(summary) => Some(summary),
             Err(e) => {
@@ -179,44 +154,15 @@ impl HybridSummarizer<'_> {
 
 struct ArchivePlan {
     budget: ContextBudget,
+    route: Option<(usize, usize)>,
     current_tokens: usize,
     protected_from_back: usize,
     compact_count: usize,
     projected: Vec<ChatMessage>,
-    available: usize,
-    archive_budget: Option<usize>,
+    archive_budget: usize,
 }
 
-impl ArchivePlan {
-    fn render(&self, index: &RuleIndex, llm_summary_opt: Option<String>) -> String {
-        let rule_index = &index.text;
-        let messages = &self.projected;
-        let rollover_space = (self.archive_budget.is_none() && messages.iter().any(|m|
-            m.role == "user" && m.content.as_str().is_some_and(|s| s.starts_with("【历史早期执行归档卡片"))
-        )).then_some(self.available);
-        // Repeated compaction may accumulate more references than a smaller
-        // preset can show. Only shorten the card, keep all IDs in the checkpoint.
-        let overflow = rollover_space.filter(|space| {
-            conservative_token_estimate(rule_index) > *space
-        });
-        if let Some(tokens) = self.archive_budget.or(overflow) {
-            return archive_body(messages, index, llm_summary_opt.as_deref(), tokens);
-        }
-
-        if let Some(llm_summary) = llm_summary_opt {
-            format!(
-                "### 🤖 AI 任务推进与状态摘要\n{}\n\n### 📋 历史线索索引（工具回执按 output_id 回查；摘要不是已核实事实）\n{}",
-                llm_summary.trim(),
-                rule_index.trim()
-            )
-        } else {
-            archive::previous_summary(messages).map_or_else(|| rule_index.clone(), |prev|
-                format!("{}{}{}\n\n### 📋 历史线索索引\n{rule_index}",archive::HEADING,archive::PREVIOUS,prev))
-        }
-    }
-}
-
-fn message_tokens(messages: &[ChatMessage]) -> usize {
+pub(super) fn message_tokens(messages: &[ChatMessage]) -> usize {
     messages.iter().map(|m| match &m.content {
         serde_json::Value::String(s) => conservative_token_estimate(s),
         other => conservative_token_estimate(&other.to_string()),
@@ -229,118 +175,25 @@ impl SandwichContext {
     }
 
     pub fn current_budget(&self) -> ContextBudget {
-        self.budget_for_route(None)
+        self.budget_for_route(self.handoff_route)
     }
 
     fn budget_for_route(&self, route: Option<(usize, usize)>) -> ContextBudget {
+        let history = self.history_for_handoffs();
+        self.budget_with_tail(route, &self.tail_messages(self.visible_history(&history)))
+    }
+
+    pub(super) fn budget_with_tail(&self, route: Option<(usize, usize)>, tail: &[ChatMessage]) -> ContextBudget {
         let prefix = message_tokens(&self.static_messages());
-        let tail = message_tokens(&self.tail_messages(self.visible_history(&self.turns_history)));
-        let derive = |window, output| {
-            ContextBudget::with_state(window, output, prefix, tail, &self.budget_config)
-        };
+        let tail = message_tokens(tail);
+        let derive = |window, output| ContextBudget::with_state(window, output, prefix, tail);
         self.route_limits.iter().copied().chain(route).map(|(window, output)| derive(window, output))
             .min_by_key(|b| b.max_allowed_history_tokens)
             .unwrap_or_else(|| derive(self.context_window_tokens, self.compaction_model_config
                 .as_ref().map_or(0, |cfg| cfg.agent_output_limit(""))))
     }
 
-    /// 历史超过预算低水位且旧回执能腾出足够空间时，批量写入节选。
-    /// 回执原文和读取台账保留，近期输出继续原样提供给模型。
-    fn maybe_dehydrate_low_watermark(&mut self, budget: &ContextBudget, current_tokens: usize) {
-        let Some(watermark) = budget.dehydration_watermark_tokens() else {
-            return;
-        };
-        const RECENT_PROTECTED_TOKENS: usize = 15_000;
-        // 与上方高水位同源的真实校准：本地保守估算会高估 CJK/JSON/代码，
-        // 用最近一次服务端回传的完整 prompt 反推历史真实占用。
-        let history_volume = match (
-            self.last_reported_prompt_tokens.filter(|tokens| *tokens > 0),
-            self.last_reported_history_estimate_tokens,
-        ) {
-            (Some(real_total), Some(history_at_request)) => real_total
-                .saturating_sub(self.last_reported_fixed_tokens.unwrap_or_else(||
-                    budget.static_prefix_tokens.saturating_add(budget.tail_state_tokens)))
-                .saturating_add(current_tokens.saturating_sub(history_at_request)),
-            _ => current_tokens,
-        };
-        // 滞后步距和节选收益都用本地估算，避免供应商回传的上一轮基线跳动提前触发重扫。
-        if history_volume <= watermark || current_tokens < self.dehydration_rearm_tokens {
-            return;
-        }
-        // 按预算保护近期消息，并行读还要保护紧接它的上一份观察。
-        let mut protected_from_back = 0usize;
-        let mut back_tokens = 0usize;
-        let projected_history =
-            crate::agent::attachment_vision::project_messages(self, &self.turns_history);
-        let mut recent_observations = 0;
-        let mut recent_parallel = false;
-        for msg in projected_history.iter().rev() {
-            if msg.role == "user" && msg.content.as_str().is_some_and(|s| s.starts_with("【执行输出")) {
-                recent_observations += 1;
-                if recent_observations == 1 {
-                    recent_parallel = msg.content.as_str().is_some_and(|s| {
-                        s.starts_with(super::sampling::PARALLEL_LABEL)
-                    });
-                }
-            }
-            back_tokens += match &msg.content {
-                serde_json::Value::String(s) => conservative_token_estimate(s),
-                other => conservative_token_estimate(&other.to_string()),
-            };
-            protected_from_back += 1;
-            if back_tokens >= RECENT_PROTECTED_TOKENS
-                && protected_from_back >= 2
-                && (!recent_parallel || recent_observations >= 2
-                    || back_tokens >= budget.max_allowed_history_tokens / 2)
-            {
-                break;
-            }
-        }
-        let dehydrate_limit = self
-            .turns_history
-            .len()
-            .saturating_sub(protected_from_back);
-        let mut replacements = Vec::new();
-        let mut saved_tokens = 0;
-        for (index, msg) in self.turns_history.iter().take(dehydrate_limit).enumerate() {
-            let Some(original) = msg.content.as_str().filter(|_| msg.role == "user") else {
-                continue;
-            };
-            let excerpt = super::assembler::dehydrate_with_refs(msg, &self.receipt_refs);
-            let Some(shortened) = excerpt.content.as_str().filter(|text| *text != original) else {
-                continue;
-            };
-            let saving = conservative_token_estimate(original)
-                .saturating_sub(conservative_token_estimate(shortened));
-            if saving > 0 {
-                saved_tokens += saving;
-                replacements.push((index, excerpt));
-            }
-        }
-        // 候选不足时保留历史字节原样，避免只缩一小段也使后续缓存失效。
-        if saved_tokens < ContextBudget::DEHYDRATION_MIN_BATCH_SAVINGS_TOKENS {
-            self.defer_dehydration_until_history_grows(current_tokens);
-            return;
-        }
-        let dehydrated_count = replacements.len();
-        for (index, excerpt) in replacements {
-            self.receipt_refs.replace(&self.turns_history[index], &excerpt);
-            self.turns_history[index] = excerpt;
-        }
-        let after = self.history_estimated_tokens();
-        self.defer_dehydration_until_history_grows(after);
-        println!(
-            "🧊 [Dehydration·低水位] 水位 {} tokens，节选 {} 条旧回执：历史估算 {} → {} tokens，可按 output_id 回查",
-            watermark, dehydrated_count, current_tokens, after
-        );
-    }
-
-    fn defer_dehydration_until_history_grows(&mut self, estimated_tokens: usize) {
-        self.dehydration_rearm_tokens = estimated_tokens
-            .saturating_add(ContextBudget::DEHYDRATION_REARM_DELTA_TOKENS);
-    }
-
-    fn invalidate_history_calibration(&mut self) {
+    pub(crate) fn invalidate_history_calibration(&mut self) {
         // 缩短历史后，旧请求用量不再能作为高水位基线。下一次完整模型请求会重新校准。
         self.last_reported_prompt_tokens = None;
         self.last_reported_history_estimate_tokens = None;
@@ -357,6 +210,9 @@ impl SandwichContext {
     }
 
     pub(crate) async fn compact_before_request(&mut self, route: Option<(usize, usize)>) {
+        // Keep the same limit through budget estimation, wire projection and successful pickup.
+        // A retry resolves its route again. The temporary route never enters the checkpoint.
+        self.handoff_route = route.filter(|_| !self.pending_handoffs.is_empty());
         let Some(plan) = self.prepare_archive(route) else { return };
         let summarizer = HybridSummarizer {
             model_config: self.compaction_model_config.as_ref(),
@@ -402,15 +258,12 @@ impl SandwichContext {
             .map(|tokens| tokens > prompt_high_watermark)
             .unwrap_or(current_tokens > budget.high_watermark_tokens);
 
-        // 未达高水位，绝不轻易压缩（保护前缀缓存命中率）；
-        // 仅省流和极速仍可批量节选；长程模式保留已发送的历史前缀。
+        // 达到高水位前保持已发送的历史前缀不变。
         if !reached_high_watermark {
-            self.maybe_dehydrate_low_watermark(&budget, current_tokens);
             return None;
         }
-        // ── 0. 先做一次性脱水定型：把保护区之外的历史消息就地替换为证据句柄 ──
-        // 高水位保护优先，直接处理旧输出，不受提前节选的批量阈值和滞后步距限制。
-        let compact_to_low = self.budget_config.compact_to_low_watermark;
+
+        // 先节选近期保护区之外的旧回执，不动原始台账。
         let mut protected_from_back = 0;
         let mut back_tokens = 0;
         let projected_history =
@@ -422,7 +275,7 @@ impl SandwichContext {
             };
             // 不为凑够近期保护量多保留一条超出整个回落预算的大消息。
             // 最新一条始终保留，若它是工具回执，下面的对齐逻辑还会保留调用。
-            if compact_to_low && protected_from_back > 0
+            if protected_from_back > 0
                 && back_tokens + t > budget.low_watermark_tokens
             {
                 break;
@@ -440,17 +293,11 @@ impl SandwichContext {
             *msg = next;
         }
         let tokens_after_dehydrate = self.history_estimated_tokens();
-        let stop_at = if compact_to_low {
-            budget.low_watermark_tokens
-        } else {
-            budget.high_watermark_tokens
-        };
         if tokens_after_dehydrate != current_tokens {
             // 即使随后的摘要被中断，已完成的节选也不能继续使用旧用量。
             self.invalidate_history_calibration();
         }
-        if tokens_after_dehydrate <= stop_at {
-            self.defer_dehydration_until_history_grows(tokens_after_dehydrate);
+        if tokens_after_dehydrate <= budget.low_watermark_tokens {
             println!(
                 "🧊 [Dehydration] 保护区外 {} 条历史消息已一次性脱水定型（~{} → ~{} tokens），无需归档压缩",
                 dehydrate_limit, current_tokens, tokens_after_dehydrate
@@ -468,25 +315,19 @@ impl SandwichContext {
         let mut running_tokens: usize = 0;
         let archive_space = budget.low_watermark_tokens.saturating_sub(back_tokens);
         let mut index_tokens = self.compaction_model_config.as_ref()
-            .filter(|_| compact_to_low)
-            .map_or(0, |cfg| summary_limit(cfg.max_tokens, Some(archive_space)));
+            .map_or(0, |cfg| summary_limit(cfg.max_tokens, archive_space));
         let mut compact_count = 0;
         let projected_history =
             crate::agent::attachment_vision::project_messages(self, &self.turns_history);
-        for (i, msg) in projected_history.iter().enumerate() {
-            if i >= dehydrate_limit && (compact_count > 0 || compact_to_low) {
-                break;
-            }
+        for msg in projected_history.iter().take(dehydrate_limit) {
             let msg_tokens = match &msg.content {
                 serde_json::Value::String(s) => conservative_token_estimate(s),
                 other => conservative_token_estimate(&other.to_string()),
             };
             running_tokens += msg_tokens;
             // 归档卡仍携带逐条索引。长历史中这部分可达数万 tokens，需计入回落目标。
-            if compact_to_low {
-                let line = RuleIndex::build(std::slice::from_ref(msg), &self.receipt_refs).text;
-                index_tokens += conservative_token_estimate(&line);
-            }
+            let line = RuleIndex::build(std::slice::from_ref(msg), &self.receipt_refs).text;
+            index_tokens += conservative_token_estimate(&line);
             compact_count += 1;
             if current_tokens.saturating_sub(running_tokens) + index_tokens
                 <= budget.low_watermark_tokens
@@ -499,8 +340,7 @@ impl SandwichContext {
         if compact_count < self.turns_history.len()
             && self.turns_history[compact_count].role == "user"
         {
-            if compact_to_low
-                && compact_count == dehydrate_limit
+            if compact_count == dehydrate_limit
                 && (budget.high_watermark_tokens == 0 || back_tokens < budget.high_watermark_tokens
                     || self.turns_history[compact_count].content.as_str()
                         .is_some_and(|s| s.starts_with("【执行输出")))
@@ -527,13 +367,33 @@ impl SandwichContext {
             return None;
         }
 
-        let remaining = message_tokens(&projected_history[compact_count..]);
-        let available = budget.low_watermark_tokens.saturating_sub(remaining)
+        // 观察未完成的图片只给视觉执行请求。归档模型不接收原图，也不能替它核销。
+        let mut remaining = message_tokens(&projected_history[compact_count..]);
+        if !self.pending_handoffs.is_empty() {
+            let previous = self.tail_parts(self.visible_history(&projected_history)).0;
+            let next = self.tail_parts(&projected_history[compact_count..]).0;
+            remaining += message_tokens(next.as_slice()).saturating_sub(message_tokens(previous.as_slice()));
+        }
+        let mut projected: Vec<_> = projected_history.into_iter().take(compact_count)
+            .filter(|m| {
+                if !crate::agent::attachment_vision::contains_image(m) { return true; }
+                remaining += message_tokens(std::slice::from_ref(m));
+                false
+            }).collect();
+        if projected.len() < compact_count && projected.iter().all(|m| {
+            m.role == "user" && m.content.as_str().is_some_and(|s| s.starts_with("【历史早期执行归档卡片"))
+        }) {
+            return None;
+        }
+        // 首次执行请求独立携带刚接收的协作材料。只为新增的尾部节选留空间，
+        // 不再把同一批内容交给摘要模型决定去留或重复编入索引。
+        if !self.pending_handoffs.is_empty() {
+            projected.retain(|m| !self.is_pending_handoff(m));
+        }
+        let archive_budget = budget.low_watermark_tokens.saturating_sub(remaining)
             .saturating_sub(160).max(128);
-        let projected = projected_history.into_iter().take(compact_count).collect();
         Some(ArchivePlan {
-            budget, current_tokens, protected_from_back, compact_count, projected, available,
-            archive_budget: compact_to_low.then_some(available),
+            budget, route, current_tokens, protected_from_back, compact_count, projected, archive_budget,
         })
     }
 
@@ -592,12 +452,26 @@ impl SandwichContext {
 
     fn finish_archive(&mut self, plan: ArchivePlan, summary: Option<String>) {
         let index = RuleIndex::build(&plan.projected, &self.receipt_refs);
-        let archive_text = plan.render(&index, summary);
-        let ArchivePlan { budget, current_tokens, protected_from_back, compact_count, .. } = plan;
-        let to_compact: Vec<_> = self.turns_history.drain(..compact_count).collect();
+        let archive_text = archive_body(&plan.projected, &index, summary.as_deref(), plan.archive_budget);
+        let ArchivePlan { budget, route, current_tokens, protected_from_back, compact_count, .. } = plan;
+        // M1 将完整包含本轮目标和补充。只在断代时收起对应的保留区事件，
+        // 不改变原始聊天、消费游标，也不按正文全局去重。
+        let matched_goal = self.goal_event_pointer().is_some();
+        self.user_goal = self.effective_goal().to_string();
+        for slot in std::mem::take(&mut self.goal_history_slots) {
+            if matched_goal && slot >= compact_count {
+                self.turns_history[slot].content = json!("【用户要求已并入本周期顶部任务目标】");
+            }
+        }
+        let mut to_compact: Vec<_> = self.turns_history.drain(..compact_count).collect();
+        if plan.projected.len() < compact_count {
+            let (pending, archived): (Vec<_>, Vec<_>) = to_compact.into_iter()
+                .partition(|m| crate::agent::attachment_vision::needs_original(self, m));
+            self.turns_history.splice(..0, pending);
+            to_compact = archived;
+        }
         self.invalidate_history_calibration();
         self.receipt_refs.forget(&to_compact);
-        self.user_goal = self.effective_goal().to_string();
         if !archive_text.is_empty() || !index.ids.is_empty() {
             let existing_summary_cards = self
                 .turns_history
@@ -629,8 +503,6 @@ impl SandwichContext {
             // 摘要保留为历史材料；列表格式不证明其中条目是已确认事实。
         }
 
-        let after_tokens = self.trim_receipts_to_budget(&budget, protected_from_back);
-
         // 压缩断代：清空工具手册已加载标记，若新周期继续使用会自动重新追加最新手册
         self.fetched_tools.clear();
         // 规则卡事件同理：历史排空后若门禁仍激活，ensure_rule_events 会重新注入
@@ -651,8 +523,10 @@ impl SandwichContext {
             self.system_prompt = prompt;
         }
         self.epoch_system_prompt = Some(self.system_prompt.clone());
-        self.defer_dehydration_until_history_grows(after_tokens);
 
+        // 目标或系统前缀在本次断代可能变长，按实际即将发送的路由重新核算可用空间。
+        let budget = self.budget_for_route(route);
+        let after_tokens = self.trim_receipts_to_budget(&budget, protected_from_back);
         println!(
             "✅ [Compaction Engine] 压缩完成：历史 Tokens 从 {} 降至 {} (低水位目标: {})",
             current_tokens, after_tokens, budget.low_watermark_tokens

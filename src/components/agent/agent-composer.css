@@ -397,9 +397,10 @@ textarea::placeholder {
 
 .composer-bottom-row {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
-    gap: 12px;
+    gap: 2px 12px;
     margin-top: 6px;
     padding-top: 6px;
     border-top: 1px solid rgba(var(--theme-foreground-rgb), 0.05);
@@ -408,6 +409,7 @@ textarea::placeholder {
 .composer-tools {
     display: flex;
     align-items: center;
+    min-width: 0;
     gap: 8px;
 }
 
@@ -614,9 +616,11 @@ textarea::placeholder {
     position: relative;
     display: inline-flex;
     align-items: center;
+    min-width: 0;
 }
 
 .model-chip {
+    min-width: 0;
     width: auto !important;
     height: 28px !important;
     padding: 0 10px !important;
@@ -895,13 +899,14 @@ textarea::placeholder {
     min-width: 0 !important;
 }
 
-.budget-mode-picker {
+.state-card-picker {
     position: relative;
     display: inline-flex;
     align-items: center;
 }
 
-.budget-chip {
+.state-card-chip {
+    white-space: nowrap;
     width: auto !important;
     height: 28px !important;
     padding: 0 9px !important;
@@ -918,23 +923,18 @@ textarea::placeholder {
     transition: all 0.15s ease;
 }
 
-.budget-chip:hover:not(:disabled) {
+.state-card-chip:hover:not(:disabled) {
     background: rgba(var(--theme-foreground-rgb), 0.09) !important;
     border-color: rgba(var(--theme-foreground-rgb), 0.18) !important;
 }
 
-.budget-chip.active {
+.state-card-chip.active {
     background: rgba(59, 130, 246, 0.15) !important;
     border-color: rgba(59, 130, 246, 0.4) !important;
     color: var(--theme-status-info, #93c5fd) !important;
 }
 
-.budget-chip .budget-icon {
-    font-size: 13px;
-    line-height: 1;
-}
-
-.budget-chip .chevron-icon {
+.state-card-chip .chevron-icon {
     width: 12px;
     height: 12px;
     stroke: currentColor;
@@ -943,7 +943,7 @@ textarea::placeholder {
     opacity: 0.7;
 }
 
-.budget-dropdown-menu {
+.state-card-dropdown-menu {
     box-sizing: border-box;
     background: var(--theme-bg-panel, #1e1e24);
     border: 1px solid rgba(var(--theme-foreground-rgb), 0.14);
@@ -960,22 +960,22 @@ textarea::placeholder {
     max-height: min(70vh, 420px);
     overscroll-behavior: contain;
 }
-.budget-dropdown-menu::-webkit-scrollbar {
+.state-card-dropdown-menu::-webkit-scrollbar {
     width: 6px;
 }
-.budget-dropdown-menu::-webkit-scrollbar-thumb {
+.state-card-dropdown-menu::-webkit-scrollbar-thumb {
     background: rgba(var(--theme-foreground-rgb), 0.15);
     border-radius: 3px;
 }
-.budget-dropdown-menu::-webkit-scrollbar-thumb:hover {
+.state-card-dropdown-menu::-webkit-scrollbar-thumb:hover {
     background: rgba(var(--theme-foreground-rgb), 0.25);
 }
 
-.budget-dropdown-menu.placement-top {
+.state-card-dropdown-menu.placement-top {
     transform-origin: bottom left;
 }
 
-.budget-dropdown-menu.placement-bottom {
+.state-card-dropdown-menu.placement-bottom {
     transform-origin: top left;
 }
 
@@ -984,7 +984,7 @@ textarea::placeholder {
     to { opacity: 1; transform: translateY(0) scale(1); }
 }
 
-.budget-menu-header {
+.state-card-menu-header {
     font-size: 11px;
     font-weight: 600;
     color: var(--theme-text-muted, #71717a);
@@ -995,7 +995,7 @@ textarea::placeholder {
     margin-bottom: 2px;
 }
 
-.budget-menu-item {
+.state-card-menu-item {
     display: flex !important;
     align-items: center !important;
     width: 100% !important;
@@ -1011,11 +1011,11 @@ textarea::placeholder {
     transition: all 0.15s ease;
 }
 
-.budget-menu-item:hover {
+.state-card-menu-item:hover {
     background: rgba(var(--theme-foreground-rgb), 0.06) !important;
 }
 
-.budget-menu-item.selected {
+.state-card-menu-item.selected {
     background: rgba(59, 130, 246, 0.12) !important;
     border-color: rgba(59, 130, 246, 0.25) !important;
 }
@@ -1051,11 +1051,6 @@ textarea::placeholder {
     border-radius: 4px;
     background: rgba(var(--theme-foreground-rgb), 0.08);
     color: var(--theme-text-secondary, #a1a1aa);
-}
-
-.budget-menu-item.selected .opt-tag {
-    background: rgba(59, 130, 246, 0.2);
-    color: var(--theme-status-info, #93c5fd);
 }
 
 .opt-sub {
@@ -3004,6 +2999,7 @@ textarea::placeholder {
 .manus-composer > .agent-progress-deck { padding: 4px 10px 8px; margin-bottom: 0; border-bottom: 0; }
 
 .composer-input-surface {
+    container: composer / inline-size;
     display: flex;
     flex-direction: column;
     padding: 12px 14px 8px;
@@ -3036,8 +3032,8 @@ textarea::placeholder {
 }
 .attach-btn:hover:not(:disabled) { background: rgba(var(--theme-foreground-rgb), 0.08) !important; transform: none !important; }
 
-/* 幽灵触发器：模型 / 上下文 / 方案模式 */
-.model-chip, .budget-chip, .plan-mode-toggle-btn {
+/* 幽灵触发器：模型 / 状态卡 / 方案模式 */
+.model-chip, .state-card-chip, .plan-mode-toggle-btn {
     height: 28px !important;
     padding: 0 8px !important;
     gap: 5px !important;
@@ -3048,13 +3044,22 @@ textarea::placeholder {
     font-size: 12px !important;
     font-weight: 500 !important;
 }
-.model-chip:hover:not(:disabled), .budget-chip:hover:not(:disabled), .plan-mode-toggle-btn:hover:not(:disabled),
-.model-chip.active, .budget-chip.active, .plan-mode-toggle-btn.active,
+.model-chip:hover:not(:disabled), .state-card-chip:hover:not(:disabled), .plan-mode-toggle-btn:hover:not(:disabled),
+.model-chip.active, .state-card-chip.active, .plan-mode-toggle-btn.active,
 .plan-mode-toggle-btn.is-cross-review, .plan-mode-toggle-btn.is-plan-first {
     background: rgba(var(--theme-foreground-rgb), 0.07) !important;
     color: var(--theme-text-primary, #e4e4e7) !important;
 }
-.model-name-text { color: var(--theme-text-primary, #e4e4e7); }
+.model-name-text {
+    color: var(--theme-text-primary, #e4e4e7);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+@container composer (max-width: 480px) {
+    .composer-bottom-row { column-gap: 6px; }
+    .state-card-level { display: none; }
+}
 .chip-gate-badge, .chip-gate-badge.custom, .chip-gate-badge.disabled {
     margin-left: 0;
     padding: 0;
@@ -3065,7 +3070,7 @@ textarea::placeholder {
     color: var(--theme-text-muted, #838d9f);
 }
 .chip-gate-badge.disabled { color: var(--theme-status-warning, #dfb575); }
-.model-chip .chevron-icon, .budget-chip .chevron-icon, .plan-mode-toggle-btn .chevron-icon {
+.model-chip .chevron-icon, .state-card-chip .chevron-icon, .plan-mode-toggle-btn .chevron-icon {
     width: 12px; height: 12px; opacity: 0.6; transform: none;
 }
 .plan-mode-toggle-btn.active .chevron-icon { transform: rotate(180deg); }
@@ -3074,7 +3079,7 @@ textarea::placeholder {
     stroke: currentColor; stroke-width: 1.8; fill: none;
     stroke-linecap: round; stroke-linejoin: round;
 }
-.composer-actions { gap: 4px; }
+.composer-actions { gap: 4px; margin-inline-start: auto; }
 .composer-tools > .composer-shortcut-hint-wrap .shortcut-hint-btn { border: 0; background: transparent; }
 
 /* 圆形发送 / 停止键 / 运行中模式胶囊 */

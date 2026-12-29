@@ -3,6 +3,20 @@
     use crate::agent::child_reviewer::{ChildReviewResult, ReviewFinding};
     use crate::agent::types::TodoItem;
 
+    mod incremental;
+
+    fn build_stage_evidence(
+        context: &SandwichContext, workspace: &Path, focus: Option<&str>, extras: &[String],
+    ) -> String {
+        let (root, db) = mk_db("evidence");
+        let cp = AgentCheckpoint::new("owner".into(), context);
+        let mut prepared = prepare_stage_evidence(&cp, context, &db, workspace, "owner");
+        prepared.extras.extend_from_slice(extras);
+        let text = prepared.render(focus);
+        std::fs::remove_dir_all(root).unwrap();
+        text
+    }
+
     fn first_reminder(cp: &AgentCheckpoint, db: &DbState, context: &SandwichContext,
         inst: &AgentInstruction, routing: &ModelRoutingConfig) -> Option<String> {
         reminder(cp, db, context, inst, routing, (0, 0))

@@ -5,6 +5,8 @@
 //! 阶段意见保留给终审核验，不拦截后续写入；执行方可直接修复或提供反证。
 //! 基础设施失败（超时/取消）不烧预算且该阶段视为「未审」——可按需重新申请。
 
+mod incremental;
+pub(crate) use incremental::StageInput;
 mod request;
 pub(super) use request::{reminder, request};
 pub(crate) mod wait;
@@ -304,24 +306,8 @@ async fn dispatch(
         None
     };
 
-    // 保留写方线索，不生成自动消费点清单或裁决 refs。
-    let write_context = if crate::agent::impact_pack::write_context_enabled() {
-        crate::agent::reviewer_gatekeeper::GitBaseline::capture(workspace)
-            .collect_git_diff(workspace)
-            .map(|(d, _)| crate::agent::impact_pack::build_write_context_from_diff(workspace, &d))
-            .unwrap_or_default()
-    } else {
-        String::new()
-    };
-    let mut extras = stage_extra_sections(db, session_id);
-    if let Some(previous) = checkpoint.review_followup(context) {
-        extras.insert(0, previous);
-    }
-    if !write_context.is_empty() {
-        extras.push(write_context.clone());
-    }
-
-    extras.insert(0, request::summary(checkpoint, context));
+    // 同批成员共享一次采集和同一时点的对照，只有专项关注材料按角色组装。
+    let prepared = prepare_stage_evidence(checkpoint, context, db, workspace, session_id);
     let question_for = |role: &str| {
         if focus.is_empty() {
             format!("阶段审查（{role}）。核对本阶段目标和实际变更，结合新证据检查旧问题与回归。")
@@ -345,7 +331,7 @@ async fn dispatch(
     let source_context = source_pair.as_ref().map(|(full, _)| full.as_str()).unwrap_or("");
 
     if let Some(model_to_use) = base_reviewer {
-        let evidence = build_stage_evidence(context, workspace, None, &extras);
+        let evidence = prepared.render(None);
         let question = question_for("综合");
         let params = json!({
             "role": "stage_reviewer",
@@ -378,6 +364,8 @@ async fn dispatch(
 
         record_stage_dispatch(checkpoint, context, &stage_batch_id, &child_run_id, &envelope);
 
+        prepared.materials.input.register(checkpoint, 1, 1);
+
         let note_text = cross_family_note.filter(|_| model_to_use == default_model)
             .map(|note| format!("：{note}")).unwrap_or_default();
         log(format!("📋 阶段审查已派发 ({}){}", child_run_id, note_text));
@@ -405,7 +393,7 @@ async fn dispatch(
             }
         };
 
-        let evidence = build_stage_evidence(context, workspace, focus_context.as_deref(), &extras);
+        let evidence = prepared.render(focus_context.as_deref());
         let question = question_for(&card.label);
         let params = json!({
             "role": card.name,
@@ -470,6 +458,7 @@ async fn dispatch(
         return Err("本轮阶段审查没有启动可用成员；用户排除的模型未重新派发，尚无新的阶段审查结论。".into());
     }
 
+    prepared.materials.input.register(checkpoint, dispatched_run_ids.len(), role_cards.len());
     if dispatched_run_ids.len() > 1 {
         log(format!("👥 联合会审已启动：共唤起 {} 位审查专家并发把关", dispatched_run_ids.len()));
     }
@@ -512,34 +501,79 @@ pub(crate) fn stage_extra_sections(db: &DbState, session_id: &str) -> Vec<String
     extras
 }
 
-/// Collect production materials, then delegate budgeting to task_context.
-/// Stage plan, each evidence index and diff have independent allocations within
-/// the existing 6000-character transport. Full parent goal is a separate message;
-/// raw logs and diffs remain available through scoped read-only evidence tools.
-fn build_stage_evidence(
-    context: &SandwichContext,
-    workspace: &Path,
-    focus_context: Option<&str>,
-    extra_sections: &[String],
-) -> String {
-    let todos = context.todo_list.iter().map(|t|format!("- [{}] {} ({})",t.status,t.description,t.id)).collect::<Vec<_>>().join("\n");
-    let diff = crate::agent::reviewer_gatekeeper::GitBaseline::capture(workspace)
-        .collect_git_diff(workspace).map(|(diff,_)|diff).unwrap_or_else(||"（无法获取 git diff）".into());
-    let reports: Vec<_> = context.side_effects.iter().skip(context.inherited_side_effects_count)
-        .rev().filter_map(|effect| effect.model_report.as_ref()).take(4).collect();
-    if reports.is_empty() {
-        return crate::agent::task_context::stage(&todos, extra_sections, focus_context, &diff);
+struct PreparedStage {
+    materials: incremental::Materials,
+    todos: String,
+    extras: Vec<String>,
+    open: String,
+}
+
+impl PreparedStage {
+    fn render(&self, focus: Option<&str>) -> String {
+        crate::agent::task_context::stage_with_changes(
+            &self.todos,
+            &self.extras,
+            focus,
+            &self.materials.diff,
+            &self.materials.changes,
+            &self.open,
+            self.materials.compact_diff,
+        )
     }
-    let mut lines = vec!["执行模型补报的 Shell 变更，请核对引用回执。".to_owned()];
-    lines.extend(reports.into_iter().map(|report| format!(
-        "- 原回执 {}{} · {}",
-        report.output_id,
-        report.verification_output_id.as_ref().map(|id| format!("，核对回执 {id}")).unwrap_or_default(),
-        report.description.chars().take(80).collect::<String>(),
-    )));
-    let mut extras = vec![lines.join("\n")];
-    extras.extend_from_slice(extra_sections);
-    crate::agent::task_context::stage(&todos, &extras, focus_context, &diff)
+}
+
+fn prepare_stage_evidence(
+    checkpoint: &AgentCheckpoint,
+    context: &SandwichContext,
+    db: &DbState,
+    workspace: &Path,
+    session_id: &str,
+) -> PreparedStage {
+    let materials = incremental::collect(checkpoint, context, db, workspace, session_id);
+    let todos = context
+        .todo_list
+        .iter()
+        .map(|t| format!("- [{}] {} ({})", t.status, t.description, t.id))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut extras = vec![materials.ledger.clone()];
+    if let Some(previous) = checkpoint.review_followup(context) {
+        extras.push(previous);
+    }
+    extras.extend(stage_extra_sections(db, session_id));
+    if crate::agent::impact_pack::write_context_enabled() {
+        let write_context =
+            crate::agent::impact_pack::build_write_context_from_diff(workspace, &materials.diff);
+        if !write_context.is_empty() {
+            extras.push(write_context);
+        }
+    }
+    let reports: Vec<_> = context
+        .side_effects
+        .iter()
+        .skip(context.inherited_side_effects_count)
+        .rev()
+        .filter_map(|effect| effect.model_report.as_ref())
+        .take(4)
+        .collect();
+    if !reports.is_empty() {
+        let mut lines = vec!["执行模型补报的 Shell 变更，请核对引用回执。".to_owned()];
+        lines.extend(reports.into_iter().map(|report| {
+            format!(
+                "- 原回执 {}{} · {}",
+                report.output_id,
+                report
+                    .verification_output_id
+                    .as_ref()
+                    .map(|id| format!("，核对回执 {id}"))
+                    .unwrap_or_default(),
+                report.description.chars().take(80).collect::<String>(),
+            )
+        }));
+        extras.push(lines.join("\n"));
+    }
+    let open = checkpoint.stage_recheck_index();
+    PreparedStage { materials, todos, extras, open }
 }
 
 /// 阶段审查回执处理结果：模型可见摘要 + 待结算退款标记。
@@ -650,9 +684,8 @@ pub fn apply_stage_receipt(
         };
     }
 
-    // 基线已在派发时记录（见 dispatch）；此处不得用当前台账长度覆盖，
-    // 否则派发后、消费前的写入会被错误标记为已覆盖。派发后的新写入计入
-    // writes_since，由下一次触发（todo 推进/文件数阈值）安排复检。
+    // 派发时的台账位置和材料索引都不能用回收时的工作区覆盖。
+    // 期间的新写入留给后续按需派审，回执只决定能否使用那一版对照。
     let new_blockers = receipt.stage_blocking_open();
     let ownership_note = checkpoint.record_stage_review_receipt(db, receipt, was_rebuttal);
 

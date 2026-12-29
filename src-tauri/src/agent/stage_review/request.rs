@@ -26,8 +26,8 @@ pub(super) fn unavailable(
     None
 }
 
-struct Changes<'a> {
-    paths: Vec<(&'a Path, usize)>,
+pub(super) struct Changes<'a> {
+    pub(super) paths: Vec<(&'a Path, usize)>,
     unlocated: usize,
     shell: u32,
     after_dispatch: bool,
@@ -35,9 +35,23 @@ struct Changes<'a> {
 
 impl<'a> Changes<'a> {
     fn since(cp: &AgentCheckpoint, context: &'a SandwichContext, end: usize, shell: u32) -> Self {
-        let start = context
-            .inherited_side_effects_count
-            .max(cp.stage_review_baseline_side_effects as usize);
+        Self::from_ledger(
+            context,
+            cp.stage_review_baseline_side_effects as usize,
+            end,
+            shell.saturating_sub(cp.stage_review_shell_baseline),
+            cp.stage_review_batch_id.is_some() || cp.stage_review_budget_used > 0,
+        )
+    }
+
+    pub(super) fn from_ledger(
+        context: &'a SandwichContext,
+        start: usize,
+        end: usize,
+        shell: u32,
+        after_dispatch: bool,
+    ) -> Self {
+        let start = context.inherited_side_effects_count.max(start);
         let mut seen = BTreeSet::new();
         let mut paths = Vec::new();
         let mut unlocated = 0;
@@ -55,21 +69,11 @@ impl<'a> Changes<'a> {
                 }
             }
         }
-        Self {
-            paths,
-            unlocated,
-            shell: shell.saturating_sub(cp.stage_review_shell_baseline),
-            after_dispatch: cp.stage_review_batch_id.is_some() || cp.stage_review_budget_used > 0,
-        }
+        Self { paths, unlocated, shell, after_dispatch }
     }
 
     fn current(cp: &AgentCheckpoint, context: &'a SandwichContext) -> Self {
-        Self::since(
-            cp,
-            context,
-            context.side_effects.len(),
-            cp.uncovered_shell_mutations,
-        )
+        Self::since(cp, context, context.side_effects.len(), cp.uncovered_shell_mutations)
     }
 
     // The Git probe can cover the very same paths as the ledger.
@@ -78,23 +82,16 @@ impl<'a> Changes<'a> {
     }
 
     fn summary(&self) -> String {
-        let mut text = format!(
-            "{}，台账涉及 {} 个不同路径",
-            if self.after_dispatch {
-                "上次阶段派审以来"
-            } else {
-                "本任务开始以来"
-            },
-            self.paths.len()
-        );
+        self.describe(if self.after_dispatch { "上次阶段派审以来" } else { "本任务开始以来" })
+    }
+
+    pub(super) fn describe(&self, since: &str) -> String {
+        let mut text = format!("{since}，台账涉及 {} 个不同路径", self.paths.len());
         if self.unlocated != 0 {
             text.push_str(&format!("，另有 {} 条未定位路径的原生操作", self.unlocated));
         }
         if self.shell != 0 {
-            text.push_str(&format!(
-                "。Git 探针累计新增脏文件约 {} 个，可能与台账重叠",
-                self.shell
-            ));
+            text.push_str(&format!("。Git 探针累计新增脏文件约 {} 个，可能与台账重叠", self.shell));
         }
         if !self.paths.is_empty() {
             let recent = self
@@ -104,11 +101,7 @@ impl<'a> Changes<'a> {
                 .map(|(path, step)| {
                     let label = path.to_string_lossy();
                     let tail = label.char_indices().rev().nth(95).map_or(0, |(i, _)| i);
-                    format!(
-                        "step {step} {}{}",
-                        if tail > 0 { "…" } else { "" },
-                        json!(&label[tail..])
-                    )
+                    format!("step {step} {}{}", if tail > 0 { "…" } else { "" }, json!(&label[tail..]))
                 })
                 .collect::<Vec<_>>()
                 .join("、");
@@ -210,6 +203,7 @@ pub(in crate::agent) async fn request(
     })
 }
 
+#[cfg(test)]
 pub(super) fn summary(cp: &AgentCheckpoint, context: &SandwichContext) -> String {
     Changes::current(cp, context).summary()
 }

@@ -95,7 +95,9 @@ impl SandwichContext {
 
     pub(super) fn visible_history<'a>(&self, projected_history: &'a [ChatMessage]) -> &'a [ChatMessage] {
         if let Some(first) = projected_history.first() {
-            if first.role == "user" && first.content.as_str() == Some(&self.user_goal) {
+            if first.role == "user" && first.content.as_str() == Some(&self.user_goal)
+                && self.goal_history_slots.first() != Some(&0)
+            {
                 &projected_history[1..]
             } else {
                 &projected_history[..]
@@ -105,8 +107,33 @@ impl SandwichContext {
         }
     }
 
+    /// Reconcile only the host-recorded opening and supplements, in reverse append order.
+    /// If anything is missing or changed, fall back to including the full effective goal.
+    pub(super) fn goal_event_pointer(&self) -> Option<&'static str> {
+        use crate::agent::conversation::{GOAL_SUPPLEMENT, OPENING_GOAL};
+        let mut rest = self.effective_goal();
+        if self.goal_history_slots.is_empty() { return None; }
+        for (index, &slot) in self.goal_history_slots.iter().enumerate().rev() {
+            let event = self.turns_history.get(slot).filter(|m| m.role == "user")?;
+            let text = event.content.as_str()?;
+            if index == 0 && text.strip_prefix(OPENING_GOAL) == Some(rest) {
+                return Some("【当前有效目标】见最近一条【本轮用户目标】及后续用户补充。顶部【任务目标】为历史起点。\n");
+            }
+            rest = rest.strip_suffix(text)?.strip_suffix(GOAL_SUPPLEMENT)?;
+        }
+        (rest == self.user_goal).then_some("【当前有效目标】见顶部【任务目标】及后续用户补充。\n")
+    }
+
     /// 发送与预算共用同一份动态正文。一次性图片由视觉路径单独注入。
     pub(super) fn tail_messages(&self, history_slice: &[ChatMessage]) -> Vec<ChatMessage> {
+        let (handoff, mut messages) = self.tail_parts(history_slice);
+        if let Some(handoff) = handoff {
+            messages.insert(0, handoff);
+        }
+        messages
+    }
+
+    pub(super) fn tail_parts(&self, history_slice: &[ChatMessage]) -> (Option<ChatMessage>, Vec<ChatMessage>) {
         let mut messages = Vec::new();
         // ════════════════════════════════════════════════════════════════
         // 🍞 3. 底层面包（动态状态卡 + 避坑台账 + 不可逆操作 + 最新观测）
@@ -121,12 +148,17 @@ impl SandwichContext {
 
         // M1 是冻结的起始目标，沿用原标签以兼容审查前缀。当前目标已在新增历史中时只作指引。
         let goal = self.effective_goal();
-        let latest = history_slice.iter().rev().filter(|m| m.role == "user")
-            .find_map(|m| m.content.as_str()?.strip_prefix("【本轮用户目标】\n"));
-        if latest == Some(goal) {
-            bottom_state_card.push_str("【当前有效目标】见最近一条【本轮用户目标】。顶部【任务目标】为历史起点。\n");
-        } else if goal != self.user_goal {
-            bottom_state_card.push_str(&format!("【当前有效目标】顶部【任务目标】为历史起点。本轮按以下要求执行：\n{goal}\n"));
+        if goal != self.user_goal {
+            if let Some(pointer) = self.goal_event_pointer() {
+                bottom_state_card.push_str(pointer);
+            } else if self.goal_history_slots.is_empty() && history_slice.iter().rev().filter(|m| m.role == "user")
+                .find_map(|m| m.content.as_str()?.strip_prefix(crate::agent::conversation::OPENING_GOAL)) == Some(goal)
+            {
+                // 兼容没有位置记录的旧检查点。仅显示指引，不据此删改历史正文。
+                bottom_state_card.push_str("【当前有效目标】见最近一条【本轮用户目标】。顶部【任务目标】为历史起点。\n");
+            } else {
+                bottom_state_card.push_str(&format!("【当前有效目标】顶部【任务目标】为历史起点。本轮按以下要求执行：\n{goal}\n"));
+            }
         }
 
         // (0) 活跃工具指针
@@ -219,10 +251,14 @@ impl SandwichContext {
             bottom_state_card.push_str(&ContextRenderer::render_evidence_ledger(
                 &self.evidence_ledger,
             ));
+        }
 
-            // (5) 核心事实记忆库（按 BTreeMap 严格确定性字母序）
+        // 只在动态尾部投影，预算预览和重试不消费请求。完整卡原位显示一次。
+        if card_full || self.carry_memories {
             bottom_state_card.push_str(&MemoryManager::render_memory_card(&self.memories));
+        }
 
+        if card_full {
             // (6) 活跃资源作用域契约；独立于历史与压缩，每轮均从事实状态投影。
             let resource_scope_projection = self.resource_scope.render_projection();
             if !resource_scope_projection.is_empty() {
@@ -310,7 +346,7 @@ impl SandwichContext {
             });
         }
 
-        messages
+        (self.handoff_recap(history_slice, &messages), messages)
     }
 }
 
@@ -530,6 +566,64 @@ pub(crate) fn measure_prompt_breakdown(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn requested_memories_only_change_the_dynamic_tail_and_its_budget() {
+        use crate::agent::context::budget::StateCardLevel::*;
+        for level in [Off, Minimal, Full] {
+            let mut ctx = SandwichContext::new("system".into(), "goal".into());
+            ctx.budget_config.state_card_level = level;
+            ctx.turns_history.push(ChatMessage {
+                role: "user".into(),
+                content: json!("历史原文"),
+            });
+            ctx.update_memory("决定".into(), "KM335离线模式".into())
+                .unwrap();
+            let count = |c: &SandwichContext| {
+                json!(c.assemble_messages())
+                    .to_string()
+                    .matches("KM335")
+                    .count()
+            };
+            let before = ctx.assemble_messages();
+            let cost = ctx.current_budget().tail_state_tokens;
+            assert_eq!(count(&ctx), usize::from(level == Full));
+            ctx.carry_memories = true;
+            assert_eq!(count(&ctx), 1);
+            let after = ctx.assemble_messages();
+            assert_eq!(json!(&before[..3]), json!(&after[..3]));
+            assert_eq!(ctx.current_budget().tail_state_tokens > cost, level != Full);
+            assert_eq!(count(&ctx), 1, "组装和预算预览不消费请求");
+            ctx.carry_memories = false;
+            assert_eq!(json!(ctx.assemble_messages()), json!(before));
+        }
+    }
+
+    #[test]
+    fn pending_memory_request_survives_same_task_resume_only() {
+        use crate::agent::checkpoint::DurableAgentContext;
+        let new_context = || SandwichContext::new("system".into(), "goal".into());
+        let mut src = new_context();
+        src.update_memory("决定".into(), "KM335离线模式".into())
+            .unwrap();
+        src.carry_memories = true;
+        let mut snapshot = json!(DurableAgentContext::capture(&src));
+        let saved: DurableAgentContext = serde_json::from_value(snapshot.clone()).unwrap();
+        let mut resumed = new_context();
+        saved.restore_into(&mut resumed);
+        assert!(resumed.carry_memories);
+        assert!(json!(resumed.assemble_messages())
+            .to_string()
+            .contains("KM335"));
+        let mut next = new_context();
+        saved.inherit_filling_into(&mut next);
+        assert_eq!(next.memories, src.memories);
+        assert!(!next.carry_memories);
+        snapshot.as_object_mut().unwrap().remove("carry_memories");
+        let legacy: DurableAgentContext = serde_json::from_value(snapshot).unwrap();
+        legacy.restore_into(&mut resumed);
+        assert!(!resumed.carry_memories);
+    }
 
     #[test]
     fn opening_note_is_only_for_the_first_decision_of_a_new_main_task() {

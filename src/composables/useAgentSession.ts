@@ -229,7 +229,6 @@ import {
     type AgentTeamReceipt,
     type AgentTeamWait,
     type AgentWorkerItem,
-    type ContextBudgetMode,
     type LlmParseErrorItem,
     type ParsedAttachment,
     type ModelRouting,
@@ -2993,13 +2992,6 @@ export function useAgentSession(sessionId: string, options?: UseAgentSessionOpti
         await sendHumanInput();
     }
 
-    function updateBudgetMode(mode: ContextBudgetMode) {
-        modelRouting.value = {
-            ...modelRouting.value,
-            context_budget_mode: mode,
-        };
-    }
-
     return {
         activeSessionId,
         stopReview,
@@ -3007,7 +2999,6 @@ export function useAgentSession(sessionId: string, options?: UseAgentSessionOpti
         modelRouting,
         sessionModelRouting,
         updateModelRouting,
-        updateBudgetMode,
         logContext,
         latestContext,
         goalInput,

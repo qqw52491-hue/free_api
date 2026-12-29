@@ -251,6 +251,9 @@ pub struct SandwichContext {
     /// 终审/阶段审查/方案门等"本任务是什么"的判定以此为准）。
     #[serde(default)]
     pub current_goal: String,
+    /// 当前目标中已按聊天身份接入的历史位置。仅用于本周期结束时收起重复正文。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) goal_history_slots: Vec<usize>,
     /// 宿主生成的任务归属；同任务恢复保留，新任务不继承，不发送给模型。
     #[serde(default = "new_history_task_id")]
     pub history_task_id: String,
@@ -264,6 +267,9 @@ pub struct SandwichContext {
     pub turns_history: Vec<ChatMessage>,
     #[serde(default)]
     pub(crate) receipt_refs: crate::agent::context::receipt_refs::ReceiptRefs,
+    /// 已持久化、尚未进入一次成功执行请求的协作材料。与普通 output_id 分开。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) pending_handoffs: Vec<crate::agent::context::handoffs::PendingHandoff>,
     // Transient, never part of an LLM message. Completed links live on ledger events.
     #[serde(skip)]
     pub(crate) dispatch_id: Option<String>,
@@ -421,10 +427,6 @@ pub struct SandwichContext {
     pub run_prompt_tokens: u64,
     #[serde(default)]
     pub run_completion_tokens: u64,
-    /// 低水位批量节选的重扫阈值（本地历史估算 tokens）。检查或节选后，
-    /// 历史需要再增长一批才能重扫。0 表示当前只受历史预算低水位限制。
-    #[serde(default)]
-    pub dehydration_rearm_tokens: usize,
     /// 连续批量派发未成功计数（仅用于建议）
     #[serde(default)]
     pub consecutive_batch_dispatch_errors: usize,
@@ -455,10 +457,13 @@ pub struct SandwichContext {
     /// 同一历史可能交给不同档位，每对为该档位的 (窗口, 请求输出上限)。入口重新解析。
     #[serde(skip)]
     pub(crate) route_limits: Vec<(usize, usize)>,
+    /// 首次交接请求可能临时改走较小的角色或视觉窗口。仅本次投影使用。
+    #[serde(skip)]
+    pub(crate) handoff_route: Option<(usize, usize)>,
     /// 已加载并写入历史的工具手册集合（字典序 BTreeSet 保证确定性序列化）
     #[serde(default)]
     pub fetched_tools: BTreeSet<String>,
-    /// 上下文预算与压缩策略配置
+    /// 沿用历史序列化位置保存状态卡设置，压缩预算由运行时推导。
     #[serde(default)]
     pub budget_config: crate::agent::context::budget::ContextBudgetConfig,
     /// 压缩引擎专用 LLM 配置（运行时注入，不参与 checkpoint 序列化）
@@ -519,6 +524,8 @@ impl SandwichContext {
             change_verification: None,
             turns_history: Vec::new(),
             receipt_refs: Default::default(),
+            pending_handoffs: Vec::new(),
+            goal_history_slots: Vec::new(),
             dispatch_id: None,
             image_observations: BTreeMap::new(),
             conversation_cursor: None,
@@ -548,7 +555,6 @@ impl SandwichContext {
             new_main_task: false,
             run_prompt_tokens: 0,
             run_completion_tokens: 0,
-            dehydration_rearm_tokens: 0,
             consecutive_batch_dispatch_errors: 0,
             wait_jobs_streak: 0,
             wait_jobs_last_key: String::new(),
@@ -559,6 +565,7 @@ impl SandwichContext {
             carry_memories: false,
             context_window_tokens: 0,
             route_limits: Vec::new(),
+            handoff_route: None,
             fetched_tools: BTreeSet::new(),
             budget_config: crate::agent::context::budget::ContextBudgetConfig::default(),
             compaction_model_config: None,

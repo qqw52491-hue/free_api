@@ -1065,3 +1065,112 @@ async fn truncated_candidate_is_not_sent_on_the_next_http_request() {
     assert!(!requests[1].to_string().contains("unfinished-command"));
     assert!(requests[1].to_string().contains("output_incomplete"));
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "uses the desktop runtime; run explicitly with a Linux display"]
+fn desktop_history_rechecks_and_memory_requests_reach_next_decisions() {
+    use crate::agent::{main_loop, router::ModelRoutingConfig, stage_settings::StageSettings};
+    tauri::async_runtime::block_on(async {
+        let probe = json!({"tool":"local_file","params":{"action":"read","path":"evidence.txt"}});
+        let search =
+            json!({"tool":"search","params":{"query":"existing evidence","kinds":["history"]}});
+        let mut ask = search.clone();
+        ask["memories_update"] = json!([{"key":"版本","value":"KM335fixture"}]);
+        ask["require_memory"] = json!(true);
+        let mut clear = probe.clone();
+        clear["clear_history"] = json!(true);
+        let outputs = [
+            json!({"route":"direct","reason":"只读核对"}),
+            ask,
+            probe.clone(),
+            search.clone(),
+            search,
+            clear,
+            probe,
+            json!({"tool":"finish","params":{"summary":"已核对"}}),
+        ];
+        let fixture = Fixture::new(
+            outputs
+                .iter()
+                .map(|v| response(&v.to_string(), Some("stop")))
+                .collect(),
+        )
+        .await;
+        fixture
+            .data
+            .db
+            .0
+            .lock()
+            .unwrap()
+            .execute_batch("UPDATE mcp_plugins SET enabled=0")
+            .unwrap();
+        let workspace = fixture.data.root.join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::write(workspace.join("evidence.txt"), "existing evidence").unwrap();
+        let app: tauri::App = tauri::Builder::default()
+            .any_thread()
+            .manage(fixture.data.db.clone())
+            .manage(Arc::new(tokio::sync::Mutex::new(PluginRegistry::new())))
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap();
+        let mut routing = ModelRoutingConfig::default();
+        crate::agent::execution::runtime::bind_primary_model(&mut routing, "mock");
+        routing.state_card_level = "minimal".into();
+        routing.stages = StageSettings {
+            plan: Some(false),
+            plan_review: Some(false),
+            stage_review: Some(false),
+            final_review: Some(false),
+        };
+        let session = uuid::Uuid::new_v4().to_string();
+        let run = main_loop::run_agent_main_loop_in_workspace(
+            app.handle().clone(),
+            app.state(),
+            app.state(),
+            routing,
+            "核对 evidence.txt".into(),
+            true,
+            Some(session),
+            Some(false),
+            Some(0),
+            None,
+            Some(workspace),
+            None,
+            Some("auto".into()),
+            Some(main_loop::AgentRunBudget {
+                max_steps: Some(9),
+                ..Default::default()
+            }),
+            None,
+            None,
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(25), Box::pin(run))
+            .await
+            .unwrap()
+            .unwrap();
+        let requests = fixture.requests.lock().unwrap();
+        let bodies: Vec<_> = requests
+            .iter()
+            .map(|r| {
+                r["messages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter_map(|m| m["content"].as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .collect();
+        let cards: Vec<_> = bodies
+            .iter()
+            .map(|s| s.matches("【核心事实记忆库 (Memories)】").count())
+            .collect();
+        assert_eq!(cards, [0, 0, 1, 0, 0, 0, 1, 0]); // 入口分流，然后七轮执行
+        assert!(bodies[2].contains("KM335fixture") && bodies[6].contains("KM335fixture"));
+        assert!(bodies[2].contains("\"total_hits\": 0"));
+        assert!(bodies[4].contains("\"total_hits\": 1"));
+        assert!(bodies[5].contains("已重新检索"));
+        assert!(!bodies[6].contains("已重新检索"));
+    });
+}

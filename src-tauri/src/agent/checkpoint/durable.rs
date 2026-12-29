@@ -30,6 +30,9 @@ pub struct DurableAgentContext {
     #[serde(default)]
     pub plan_state: crate::agent::context::types::PlanState,
     pub memories: std::collections::BTreeMap<String, String>,
+    /// 同一任务下一次决策需要的事实卡。新任务只继承事实本身。
+    #[serde(default)]
+    pub(crate) carry_memories: bool,
     /// 任务数据区目录，数据行仍由 agent_task_records 独立实时持久化。
     #[serde(default)]
     pub task_resources: Vec<TaskResourceRef>,
@@ -42,6 +45,10 @@ pub struct DurableAgentContext {
     pub turns_history: Vec<ChatMessage>,
     #[serde(default)]
     pub(crate) receipt_refs: crate::agent::context::receipt_refs::ReceiptRefs,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) pending_handoffs: Vec<crate::agent::context::handoffs::PendingHandoff>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) goal_history_slots: Vec<usize>,
     #[serde(default)]
     pub(crate) image_observations:
         BTreeMap<String, crate::agent::attachment_vision::ImageObservation>,
@@ -68,9 +75,6 @@ pub struct DurableAgentContext {
     /// 同一请求静态区与尾部的估算，校准时补入后续增长。
     #[serde(default)]
     pub last_reported_fixed_tokens: Option<usize>,
-    /// 重扫旧回执所需的本地历史估算量，随历史一起续接。
-    #[serde(default)]
-    pub dehydration_rearm_tokens: usize,
     #[serde(default)]
     pub last_persisted_summary: Option<String>,
     #[serde(default)]
@@ -105,12 +109,15 @@ impl DurableAgentContext {
             last_request_usage: context.last_request_usage,
             plan_state: context.plan_state.clone(),
             memories: context.memories.clone(),
+            carry_memories: context.carry_memories,
             task_resources: context.task_resources.clone(),
             todo_list: context.todo_list.clone(),
             review_contract: context.review_contract.clone(),
             change_verification: context.change_verification.clone(),
             turns_history: context.turns_history.clone(),
             receipt_refs: context.receipt_refs.clone(),
+            pending_handoffs: context.pending_handoffs.clone(),
+            goal_history_slots: context.goal_history_slots.clone(),
             image_observations: context.image_observations.clone(),
             conversation_cursor: context.conversation_cursor.clone(),
             acknowledged_chat_ids: context.acknowledged_chat_ids.clone(),
@@ -130,7 +137,6 @@ impl DurableAgentContext {
             last_reported_prompt_tokens: context.last_reported_prompt_tokens,
             last_reported_history_estimate_tokens: context.last_reported_history_estimate_tokens,
             last_reported_fixed_tokens: context.last_reported_fixed_tokens,
-            dehydration_rearm_tokens: context.dehydration_rearm_tokens,
             last_persisted_summary: context.last_persisted_summary.clone(),
             persisted_summary_revision: context.persisted_summary_revision,
             evidence_ledger: context.evidence_ledger.clone(),
@@ -195,11 +201,15 @@ impl DurableAgentContext {
         context.last_request_usage = self.last_request_usage;
         context.plan_state = self.plan_state.clone();
         context.memories = self.memories.clone();
+        context.carry_memories = self.carry_memories;
         context.task_resources = self.task_resources.clone();
         context.todo_list = self.todo_list.clone();
         context.review_contract = self.review_contract.clone();
         context.change_verification = self.change_verification.clone();
         context.turns_history = self.turns_history.clone();
+        context.goal_history_slots = self.goal_history_slots.clone();
+        context.pending_handoffs = self.pending_handoffs.clone();
+        context.handoff_route = None;
         context.receipt_refs = self.receipt_refs.clone();
         context.image_observations = self.image_observations.clone();
         context.conversation_cursor = self.conversation_cursor.clone();
@@ -213,7 +223,6 @@ impl DurableAgentContext {
         context.last_reported_prompt_tokens = self.last_reported_prompt_tokens;
         context.last_reported_history_estimate_tokens = self.last_reported_history_estimate_tokens;
         context.last_reported_fixed_tokens = self.last_reported_fixed_tokens;
-        context.dehydration_rearm_tokens = self.dehydration_rearm_tokens;
         context.last_persisted_summary = self.last_persisted_summary.clone();
         context.persisted_summary_revision = self.persisted_summary_revision;
         context.evidence_ledger = self.evidence_ledger.clone();
@@ -230,7 +239,6 @@ impl DurableAgentContext {
 
         // 工具说明书是派生缓存，必须依照当前 Runtime 重新加载。
         context.active_tool_detail.clear();
-        context.carry_memories = false;
         context.sync_fetched_tools_from_history();
 
         // 恢复后离线压缩；已配置摘要模型时在下次发起请求前异步压缩。
@@ -258,14 +266,24 @@ impl DurableAgentContext {
         let chat_tail = std::mem::take(&mut context.turns_history);
         context.turns_history = self.turns_history.clone();
         context.receipt_refs = self.receipt_refs.clone();
-        context.dehydration_rearm_tokens = self.dehydration_rearm_tokens;
+        // 仅定位本次导入、由 mark_new_goal 标注的开场。旧任务中同文的发言仍是独立事件。
+        context.goal_history_slots.clear();
+        context.pending_handoffs.clear();
+        context.carry_memories = false;
+        context.handoff_route = None;
+        if let Some(offset) = chat_tail.iter().rposition(|m| {
+            m.role == "user" && m.content.as_str().and_then(|s| s.strip_prefix(crate::agent::conversation::OPENING_GOAL))
+                == Some(context.effective_goal())
+        }) {
+            context.goal_history_slots.push(context.turns_history.len() + offset);
+        }
         // 同会话新任务继承历史附件观察，身份映射到新任务；不再次发送旧原图。
         let old_prefix = format!("{}:", self.history_task_id);
         for (key, record) in &self.image_observations {
             if let Some(source) = key.strip_prefix(&old_prefix) {
                 context.image_observations.insert(
                     format!("{}:{source}", context.history_task_id),
-                    record.clone(),
+                    record.for_history(),
                 );
             }
         }

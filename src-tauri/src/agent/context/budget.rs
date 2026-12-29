@@ -60,27 +60,10 @@ pub fn conservative_token_estimate(text: &str) -> usize {
 
 use serde::{Deserialize, Serialize};
 
-/// 上下文预算与水位配置模型
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+/// 沿用旧上下文的 budget_config 结构。旧档位保存的比例与上限不再参与预算，
+/// 只恢复独立的状态卡偏好。
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContextBudgetConfig {
-    /// 活跃历史工作集占总窗口的比例（例如 0.75 表示允许历史占 75% 窗口）
-    pub active_history_ratio: f64,
-    /// 活跃历史容量硬上限（tokens），防止超大窗口（如 1M）无休止膨胀
-    pub active_history_cap_max: usize,
-    /// 活跃历史容量保底（tokens）
-    pub active_history_cap_min: usize,
-    /// 触发压缩的高水位比例（占最大允许历史的比例，例如 0.85）
-    pub high_watermark_ratio: f64,
-    /// 压缩后回落的低水位目标比例（例如 0.50）
-    pub low_watermark_ratio: f64,
-    /// 近期严格保护区比例（例如 0.25）
-    pub recent_protected_ratio: f64,
-    /// 长程模式在节选、归档时使用同一近期保护区，触发归档后以低水位为目标。
-    #[serde(default)]
-    pub compact_to_low_watermark: bool,
-    /// 防爆窗安全防御余量比例（例如 0.10）
-    pub safety_margin_ratio: f64,
-    /// 旧配置缺少档位时与新任务一样使用精简卡。
     #[serde(default)]
     pub state_card_level: StateCardLevel,
 }
@@ -97,63 +80,6 @@ pub enum StateCardLevel {
     Full,
 }
 
-impl Default for ContextBudgetConfig {
-    /// 默认长程编码模式（Deep Coding Preset）：对齐 Claude Code / Cursor，最大化长上下文记忆
-    fn default() -> Self {
-        Self::deep_coding()
-    }
-}
-
-impl ContextBudgetConfig {
-    /// 预设 1：长程深度编码模式（Deep Coding，推荐默认）
-    /// 历史预算 300K 时，255K 触发，目标 35K，优先保留最近 20K。小窗口按比例缩放。
-    pub const fn deep_coding() -> Self {
-        Self {
-            active_history_ratio: 0.75,
-            active_history_cap_max: 300_000,
-            active_history_cap_min: 24_000,
-            high_watermark_ratio: 0.85,
-            low_watermark_ratio: 35.0 / 300.0,
-            recent_protected_ratio: 20.0 / 300.0,
-            compact_to_low_watermark: true,
-            safety_margin_ratio: 0.10,
-            state_card_level: StateCardLevel::Minimal,
-        }
-    }
-
-    /// 预设 2：省流均衡模式（Cost Saving）
-    /// 适合按 Token 计费昂贵的模型，更积极地归档压缩以节省费用
-    pub const fn cost_saving() -> Self {
-        Self {
-            active_history_ratio: 0.50,
-            active_history_cap_max: 128_000,
-            active_history_cap_min: 16_000,
-            high_watermark_ratio: 0.75,
-            low_watermark_ratio: 0.35,
-            recent_protected_ratio: 0.20,
-            compact_to_low_watermark: false,
-            safety_margin_ratio: 0.15,
-            state_card_level: StateCardLevel::Minimal,
-        }
-    }
-
-    /// 预设 3：极致响应模式（Ultra Fast）
-    /// 维持紧凑上下文，追求极快首字延迟（TTFT）
-    pub const fn ultra_fast() -> Self {
-        Self {
-            active_history_ratio: 0.35,
-            active_history_cap_max: 64_000,
-            active_history_cap_min: 12_000,
-            high_watermark_ratio: 0.65,
-            low_watermark_ratio: 0.25,
-            recent_protected_ratio: 0.15,
-            compact_to_low_watermark: false,
-            safety_margin_ratio: 0.15,
-            state_card_level: StateCardLevel::Minimal,
-        }
-    }
-}
-
 /// 动态上下文预算推导
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ContextBudget {
@@ -165,7 +91,6 @@ pub struct ContextBudget {
     pub high_watermark_tokens: usize,
     pub low_watermark_tokens: usize,
     pub recent_protected_tokens: usize,
-    early_excerpt_tokens: Option<usize>,
 }
 
 impl ContextBudget {
@@ -173,65 +98,25 @@ impl ContextBudget {
     pub const DEFAULT_MAX_OUTPUT_TOKENS: usize = crate::llm::DEFAULT_MODEL_MAX_TOKENS as usize;
     pub const DEFAULT_TAIL_STATE_TOKENS: usize = 1_000;
     pub const SINGLE_OBSERVATION_INGRESS_CAP: usize = 4_000; // 单条观测入口硬截断 4k tokens
-    pub const DEFAULT_HIGH_WATERMARK_RATIO: f64 = 0.85; // 85% 高水位触发
-    /// 至少净省这么多估算 tokens 才改写旧回执，避免小幅裁剪打断缓存前缀。
-    pub(super) const DEHYDRATION_MIN_BATCH_SAVINGS_TOKENS: usize = 2_000;
-    /// 每次检查或节选后，历史再增长这么多估算 tokens 才重扫。
-    pub const DEHYDRATION_REARM_DELTA_TOKENS: usize = 15_000;
 
-    /// 仅省流和极速在完整归档之前允许改写旧回执。
-    pub(super) fn dehydration_watermark_tokens(&self) -> Option<usize> {
-        let default = self.early_excerpt_tokens?;
-        Some(
-            std::env::var("FREE_API_DEHYDRATE_WATERMARK_TOKENS")
-                .ok()
-                .and_then(|v| v.trim().parse::<usize>().ok())
-                .filter(|v| *v > 0)
-                .unwrap_or(default),
-        )
-    }
+    // 长程历史预算满额 300K，在 255K 触发，目标 35K，其中近期原文优先占 20K。
+    const HIGH_WATERMARK_RATIO: f64 = 0.85;
+    const LOW_WATERMARK_RATIO: f64 = 35.0 / 300.0;
+    const RECENT_PROTECTED_RATIO: f64 = 20.0 / 300.0;
+    const SAFETY_MARGIN_RATIO: f64 = 0.10;
 
-    /// 按模型上下文窗口推导活跃历史工作集上限（使用默认配置）。
+    /// 预算上限另受实际路由窗口、输出预留、静态前缀与尾部状态约束。
     pub fn active_history_cap_for(window: usize) -> usize {
-        Self::active_history_cap_with_config(window, &ContextBudgetConfig::default())
+        ((window as f64 * 0.75) as usize).clamp(24_000, 300_000)
     }
 
-    /// 根据自定义配置推导活跃历史工作集上限。
-    pub fn active_history_cap_with_config(window: usize, config: &ContextBudgetConfig) -> usize {
-        ((window as f64 * config.active_history_ratio) as usize)
-            .clamp(config.active_history_cap_min, config.active_history_cap_max)
-    }
-
-    /// 根据当前模型的真实窗口和静态区大小，动态推导出绝对预算（使用默认 Deep Coding 模式）
     pub fn derive(context_window: usize, max_output: usize, static_prefix_tokens: usize) -> Self {
-        Self::derive_with_config(
+        Self::with_state(
             context_window,
             max_output,
             static_prefix_tokens,
-            &ContextBudgetConfig::default(),
+            Self::DEFAULT_TAIL_STATE_TOKENS,
         )
-    }
-
-    /// 支持自定义压缩深度的推导入口
-    pub fn derive_with_depth(
-        context_window: usize,
-        max_output: usize,
-        static_prefix_tokens: usize,
-        low_watermark_ratio: f64,
-    ) -> Self {
-        let mut config = ContextBudgetConfig::default();
-        config.low_watermark_ratio = low_watermark_ratio;
-        Self::derive_with_config(context_window, max_output, static_prefix_tokens, &config)
-    }
-
-    /// 支持传入完整结构化配置的推导入口
-    pub fn derive_with_config(
-        context_window: usize,
-        max_output: usize,
-        static_prefix_tokens: usize,
-        config: &ContextBudgetConfig,
-    ) -> Self {
-        Self::with_state(context_window, max_output, static_prefix_tokens, Self::DEFAULT_TAIL_STATE_TOKENS, config)
     }
 
     pub(super) fn with_state(
@@ -239,7 +124,6 @@ impl ContextBudget {
         max_output: usize,
         static_prefix_tokens: usize,
         tail_state_tokens: usize,
-        config: &ContextBudgetConfig,
     ) -> Self {
         let window = if context_window > 0 {
             context_window
@@ -252,37 +136,24 @@ impl ContextBudget {
             Self::DEFAULT_MAX_OUTPUT_TOKENS
         };
 
-        let safety_margin = (window as f64 * config.safety_margin_ratio).ceil() as usize;
+        let safety_margin = (window as f64 * Self::SAFETY_MARGIN_RATIO).ceil() as usize;
         let max_allowed_history = window
             .saturating_sub(max_out)
             .saturating_sub(static_prefix_tokens)
             .saturating_sub(tail_state_tokens)
             .saturating_sub(safety_margin)
-            .min(Self::active_history_cap_with_config(window, config));
+            .min(Self::active_history_cap_for(window));
 
-        // 长程的 15K 摘要与索引空间随历史上限缩放。其余模式维持原保护余量。
-        let reserve = if config.compact_to_low_watermark { 15.0 / 300.0 } else { 0.15 };
-        let min_safe_low_ratio = config.recent_protected_ratio + reserve;
-        let safe_low_ratio = config.low_watermark_ratio.clamp(min_safe_low_ratio, 0.75);
-
-        let high_watermark = (max_allowed_history as f64 * config.high_watermark_ratio) as usize;
-        let low_watermark = (max_allowed_history as f64 * safe_low_ratio) as usize;
-        let recent_protected_tokens = if config.compact_to_low_watermark {
-            (max_allowed_history as f64 * config.recent_protected_ratio) as usize
-        } else {
-            max_allowed_history / 4
-        };
-
+        let history = max_allowed_history as f64;
         Self {
             context_window_tokens: window,
             max_output_tokens: max_out,
             static_prefix_tokens,
             tail_state_tokens,
             max_allowed_history_tokens: max_allowed_history,
-            high_watermark_tokens: high_watermark,
-            low_watermark_tokens: low_watermark,
-            recent_protected_tokens,
-            early_excerpt_tokens: (!config.compact_to_low_watermark).then_some(low_watermark),
+            high_watermark_tokens: (history * Self::HIGH_WATERMARK_RATIO) as usize,
+            low_watermark_tokens: (history * Self::LOW_WATERMARK_RATIO) as usize,
+            recent_protected_tokens: (history * Self::RECENT_PROTECTED_RATIO) as usize,
         }
     }
 }
@@ -293,14 +164,10 @@ mod tests {
 
     #[test]
     fn state_card_defaults_to_minimal_and_preserves_saved_choices() {
-        for config in [
-            ContextBudgetConfig::default(),
-            ContextBudgetConfig::deep_coding(),
-            ContextBudgetConfig::cost_saving(),
-            ContextBudgetConfig::ultra_fast(),
-        ] {
-            assert_eq!(config.state_card_level, StateCardLevel::Minimal);
-        }
+        assert_eq!(
+            ContextBudgetConfig::default().state_card_level,
+            StateCardLevel::Minimal
+        );
         let mut saved = serde_json::to_value(ContextBudgetConfig::default()).unwrap();
         saved.as_object_mut().unwrap().remove("state_card_level");
         let restored: ContextBudgetConfig = serde_json::from_value(saved.clone()).unwrap();
@@ -342,33 +209,19 @@ mod tests {
     }
 
     #[test]
-    fn compaction_presets_keep_distinct_thresholds_and_recent_windows() {
-        let thresholds = |window, config: ContextBudgetConfig| {
-            let b = ContextBudget::derive_with_config(window, 4096, 5000, &config);
+    fn long_history_thresholds_scale_with_the_available_window() {
+        let thresholds = |window| {
+            let b = ContextBudget::derive(window, 4096, 5000);
             (
                 b.max_allowed_history_tokens,
                 b.high_watermark_tokens,
                 b.low_watermark_tokens,
                 b.recent_protected_tokens,
-                b.early_excerpt_tokens,
             )
         };
-        assert_eq!(
-            thresholds(1_048_576, ContextBudgetConfig::default()),
-            (300_000, 255_000, 35_000, 20_000, None)
-        );
-        assert_eq!(
-            thresholds(128_000, ContextBudgetConfig::deep_coding()),
-            (96_000, 81_600, 11_200, 6_400, None)
-        );
-        assert_eq!(
-            thresholds(1_048_576, ContextBudgetConfig::cost_saving()),
-            (128_000, 96_000, 44_800, 32_000, Some(44_800))
-        );
-        assert_eq!(
-            thresholds(1_048_576, ContextBudgetConfig::ultra_fast()),
-            (64_000, 41_600, 19_200, 16_000, Some(19_200))
-        );
+        assert_eq!(thresholds(1_048_576), (300_000, 255_000, 35_000, 20_000));
+        assert_eq!(thresholds(128_000), (96_000, 81_600, 11_200, 6_400));
+        assert_eq!(thresholds(32_000), (18_704, 15_898, 2_182, 1_246));
     }
 
     #[test]

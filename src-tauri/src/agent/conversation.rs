@@ -6,6 +6,9 @@ use rusqlite::params;
 use serde_json::json;
 use uuid::Uuid;
 
+pub(crate) const OPENING_GOAL: &str = "【本轮用户目标】\n";
+pub(crate) const GOAL_SUPPLEMENT: &str = "\n\n【本任务新增用户要求】\n";
+
 /// 对应 chat_messages 的稳定位置；与提示词正文及压缩结果无关。
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 pub struct ConversationCursor {
@@ -99,7 +102,7 @@ impl EntryHistory {
             .nth(index)
         {
             if let Some(text) = message.content.as_str() {
-                message.content = json!(format!("【本轮用户目标】\n{text}"));
+                message.content = json!(format!("{OPENING_GOAL}{text}"));
             }
         }
     }
@@ -236,6 +239,7 @@ pub(crate) fn import_live_messages(
     for (position, role, content) in rows {
         if role == "user" && !context.acknowledged_chat_ids.contains(&position.id) {
             append_live_goal(context, &content);
+            context.goal_history_slots.push(context.turns_history.len());
             context.turns_history.push(ChatMessage { role, content: json!(content) });
             context.queue_claim_chat_id(position.id.clone());
             imported += 1;
@@ -248,7 +252,7 @@ pub(crate) fn import_live_messages(
 
 pub(crate) fn append_live_goal(context: &mut crate::agent::context::SandwichContext, message: &str) {
     // user_goal 是冻结的前缀锚点；仅更新当前目标，使后续审查与压缩也能看到补充。
-    context.current_goal = format!("{}\n\n【本任务新增用户要求】\n{}", context.effective_goal(), message);
+    context.current_goal = format!("{}{GOAL_SUPPLEMENT}{message}", context.effective_goal());
 }
 
 fn title_from_goal(goal: &str) -> String {

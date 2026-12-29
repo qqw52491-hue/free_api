@@ -79,7 +79,7 @@ pub(crate) fn reviewer_menu(config: &ExecutionConfig, budget: u32, verify: bool)
         menu.push_str("\n本审查范围内的成员目录用 list_child_runs(limit?, after_id?)；有下一页时用 next_after_id 续查。");
     }
     if names.contains(&"list_execution_steps") {
-        menu.push_str("\n用 list_execution_steps(run_id?, after_seq?, limit?) 查步骤。省略 run_id 查询直接父任务；下一页把 next_after_seq 传为 after_seq。");
+        menu.push_str("\n用 list_execution_steps(run_id?, after_seq?, limit?) 查步骤。省略 run_id 查询直接父任务当前执行；同一执行用 next_after_seq 翻页，同任务前次执行用 previous_parent_request 作为参数。");
     }
     if names.contains(&"read_child_result") {
         menu.push_str("\n用 read_child_result(child_run_id, offset?, limit?) 查看有权访问的子执行交付；有下一页时用 next_offset 续查。");

@@ -56,138 +56,150 @@ pub fn search_memory_nodes_enriched(
     kind_filter: Option<&str>,
     limit: usize,
 ) -> Result<Vec<SearchHit>, String> {
+    search_filtered_memories(conn, session_id, query, kind_filter, None, None, limit)
+}
+
+/// 仅 L0 观察有执行身份。带执行筛选时，目录和经验仍可沿匹配回执回查，
+/// 但不能直接当成成功/失败或某一步以后的执行。无筛选时保留旧节点。
+pub(super) fn search_filtered_memories(
+    conn: &Connection,
+    session_id: &str,
+    query: &str,
+    kind_filter: Option<&str>,
+    outcome: Option<&str>,
+    since_step: Option<usize>,
+    limit: usize,
+) -> Result<Vec<SearchHit>, String> {
     let clean_query = query.trim();
-    if clean_query.is_empty() {
+    if clean_query.chars().count() < 3 {
         return Ok(Vec::new());
     }
-
-    let escaped_query = clean_query.replace('"', "\"\"");
-    let match_pattern = format!("\"{}\"", escaped_query);
-
-    let mut sql = String::from(
+    let pattern = format!("\"{}\"", clean_query.replace('"', "\"\""));
+    let kind = kind_filter.filter(|k| !k.is_empty() && *k != "all");
+    let outcome = super::execution_outcome(outcome);
+    let mut stmt = conn.prepare(
         "SELECT n.id, n.parent_id, n.level, n.kind, n.step_index, n.content,
-                snippet(agent_memory_nodes_fts, 5, '<b>', '</b>', '...', 25), rank, n.confidence_score,
-                n.session_id, n.metadata_json
+                snippet(agent_memory_nodes_fts, 5, '<b>', '</b>', '...', 25), n.session_id, n.metadata_json
          FROM agent_memory_nodes_fts fts
          JOIN agent_memory_nodes n ON fts.node_id = n.id
          WHERE agent_memory_nodes_fts MATCH ?1
            AND fts.session_id = n.session_id
            AND fts.content = substr(n.content, 1, 4000)
-           AND n.confidence_score >= 30",
-    );
-
-    let mut params_vec: Vec<rusqlite::types::Value> = vec![match_pattern.into()];
-
-    if !session_id.is_empty() {
-        sql.push_str(" AND n.session_id = ?2");
-        params_vec.push(session_id.to_string().into());
-    } else {
-        // 全局域：排除评测会话产生的记忆节点，防止考题数据污染真实排查
-        sql.push_str(" AND n.session_id NOT LIKE 'agent-evaluation-%'");
-    }
-
-    if let Some(kind) = kind_filter {
-        if !kind.is_empty() && kind != "all" {
-            let next_idx = params_vec.len() + 1;
-            sql.push_str(&format!(" AND n.kind = ?{}", next_idx));
-            params_vec.push(kind.to_string().into());
-        }
-    }
-
-    let next_idx = params_vec.len() + 1;
-    sql.push_str(&format!(
-        " ORDER BY n.confidence_score DESC, rank ASC LIMIT ?{}",
-        next_idx
-    ));
-    params_vec.push((limit as i64).into());
-
-    let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
-    let rusqlite_params = rusqlite::params_from_iter(params_vec);
-
+           AND n.confidence_score >= 30
+           AND ((?2 <> '' AND n.session_id = ?2) OR (?2 = '' AND n.session_id NOT LIKE 'agent-evaluation-%'))
+           AND (?3 IS NULL OR n.kind = ?3)
+           AND ((?4 IS NULL AND ?5 IS NULL) OR n.level = 0)
+           AND (?5 IS NULL OR n.step_index >= ?5)
+           AND CASE WHEN n.level = 0 AND json_valid(n.metadata_json) THEN
+                lower(coalesce(json_extract(n.metadata_json,'$.tool'),'')) <> 'search'
+                AND NOT (lower(coalesce(json_extract(n.metadata_json,'$.tool'),'')) = 'task_store'
+                    AND lower(coalesce(json_extract(n.metadata_json,'$.action'),'')) = 'history')
+                AND (?4 IS NULL OR json_extract(n.metadata_json,'$.outcome') = ?4 COLLATE NOCASE)
+               ELSE ?4 IS NULL END
+         ORDER BY n.confidence_score DESC, rank ASC LIMIT ?6",
+    ).map_err(|e| e.to_string())?;
     let rows = stmt
-        .query_map(rusqlite_params, |row| {
-            let id: String = row.get(0)?;
-            let parent_id: Option<String> = row.get(1)?;
-            let level: i64 = row.get(2)?;
-            let kind: String = row.get(3)?;
-            let step_index: Option<i64> = row.get(4)?;
-            let content: String = row.get(5)?;
-            let snippet: String = row.get(6)?;
-            let node_session: String = row.get(9)?;
-            let metadata: String = row.get(10)?;
-            Ok((
-                id,
-                parent_id,
-                level as u8,
-                kind,
-                step_index.map(|s| s as usize),
-                content,
-                snippet,
-                node_session,
-                metadata,
-            ))
-        })
+        .query_map(
+            params![pattern, session_id, kind, outcome, since_step, limit],
+            |row| {
+                let id: String = row.get(0)?;
+                let parent_id: Option<String> = row.get(1)?;
+                let level: i64 = row.get(2)?;
+                let kind: String = row.get(3)?;
+                let step_index: Option<i64> = row.get(4)?;
+                let content: String = row.get(5)?;
+                let snippet: String = row.get(6)?;
+                let node_session: String = row.get(7)?;
+                let metadata: String = row.get(8)?;
+                Ok((
+                    id,
+                    parent_id,
+                    level as u8,
+                    kind,
+                    step_index.map(|s| s as usize),
+                    content,
+                    snippet,
+                    node_session,
+                    metadata,
+                ))
+            },
+        )
         .map_err(|e| e.to_string())?;
 
     let mut hits = Vec::new();
-    for r in rows {
-        if let Ok((id, parent_id, level, kind, step_index, content, snippet, node_session, metadata)) = r {
-            let mut evidence = Vec::new();
+    for row in rows {
+        let (id, parent_id, level, kind, step_index, content, snippet, node_session, metadata) =
+            row.map_err(|e| e.to_string())?;
+        let mut evidence = Vec::new();
 
-            // 上下文补齐 (Context Enrichment)
-            if level == 0 {
-                if let Some(ref p_id) = parent_id {
-                    if let Ok(parent_content) = conn.query_row(
-                        "SELECT content FROM agent_memory_nodes WHERE id = ?1 AND session_id = ?2",
-                        params![p_id, node_session],
-                        |row| row.get::<_, String>(0),
-                    ) {
-                        evidence.push(format!("所属工作目录/历史节点（不表示完成）: {}", parent_content));
-                    }
+        // 上下文补齐 (Context Enrichment)
+        if level == 0 {
+            if let Some(ref p_id) = parent_id {
+                if let Ok(parent_content) = conn.query_row(
+                    "SELECT content FROM agent_memory_nodes WHERE id = ?1 AND session_id = ?2",
+                    params![p_id, node_session],
+                    |row| row.get::<_, String>(0),
+                ) {
+                    evidence.push(format!(
+                        "所属工作目录/历史节点（不表示完成）: {}",
+                        parent_content
+                    ));
                 }
-            } else if level == 1 {
-                evidence.push(format!("工作目录；按需用 task_store.get_work_group(group_id={}) 分页查看观察", id));
-            } else if level == 2 {
-                if let Ok(mut child_stmt) = conn
-                    .prepare("SELECT content FROM agent_memory_nodes WHERE parent_id = ?1 AND session_id = ?2 ORDER BY created_at, id LIMIT 2")
+            }
+        } else if level == 1 {
+            evidence.push(format!(
+                "工作目录；按需用 task_store.get_work_group(group_id={}) 分页查看观察",
+                id
+            ));
+        } else if level == 2 {
+            if let Ok(mut child_stmt) = conn
+                .prepare("SELECT content FROM agent_memory_nodes WHERE parent_id = ?1 AND session_id = ?2 ORDER BY created_at, id LIMIT 2")
+            {
+                if let Ok(child_rows) =
+                    child_stmt.query_map(params![id, node_session], |row| row.get::<_, String>(0))
                 {
-                    if let Ok(child_rows) =
-                        child_stmt.query_map(params![id, node_session], |row| row.get::<_, String>(0))
-                    {
-                        for c in child_rows.flatten() {
-                            let short_c: String = c.chars().take(80).collect();
-                            evidence.push(format!("关联证据: {}", short_c));
-                        }
+                    for c in child_rows.flatten() {
+                        let short_c: String = c.chars().take(80).collect();
+                        evidence.push(format!("关联证据: {}", short_c));
                     }
                 }
             }
+        }
 
-            // 预览不是原文；保留观察的精确回查引用。
-            let mut observation_id = None;
-            if let Ok(meta) = serde_json::from_str::<serde_json::Value>(&metadata) {
-                if let Some(output_id) = meta.get("output_id").and_then(|v| v.as_str()) {
-                    evidence.push(format!("原始输出: output_id={}", output_id));
-                    if level == 0 { observation_id = Some(output_id.to_string()); }
+        // 预览不是原文；保留观察的精确回查引用。
+        let mut observation_id = None;
+        let mut observation_outcome = None;
+        if let Ok(meta) = serde_json::from_str::<serde_json::Value>(&metadata) {
+            if level == 0 {
+                observation_outcome = meta
+                    .get("outcome")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned);
+            }
+            if let Some(output_id) = meta.get("output_id").and_then(|v| v.as_str()) {
+                evidence.push(format!("原始输出: output_id={}", output_id));
+                if level == 0 {
+                    observation_id = Some(output_id.to_string());
                 }
             }
-
-            hits.push(SearchHit {
-                kind,
-                id_or_path: observation_id.unwrap_or(id),
-                parent_id,
-                level: Some(level),
-                step_id: step_index,
-                tool: None,
-                action: None,
-                outcome: None,
-                snippet: if snippet.is_empty() {
-                    content.chars().take(80).collect()
-                } else {
-                    snippet
-                },
-                evidence,
-            });
         }
+
+        hits.push(SearchHit {
+            kind,
+            id_or_path: observation_id.unwrap_or(id),
+            parent_id,
+            level: Some(level),
+            step_id: step_index,
+            tool: None,
+            action: None,
+            outcome: observation_outcome,
+            snippet: if snippet.is_empty() {
+                content.chars().take(80).collect()
+            } else {
+                snippet
+            },
+            evidence,
+        });
     }
 
     Ok(hits)

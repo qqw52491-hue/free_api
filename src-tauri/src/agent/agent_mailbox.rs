@@ -3,6 +3,20 @@ use crate::db::DbState;
 pub(crate) const WAIT_INTERRUPTED: &str = "agent_message:interrupted";
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
+
+// A pending message to a stopped root can still be collected by its unique active
+// continuation. Report that candidate separately from an actual specialist claim.
+macro_rules! delivery_status_joins {
+    () => {
+        concat!(
+            " LEFT JOIN agent_child_runs c ON c.id=COALESCE(m.claimed_run_id,m.target_run_id)
+              LEFT JOIN agent_run_traces live ON m.delivered_at IS NULL AND c.id IS NULL
+                AND m.claimed_run_id IS NULL AND live.session_id=m.target_session_id
+                AND live.id=(", crate::agent::run_trace::unique_active_task_run!("m.target_run_id"), ") "
+        )
+    };
+}
+
 pub(crate) mod replies;
 pub(crate) mod coordination;
 pub(crate) mod observation;
@@ -46,13 +60,43 @@ fn root(conn: &Connection, actor: &Actor) -> Result<Actor, String> {
     }
     Ok(node)
 }
+
+fn same_task_root(conn: &Connection, owner: &Actor, id: &str) -> Result<bool, String> {
+    if id == owner.run {
+        return Ok(true);
+    }
+    conn.query_row(
+        concat!("SELECT ?2 IN (", crate::agent::run_trace::task_run_ids!("?1", "?3"), ")"),
+        params![owner.run, id, owner.session], |r| r.get(0),
+    ).map_err(|e| e.to_string())
+}
+
+/// A child can remain attached while its parent resumes. Resolve new work in
+/// the admission transaction, without reparenting old rows or reviving the old root.
+fn live_owner(conn: &Connection, actor: &Actor) -> Result<Actor, String> {
+    let mut owner = root(conn, actor)?;
+    if actor.run != owner.run && !replies::root_active_on(conn, &owner.run)? {
+        let active: Option<String> = conn.query_row(
+            concat!("SELECT id FROM agent_run_traces WHERE id=(",
+                crate::agent::run_trace::unique_active_task_run!("?1"), ") AND session_id=?2"),
+            params![owner.run, owner.session], |row| row.get(0),
+        ).optional().map_err(|e| e.to_string())?;
+        if let Some(active) = active {
+            owner.run = active;
+        }
+    }
+    Ok(owner)
+}
+
 fn resolve(conn: &Connection, sender: &Actor, target: &str) -> Result<(Actor, String), String> {
     let own_root = root(conn, sender)?;
     let id = match target {
         "parent" => {
-            parent(conn, &sender.run)?
-                .ok_or("当前运行没有父任务。")?
-                .run
+            let direct = parent(conn, &sender.run)?.ok_or("当前运行没有父任务。")?;
+            if direct.run == own_root.run {
+                return Ok((live_owner(conn, sender)?, "main".into()));
+            }
+            direct.run
         }
         "self" => sender.run.clone(),
         _ => target.into(),
@@ -72,8 +116,8 @@ fn resolve(conn: &Connection, sender: &Actor, target: &str) -> Result<(Actor, St
             format!("child:{id}")
         };
         (Actor { run: id, session }, kind)
-    } else if id == own_root.run {
-        (own_root.clone(), "main".into())
+    } else if same_task_root(conn, &own_root, &id)? {
+        (Actor::new(&id, &own_root.session), "main".into())
     } else {
         return Err("接收方不在当前任务的协作范围内。".into());
     };
@@ -81,14 +125,8 @@ fn resolve(conn: &Connection, sender: &Actor, target: &str) -> Result<(Actor, St
     if target_root.session != own_root.session {
         return Err("接收方属于其他任务，消息未发送。".into());
     }
-    if target_root.run != own_root.run {
-        let same_task: bool = conn.query_row(
-            concat!("SELECT ?2 IN (", crate::agent::run_trace::task_run_ids!("?1", "?3"), ")"),
-            params![own_root.run, target_root.run, own_root.session], |r| r.get(0),
-        ).map_err(|e| e.to_string())?;
-        if !same_task {
-            return Err("接收方属于其他任务，消息未发送。".into());
-        }
+    if !same_task_root(conn, &own_root, &target_root.run)? {
+        return Err("接收方属于其他任务，消息未发送。".into());
     }
     Ok((actor, kind))
 }
@@ -153,7 +191,7 @@ pub(crate) fn send(
                 .into(),
         );
     }
-    let owner = root(&tx, sender)?;
+    let owner = live_owner(&tx, sender)?;
     let payload = json!({"message":params.get("message"),"data":params.get("data"),"refs":params.get("refs")});
     let key = params
         .get("idempotency_key")
@@ -170,7 +208,10 @@ pub(crate) fn send(
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     let existing:Option<(String,String,String,Option<String>)>=tx.query_row("SELECT target_run_id,payload_json,created_at,delivered_at FROM agent_messages WHERE id=?1 AND sender_run_id=?2",params![id,sender.run],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional().map_err(|e|e.to_string())?;
     if let Some((to, body, created, delivered)) = existing {
-        if to != target.run || serde_json::from_str::<Value>(&body).ok().as_ref() != Some(&payload) {
+        // A retry of "parent" may predate a restart. Return its original receipt unchanged.
+        let same_recipient = to == target.run || (target_name == "parent" && kind == "main"
+            && same_task_root(&tx, &target, &to)?);
+        if !same_recipient || serde_json::from_str::<Value>(&body).ok().as_ref() != Some(&payload) {
             return Err("同一消息重试键已绑定其他内容或接收方；本次未发送。".into());
         }
         return Ok(
@@ -223,19 +264,32 @@ pub(crate) fn pending_page(
     offset: u64,
     limit: u64,
 ) -> Result<Vec<Value>, String> {
+    inbox_page(db, actor, offset, limit, true)
+}
+
+// 主任务续跑沿用同会话同任务的原收件身份。已认领的只读信件仅交给其指定执行。
+fn inbox_page(
+    db: &DbState, actor: &Actor, offset: u64, limit: u64, include_claimed: bool,
+) -> Result<Vec<Value>, String> {
     let conn = db.0.lock().map_err(|e| e.to_string())?;
     let exists:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='agent_messages')",[],|r|r.get(0)).map_err(|e|e.to_string())?;
     if !exists {
         return Ok(vec![]);
     } // 旧数据库/最小夹具没有消息表，也就不存在可投递消息。
-    let mut stmt=conn.prepare("SELECT id,sender_run_id,sender_kind,payload_json,created_at FROM agent_messages WHERE ((target_run_id=?1 AND target_session_id=?2 AND claimed_run_id IS NULL) OR claimed_run_id=?1) AND delivered_at IS NULL ORDER BY rowid LIMIT ?3 OFFSET ?4").map_err(|e|e.to_string())?;
+    let mut stmt = conn.prepare(concat!(
+        "SELECT id,sender_run_id,sender_kind,payload_json,created_at FROM agent_messages
+         WHERE delivered_at IS NULL AND ((claimed_run_id IS NULL AND target_session_id=?2
+           AND target_run_id IN (", crate::agent::run_trace::task_run_ids!("?1", "?2"), "))
+           OR (?5 AND claimed_run_id=?1)) ORDER BY rowid LIMIT ?3 OFFSET ?4"
+    )).map_err(|e| e.to_string())?;
     let rows = stmt
         .query_map(
             params![
                 actor.run,
                 actor.session,
                 limit.clamp(1, 16),
-                offset.min(i64::MAX as u64)
+                offset.min(i64::MAX as u64),
+                include_claimed
             ],
             |r| {
                 Ok((
@@ -251,7 +305,11 @@ pub(crate) fn pending_page(
     rows.map(|r|r.map(|(id,from,kind,body,at)|json!({"message_id":id,"sender_run_id":from,"sender_kind":kind,"created_at":at,"payload":serde_json::from_str::<Value>(&body).unwrap_or(Value::Null)})).map_err(|e|e.to_string())).collect()
 }
 pub(crate) fn has_pending(db: &DbState, run: &str) -> bool {
-    db.0.lock().ok().and_then(|conn|conn.query_row("SELECT EXISTS(SELECT 1 FROM agent_messages WHERE target_run_id=?1 AND delivered_at IS NULL)",[run],|r|r.get::<_,bool>(0)).ok()).unwrap_or(false)
+    db.0.lock().ok().and_then(|conn| conn.query_row(concat!(
+        "SELECT EXISTS(SELECT 1 FROM agent_messages WHERE delivered_at IS NULL AND (
+         claimed_run_id=?1 OR (claimed_run_id IS NULL AND target_run_id IN (",
+        crate::agent::run_trace::task_run_ids!("?1"), "))))"
+    ), [run], |r| r.get::<_, bool>(0)).ok()).unwrap_or(false)
 }
 /// 每封信独立保留来源与原文入口，避免整批宿主反馈截断后把中间信件误记为已进入上下文。
 pub(crate) fn material_view(message: &Value) -> Value {
@@ -278,26 +336,13 @@ pub(crate) fn deliver_main(
     if checkpoint.run_id != actor.session {
         return Err("消息接收会话与检查点归属不一致，未注入或核销。".into());
     }
-    let messages = {
-        let conn = db.0.lock().map_err(|e| e.to_string())?;
-        let mut stmt = conn.prepare(concat!(
-            "SELECT id,sender_run_id,sender_kind,payload_json,created_at FROM agent_messages
-             WHERE target_session_id=?2 AND claimed_run_id IS NULL AND delivered_at IS NULL
-               AND target_run_id IN (", crate::agent::run_trace::task_run_ids!("?1", "?2"), ")
-             ORDER BY rowid LIMIT 16",
-        )).map_err(|e| e.to_string())?;
-        let rows = stmt.query_map(params![actor.run, actor.session], |r| {
-            let raw: String = r.get(3)?;
-            Ok(json!({"message_id":r.get::<_,String>(0)?,"sender_run_id":r.get::<_,String>(1)?,"sender_kind":r.get::<_,String>(2)?,"payload":serde_json::from_str::<Value>(&raw).unwrap_or(Value::Null),"created_at":r.get::<_,String>(4)?}))
-        }).map_err(|e| e.to_string())?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?
-    };
+    let messages = inbox_page(db, actor, 0, 16, false)?;
     if messages.is_empty() {
         return Ok(0);
     }
     let mut candidate = context.clone();
     for message in &messages {
-        candidate.add_host_feedback(&render(message));
+        candidate.add_mail_feedback(&render(message), message);
     }
     let ids: Vec<String> = messages
         .iter()
@@ -345,11 +390,14 @@ pub(crate) fn deliver_specialist_with_snapshot(
     .map_err(|e| e.to_string())?;
     for item in &inbox {
         tx.execute(
-            "UPDATE agent_messages SET delivered_at=?1 WHERE id=?2 AND ((target_run_id=?3 AND claimed_run_id IS NULL) OR claimed_run_id=?3) AND delivered_at IS NULL",
+            concat!("UPDATE agent_messages SET delivered_at=?1 WHERE id=?2 AND delivered_at IS NULL
+                 AND (claimed_run_id=?3 OR (claimed_run_id IS NULL AND target_session_id=?4
+                 AND target_run_id IN (", crate::agent::run_trace::task_run_ids!("?3", "?4"), ")))"),
             params![
                 chrono::Utc::now().to_rfc3339(),
                 item["message_id"].as_str(),
-                run
+                run,
+                actor.session
             ],
         )
         .map_err(|e| e.to_string())?;
@@ -367,11 +415,24 @@ pub(crate) fn deliver_specialist_with_snapshot(
 
 pub(crate) fn receipt(db: &DbState, actor: &Actor, id: &str) -> Result<Value, String> {
     let conn = db.0.lock().map_err(|e| e.to_string())?;
-    let (from,to,raw,at,delivered,claimed):(String,String,String,String,Option<String>,Option<String>)=conn.query_row(
-        "SELECT sender_run_id,target_run_id,payload_json,created_at,delivered_at,claimed_run_id FROM agent_messages WHERE id=?1 AND (sender_run_id=?2 OR target_run_id=?2 OR claimed_run_id=?2 OR target_run_id=(SELECT resumed_from FROM agent_child_runs WHERE id=?2 AND (kind='task' OR purpose IN ('readonly_reply','readonly_inbox'))))",
-        params![id,actor.run],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?))).map_err(|_|"消息不存在或不属于当前收发方/宿主绑定的前次任务。".to_string())?;
+    let (from, to, raw, at, delivered, claimed, execution_status, active_target) = conn.query_row(
+        concat!("WITH participant(id) AS (", crate::agent::run_trace::task_run_ids!("?2", "?3"), ")
+           SELECT m.sender_run_id,m.target_run_id,m.payload_json,m.created_at,m.delivered_at,m.claimed_run_id,
+                  COALESCE(c.status,live.status),live.id
+           FROM agent_messages m ", delivery_status_joins!(), " WHERE m.id=?1 AND (
+               (m.sender_session_id=?3 AND m.sender_run_id IN participant)
+            OR (m.target_session_id=?3 AND m.target_run_id IN participant)
+            OR m.claimed_run_id=?2
+            OR m.target_run_id=(SELECT resumed_from FROM agent_child_runs WHERE id=?2
+               AND (kind='task' OR purpose IN ('readonly_reply','readonly_inbox'))))"),
+        params![id, actor.run, actor.session], |r| Ok((
+            r.get::<_,String>(0)?, r.get::<_,String>(1)?, r.get::<_,String>(2)?, r.get::<_,String>(3)?,
+            r.get::<_,Option<String>>(4)?, r.get::<_,Option<String>>(5)?,
+            r.get::<_,Option<String>>(6)?, r.get::<_,Option<String>>(7)?,
+        )),
+    ).optional().map_err(|e| e.to_string())?
+        .ok_or("消息不存在或不属于当前收发方/宿主绑定的前次任务。")?;
     let status:Option<String>=conn.query_row("SELECT status FROM agent_child_runs WHERE id=?1 UNION ALL SELECT status FROM agent_run_traces WHERE id=?1 LIMIT 1",[&to],|r|r.get(0)).optional().map_err(|e|e.to_string())?;
-    let execution_status:Option<String>=conn.query_row("SELECT status FROM agent_child_runs WHERE id=?1",[claimed.as_deref().unwrap_or(&to)],|r|r.get(0)).optional().map_err(|e|e.to_string())?;
     let delivery = if delivered.is_some() {
         "in_context"
     } else if matches!(execution_status.as_deref().or(status.as_deref()), Some("queued" | "running" | "waiting_human")) {
@@ -380,7 +441,7 @@ pub(crate) fn receipt(db: &DbState, actor: &Actor, id: &str) -> Result<Value, St
         "not_delivered_target_ended"
     };
     Ok(
-        json!({"message_id":id,"sender_run_id":from,"target_run_id":to,"payload":serde_json::from_str::<Value>(&raw).ok(),"created_at":at,"delivered_at":delivered,"delivery":delivery,"target_status":status,"execution_run_id":claimed,"execution_status":execution_status,"notice":"in_context 只证明带来源材料或节选及原文入口已保存到上下文，不证明模型理解或完成；结束时未投递的消息会作为后续追问的历史材料保留。"}),
+        json!({"message_id":id,"sender_run_id":from,"target_run_id":to,"payload":serde_json::from_str::<Value>(&raw).ok(),"created_at":at,"delivered_at":delivered,"delivery":delivery,"target_status":status,"execution_run_id":claimed,"active_target_run_id":active_target,"execution_status":execution_status,"notice":"in_context 只证明带来源材料或节选及原文入口已保存到上下文，不证明模型理解或完成；结束时未投递的消息会作为后续追问的历史材料保留。"}),
     )
 }
 
@@ -440,8 +501,22 @@ pub(crate) fn family_overview(db: &DbState, actor: &Actor, offset: u64, limit: u
     let offset = offset.min(i64::MAX as u64);
     // Stable ordering permits paging while members change status. Each row contains
     // only bounded projections of persisted facts, never checkpoint contents.
-    let mut stmt = conn.prepare("WITH RECURSIVE family(id,depth,path) AS (SELECT ?1,0,json_array(?1) UNION ALL SELECT c.id,f.depth+1,json_insert(f.path,'$[#]',c.id) FROM agent_child_runs c JOIN family f ON c.parent_run_id=f.id WHERE NOT EXISTS (SELECT 1 FROM json_each(f.path) WHERE value=c.id)), members AS (SELECT f.id,f.depth,c.parent_run_id,c.kind,c.status,c.model_id,c.started_at,c.finished_at,c.purpose,c.resumed_from,c.applied_at,c.result_json,c.execution_checkpoint_json,c.execution_config_json,t.goal,t.updated_at,t.completion_json FROM family f LEFT JOIN agent_child_runs c ON c.id=f.id LEFT JOIN agent_run_traces t ON t.id=f.id) SELECT id,depth,parent_run_id,COALESCE(kind,'main'),status,model_id,started_at,finished_at,purpose,resumed_from,applied_at,result_json IS NOT NULL,goal,updated_at,completion_json IS NOT NULL,CASE WHEN json_valid(execution_checkpoint_json) THEN COALESCE(json_extract(execution_checkpoint_json,'$.state.main_review.role_label'),json_extract(execution_checkpoint_json,'$.state.dispatch_input.params.role_label')) END,(SELECT step_json FROM agent_run_steps s WHERE s.run_id=members.id ORDER BY seq DESC LIMIT 1), (SELECT COUNT(*) FROM agent_run_steps s WHERE s.run_id=members.id), (SELECT status FROM agent_run_traces t WHERE t.id=members.id), (SELECT started_at FROM agent_run_traces t WHERE t.id=members.id), (SELECT completed_at FROM agent_run_traces t WHERE t.id=members.id),execution_config_json,CASE WHEN kind='task' THEN COALESCE((SELECT json_object('profile','task','phase',p.phase,'version',p.version) FROM agent_checkpoints p WHERE p.run_id='task-'||members.id),execution_checkpoint_json) ELSE execution_checkpoint_json END FROM members ORDER BY depth,id LIMIT ?2 OFFSET ?3").map_err(|e|e.to_string())?;
-    let rows = stmt.query_map(params![owner.run, limit + 1, offset], |r| {
+    let mut stmt = conn.prepare(concat!(
+        "WITH RECURSIVE roots(id) AS (", crate::agent::run_trace::task_run_ids!("?1", "?4"), "),
+         family(id,depth,path) AS (
+             SELECT id,0,json_array(id) FROM roots
+             UNION ALL SELECT c.id,f.depth+1,json_insert(f.path,'$[#]',c.id)
+             FROM agent_child_runs c JOIN family f ON c.parent_run_id=f.id
+             WHERE c.id NOT IN roots AND NOT EXISTS (SELECT 1 FROM json_each(f.path) WHERE value=c.id)
+         ), members AS (
+             SELECT f.id,f.depth,c.parent_run_id,c.kind,c.status,c.model_id,c.started_at,c.finished_at,c.purpose,c.resumed_from,c.applied_at,c.result_json,c.execution_checkpoint_json,c.execution_config_json,t.goal,t.updated_at,t.completion_json
+             FROM family f LEFT JOIN agent_child_runs c ON c.id=f.id LEFT JOIN agent_run_traces t ON t.id=f.id
+         ) SELECT id,depth,parent_run_id,COALESCE(kind,'main'),status,model_id,started_at,finished_at,purpose,resumed_from,applied_at,result_json IS NOT NULL,goal,updated_at,completion_json IS NOT NULL,CASE WHEN json_valid(execution_checkpoint_json) THEN COALESCE(json_extract(execution_checkpoint_json,'$.state.main_review.role_label'),json_extract(execution_checkpoint_json,'$.state.dispatch_input.params.role_label')) END,
+            (SELECT step_json FROM agent_run_steps s WHERE s.run_id=members.id ORDER BY seq DESC LIMIT 1), (SELECT COUNT(*) FROM agent_run_steps s WHERE s.run_id=members.id), (SELECT status FROM agent_run_traces t WHERE t.id=members.id), (SELECT started_at FROM agent_run_traces t WHERE t.id=members.id), (SELECT completed_at FROM agent_run_traces t WHERE t.id=members.id),execution_config_json,
+            CASE WHEN kind='task' THEN COALESCE((SELECT json_object('profile','task','phase',p.phase,'version',p.version) FROM agent_checkpoints p WHERE p.run_id='task-'||members.id),execution_checkpoint_json) ELSE execution_checkpoint_json END
+         FROM members ORDER BY depth,(id=?1) DESC,id LIMIT ?2 OFFSET ?3"
+    )).map_err(|e|e.to_string())?;
+    let rows = stmt.query_map(params![owner.run, limit + 1, offset, owner.session], |r| {
         let id: String = r.get(0)?;
         let raw: Option<String> = r.get(16)?;
         let activity = raw.and_then(|s| serde_json::from_str::<Value>(&s).ok()).map(|s| json!({
@@ -470,8 +545,10 @@ pub(crate) fn family_overview(db: &DbState, actor: &Actor, offset: u64, limit: u
     let has_more = tasks.len() > limit as usize;
     tasks.truncate(limit as usize);
     let next_offset = offset.saturating_add(tasks.len() as u64);
-    Ok(json!({"tasks":tasks,"has_more":has_more,"next_offset":next_offset,"root_run_id":owner.run,"self_run_id":actor.run,
-        "scope_notice":"同一任务树的只读快照；最近活动取自已保存步骤，更新时间不等于步骤发生时间。分页期间新增成员可能影响偏移。"}))
+    let mut page = json!({"tasks":tasks,"has_more":has_more,"next_offset":next_offset,"root_run_id":owner.run,"self_run_id":actor.run,
+        "scope_notice":"同一任务树的只读快照。最近活动取自已保存步骤，更新时间不等于步骤发生时间。分页期间新增成员可能影响偏移。"});
+    crate::agent::run_trace::disclose_unlinked_history(&conn, &owner.run, &mut page)?;
+    Ok(page)
 }
 
 #[cfg(test)]

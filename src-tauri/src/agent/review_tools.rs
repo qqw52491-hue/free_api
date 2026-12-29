@@ -281,6 +281,53 @@ fn cap(s: String) -> String {
     }
 }
 
+/// 仅显式翻页时重新取当前材料。游标按 Unicode 字符计，版本变化只披露，不能把
+/// 不同版本的两页当成一次完整读取。保留无参数调用的原有文本、长度和比较范围。
+pub(crate) fn git_diff_page(
+    args: &Value,
+    fetch: impl FnOnce() -> Option<(String, String)>,
+) -> Result<Option<String>, String> {
+    let args = args.get("params").filter(|p| p.is_object()).unwrap_or(args);
+    if !["offset", "limit", "diff_hash"].iter().any(|key| args.get(key).is_some()) {
+        return Ok(None);
+    }
+    let number = |key: &str, default: usize| match args.get(key) {
+        None => Ok(default),
+        Some(v) => v
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .ok_or_else(|| format!("git_diff 的 {key} 必须是非负整数，本次未查询")),
+    };
+    let offset = number("offset", 0)?;
+    let limit = number("limit", MAX_TOOL_OUTPUT_CHARS)?;
+    if !(1..=MAX_TOOL_OUTPUT_CHARS).contains(&limit) {
+        return Err(format!("git_diff 的 limit 须为 1..={MAX_TOOL_OUTPUT_CHARS}，本次未查询"));
+    }
+    let previous = args
+        .get("diff_hash")
+        .map(|v| {
+            v.as_str().filter(|s| !s.is_empty()).ok_or("git_diff 的 diff_hash 须为非空字符串，本次未查询")
+        })
+        .transpose()?;
+    let Some((text, hash)) = fetch() else {
+        return Ok(Some(serde_json::json!({
+            "available": false, "next_offset": null, "notice":"未取得当前 Git 差异材料，不能据此确认已读完上一版本。"
+        }).to_string()));
+    };
+    let text = text.trim();
+    let total = text.chars().count();
+    let content: String = text.chars().skip(offset.min(total)).take(limit).collect();
+    let next = offset.saturating_add(limit);
+    let changed = previous.map(|p| p != hash);
+    Ok(Some(serde_json::json!({
+        "available":true, "diff_hash":hash, "version_changed":changed,
+        "offset":offset,"total_chars":total,"next_offset":(next<total).then_some(next),
+        "notice": if changed == Some(true) { "材料已变化，本页属于新版本，不能与前页拼接。可从 offset=0 重读。" }
+            else { "当前 Git 材料按字符分页，文件预览仍有长度上限。" },
+        "content":content,
+    }).to_string()))
+}
+
 /// git 脏文件路径集：porcelain 输出的仓库根相对路径（含未跟踪）。
 /// 供破坏性 git 命令按目标对账——目标不脏则 checkout --/restore 对其是
 /// no-op，无未提交工作可销毁（committed 内容可从 HEAD 恢复）。
@@ -718,6 +765,15 @@ pub fn execute(
             render_grep_scan(walk_match(&roots, &pattern, MAX_GREP_ENTRIES), &roots)
         }
         "git_diff" => {
+            if let Some(page) = git_diff_page(args, || {
+                // 未登记起点时仍只翻当前工作区，不能因项目是仓库子目录而带上兄弟目录。
+                let d = git_args(workspace, &["diff", "--relative", "HEAD", "--", "."])
+                    .or_else(|| git_args(workspace, &["diff", "--relative", "--", "."]))?;
+                let hash = crate::agent::context::determinism::sha256_hex(d.trim());
+                Some((d, hash))
+            })? {
+                return Ok(page);
+            }
             let diff = git_args(workspace, &["diff", "HEAD"])
                 .or_else(|| git_args(workspace, &["diff"]));
             match diff {

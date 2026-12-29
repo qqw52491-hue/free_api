@@ -23,11 +23,7 @@ pub struct ModelRoutingConfig {
     /// 普通会话不传该字段时默认 `false`，保持原有自动路由。
     #[serde(default)]
     pub force_pro_on_first_step: bool,
-    /// 上下文预算与压缩策略模式：deep_coding (长程默认) | cost_saving (省流) | ultra_fast (极速)
-    #[serde(default = "default_context_budget_mode")]
-    pub context_budget_mode: String,
-    /// 尾部状态卡携带量独立覆盖：""=跟随预算模式档位 | "off"=仅未闭合门禁自愈段
-    /// | "minimal"=门禁段全量 | "full"=全量（含失败记录/台账/记忆等弱模型定向辅助）
+    /// 状态卡携带量独立设置。缺省或 auto 使用精简卡。
     #[serde(default)]
     pub state_card_level: String,
     /// 路由模式：rules（默认，现行规则分流）| scored（难度打分制）
@@ -79,7 +75,6 @@ impl Default for ModelRoutingConfig {
             flash_reasoning_effort: String::new(),
             vision_reasoning_effort: String::new(),
             force_pro_on_first_step: false,
-            context_budget_mode: "deep_coding".to_string(),
             state_card_level: String::new(),
             routing_mode: String::new(),
             role_models: BTreeMap::new(),
@@ -104,9 +99,6 @@ pub mod roles {
 }
 fn default_reasoning_effort() -> String {
     "auto".to_string()
-}
-fn default_context_budget_mode() -> String {
-    "deep_coding".to_string()
 }
 /// 从 model_id 启发式判断模型家族。跨家族异构审查的前提是能识别家族；
 /// 私有部署名无法识别时返回 "other"（按同家族保守处理，不做切换）。
@@ -1143,6 +1135,26 @@ mod tests {
 
 #[cfg(test)]
 mod serde_probe {
+    #[test]
+    fn legacy_budget_modes_do_not_override_the_long_context_or_other_preferences() {
+        let expected = serde_json::json!({
+            "pro": "planner", "flash": "executor", "vision": "observer",
+            "flash_reasoning_effort": "low", "state_card_level": "full",
+            "role_models": {"reviewer": "review-model"}
+        });
+        let read = |value| serde_json::from_value::<super::ModelRoutingConfig>(value).unwrap();
+        let current = serde_json::to_value(read(expected.clone())).unwrap();
+        for mode in ["cost_saving", "ultra_fast", "deep_coding"] {
+            let mut old = expected.clone();
+            old["context_budget_mode"] = serde_json::json!(mode);
+            let routing = read(old);
+            assert_eq!(routing.state_card_level, "full");
+            assert_eq!(routing.flash_reasoning_effort, "low");
+            assert_eq!(serde_json::to_value(routing).unwrap(), current);
+        }
+        assert!(current.get("context_budget_mode").is_none());
+    }
+
     #[test]
     fn role_models_deserializes_from_js_shape() {
         let json = r#"{"pro":"34217be8","flash":"34217be8","vision":"34217be8","reasoning_effort":"high","role_models":{"reviewer":"4b78ff71-0be8-43e1-a02c-5a5b77f7d6b4"}}"#;

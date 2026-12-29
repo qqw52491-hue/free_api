@@ -25,6 +25,35 @@ macro_rules! task_run_ids {
 }
 pub(crate) use task_run_ids;
 
+/// Only a single active execution can accept new work on behalf of a stopped root.
+/// Ambiguity leaves the original registration alone.
+macro_rules! unique_active_task_run {
+    ($run:literal) => {
+        concat!(
+            "SELECT CASE WHEN COUNT(*)=1 THEN MIN(candidate.id) END
+             FROM agent_run_traces candidate WHERE candidate.id IN (",
+            crate::agent::run_trace::task_run_ids!($run), ")
+             AND candidate.status IN ('running','waiting_human')"
+        )
+    };
+}
+pub(crate) use unique_active_task_run;
+
+pub(crate) fn disclose_unlinked_history(
+    conn: &rusqlite::Connection,
+    root_run: &str,
+    page: &mut Value,
+) -> Result<(), String> {
+    let known: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM agent_run_traces WHERE id=?1 AND history_task_id<>'')",
+        [root_run], |row| row.get(0),
+    ).map_err(|e| e.to_string())?;
+    if !known {
+        page["history_scope_notice"] = json!("父执行缺少历史任务标识。其他执行归属未知，目录只覆盖本次父执行及已登记的后代。");
+    }
+    Ok(())
+}
+
 pub fn upsert_snapshot(
     db: &DbState,
     run_id: &str,

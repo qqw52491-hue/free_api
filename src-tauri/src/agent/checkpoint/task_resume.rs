@@ -116,6 +116,11 @@ impl AgentCheckpoint {
         let chat_tail = std::mem::take(&mut context.turns_history);
         let cursor = context.conversation_cursor.take();
         self.restore_context(context);
+        // 与入口的 pending_live_goals 逐项对应，恢复前的历史长度以实际恢复结果为准。
+        let start = context.turns_history.len();
+        context.goal_history_slots.extend(chat_tail.iter().enumerate()
+            .filter(|(_, m)| m.role == "user" && m.content.is_string())
+            .map(|(i, _)| start + i));
         context.turns_history.extend(chat_tail);
         if cursor.is_some() {
             context.conversation_cursor = cursor;

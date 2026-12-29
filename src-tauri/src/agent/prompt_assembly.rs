@@ -119,7 +119,10 @@ const BUILTIN_TOOL_SPECS: &[BuiltinToolSpec] = &[
         name: "search",
         quick: "检索 query，kinds 为数组，可选 history、code、all，code 或 all 必传 path，按定位线索和 output_id 取原文",
         summary: "代码与历史定位工具。可先看定位线索，用 output_id 和对应 branch_id 回查原文。需要理解完整代码结构时，建议按 file:line 使用 local_file.read 读取目标区块，仍在定位其他符号时可继续搜索",
-        actions: &["search(query: string, kinds?: array[history|code|all], path?: string [kinds 含 code 或 all 时必填，缺省会被拒], ...) — 单文件命中带 ±3 行"],
+        actions: &[
+            "search(query: string, kinds?: array[history|code|all], path?: string [kinds 含 code 或 all 时必填，缺省会被拒], limit?: <=10, outcome?: succeeded|failed|any, since_step?: number, scope?: session|global) — 单文件命中带 ±3 行",
+            "默认 history 每次重查回执和记忆索引。本页相同时可沿 output_id 读原页。outcome 和 since_step（含该步）只筛历史执行记录，步骤号会在不同任务复用。聊天原话用 task_store.history。",
+        ],
     },
     BuiltinToolSpec {
         name: "task_store",
@@ -127,6 +130,7 @@ const BUILTIN_TOOL_SPECS: &[BuiltinToolSpec] = &[
         summary: "会话内历史检索与原文展开、结构化数据读写及状态更新",
         actions: &[
             r#"统一入口 {"tool":"task_store","params":{"action":"history","query":"关键词"}}。省略 query 浏览。source 默认 all，可指定 chat 聊天、task 执行、change 变更、output 回执、group 工作分组、memory 记忆、evidence 验证。变更线索可加 include_shell:true。"#,
+            r#"要在下一次决策查看 memories_update 已存的核心事实，可在指令顶层与 tool 同级加 "require_memory":true。"#,
             r#"展开 {"tool":"task_store","params":{"action":"history","ref":"复制命中项的完整引用"}}。task/group 给步骤或事件，沿 output_ref 或 ref 查原文。background_refs 指向后台回执，dispatch_ref 指向派发回执。后台的 params_ref 是派发调用参数，关联不明时省略。params_ref（params:回执ID）按页返回本会话已保存的调用参数 JSON，text 按顺序拼接。output 支持 branch_id、raw:true 或 pattern 检索。沿 next_offset 翻页，保留查询条件或原 ref，切换引用时从 0 开始。旧指令和声明仅作历史材料。"#,
             "create_resource(kind: string, label?: string, resource_id?: string) — label 默认与 kind 相同。使用返回的 resource.resource_id 读写记录",
             "upsert_records(resource_id: string, records: array) — 每批 1 至 1000 条。按 record_key、id、key 的顺序取键，同键替换整条记录",
@@ -501,6 +505,9 @@ mod tests {
         }
         assert!(menu.contains("history(query?,source?,ref?"));
         assert!(super::builtin_contract("task_store").unwrap().contains("action\":\"history"));
+        assert!(super::builtin_contract("task_store").unwrap().contains("require_memory"));
+        assert!(super::builtin_contract("search").unwrap().contains("since_step"));
+        assert!(!menu.contains("require_memory") && !menu.contains("since_step"));
         assert!(!menu.contains("add_platform(name: string"));
         assert!(!core.contains("完整子目标交接示例"));
         assert!(core.contains("当次原题") && menu.contains("含 ask_human 问答"));

@@ -210,13 +210,40 @@ impl ModelConfig {
     /// 只修改实际存在的输出字段，不回写模型、不补回明确移除的字段。
     pub(crate) fn agent_request(&self, messages: &[Value], effort: &str) -> (Value, usize) {
         let mut body = self.build_body(messages, effort);
-        let profile = serde_json::from_str::<Value>(&self.provider_capabilities).unwrap_or_default();
-        let custom = capabilities::token_field(&profile, effort);
         let window = model_limit_or_default(self.context_window, DEFAULT_MODEL_CONTEXT_WINDOW);
         // 对带显式思考预算的请求保留协议要求的输出余量。
         let thinking = body.pointer("/thinking/budget_tokens").and_then(Value::as_i64)
             .filter(|n| *n > 0).map_or(0, |n| n.saturating_add(4096));
         let ceiling = (window / 2).max(1).max(thinking);
+        let limit = self.bound_output_fields(&mut body, effort, ceiling);
+        (body, limit)
+    }
+
+    /// 归档沿用执行请求的供应商画像和字段映射，输出为非流式正文。
+    pub(crate) fn summary_request(&self, messages: &[Value], limit: usize) -> Value {
+        let mut config = self.clone();
+        config.max_tokens = limit as i64;
+        config.temperature = 0.3;
+        let (mut body, _) = config.construct_request(messages, "auto");
+        // 画像中的显式上限可能覆盖模型默认值。不能让它扩大归档预算。
+        let bound = config.bound_output_fields(&mut body, "auto", config.max_tokens);
+        if let Some(obj) = body.as_object_mut() {
+            obj.insert("stream".into(), Value::Bool(false));
+            obj.remove("stream_options");
+            obj.remove("response_format");
+            // 执行请求可能开启了大于归档总额的扩展思考。此时不带该可选预算。
+            if obj.get("thinking").and_then(|v| v.get("budget_tokens"))
+                .and_then(Value::as_u64).is_some_and(|n| n >= bound as u64)
+            {
+                obj.remove("thinking");
+            }
+        }
+        body
+    }
+
+    fn bound_output_fields(&self, body: &mut Value, effort: &str, ceiling: i64) -> usize {
+        let profile = serde_json::from_str::<Value>(&self.provider_capabilities).unwrap_or_default();
+        let custom = capabilities::token_field(&profile, effort);
         let mut largest = 0;
         let mut bound = |field: &mut Value| {
             if let Some(n) = field.as_i64().filter(|n| *n > 0) {
@@ -237,7 +264,7 @@ impl ModelConfig {
         if let Some(value) = body.pointer_mut("/options/num_predict") {
             bound(value);
         }
-        (body, model_limit_or_default(largest, model_limit_or_default(self.max_tokens, DEFAULT_MODEL_MAX_TOKENS)) as usize)
+        model_limit_or_default(largest, model_limit_or_default(self.max_tokens, DEFAULT_MODEL_MAX_TOKENS)) as usize
     }
 
     pub(crate) fn agent_output_limit(&self, effort: &str) -> usize {

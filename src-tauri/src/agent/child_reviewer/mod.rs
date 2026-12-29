@@ -939,15 +939,9 @@ pub(crate) async fn spawn_child_reviewer_with_plan_reuse(
                     // git_diff：与终审同口径，相对任务起点、排除用户任务前就有的未提交改动
                     // （裸 `git diff HEAD` 曾让阶段审查把用户自己的文件当成缺陷）。
                     // 无 git 基线时回落到原实现。
-                    let baseline_diff = if tool_name == "git_diff" {
+                    let baseline_diff = || if tool_name == "git_diff" {
                         crate::agent::reviewer_gatekeeper::GitBaseline::git_for_session(&session_id_clone)
-                            .map(|b| match b.collect_git_diff(&workspace_root_owned) {
-                                Some((d, _)) => format!(
-                                    "（任务起点以来的改动；任务开始前就存在的用户未提交改动已排除）\n{}",
-                                    d
-                                ),
-                                None => "（任务起点以来无 git 改动；任务开始前就存在的用户未提交改动已排除）".to_string(),
-                            })
+                            .map(|b| b.reviewer_diff_text(&workspace_root_owned, &req))
                     } else {
                         None
                     };
@@ -956,7 +950,7 @@ pub(crate) async fn spawn_child_reviewer_with_plan_reuse(
                         Ok(()) if tool_name == "view_image" => crate::agent::tools::view_image::history::headless(
                             db_clone, session_id_clone, Some(parent_run), &req, None, &mut replay_images,
                         ),
-                        Ok(())=>match metadata.or(baseline_diff) {
+                        Ok(())=>match metadata.or_else(baseline_diff) {
                         Some(text) => text,
                         None => match crate::agent::review_tools::execute(
                             &workspace_root_owned,

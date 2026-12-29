@@ -387,7 +387,7 @@ fn build_finish_review_tools_section(
         let history_tools = if compact {
             "执行步骤、子执行目录及完整交付按末尾的只读工具菜单分页。读取后代 output_id 时携带 run_id；宿主校验任务树范围。步骤描述和子任务自述不能代替实际回执。"
         } else {
-            r#"可用 {"tool":"list_execution_steps","params":{"after_seq":-1,"limit":30}} 翻查完整父任务步骤目录；按 next_after_seq 继续，后代步骤需填 run_id。可用 {"tool":"list_child_runs","params":{"limit":30}} 查询本任务树的子执行状态（用 next_after_id 作为 after_id 翻页），再用 {"tool":"read_child_result","params":{"child_run_id":"目录中的ID","offset":0}} 分页查看完整交付。读取后代 output_id 时携带该 run_id；范围按宿主任务树校验。步骤描述和子任务自述不能代替实际回执。"#
+            r#"可用 {"tool":"list_execution_steps","params":{"after_seq":-1,"limit":30}} 按 next_after_seq 翻查本次执行。previous_parent_request 可查看同任务的前次执行，后代步骤需填 run_id。可用 {"tool":"list_child_runs","params":{"limit":30}} 查询本任务树的子执行状态（用 next_after_id 作为 after_id 翻页），再用 {"tool":"read_child_result","params":{"child_run_id":"目录中的ID","offset":0}} 分页查看完整交付。读取后代 output_id 时携带该 run_id；范围按宿主任务树校验。步骤描述和子任务自述不能代替实际回执。"#
         };
         format!(
             r#"【只读取证工具（可选，预算 {} 步，用尽后必须用 finish 提交判决）】
@@ -411,7 +411,7 @@ fn build_finish_review_tools_section(
 {{"tool":"read_file","path":"src/foo.rs"}} 或 {{"tool":"read_file","path":"tmp/产物.xlsx"}}（tmp/ 前缀对 read_file/list_dir/grep_search 有效，直达会话产物区；办公/数据文件自动返回内容预览；大文件用 "start_line":221 翻页，单次最多 220 行）/ {{"tool":"list_dir","path":"."}} / {{"tool":"grep_search","pattern":"关键字","path":"src/"}}（不区分大小写的字面量搜索；path 可指定文件/目录或 tmp/ 路径，省略时覆盖工作区与会话产物区；返回 search_complete、has_more 与未读项，has_more=null 表示是否还有匹配未知） / {{"tool":"git_diff"}} / {{"tool":"git_log","n":10}} / {{"tool":"run_command","command":"cat src/foo.rs"}}（只读，按取证目录说明选择命令，读取会话产物优先用 read_file 的 tmp/ 路径）/ {{"tool":"python","code":"import os,openpyxl; wb=openpyxl.load_workbook(os.environ['SESSION_TMP']+'/xx.xlsx'); ..."}}（只读 python：文件写删/进程派生/网络访问均被宿主护栏拦截；宿主家目录不可读，系统区与两根内文件可读；SESSION_TMP 未设置说明本会话无产物区）{}。
 数据/报表类交付物强烈建议取证：机械材料只见文件名与大小，列全空、字段映射错、单位错这类语义缺陷只有读了内容才看得见。
 证据索引默认仅覆盖当前任务；同任务续跑保留原起点，明确引用的旧 output_id 仍可读取，source.relation 会标明 historical_reference。
-可用 {{"tool":"list_execution_steps","after_seq":-1,"limit":30}} 翻查完整父任务步骤目录；按 next_after_seq 继续，后代步骤需填 run_id。可用 {{"tool":"list_child_runs","limit":30}} 查询本任务树的子执行状态（用 next_after_id 作为 after_id 翻页），再用 {{"tool":"read_child_result","child_run_id":"目录中的ID","offset":0}} 分页查看完整交付。读取后代 output_id 时携带该 run_id；范围按宿主任务树校验。步骤描述和子任务自述不能代替实际回执。
+可用 {{"tool":"list_execution_steps","after_seq":-1,"limit":30}} 按 next_after_seq 翻查本次执行。previous_parent_request 可查看同任务的前次执行，后代步骤需填 run_id。可用 {{"tool":"list_child_runs","limit":30}} 查询本任务树的子执行状态（用 next_after_id 作为 after_id 翻页），再用 {{"tool":"read_child_result","child_run_id":"目录中的ID","offset":0}} 分页查看完整交付。读取后代 output_id 时携带该 run_id；范围按宿主任务树校验。步骤描述和子任务自述不能代替实际回执。
 另可按工具证据索引读取原文：{{"tool":"read_step_output","output_id":"索引中的句柄","offset":0,"limit":4000}}（只限本会话，offset/limit 按字符；批量回执可加 branch_id 按分支读取或搜索，offset 在分支内计数；has_more=true 时用 next_offset 继续）。
 需要在长输出中定位具体错误时，可选用 {{"tool":"search_step_output","output_id":"索引中或明确引用的句柄","pattern":"E11000","context_lines":3,"max_matches":4}}（复用已有输出搜索，大小写不敏感字面量匹配；返回匹配行号、上下文、总命中数和 has_more。范围仅限已保存输出，不代表完整服务日志；不要求每次审查都搜索）。
 另可选用 {{"tool":"evidence_find","query":"对象或验证目的"}} 查本会话候选、{{"tool":"evidence_inspect","evidence_id":"登记句柄"}} 查完整记录、{{"tool":"evidence_compare","evidence_id":"登记句柄"}} 对登记文件采样比较。登记字段中的 command/reported_outcome 是 Agent 声明；核实原始命令与结果仍用 read_step_output。比较仅提供现场事实，不能证明验证与快照之间没有变化，亦不豁免当前契约验证。
@@ -1252,20 +1252,17 @@ async fn evaluate_finish_diff_once<R: tauri::Runtime>(
                         db, session_id, crate::agent::child_reviewer::main_executor::parent_run().as_deref(),
                         &req, Some(run_started_at), &mut replay_images,
                     )
-                } else if matches!(tool_name.as_str(), "read_step_output" | "get_step_output") {
-                    read_review_step_output(db, session_id, &req, run_started_at)
-                        .unwrap_or_else(|e| format!("取证请求被拒绝: {e}"))
                 } else if matches!(tool_name.as_str(), "list_execution_steps" | "list_child_runs" | "read_child_result") {
                     match crate::agent::child_reviewer::main_executor::parent_run() {
                         Some(parent) => review_history_tool(db, &parent, &tool_name, &req).unwrap_or_else(|e|format!("执行目录查询失败：{e}")),
                         None => "当前辅助调用未绑定父 run，无法查询执行目录；请披露该覆盖边界。".into(),
                     }
-                } else if tool_name == "search_step_output" {
-                    search_review_step_output(db, session_id, &req, run_started_at)
-                        .unwrap_or_else(|e| format!("取证请求被拒绝: {e}"))
-                } else if matches!(tool_name.as_str(), "evidence_find" | "evidence_inspect" | "evidence_compare") {
-                    read_registered_evidence(db, session_id, &tool_name, &req, workspace, run_started_at)
-                        .unwrap_or_else(|e| format!("取证请求被拒绝: {e}"))
+                } else if matches!(tool_name.as_str(), "read_step_output" | "get_step_output"
+                    | "search_step_output" | "evidence_find" | "evidence_inspect" | "evidence_compare") {
+                    review_evidence_tool(
+                        db, crate::agent::child_reviewer::main_executor::parent_run().as_deref(),
+                        session_id, workspace, &tool_name, &req, run_started_at,
+                    ).unwrap_or_else(|e| format!("取证请求被拒绝: {e}"))
                 } else if tool_name == "verify" {
                     if verify_obligations.is_empty() {
                         "本任务契约未声明可执行验证命令（verify 不可用）".to_string()
@@ -1327,13 +1324,7 @@ async fn evaluate_finish_diff_once<R: tauri::Runtime>(
                 } else if tool_name == "git_diff" && baseline.is_git {
                     // 与主材料同口径：相对任务起点、排除任务开始前就存在且未被碰过的用户未提交改动。
                     // 裸 `git diff HEAD` 会把用户自己的本地改动当成任务夹带（曾导致代理回退用户改动）。
-                    match baseline.collect_git_diff(workspace) {
-                        Some((d, _)) => format!(
-                            "（任务起点以来的改动；任务开始前就存在的用户未提交改动已排除）\n{}",
-                            d
-                        ),
-                        None => "（任务起点以来无 git 改动；任务开始前就存在的用户未提交改动已排除）".to_string(),
-                    }
+                    baseline.reviewer_diff_text(workspace, &req)
                 } else {
                     match crate::agent::review_tools::execute(
                         workspace,
@@ -1544,6 +1535,58 @@ mod request_retry_policy_tests {
 mod finish_review_regression_tests {
     use super::*;
     use crate::agent::child_reviewer::retirement_tests::MockReviewer;
+
+    #[tokio::test]
+    async fn continued_auxiliary_review_can_read_and_search_prior_child_by_run() {
+        use crate::agent::{child_reviewer::main_executor::in_parent_run, run_trace};
+        let mock = MockReviewer::new(vec![
+            json!({"tool":"get_step_output","run_id":"prior-child","output_id":"prior-proof"}),
+            json!({"tool":"search_step_output","run_id":"prior-child","output_id":"prior-proof","pattern":"PRIOR_CHILD_EVIDENCE"}),
+            json!({"verdict":"passed","score":90,"summary":"已回查","blocking_issues":[],"nit_issues":[]}),
+        ]).await;
+        let workspace = mock.root.join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let sid = format!("review-resume-{}", uuid::Uuid::new_v4());
+        let start = chrono::Utc::now() - chrono::Duration::seconds(1);
+        for (id, session, status) in [
+            ("prior-root", sid.as_str(), "failed"),
+            ("active-root", sid.as_str(), "running"),
+            ("prior-child", "task-prior-child", "succeeded"),
+        ] {
+            run_trace::upsert_snapshot(&mock.db, id, session, "goal", status, &[], None).unwrap();
+        }
+        {
+            let conn = mock.db.writer().unwrap();
+            conn.execute("UPDATE agent_run_traces SET history_task_id='same-task' WHERE session_id=?1", [&sid]).unwrap();
+            conn.execute("INSERT INTO agent_child_runs(id,parent_run_id,parent_session_id,workspace_root,model_id,status,started_at,kind)
+                VALUES ('prior-child','prior-root',?1,?2,'mock','succeeded',?3,'task')",
+                rusqlite::params![sid,workspace.to_string_lossy(),start.to_rfc3339()]).unwrap();
+            conn.execute("INSERT INTO agent_step_logs(output_id,session_id,step_id,raw_output,created_at)
+                VALUES ('prior-proof','task-prior-child',1,'PRIOR_CHILD_EVIDENCE',?1)",
+                [chrono::Utc::now().to_rfc3339()]).unwrap();
+        }
+        run_trace::append_step(&mock.db, "prior-child", 1,
+            &json!({"id":1,"tool":"local_shell","status":"succeeded","output_id":"prior-proof"})).unwrap();
+        let baseline = GitBaseline::capture(&workspace);
+        let mut context = SandwichContext::new("sys".into(), "复核早期子任务证据".into());
+        context.record_side_effect(1, "edit_file".into(), "测试变更".into());
+        let app = tauri::test::mock_app();
+        let (_tx, mut rx) = watch::channel(0u64);
+        let snapshot = task_review_snapshot(&mock.db, &sid, &workspace, &context, &baseline, start, &[]).0;
+        let result = in_parent_run("active-root", evaluate_finish_diff_once(
+            app.handle(), &mock.db, &context, &ModelRoutingConfig::default(), 1,
+            &workspace, &baseline, start, &sid, &mut rx,
+            None, None, &[], None, None, &[], None, None, None,
+            Some("回查早期子任务"), &snapshot, &[], Some("mock"), "finish-review", None, &mut None,
+        )).await;
+        assert!(result.is_passed(), "{result:?}");
+        let requests = mock.requests.lock().unwrap();
+        assert_eq!(requests.len(), 3);
+        for request in &requests[1..] {
+            let response = request["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap();
+            assert!(response.contains("PRIOR_CHILD_EVIDENCE") && response.contains("prior-child"), "{response}");
+        }
+    }
 
     #[tokio::test]
     async fn finish_reviewer_reads_additional_project_without_rebinding_main_workspace() {

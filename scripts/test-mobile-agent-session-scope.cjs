@@ -368,15 +368,28 @@ async function main() {
     firstPage.setAdmissionHandler(async () => { throw new Error('响应中断'); });
     await firstPage.sendComposer();
     const beforeReload = firstPage.requests.find(({ url }) => url === '/channel/mobile/task').body;
+    // Pending submissions must replay the original body across the upgrade.
+    const pendingKey = 'free_api_admission:session:B';
+    const preUpgrade = JSON.parse(reloadStorage.get(pendingKey));
+    preUpgrade.body.model_routing = { context_budget_mode: 'ultra_fast' };
+    reloadStorage.set(pendingKey, JSON.stringify(preUpgrade));
     const reloaded = createPage([{ session_id: 'B', run_id: 'original', status: 'running' }], reloadStorage);
     await reloaded.openSession('B');
     assert.equal(reloaded.input.value, '重载前未确认');
     assert.equal(reloaded.getElementById('btnSend').title, '核对原提交');
     await reloaded.sendComposer();
-    assert.deepEqual(reloaded.requests.find(({ url }) => url === '/channel/mobile/task').body, beforeReload);
+    assert.deepEqual(reloaded.requests.find(({ url }) => url === '/channel/mobile/task').body, {
+        ...beforeReload, model_routing: { context_budget_mode: 'ultra_fast' },
+    });
     assert(!reloaded.requests.some(({ url }) => /\/goal$/.test(url)));
 
-    const optionsStorage = new Map();
+    const template = fs.readFileSync(path.join(__dirname, '../src-tauri/src/agent/channel/http/mobile_web/template.html'), 'utf8');
+    assert(!/id="(?:optBudget|lblBudget)"/.test(template));
+    // New launches use only the independent model and role from old phone preferences.
+    const optionsStorage = new Map([
+        ['free_api_task_options:A', JSON.stringify({ context_budget_mode: 'cost_saving' })],
+        ['free_api_task_options:B', JSON.stringify({ context_budget_mode: 'ultra_fast' })],
+    ]);
     const options = createPage([], optionsStorage);
     options.bind();
     options.liveState.models = [{ id: 'main-override', display_name: '临时主模型' }];
@@ -392,7 +405,6 @@ async function main() {
     await options.openSession('A');
     assert.match(options.getElementById('optModel').title, /跟随会话模型.*A 会话模型/);
     options.pickOption('optModel', 'main-override');
-    options.pickOption('optBudget', 'cost_saving');
     options.pickOption('optRoles', 'research');
     options.getElementById('optRoles').onclick();
     const roleRows = options.getElementById('sheetList').sheetButtons;
@@ -403,7 +415,6 @@ async function main() {
     previouslyOpenedRole();
     assert.equal(options.getElementById('sheetPick').classList.contains('hidden'), true);
     assert.match(options.getElementById('optModel').title, /跟随会话模型.*B 会话模型/);
-    assert.equal(options.getElementById('lblBudget').textContent, '长程');
     assert.equal(options.getElementById('lblRoles').textContent, '默认');
     options.setTraceSnapshot('B', { model_id: 'session-model-new', project_id: 'project-B' });
     await options.loadFlow('B');
@@ -422,18 +433,20 @@ async function main() {
     await options.openSession('A');
     assert.equal(options.input.value, 'A 设置对应的草稿');
     assert.equal(options.getElementById('lblModel').textContent, '临时主模型');
-    assert.equal(options.getElementById('lblBudget').textContent, '省流');
     assert.equal(options.getElementById('lblRoles').textContent, '调研角色');
     await options.sendComposer();
     const overrideBody = options.requests.filter(({ url }) => url === '/channel/mobile/task').at(-1).body;
-    assert.deepEqual(overrideBody.model_routing, { pro: 'main-override', context_budget_mode: 'cost_saving' });
+    assert.deepEqual(overrideBody.model_routing, { pro: 'main-override' });
+    assert.deepEqual(JSON.parse(optionsStorage.get('free_api_task_options:A')), { model_id: 'main-override', role_card: 'research' });
     assert.equal(overrideBody.role_card, 'research');
+    optionsStorage.set('free_api_task_options:A', JSON.stringify({
+        model_id: 'main-override', role_card: 'research', context_budget_mode: 'ultra_fast',
+    }));
     const optionsReloaded = createPage([], optionsStorage);
     optionsReloaded.liveState.modelById = options.liveState.modelById;
     optionsReloaded.liveState.roleCards = options.liveState.roleCards;
     await optionsReloaded.openSession('A');
     assert.match(optionsReloaded.getElementById('optModel').title, /临时主模型/);
-    assert.equal(optionsReloaded.getElementById('lblBudget').textContent, '省流');
     assert.match(optionsReloaded.getElementById('optRoles').title, /调研角色/);
     await optionsReloaded.openSession('B');
     assert.equal(optionsReloaded.getElementById('lblModel').textContent, '跟随');

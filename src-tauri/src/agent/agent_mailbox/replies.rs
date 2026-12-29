@@ -218,7 +218,7 @@ fn register(
     validate_payload(params)?;
     let mut conn = db.0.lock().map_err(|e| e.to_string())?;
     let tx = conn.transaction().map_err(|e| e.to_string())?;
-    let owner = root(&tx, actor)?;
+    let owner = live_owner(&tx, actor)?;
     let (target, kind) = resolve(&tx, actor, params["target"].as_str().unwrap())?;
     if kind == "task" && crate::agent::child_task::external::is_external(&tx, &target.run)? {
         return Err("外部 Agent 追加调查请重新派发并附上必要的前次资料，本次未启动。".into());
@@ -281,7 +281,7 @@ fn register(
         &owner,
         &json!({"message":"已受理只读追问，等待答复；原成果不修改。","data":{"request_id":request,"reply_run_id":run,"target_run_id":target.run,"requester_run_id":actor.run,"original_responsible_run_id":responsible}}),
     )?;
-    if responsible != owner.run && responsible != actor.run {
+    if responsible != actor.run && !same_task_root(&tx, &owner, &responsible)? {
         let (responsible_actor, _) = resolve(&tx, &owner, &responsible)?;
         insert_message(
             &tx,
@@ -516,8 +516,8 @@ pub(super) fn finish(
     }
     if changed == 1
         && !ticket.inbox
-        && ticket.responsible != ticket.root.run
         && ticket.responsible != ticket.requester.run
+        && !same_task_root(&tx, &ticket.root, &ticket.responsible)?
     {
         let from = Actor::new(&ticket.run, &format!("child:{}", ticket.run));
         let (responsible_actor, _) = resolve(&tx, &ticket.root, &ticket.responsible)?;

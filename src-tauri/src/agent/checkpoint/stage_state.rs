@@ -376,9 +376,66 @@ impl AgentCheckpoint {
         (count, lines)
     }
 
+    /// 投递早于父检查点落账。须有同一批次、同一逻辑成员的有效落账回执；
+    /// 技术失败可由该成员的备用尝试补齐，对质不单独计人。
+    pub(crate) fn stage_input_applied(&self, db: &DbState, batch: &str, expected: usize) -> Option<bool> {
+        let receipts = &self.stage_review_state.as_ref()?.receipts;
+        let conn = db.reader().ok()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, task_id, status, applied_at, error_kind, purpose
+             FROM agent_child_runs WHERE batch_id=?1",
+            )
+            .ok()?;
+        let mut rows = stmt.query([batch]).ok()?;
+        let mut members = BTreeSet::new();
+        let mut delivered = BTreeSet::new();
+        while let Some(row) = rows.next().ok()? {
+            let run: String = row.get(0).ok()?;
+            let task: String = row.get(1).ok()?;
+            let status: String = row.get(2).ok()?;
+            let applied: String = row.get(3).ok()?;
+            if applied.is_empty() || matches!(status.as_str(), "queued" | "running") {
+                return Some(false);
+            }
+            if row.get::<_, String>(5).ok()? != "stage_review" {
+                continue;
+            }
+            members.insert(task.clone());
+            if status == "succeeded"
+                && row.get::<_, Option<String>>(4).ok()?.is_none()
+                && receipts.get(&run).is_some_and(|r| {
+                    !r.rebuttal && r.source.task_id == task && r.source.batch_id.as_deref() == Some(batch)
+                })
+            {
+                delivered.insert(task);
+            }
+        }
+        Some(members.len() == expected && members == delivered)
+    }
+
+    /// 复用仲裁和终审的有效投影，跨批次保留待核验项。只提供索引，不改裁决。
+    pub(crate) fn stage_recheck_index(&self) -> String {
+        let lines = self.stage_review_lines(true);
+        if lines.is_empty() {
+            return String::new();
+        }
+        format!(
+            "阶段待核验 {} 项，移交终审 {} 项。按回执 read_child_result(child_run_id) 回查。\n{}",
+            self.stage_review_blockers_open,
+            self.stage_review_final_only.len(),
+            lines.join("\n")
+        )
+    }
+
     /// 复用回执历史生成终审材料。旧快照只有计数时披露缺口，不虚构问题或认定已解决。
     pub(crate) fn stage_handoff(&self) -> Vec<String> {
+        self.stage_review_lines(false)
+    }
+
+    fn stage_review_lines(&self, compact: bool) -> Vec<String> {
         let mut lines = self.stage_review_final_only.clone();
+        let mut pending = Vec::new();
         let mut identified = 0;
         if let Some(state) = &self.stage_review_state {
             // 仅替换宿主生成的摘要，保留无法定位来源的历史文字。
@@ -403,6 +460,19 @@ impl AgentCheckpoint {
                         identified += 1;
                         "阶段待核验"
                     };
+                    if compact {
+                        // 后一次对质可能只回答了其他问题。回查指向仍生效的原始发现。
+                        let text = [&finding.why, &finding.current, &finding.suggestion].into_iter()
+                            .find(|s| !s.trim().is_empty()).map(String::as_str).unwrap_or("");
+                        let line = format!("【{kind}】回执 {run} · {} · {} {}",
+                            clip(&id, 48), clip(&finding.location, 60), clip(text, 120));
+                        if !arbitrated && is_blocking(&finding) {
+                            pending.push(line);
+                        } else {
+                            lines.push(line);
+                        }
+                        continue;
+                    }
                     let delivery = &state.receipts[run].delivery;
                     let mut detail = serde_json::json!({
                         "finding": finding,
@@ -422,6 +492,10 @@ impl AgentCheckpoint {
         if unknown > 0 {
             lines.push(format!("旧阶段审查有 {unknown} 项重大问题待核验，详情未完整恢复，来源回执 {}。",
                 self.stage_review_blocker_source_run_id.as_deref().unwrap_or("未知")));
+        }
+        if compact {
+            pending.extend(lines.iter().map(|s| clip(s, 260)));
+            return pending;
         }
         lines
     }

@@ -418,6 +418,35 @@ fn collect_trace_digest(
     }
 }
 
+/// The desktop and auxiliary reviewers share the same host-bound evidence scope.
+/// An explicit run selects a registered member's session. It never changes the
+/// task's time boundary, nor is it interpreted as an arbitrary session ID.
+pub(crate) fn review_evidence_tool(
+    db: &DbState,
+    parent: Option<&str>,
+    parent_session: &str,
+    workspace: &Path,
+    name: &str,
+    request: &serde_json::Value,
+    since: chrono::DateTime<Utc>,
+) -> Result<String, String> {
+    let member_session;
+    let session = if let Some(value) = request.get("run_id") {
+        let run = value.as_str().filter(|s| !s.trim().is_empty())
+            .ok_or("run_id 必须是非空字符串，未读取回执。")?;
+        let root = parent.ok_or("当前审查未绑定父执行，无法核对指定 run_id 的归属。")?;
+        member_session = review_run_session(db, root, run)?;
+        member_session.as_str()
+    } else {
+        parent_session
+    };
+    match name {
+        "read_step_output" | "get_step_output" => read_review_step_output(db, session, request, since),
+        "search_step_output" => search_review_step_output(db, session, request, since),
+        _ => read_registered_evidence(db, session, name, request, workspace, since),
+    }
+}
+
 /// 审查者读取本会话的持久化工具原文，沿用 output_id 的会话归属校验。
 pub(crate) fn read_review_step_output(
     db: &DbState,

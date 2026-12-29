@@ -6,6 +6,8 @@ const storageKey = 'free-api.agent.model-routing.v1';
 const entry = `
 import { createApp } from 'vue';
 import { mockIPC } from '@tauri-apps/api/mocks';
+import '/src/style.css';
+import '/src/themes.css';
 import AgentView from '/src/views/AgentView.vue';
 
 const model = (id, label) => ({ id, name: id, display_name: label, platform_name: '测试平台' });
@@ -63,27 +65,33 @@ await withAgentBrowser({ entry }, async ({ call, evaluate, waitFor }) => {
     })()`);
 
     await waitFor(`${element(chipName)}?.textContent.trim() === '已有模型'`, 'initial model defaults');
-    const budgetChip = '.agent-panel-frame .budget-chip';
-    const selectedCard = '.budget-dropdown-menu .budget-menu-header:nth-of-type(2) ~ .budget-menu-item.selected';
+    assert.equal(await evaluate(`!!${element('.agent-panel-frame .budget-chip')}`), false);
+    const cardChip = '.agent-panel-frame .state-card-chip';
+    const selectedCard = '.state-card-dropdown-menu .state-card-menu-item.selected';
     const openCards = async () => {
-        await click(budgetChip);
+        await click(cardChip);
         await waitFor(`!!${element(selectedCard)}`, 'selected state card');
     };
     assert.equal((await stored()).state_card_level, 'minimal');
+    assert(!Object.hasOwn(await stored(), 'context_budget_mode'));
+    assert.equal(await text(cardChip), '状态卡 · 精简');
     await openCards();
     assert.equal(await text(`${selectedCard} strong`), '精简');
-    for (const [label, level] of [['全量', 'full'], ['极简', 'off'], ['跟随模式', 'auto']]) {
-        await evaluate(`Array.from(document.querySelectorAll('.budget-dropdown-menu button')).find(b => b.querySelector('strong')?.textContent.trim() === '${label}').click()`);
+    assert.deepEqual(await evaluate(`Array.from(document.querySelectorAll('.state-card-dropdown-menu button strong'), n => n.textContent.trim())`), ['自动', '极简', '精简', '全量']);
+    for (const [label, level] of [['全量', 'full'], ['极简', 'off'], ['自动', 'auto']]) {
+        await evaluate(`Array.from(document.querySelectorAll('.state-card-dropdown-menu button')).find(b => b.querySelector('strong')?.textContent.trim() === '${label}').click()`);
         assert.equal((await stored()).state_card_level, level);
         await evaluate('fixture.beforeCardReload = true');
         await call('Page.reload');
         await waitFor(`window.fixture && !fixture.beforeCardReload && ${element(chipName)}?.textContent.trim() === '已有模型'`, 'reload card preference');
         await openCards();
         assert.equal(await text(`${selectedCard} strong`), label);
+        assert.equal(await text(cardChip), `状态卡 · ${label}`);
     }
     await evaluate(`(() => {
         localStorage.setItem(${JSON.stringify(storageKey)}, JSON.stringify({
             pro_reasoning_effort: 'max', flash_reasoning_effort: 'none', state_card_level: 'minimal',
+            context_budget_mode: 'cost_saving',
         }));
         fixture.beforeMigration = true;
     })()`);
@@ -93,6 +101,7 @@ await withAgentBrowser({ entry }, async ({ call, evaluate, waitFor }) => {
     assert.equal(migrated.pro_reasoning_effort, 'high');
     assert.equal(migrated.flash_reasoning_effort, 'off');
     assert.equal(migrated.state_card_level, 'minimal');
+    assert(!Object.hasOwn(migrated, 'context_budget_mode'));
     await enterGoal();
     await evaluate('fixture.addModels()');
     await click(chip);
@@ -123,7 +132,13 @@ await withAgentBrowser({ entry }, async ({ call, evaluate, waitFor }) => {
     assert.equal(await text(hint), '请选择执行模型。');
     assert.equal(await evaluate(`${element(submit)}.disabled`), true);
 
-    await evaluate('fixture.beforeReload = true');
+    // A complete set of stored slots takes the fast path with no default model setup.
+    await evaluate(`(() => {
+        const key = ${JSON.stringify(storageKey)};
+        const saved = JSON.parse(localStorage.getItem(key));
+        localStorage.setItem(key, JSON.stringify({ ...saved, context_budget_mode: 'ultra_fast' }));
+        fixture.beforeReload = true;
+    })()`);
     await call('Page.reload');
     await waitFor(`window.fixture && !fixture.beforeReload && ${element(chipName)}?.textContent.trim() === '新规划'`, 'reopened conversation');
     await click(chip);
@@ -137,6 +152,8 @@ await withAgentBrowser({ entry }, async ({ call, evaluate, waitFor }) => {
     const launched = await evaluate('fixture.launches[0]');
     assert.deepEqual([launched.pro, launched.flash, launched.vision], ['new-pro', 'new-pro', '']);
     assert.equal(launched.state_card_level, 'minimal', 'valid preference survives reload and reaches launch');
+    assert(!Object.hasOwn(launched, 'context_budget_mode'));
+    assert(!Object.hasOwn(await stored(), 'context_budget_mode'));
     await evaluate(`${element('.agent-panel-frame')}.dataset.sameSession = 'mounted'`);
 
     await click('.project-name');
@@ -149,6 +166,7 @@ await withAgentBrowser({ entry }, async ({ call, evaluate, waitFor }) => {
     await click('.project-details-btn');
     await waitFor(`!!${element('.project-workspace-view .model-chip')}`, 'project workspace');
     assert.equal(await evaluate(`!!${element('.project-children')}`), false, 'details must not toggle the tree');
+    assert.equal(await evaluate(`!!${element('.project-workspace-view .budget-mode-picker')}`), false);
     const beforeProjectRefresh = await evaluate('fixture.modelReads');
     await click('.project-workspace-view .model-chip');
     await waitFor(`fixture.modelReads > ${beforeProjectRefresh}`, 'project catalog refresh');
@@ -179,5 +197,23 @@ await withAgentBrowser({ entry }, async ({ call, evaluate, waitFor }) => {
     await click('.project-details-btn');
     await waitFor(`${element('.project-workspace-view .model-badge-chip')}?.textContent.trim() === '新规划'`, 'session changes visible on the project page');
 
-    console.log('PASS: project and mounted conversation share model changes, exact launch payloads, legacy effort migration, reload and clear');
+    // A long model name must leave room for the card menu in both split panes.
+    await call('Emulation.setDeviceMetricsOverride', { width: 1120, height: 800, deviceScaleFactor: 1, mobile: false });
+    await evaluate("fixture.models.find(m => m.id === 'new-pro').display_name = 'long-model-'.repeat(8)");
+    await click('.nav-row[title="Agent 对话"]');
+    await click(chip);
+    await waitFor(`${element(chipName)}?.textContent.includes('long-model')`, 'long model name');
+    await click('.model-routing-popover .close-popover-btn');
+    await waitFor("!!document.querySelector('.split-toggle-btn:enabled')", 'split available');
+    await click('.split-toggle-btn');
+    await waitFor(`document.querySelectorAll('.is-split .agent-panel-frame .state-card-chip').length === 2`, 'two composers');
+    assert.equal(await evaluate(`Array.from(document.querySelectorAll('.is-split .composer-bottom-row')).every(row => {
+        const model = row.querySelector('.model-chip').getBoundingClientRect();
+        const button = row.querySelector('.state-card-chip');
+        const card = button.getBoundingClientRect();
+        return row.scrollWidth <= row.clientWidth && model.right <= card.left
+            && button.contains(document.elementFromPoint(card.x + card.width / 2, card.y + card.height / 2));
+    })`), true);
+
+    console.log('PASS: shared model routing, state cards in split panes, launch payloads, legacy preferences, reload and clear');
 });
