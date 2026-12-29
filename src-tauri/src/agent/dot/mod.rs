@@ -38,6 +38,28 @@ pub(crate) struct Input {
     retries: u32,
 }
 
+// A missing or null reply in this exact envelope means no text. Never
+// interpret the string inside it as a second envelope or an instruction.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ChatReply {
+    reply: Option<String>,
+}
+
+impl ChatReply {
+    fn parse(text: &str) -> Option<Self> {
+        // Serde also accepts a positional array for a struct.
+        if !text.trim_start().starts_with('{') {
+            return None;
+        }
+        serde_json::from_str(text).ok()
+    }
+
+    fn into_text(self) -> Option<String> {
+        self.reply.filter(|s| !s.trim().is_empty())
+    }
+}
+
 impl Input {
     fn message_id(&self) -> String {
         format!("dot-user-{}", self.id)

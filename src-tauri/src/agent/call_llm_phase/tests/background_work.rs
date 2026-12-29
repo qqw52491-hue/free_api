@@ -649,6 +649,92 @@ async fn dot_idle(app: &tauri::App) -> Value {
 
 #[test]
 #[ignore = "uses the desktop runtime; run explicitly with a Linux display"]
+fn desktop_dot_replies_use_json_and_recover_empty_text_without_dispatching() {
+    tauri::async_runtime::block_on(async {
+        let fixture = Fixture::new(vec![
+            response(r#"{"reply":"我还记得那句话。"}"#, Some("stop")),
+            response("{}", Some("stop")),
+            response(r#"{"reply":"刚刚说的是豆子。"}"#, Some("stop")),
+            response(
+                r#"{"tool":"work","params":{"action":"list"}}"#,
+                Some("stop"),
+            ),
+            response(r#"{"reply":"   "}"#, Some("stop")),
+            response(
+                r#"{"tool":"work","params":{"action":"start","goal":"不要执行"}}"#,
+                Some("stop"),
+            ),
+            response("{}", Some("stop")),
+            response("{}", Some("stop")),
+            response("{}", Some("length")),
+            response("还能接着聊。", Some("stop")),
+        ])
+        .await;
+        let db = &fixture.data.db;
+        db.writer()
+            .unwrap()
+            .execute(
+                "UPDATE models SET name='deepseek-v4.1-flash-1214' WHERE id='mock'",
+                [],
+            )
+            .unwrap();
+        let app = desktop(db);
+        for (text, expected, count) in [
+            ("我说的是豆子", "我还记得那句话。", 1),
+            ("你上下文很小啊", "刚刚说的是豆子。", 3),
+            ("查一下进度", "没有提交后台操作", 6),
+            ("啥呢", "没有返回正文", 8),
+            ("测试截断", "没有返回完整", 9),
+            ("你好啊", "还能接着聊。", 10),
+        ] {
+            let input = dot_message(text, json!({"kind":"chat"}));
+            send_dot(&app, &input).await;
+            let snap = dot_idle(&app).await;
+            let rows = snap["messages"].as_array().unwrap();
+            let reply = rows.last().unwrap()["content"].as_str().unwrap();
+            assert!(
+                reply.contains(expected) && !reply.contains("reply"),
+                "{reply}"
+            );
+            assert_eq!(snap["works"], json!([]));
+            assert_eq!(fixture.requests.lock().unwrap().len(), count);
+            assert_eq!(send_dot(&app, &input).await["replayed"], true);
+        }
+        let requests = fixture.requests.lock().unwrap();
+        assert!(requests
+            .iter()
+            .all(|r| r["response_format"]["type"] == "json_object"));
+        let msgs = |i: usize| requests[i]["messages"].as_array().unwrap();
+        assert!(msgs(0)[0]["content"]
+            .as_str()
+            .unwrap()
+            .contains(r#"{"reply":"#));
+        assert_eq!(requests[0]["max_tokens"], 2048);
+        let context: Value = serde_json::from_str(msgs(1)[1]["content"].as_str().unwrap()).unwrap();
+        assert_eq!(context["recent"][1]["text"], "我还记得那句话。");
+        assert_eq!(context["current"], json!(["你上下文很小啊"]));
+        for (first, retry) in [(1, 2), (4, 5), (6, 7)] {
+            assert_eq!(requests[first]["model"], requests[retry]["model"]);
+            assert_eq!(&msgs(retry)[..msgs(first).len()], msgs(first));
+        }
+        assert_eq!(msgs(4).len(), 4); // The read already ran. Retry retains its result.
+        assert_eq!(msgs(5)[4]["content"], r#"{"reply":"   "}"#);
+        let conn = db.reader().unwrap();
+        let counts: (i64, i64, i64) = conn
+            .query_row(
+                "SELECT count(*),sum(t.status='failed'),sum(m.content='{}')
+             FROM chat_messages m JOIN agent_run_traces t ON t.id=m.run_id
+             WHERE m.session_id=?1 AND m.role='assistant'",
+                [crate::agent::dot::SESSION],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(counts, (6, 3, 0));
+    });
+}
+
+#[test]
+#[ignore = "uses the desktop runtime; run explicitly with a Linux display"]
 fn desktop_dot_chat_replaces_slow_generation_and_keeps_work_and_approval_independent() {
     use crate::agent::dot::SESSION;
     tauri::async_runtime::block_on(async {

@@ -1,6 +1,6 @@
 //! Persist chat messages in the normal store. Intent and Work references are
 //! separate from displayed Markdown. Neither a title nor a model can forge a link.
-use super::{Input, SESSION};
+use super::{ChatReply, Input, SESSION};
 use crate::{agent::work, db::DbState};
 use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -140,7 +140,13 @@ pub(super) fn finish(
     if n != 1 {
         return Err("本轮 Dot 会话已结束，未重复保存。".into());
     }
-    let id = format!("dot-reply-{run}");
+    // New model messages already contain decoded text, which may itself
+    // be a literal JSON example. Keep their IDs distinct from old envelopes.
+    let id = if model.is_some() {
+        format!("dot-text-{run}")
+    } else {
+        format!("dot-reply-{run}")
+    };
     tx.execute(
         "INSERT INTO chat_messages(id,session_id,role,content,created_at,model_id,run_id)
         VALUES(?1,?2,'assistant',?3,?4,?5,?6)",
@@ -150,6 +156,22 @@ pub(super) fn finish(
     link(&tx, &id, links)?;
     bump(&tx, &now).map_err(err)?;
     tx.commit().map_err(err)
+}
+
+/// Read old Dot model responses without rewriting the original record.
+/// User messages, Work reports and host receipts are never model envelopes.
+pub(super) fn stored_text(
+    id: &str,
+    role: &str,
+    has_model: bool,
+    content: String,
+) -> Option<String> {
+    if has_model && role == "assistant" && id.starts_with("dot-reply-") {
+        if let Some(reply) = ChatReply::parse(&content) {
+            return reply.into_text();
+        }
+    }
+    Some(content)
 }
 
 pub(super) fn snapshot(
@@ -172,7 +194,7 @@ pub(super) fn snapshot(
         .map_err(err)?;
     let mut stmt = tx
         .prepare(
-            "SELECT m.id,m.role,m.content,m.created_at,d.links_json,t.status
+            "SELECT m.id,m.role,m.content,m.created_at,d.links_json,t.status,m.model_id IS NOT NULL
         FROM chat_messages m LEFT JOIN agent_dot_metadata d ON d.message_id=m.id
         LEFT JOIN agent_run_traces t ON t.id=m.run_id AND t.session_id=m.session_id
         WHERE m.session_id=?1 AND m.rowid<=coalesce(?2-1,9223372036854775807)
@@ -191,14 +213,15 @@ pub(super) fn snapshot(
                     .filter_map(|v| v["work_id"].as_str().map(str::to_owned)),
             );
             let role: String = row.get(1)?;
+            let id: String = row.get(0)?;
+            let content = stored_text(&id, &role, row.get(6)?, row.get(2)?)
+                .unwrap_or_else(|| "这条历史回复没有正文。".into());
             let state: Option<String> = row.get(5)?;
             let interrupted = role == "user"
                 && (state.as_deref() == Some("cancelled")
                     || (!busy && matches!(state.as_deref(), None | Some("running" | "queued"))));
-            Ok(
-                json!({"id":row.get::<_,String>(0)?,"role":role,"content":row.get::<_,String>(2)?,
-            "created_at":row.get::<_,String>(3)?,"links":links,"interrupted":interrupted}),
-            )
+            Ok(json!({"id":id,"role":role,"content":content,
+            "created_at":row.get::<_,String>(3)?,"links":links,"interrupted":interrupted}))
         })
         .map_err(err)?
         .collect::<rusqlite::Result<Vec<_>>>()
