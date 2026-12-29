@@ -1,0 +1,278 @@
+//! The current attempt is the only source of status. UI dismissal and delivery
+//! to the source agent are separate acknowledgements of the same event.
+use super::*;
+use crate::agent::{channel, context::SandwichContext};
+
+const SELECT: &str = "SELECT w.id,w.session_id,w.run_id,s.title,w.project_id,t.status,t.updated_at,
+    w.seen_event,w.dismissed_event,w.owner_session_id,
+    CASE WHEN cp.phase='wait_user' AND json_valid(cp.snapshot_json) THEN
+        CASE WHEN json_extract(cp.snapshot_json,'$.data.history_task_id')=w.id
+               AND coalesce(json_extract(cp.snapshot_json,'$.workspace_moved'),0)=0
+             THEN cp.version END
+    END AS saved_wait
+    FROM agent_works w JOIN chat_sessions s ON s.id=w.session_id
+    JOIN agent_run_traces t ON t.id=w.run_id AND t.session_id=w.session_id
+    LEFT JOIN agent_checkpoints cp ON cp.run_id=w.session_id AND cp.phase='wait_user'
+        AND t.status IN ('cancelled','failed')";
+
+#[derive(Serialize)]
+struct Summary {
+    work_id: String,
+    session_id: String,
+    run_id: String,
+    title: String,
+    project_id: Option<String>,
+    status: String,
+    updated_at: String,
+    #[serde(skip)]
+    seen: Option<String>,
+    #[serde(skip)]
+    dismissed: Option<String>,
+    owner_session_id: Option<String>,
+    saved_wait: bool,
+    #[serde(skip)]
+    event_id: Option<String>,
+}
+
+fn summary(row: &rusqlite::Row<'_>) -> rusqlite::Result<Summary> {
+    let session: String = row.get(1)?;
+    let run: String = row.get(2)?;
+    let mut status: String = row.get(5)?;
+    let saved: Option<i64> = row.get(10)?;
+    let event_id = match status.as_str() {
+        "running" | "waiting_human" => match control::current_human_wait(&session, &run) {
+            Some(wait) => {
+                status = "waiting_human".into();
+                Some(format!("{run}:wait:{wait}"))
+            }
+            None => {
+                status = "running".into();
+                None
+            }
+        },
+        _ if saved.is_some() => {
+            status = "waiting_human".into();
+            saved.map(|version| format!("{run}:saved:{version}"))
+        }
+        "succeeded" | "failed" | "cancelled" => Some(format!("{run}:{status}")),
+        _ => None,
+    };
+    Ok(Summary {
+        work_id: row.get(0)?,
+        session_id: session,
+        run_id: run,
+        title: row.get(3)?,
+        project_id: row.get(4)?,
+        status,
+        updated_at: row.get(6)?,
+        seen: row.get(7)?,
+        dismissed: row.get(8)?,
+        owner_session_id: row.get(9)?,
+        saved_wait: saved.is_some(),
+        event_id,
+    })
+}
+
+pub(super) fn list(db: &DbState, owner: &str, offset: u32, limit: u32) -> Result<Value, String> {
+    let conn = db.reader()?;
+    let mut stmt=conn.prepare(&format!("{SELECT} WHERE w.owner_session_id=?1 ORDER BY w.created_at DESC,w.id DESC LIMIT ?2 OFFSET ?3"))
+        .map_err(|e|e.to_string())?;
+    let mut works = stmt
+        .query_map(params![owner, limit + 1, offset], summary)
+        .map_err(|e| e.to_string())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())?;
+    let more = works.len() > limit as usize;
+    works.truncate(limit as usize);
+    Ok(json!({"works":works,"next_offset":more.then(||offset.saturating_add(limit))}))
+}
+
+pub(super) fn status(db: &DbState, owner: &str, id: &str, offset: u32) -> Result<Value, String> {
+    const PAGE: usize = 4000;
+    let (item, mut value) = {
+        let conn = db.reader()?;
+        let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+        let item = tx
+            .query_row(
+                &format!("{SELECT} WHERE w.owner_session_id=?1 AND w.id=?2"),
+                params![owner, id],
+                summary,
+            )
+            .optional()
+            .map_err(|e| e.to_string())?
+            .ok_or("当前对话找不到该 Work，请先用 work.list。")?;
+        let mut value = json!(item);
+        let (goal,count,body)=tx.query_row(
+            "SELECT substr(t.goal,1,360),(SELECT count(*) FROM agent_run_steps WHERE run_id=t.id),
+                substr(CASE WHEN t.status='succeeded' THEN coalesce(
+                    (SELECT content FROM chat_messages WHERE session_id=t.session_id AND run_id=t.id
+                       AND role='assistant' ORDER BY rowid DESC LIMIT 1),
+                    json_extract(t.completion_json,'$.summary'))
+                WHEN t.status IN ('cancelled','failed') THEN coalesce(
+                    json_extract(t.completion_json,'$.reason'),json_extract(t.completion_json,'$.summary')) END,?3,?4)
+             FROM agent_run_traces t WHERE t.id=?1 AND t.session_id=?2",
+            params![item.run_id,item.session_id,i64::from(offset)+1,PAGE+1],
+            |r|Ok((r.get::<_,String>(0)?,r.get::<_,usize>(1)?,r.get::<_,Option<String>>(2)?))
+        ).map_err(|e|e.to_string())?;
+        value["goal_preview"] = json!(goal);
+        value["step_count"] = json!(count);
+        if let Some(text) = body.filter(|_| !item.saved_wait) {
+            let field = if item.status == "succeeded" {
+                "result"
+            } else {
+                "reason"
+            };
+            value[field] = json!(text.chars().take(PAGE).collect::<String>());
+            value["next_offset"] =
+                json!((text.chars().count() > PAGE).then(|| u64::from(offset) + PAGE as u64));
+        }
+        (item, value)
+    };
+    if item.saved_wait {
+        value["active"] = json!(false);
+        value["can_supplement"] = json!(false);
+        value["note"] = json!("应用已保存人工问题，请用户打开 Work 原对话回答。");
+    } else if matches!(item.status.as_str(), "queued" | "running" | "waiting_human") {
+        value["active"] = json!(
+            control::active_execution_run_id(&item.session_id)?.as_deref() == Some(&item.run_id)
+        );
+        // Do not hold SQLite while reading the shared channel store.
+        let runs = channel::runs_store().lock().map_err(|e| e.to_string())?;
+        if let Some(record) = runs
+            .get(&item.run_id)
+            .filter(|r| r.session_id == item.session_id)
+        {
+            value["last_progress"] = json!(record.last_progress);
+            value["can_supplement"] = json!(
+                item.status == "running"
+                    && channel::http::validate_supplement_target(record).is_ok()
+            );
+            if item.status == "waiting_human" {
+                if record.paused_wait_id.is_some()
+                    && record.paused_wait_id
+                        == control::current_human_wait(&item.session_id, &item.run_id)
+                {
+                    value["question"] = json!(record.paused_reason);
+                }
+                value["note"] = json!("请用户打开对应 Work 回答原问题，不能替用户授权。");
+            }
+        }
+    }
+    Ok(value)
+}
+
+/// Terminal state is durable even if the app closed between SQLite commit and
+/// UI emit. For live questions the exact wait identity is checked every time.
+fn unacknowledged(conn: &Connection, owner: Option<&str>) -> Result<Vec<Summary>, String> {
+    let filter = if owner.is_some() {
+        "WHERE w.owner_session_id=?1 AND (cp.phase IS NOT NULL OR w.seen_event IS NOT (t.id||':'||t.status))"
+    } else {
+        "WHERE ?1 IS NULL AND (cp.phase IS NOT NULL OR w.dismissed_event IS NOT (t.id||':'||t.status))"
+    };
+    let mut stmt = conn
+        .prepare(&format!(
+            "{SELECT} {filter} AND t.status<>'queued'
+             ORDER BY (t.status IN ('running','waiting_human') OR cp.phase IS NOT NULL) DESC,
+                  t.updated_at DESC,w.id"
+        ))
+        .map_err(|e| e.to_string())?;
+    let mut rows = stmt.query([owner]).map_err(|e| e.to_string())?;
+    let mut results = Vec::new();
+    while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+        let item = summary(row).map_err(|e| e.to_string())?;
+        let acknowledged = if owner.is_some() {
+            &item.seen
+        } else {
+            &item.dismissed
+        };
+        if item.event_id.is_some() && item.event_id != *acknowledged {
+            results.push(item);
+            if results.len() == 8 {
+                break;
+            }
+        }
+    }
+    Ok(results)
+}
+
+pub(crate) fn notices(db: &DbState) -> Result<Value, String> {
+    let conn = db.reader()?;
+    let pending = unacknowledged(&conn, None)?;
+    // Event identities are used for acknowledging a particular UI notice.
+    // The model only needs the task and attempt identifiers.
+    Ok(Value::Array(
+        pending
+            .into_iter()
+            .map(|item| {
+                let mut data = json!(item);
+                data["event_id"] = json!(item.event_id);
+                data
+            })
+            .collect(),
+    ))
+}
+
+pub(crate) fn dismiss_notice(db: &DbState, id: &str, event: &str) -> Result<(), String> {
+    let conn = db.writer()?;
+    let item = conn
+        .query_row(&format!("{SELECT} WHERE w.id=?1"), [id], summary)
+        .optional()
+        .map_err(|e| e.to_string())?;
+    if item
+        .as_ref()
+        .is_some_and(|s| s.event_id.as_deref() == Some(event))
+    {
+        conn.execute(
+            "UPDATE agent_works SET dismissed_event=?2 WHERE id=?1",
+            params![id, event],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// Never append notifications to chat_messages (they would become new user
+/// requirements). Only IDs and host states are appended to model history.
+pub(crate) fn pending_updates(
+    db: &DbState,
+    session: &str,
+    context: &mut SandwichContext,
+) -> Result<Vec<(String, String)>, String> {
+    let conn = db.reader()?;
+    let mut receipts = Vec::new();
+    let mut changes = Vec::new();
+    for work in unacknowledged(&conn, Some(session))? {
+        if let Some(event) = work.event_id {
+            changes.push(json!({"work_id":work.work_id,"run_id":work.run_id,"status":work.status}));
+            receipts.push((work.work_id, event));
+        }
+    }
+    if !changes.is_empty() {
+        context.add_host_feedback(&format!("本对话发起的独立 Work 有状态更新，可用 work.status 查看。仅供参考，不改变本轮目标。\n{}",json!(changes)));
+    }
+    Ok(receipts)
+}
+
+/// A user can resume the same logical task directly in the sidebar. Only that
+/// identity follows to a new attempt. Later unrelated turns are never adopted.
+pub(crate) fn record_entry(
+    conn: &Connection,
+    session: &str,
+    run: &str,
+    task: &str,
+    acked: &[(String, String)],
+) -> Result<(), String> {
+    conn.execute(
+        "UPDATE agent_works SET run_id=?2 WHERE session_id=?1 AND id=?3 AND run_id<>?2",
+        params![session, run, task],
+    )
+    .map_err(|e| e.to_string())?;
+    for (work, event) in acked {
+        conn.execute(
+            "UPDATE agent_works SET seen_event=?3 WHERE owner_session_id=?1 AND id=?2",
+            params![session, work, event],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}

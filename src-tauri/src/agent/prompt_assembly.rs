@@ -184,6 +184,16 @@ const BUILTIN_TOOL_SPECS: &[BuiltinToolSpec] = &[
         ],
     },
     BuiltinToolSpec {
+        name: "work",
+        quick: "主对话独立后台任务 start(goal,workspace?=private|current_project)、list、status(work_id)、supplement/cancel/resume。受理后本轮可结束，同项目排队",
+        summary: "普通主对话和 Work 可单独调用 work 开独立对话、管理本对话创建的 Work。需要本轮集成和回收时用 child_task。受理只表示已登记，Work 独立交付，完成或需要人工回答时另行通知。应用退出会中断执行。",
+        actions: &[
+            r#"独立执行 {"tool":"work","params":{"action":"start","goal":"核对报告并列出待确认项","title":"报告核对"}}。默认 private 使用独立临时目录。workspace=current_project 只用当前项目，须等本轮释放工作区，避免在本轮等待。写清独立目标、边界和约束，历史可用 task_store.sessions 回查。可选 request_id 在同一逻辑任务内重试时保持一致。"#,
+            r#"list(offset?,limit?) 列本对话创建的 Work。status(work_id,offset?) 查当前 run_id、进度和结果，按 next_offset 续读。waiting_human 请用户打开 Work 原问题回答。"#,
+            r#"supplement(work_id,run_id,message) 给正在运行的 Work 补充要求，不代答人工问题。cancel(work_id,run_id) 请求停止。resume(work_id,run_id) 恢复已停止或失败的原任务，不改变授权。控制用最新 run_id，恢复后 work_id 不变。"#,
+        ],
+    },
+    BuiltinToolSpec {
         name: "child_task",
         quick: "协作 dispatch(task,profile?,role?,model_id?,execution?)、models、list、status(child_run_id)、send/ask(target,至少一项 message/data/refs)、inbox、receipt(message_id)、wait(child_run_id?)、read_agent_result(child_run_id,view?)、result(child_run_id)、resume(child_run_id,message)、cancel(child_run_id)，支持项目外部 Agent",
         summary: "统一子任务入口：未指定动作时默认 dispatch，查询成员可用 params.action=list；各动作单步调用，逐次派发的任务在后台并行。profile=task/worker/writer 均使用通用执行器，worker/writer 选择调查/实施角色；reviewer 保留正式审查；role 挂载人设/模型/默认组合，任务标题不决定类型。worker/writer 也能直接通信，无需为通信改选 task。立即返回身份与结果回收方式；共享工作区可并行，相关变更需协调；普通任务最多五层（主任务为第零层）；消息不是人工授权，专用 Agent 原契约保留",

@@ -255,6 +255,7 @@
                     </svg>
                 </button>
             </header>
+            <WorkNotices ref="workNotices" @open="openTreeSession" />
             <!-- 1. 🤖 Agent 对话主面板（顶部会话 Tab + 可选左右双屏） -->
             <div
                 v-show="currentNavView === 'agent'"
@@ -452,6 +453,7 @@ import { useElementSize, useStorage, useWindowSize } from "@vueuse/core";
 import { navigationDefault, navigationLayout, navigationMin, splitDividerWidth, splitPaneLayout } from "../components/agent/workbenchLayout";
 import { useSessionWorkbench, type WorkbenchPane } from "../components/agent/useSessionWorkbench";
 import SidebarSessionDrag from "../components/agent/SidebarSessionDrag.vue";
+import WorkNotices from "../components/agent/WorkNotices.vue";
 import type { ConversationReference } from "../components/agent/conversationReferences";
 import AgentSessionTabBar, { type SessionTabBarItem } from "../components/agent/AgentSessionTabBar.vue";
 import { computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, reactive, ref, watch } from "vue";
@@ -1324,6 +1326,8 @@ const refreshSidebar = createSerialRefresher(async () => {
     ]);
 });
 
+const workNotices = ref<InstanceType<typeof WorkNotices>>();
+
 function scheduleSidebarRefresh(sessionId: string) {
     if (!mounted) return;
     changedSessions.add(sessionId);
@@ -1354,6 +1358,9 @@ onMounted(async () => {
         });
         unlistenSessionChanged = await listen<{ session_id: string; kind: string }>("channel-session-event", ({ payload }) => {
             if (!mounted || !payload?.session_id) return;
+            if (["waiting_human", "message", "start", "done", "failed", "cancelled", "deleted"].includes(payload.kind)) {
+                void workNotices.value?.refresh();
+            }
             if (payload.kind === "created" || payload.kind === "deleted") {
                 scheduleSidebarRefresh(payload.session_id);
                 if (payload.kind === "deleted") {
@@ -1380,7 +1387,10 @@ onMounted(async () => {
 });
 
 function refreshSidebarOnFocus() {
-    if (!document.hidden) void refreshSidebar.request();
+    if (!document.hidden) {
+        void refreshSidebar.request();
+        void workNotices.value?.refresh();
+    }
 }
 
 onUnmounted(() => {
@@ -1894,6 +1904,8 @@ onUnmounted(() => {
 
 /* 主内容区域 */
 .app-main-content {
+    display: flex;
+    flex-direction: column;
     min-width: 0;
     min-height: 0;
     flex: 1;
@@ -1903,6 +1915,8 @@ onUnmounted(() => {
 }
 
 .full-view-panel {
+    flex: 1;
+    min-height: 0;
     width: 100%;
     height: 100%;
     overflow: hidden;

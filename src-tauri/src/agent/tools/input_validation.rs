@@ -74,6 +74,7 @@ pub(crate) fn validate_native(tool: &str, action: &str, params: &Value) -> Resul
         &action
     };
     match tool.as_str() {
+        "work" => { crate::agent::work::parse(&action, params)?; }
         "local_shell" => {
             if let Err(error) = text(&tool, params, &["command", "cmd", "commandline"], false) {
                 return Err(format!("{error}\n本次在参数预检阶段拒绝，命令尚未执行。示例：{{\"tool\":\"local_shell\",\"params\":{{\"command\":\"cargo check\"}}}}。若要列目录，请使用 local_file(action=\"list\", path=\".\")。"));
@@ -330,6 +331,9 @@ fn instruction_rejection_inner(
         raw_tool.as_str()
     };
     let params = inst.get_params();
+    if tool == "work" && inst.dispatches.is_some() {
+        return Some(rejection("work 需要逐项单独调用，未执行 dispatches。".into()));
+    }
     if matches!(tool, "request_plan_review" | "request_stage_review")
         && (inst.parallel.is_some() || inst.plan_tree.is_some() || !inst.commands.is_empty()
             || inst.dispatches.is_some() || params.get("dispatches").is_some()) {

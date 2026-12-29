@@ -78,6 +78,8 @@ const SESSION_SCOPED_TABLES: &[(&str, SessionKey)] = &[
     ("agent_checkpoints", SessionKey::RunIdIsSessionId),
     ("agent_checkpoint_history", SessionKey::SessionId),
     ("agent_run_steps", SessionKey::ViaRunTraces),
+    ("agent_works", SessionKey::SessionId),
+    ("agent_work_requests", SessionKey::SessionId),
     ("agent_run_traces", SessionKey::SessionId),
     ("agent_child_runs", SessionKey::ParentSessionId),
     ("agent_background_jobs", SessionKey::ParentSessionId),
@@ -126,7 +128,7 @@ pub fn mark_orphan_running_traces_interrupted(conn: &Connection) -> Result<usize
          SET status = 'cancelled',
              completed_at = strftime('%Y-%m-%dT%H:%M:%f+00:00','now'),
              completion_json = COALESCE(completion_json, json_object('summary', '应用重启，任务已中断'))
-         WHERE status = 'running'",
+         WHERE status IN ('running','queued')",
         [],
     )?;
     Ok(n)

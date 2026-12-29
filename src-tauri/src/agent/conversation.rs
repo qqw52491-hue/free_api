@@ -333,6 +333,9 @@ pub enum TaskStartMode {
     /// 仅由已校验保存版本的桌面入口构造，普通续跑不能代答门禁。
     #[serde(skip)]
     GateReply(i64),
+    /// 仅由 Work 受理事务创建。恢复时没有新用户发言，也不能把原目标用作人工回复。
+    #[serde(skip)]
+    Work { resume: bool },
 }
 
 pub fn should_start_new_turn(
@@ -347,11 +350,16 @@ pub fn should_start_new_turn(
     }
     match task_start_mode {
         Some(TaskStartMode::New) => Ok(true),
+        Some(TaskStartMode::Work { resume: false }) if existing.is_none() => Ok(true),
+        Some(TaskStartMode::Work { resume: false }) => Err("Work 已有检查点，未覆盖原任务。".into()),
+        Some(TaskStartMode::Work { resume: true })
+            if existing.is_some_and(|cp| cp.phase == crate::agent::checkpoint::AgentPhase::WaitUser) =>
+            Err("Work 正在等待人工处理，请打开原对话回答。".into()),
         Some(TaskStartMode::GateReply(version)) => match existing {
             Some(cp) if cp.version == version && cp.waiting_for_gate_intervention() => Ok(false),
             _ => Err("门禁等待已变化，请重新查看任务。".into()),
         },
-        Some(TaskStartMode::Resume) => match existing {
+        Some(TaskStartMode::Resume | TaskStartMode::Work { resume: true }) => match existing {
             Some(cp) if cp.phase != crate::agent::checkpoint::AgentPhase::Done => Ok(false),
             Some(_) => Err("上一任务已完成；请选择新任务，不能恢复已交付任务。".to_string()),
             None => Err("没有可恢复的任务检查点；请选择新任务。".to_string()),

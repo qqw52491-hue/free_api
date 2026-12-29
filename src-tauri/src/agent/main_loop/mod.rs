@@ -85,6 +85,7 @@ pub(crate) async fn run_agent_main_loop_in_workspace_inner(
     delegated_context: Option<crate::agent::task_context::DelegatedContext>,
     visual: Option<crate::agent::review_visual::Delivery>,
 ) -> Result<(), String> {
+    let background_work = matches!(task_start_mode, Some(crate::agent::conversation::TaskStartMode::Work { .. }));
     let _image_scope = delegation.is_none().then(|| {
         crate::agent::attachment_vision::ObservationScope::enter(&final_session_id, &run_id)
     });
@@ -135,6 +136,11 @@ pub(crate) async fn run_agent_main_loop_in_workspace_inner(
                     .ok()
                 });
                 match status.as_deref() {
+                    Some("queued") if background_work => {
+                        probe.store(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+                            .unwrap_or_default().as_secs(), std::sync::atomic::Ordering::Relaxed);
+                        continue;
+                    }
                     Some("running") | Some("waiting_human") => {}
                     // 已到终态（含无行）：看门狗使命结束
                     _ => break,
@@ -201,7 +207,7 @@ pub(crate) async fn run_agent_main_loop_in_workspace_inner(
         &run_id,
         &final_session_id,
         &goal,
-        "running",
+        if background_work { "queued" } else { "running" },
         &run_trace_steps,
         None,
     ) {
@@ -260,7 +266,17 @@ pub(crate) async fn run_agent_main_loop_in_workspace_inner(
     // 证据域缺失 → 降级为非 git 基线，审查改靠副作用台账/产物链。
     // 续跑时优先恢复原任务基线，稍后在 checkpoint 选择后登记。
     // 主运行持有工作区及当前附加可写目录的租约；委派沿用父任务身份。
-    let _workspace_run_lock = if delegation.is_none() {
+    let _workspace_run_lock = if background_work {
+        let guard = Box::pin(crate::agent::work::enter_workspace(
+            state.inner(), &workspace_dir, &final_session_id, &run_id, &goal, &mut rx,
+        )).await?;
+        if guard.is_none() {
+            advance_run_state(&app, &final_session_id, &run_id, &mut run_machine,
+                AgentRunEvent::Cancel { reason: "后台任务已在进入工作区前停止。".into() })?;
+            return Ok(());
+        }
+        guard
+    } else if delegation.is_none() {
         Some(acquire_workspace_lock(&workspace_dir, &final_session_id, &run_id, &goal).await?)
     } else {
         None
@@ -492,7 +508,18 @@ pub(crate) async fn run_agent_main_loop_in_workspace_inner(
         && existing_checkpoint
             .as_ref()
             .is_some_and(|cp| cp.phase == AgentPhase::Failed);
-    let goal_message = if !is_resuming_existing {
+    let mut context = context::SandwichContext::new(system_prompt, goal.clone());
+    let mut work_origin = None;
+    let goal_message = if background_work && !is_resuming_existing {
+        // 从第一次保存检查点开始就沿用受理时的稳定身份，包括分流前被中断的情况。
+        let opening = crate::agent::work::opening_message(state.inner(), &final_session_id, &run_id)?;
+        context.history_task_id = opening.task_id;
+        work_origin = opening.owner;
+        Some(opening.cursor)
+    } else if background_work {
+        // 恢复没有新用户发言，不能把原目标用作人工回复。
+        None
+    } else if !is_resuming_existing {
         let begin_turn = if model_routing.mobile_run.is_some() {
             crate::agent::conversation::begin_existing_turn_for_run
         } else {
@@ -531,7 +558,6 @@ pub(crate) async fn run_agent_main_loop_in_workspace_inner(
             eprintln!("[run-trace] 无法关联开场消息: {error}");
         }
     }
-    let mut context = context::SandwichContext::new(system_prompt, goal.clone());
     context.new_main_task = !is_resuming_existing && delegation.is_none() && initial_review.is_none();
     context.inherited_final_review_prefix = initial_review.as_ref()
         .and_then(|review| review.parent_prefix.clone())
@@ -665,6 +691,11 @@ pub(crate) async fn run_agent_main_loop_in_workspace_inner(
     } else { Vec::new() };
     context.turns_history = entry_history.messages;
     context.conversation_cursor = entry_history.cursor;
+    if let Some(owner) = work_origin {
+        context.add_host_feedback(&format!(
+            "这是独立后台 Work，发起会话 {owner}。如需背景，可用 task_store.sessions 只读回查。任务自行交付，人工审批仍由用户处理。"
+        ));
+    }
     if is_resuming_existing {
         for msg_id in entry_history.consumed_user_message_ids {
             context.queue_claim_chat_id(msg_id);
@@ -699,7 +730,7 @@ pub(crate) async fn run_agent_main_loop_in_workspace_inner(
             }
             // 门禁卡片的回复由下方专用恢复分支处理，避免再作为普通回复注入。
             let gate_reply = matches!(task_start_mode, Some(crate::agent::conversation::TaskStartMode::GateReply(_)));
-            cp.restore_task_for_entry(&mut context, if gate_reply || resumed_question.is_some() { "" } else { &goal });
+            cp.restore_task_for_entry(&mut context, if background_work || gate_reply || resumed_question.is_some() { "" } else { &goal });
             if let Some(question) = resumed_question {
                 question.record(state.inner(), &final_session_id, cp.step_id, &mut context, "恢复后的人工问答", &goal);
                 cp.refresh_context(&context);
@@ -744,13 +775,12 @@ pub(crate) async fn run_agent_main_loop_in_workspace_inner(
             &final_session_id,
             "⚠️ 旧任务未保存审查人数和旧审查覆盖的原始配置；本次沿用当前设置并记录，无法还原此前值。执行模式和固定环节仍沿用原检查点。");
     }
+    // 分流前也可能中断并保存检查点。新任务先落定执行模式，续跑沿用原配置。
+    checkpoint.apply_entry_execution_mode(is_resuming_existing, plan_mode.as_deref(), auto_pilot);
     if is_resuming_existing {
         checkpoint.stages.validate(Some(checkpoint.plan_mode.as_str()))?;
     } else {
-        let mode = crate::agent::checkpoint::PlanExecutionMode::from_str_or_auto_pilot(
-            plan_mode.as_deref(), auto_pilot,
-        );
-        checkpoint.stages.validate_for_new_task(Some(mode.as_str()))?;
+        checkpoint.stages.validate_for_new_task(Some(checkpoint.plan_mode.as_str()))?;
     }
     let review_program = crate::agent::child_reviewer::main_executor::load(state.inner(), &run_id)?;
     if let Some(delivery) = visual.filter(|_| review_program.is_some() && delegation.is_some()) {
@@ -838,7 +868,7 @@ pub(crate) async fn run_agent_main_loop_in_workspace_inner(
     // 🧭 任务入口 LLM 分流（Triage）：新 turn 起步时由 Pro 档做一次结构化复杂度判决，
     // 判决落 checkpoint 后各门禁按 route 分流；恢复中的 run 沿用既有判决，不重复烧 Token。
     // 任何失败都返回保守 fallback（等价维持旧行为），机械安全地板不被判决推翻。
-    let triage_pending = !is_resuming_existing && checkpoint.triage_verdict.is_none();
+    let triage_pending = (!is_resuming_existing || background_work) && checkpoint.triage_verdict.is_none();
     let skip_triage = execution_config.can_skip_entry_triage(&checkpoint.stages, dispatch_goal);
     if triage_pending && skip_triage {
         let _ = app.emit_agent_log(&final_session_id, "🧭 子任务目标、工具权限和流程已确定，本次直接进入执行。".to_string());
@@ -1048,10 +1078,6 @@ pub(crate) async fn run_agent_main_loop_in_workspace_inner(
         save_checkpoint(state.inner(), &mut checkpoint)?;
     }
 
-    // 模式切换守卫：按目标执行模式（全自动/交叉审查/方案审批）规范化方案阶段；人工确认过的方案永久保留。
-    // 同任务续跑保留原执行模式；仅新任务应用入口配置。
-    checkpoint.apply_entry_execution_mode(is_resuming_existing, plan_mode.as_deref(), auto_pilot);
-    checkpoint.stages.validate(Some(checkpoint.plan_mode.as_str()))?;
     // 初始工作区是会话选择的已声明资源；恢复时保留 checkpoint 中已有的显式契约。
     // 仅在显式项目会话、存在 workspace_override 或 auto_pilot 模式下才声明主工作区。
     // 在未选项目的通用自由会话中，主工作区保持为 None（自由模式），避免将宿主机启动目录误作为资源约束强塞给 Agent 及外部 MCP。
@@ -1185,7 +1211,7 @@ pub(crate) async fn run_agent_main_loop_in_workspace_inner(
     }
 
     // 2. 兜底扫描：若 goal 文本中带有 📎 [附件: ... | 路径: ...] 标记，自动读取本地图片或文档解析注入
-    if goal.contains("📎") || goal.contains("路径:") {
+    if !background_work && (goal.contains("📎") || goal.contains("路径:")) {
         for segment in goal.split("📎") {
             if let Some(att_start) = segment.find("[附件:") {
                 let rest = &segment[att_start + "[附件:".len()..];
@@ -1289,7 +1315,7 @@ pub(crate) async fn run_agent_main_loop_in_workspace_inner(
         &run_id,
         &mut context,
     )?;
-    // 仅在从 phase=RunTool 且尚无 pending 的 checkpoint 恢复时使用。
+    // 恢复已确认的工具指令，包括可按受理凭据去重的 Work 操作。
     let mut recovered_instruction: Option<AgentInstruction> = None;
 
     advance_run_state(
@@ -1302,6 +1328,11 @@ pub(crate) async fn run_agent_main_loop_in_workspace_inner(
     // WaitUser 与 pending 调用不能从普通上下文可靠反推；恢复时显式读取 checkpoint。
     match recovery_decision(&checkpoint) {
         RecoveryDecision::ResumePlanning | RecoveryDecision::Terminal => {}
+        RecoveryDecision::RetryPending if checkpoint.pending.as_ref().is_some_and(|pending|
+            pending.instruction.get_tool().eq_ignore_ascii_case("work")) => {
+            // Work 受理与补充由宿主事务去重，停止绑定原 run。只重放此工具。
+            recovered_instruction = checkpoint.pending.as_ref().map(|p|p.instruction.clone());
+        }
         RecoveryDecision::ResumeTool => {
             recovered_instruction = checkpoint.prepared_instruction.clone();
             if recovered_instruction.is_none() {

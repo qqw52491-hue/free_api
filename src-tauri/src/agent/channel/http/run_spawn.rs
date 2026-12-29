@@ -33,12 +33,20 @@ pub struct SessionRunGuard<R: tauri::Runtime = tauri::Wry> {
 }
 
 impl<R: tauri::Runtime> SessionRunGuard<R> {
+    #[cfg(test)]
     pub(crate) fn new(
         app: &AppHandle<R>,
         session_id: &str,
         run_id: &str,
         goal: &str,
         llm_retries: u32,
+    ) -> Self {
+        Self::for_execution(app, session_id, run_id, goal, llm_retries, false)
+    }
+
+    pub(crate) fn for_execution(
+        app: &AppHandle<R>, session_id: &str, run_id: &str, goal: &str, llm_retries: u32,
+        work: bool,
     ) -> Self {
         let started_at = now_ts();
         let existing = {
@@ -48,7 +56,7 @@ impl<R: tauri::Runtime> SessionRunGuard<R> {
         let source = existing
             .as_ref()
             .map(|r| r.source.clone())
-            .unwrap_or_else(|| "desktop".to_string());
+            .unwrap_or_else(|| if work { "work" } else { "desktop" }.to_string());
         let report_every_actions = existing
             .as_ref()
             .map(|r| r.report_every_actions)
@@ -77,7 +85,7 @@ impl<R: tauri::Runtime> SessionRunGuard<R> {
             phase_push,
             phase: None,
             state_detail: None,
-            caller_notifies: existing.as_ref().map(|r| r.caller_notifies).unwrap_or(false),
+            caller_notifies: work || existing.as_ref().is_some_and(|r| r.caller_notifies),
             supplements_closed: true,
             source,
         });

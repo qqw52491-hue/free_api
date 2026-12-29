@@ -130,6 +130,7 @@ impl Drop for WorkspaceRunGuard {
                     }
                     if entry.holders == 0 {
                         locks.remove(&self.key);
+                        RELEASED.notify_waiters();
                     }
                 }
             }
@@ -151,6 +152,65 @@ pub(crate) async fn acquire_workspace_lock(
     acquire_workspace_lock_inner(key, session_id, run_id, goal, false).await
 }
 
+enum LockAttempt {
+    Held(WorkspaceRunGuard),
+    Busy(PathBuf, WorkspaceLockEntry),
+}
+
+fn try_acquire(
+    path: &Path,
+    session_id: &str,
+    run_id: &str,
+    goal: &str,
+    delegated: bool,
+) -> Result<LockAttempt, String> {
+    let key = path.to_path_buf();
+    let mut locks = workspace_locks().lock().map_err(|e| e.to_string())?;
+    let roots = writable_roots(&key, session_id);
+    let conflict = locks.iter().find(|(_, entry)| {
+        (entry.session_id != session_id || entry.run_id != run_id)
+            && roots
+                .iter()
+                .any(|root| entry.writable_roots.iter().any(|held| overlaps(root, held)))
+    });
+    if let Some((root, entry)) = conflict {
+        Ok(LockAttempt::Busy(root.clone(), entry.clone()))
+    } else {
+        // 同一父任务的委派复用同一目录锁；独立持有者分别释放。
+        if let Some(entry) = locks.get_mut(&key) {
+            entry.holders += 1;
+            entry.delegation_holders += usize::from(delegated);
+            entry.writable_roots.extend(roots);
+            return Ok(LockAttempt::Held(WorkspaceRunGuard {
+                key,
+                run_id: run_id.to_string(),
+                generation: entry.generation,
+                delegated,
+            }));
+        }
+        Ok(LockAttempt::Held(insert_lock(
+            &mut locks, key, roots, session_id, run_id, goal, delegated,
+        )))
+    }
+}
+
+static RELEASED: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+/// Work 等待同一把锁，不能抢占发起会话，也不占用模型请求。先订阅再尝试，
+/// 即使最后一位持有者恰在两者之间退出也不会错过唤醒。取消由调用方 select。
+pub(crate) async fn acquire_work_lock(
+    workspace_dir: &Path, session: &str, run: &str, goal: &str,
+) -> Result<WorkspaceRunGuard, String> {
+    let key = workspace_dir.canonicalize().map_err(|error| error.to_string())?;
+    loop {
+        let released = RELEASED.notified();
+        if let LockAttempt::Held(guard) = try_acquire(&key, session, run, goal, false)? {
+            return Ok(guard);
+        }
+        released.await;
+    }
+}
+
 async fn acquire_workspace_lock_inner(
     key: PathBuf,
     session_id: &str,
@@ -161,35 +221,11 @@ async fn acquire_workspace_lock_inner(
     let mut sent_cancel = false;
 
     for attempt in 0..60 {
-        let (conflicting_root, conflict) = {
-            let mut locks = workspace_locks().lock().map_err(|e| e.to_string())?;
-            let roots = writable_roots(&key, session_id);
-            let conflict = locks.iter().find(|(_, entry)| {
-                (entry.session_id != session_id || entry.run_id != run_id)
-                    && roots
-                        .iter()
-                        .any(|root| entry.writable_roots.iter().any(|held| overlaps(root, held)))
-            });
-            if let Some((root, entry)) = conflict {
-                (root.clone(), entry.clone())
-            } else {
-                // 同一父任务的委派复用同一目录锁；独立持有者分别释放。
-                if let Some(entry) = locks.get_mut(&key) {
-                    entry.holders += 1;
-                    entry.delegation_holders += usize::from(delegated);
-                    entry.writable_roots.extend(roots);
-                    return Ok(WorkspaceRunGuard {
-                        key,
-                        run_id: run_id.to_string(),
-                        generation: entry.generation,
-                        delegated,
-                    });
-                }
-                return Ok(insert_lock(
-                    &mut locks, key, roots, session_id, run_id, goal, delegated,
-                ));
-            }
-        };
+        let (conflicting_root, conflict) =
+            match try_acquire(&key, session_id, run_id, goal, delegated)? {
+                LockAttempt::Held(guard) => return Ok(guard),
+                LockAttempt::Busy(path, entry) => (path, entry),
+            };
 
         let same_session = conflict.session_id == session_id;
         if same_session && !sent_cancel {
@@ -217,6 +253,7 @@ async fn acquire_workspace_lock_inner(
                     {
                         // 重新检查其它重叠锁后才登记新范围。
                         locks.remove(&conflicting_root);
+                        RELEASED.notify_waiters();
                         continue;
                     }
                 }
@@ -247,6 +284,7 @@ pub async fn force_release_workspace_lock(
     session_id: Option<String>,
 ) -> Result<bool, String> {
     let mut locks = workspace_locks().lock().map_err(|e| e.to_string())?;
+    RELEASED.notify_waiters();
     if let Some(path) = workspace_path {
         let canonical = Path::new(&path)
             .canonicalize()

@@ -256,6 +256,7 @@ async function testExecutionBoundaries() {
     });
 
     let snapshot = live('R1', null, null);
+    snapshot.active.work_queued = true;
     const reply = deferred();
     const answerRequests = [];
     const stopRequests = [];
@@ -273,6 +274,14 @@ async function testExecutionBoundaries() {
     }});
     assert.equal(s.isRunning.value, true, 'first open snapshots the actual active external run');
     assert.equal(s.activeRunId.value, 'R1');
+    assert.equal(s.runState.value, 'queued');
+    assert.equal(s.isThinking.value, false);
+    assert.match(s.statusDescription.value, /工作区空闲/);
+    snapshot.active.work_queued = false;
+    await event('channel-session-event', {session_id:'other',kind:'work_started'});
+    assert.equal(s.runState.value, 'queued');
+    await event('channel-session-event', {session_id:'existing-session',kind:'work_started'});
+    assert.equal(s.runState.value, 'preparing');
     assert.equal(s.canResumeTask.value, false);
     await s.runAgent('do not start a second run');
     assert.equal(requests.length, 0);

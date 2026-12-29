@@ -1201,6 +1201,9 @@
                     </div>
                     </template>
                 </article>
+                <p v-else-if="entry.type === 'active-thought' && runState === 'queued'" :data-tl="entry.id" class="idle-live" role="status">
+                    <i></i>{{ stateDescription }}
+                </p>
                 <article
                     v-else-if="entry.type === 'active-thought'"
                     v-live-entry="'live-active-thought'"
@@ -2666,7 +2669,7 @@ function getDirName(filePath?: string): string {
 function isMcpStep(step: AgentStepItem, op?: StepOperationDisplay): boolean {
     if (!step) return false;
     const localTool = (step.tool || step.action || '').trim().toLowerCase();
-    if (['local_file', 'local_shell', 'parallel', 'pipeline', 'commands', 'plan_tree'].includes(localTool)) return false;
+    if (['local_file', 'local_shell', 'parallel', 'pipeline', 'commands', 'plan_tree', 'work'].includes(localTool)) return false;
     if (step.source === 'MCP') return true;
     if (op?.badgeIcon === '🧩' || op?.badgeLabel === 'MCP') return true;
     const t = (step.tool || '').toLowerCase();

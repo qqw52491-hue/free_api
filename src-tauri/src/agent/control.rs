@@ -470,6 +470,7 @@ pub async fn cancel_agent_execution(session_id: String, run_id: String) -> Resul
 #[derive(serde::Serialize)]
 pub struct AgentLiveExecution {
     run_id: String,
+    work_queued: bool,
     goal: Option<String>,
     started_at: Option<String>,
     wait_id: Option<String>,
@@ -495,6 +496,8 @@ fn live_execution(session_id: &str) -> Result<Option<AgentLiveExecution>, String
     let wait_id = current_human_wait(session_id, &run_id);
     let wait_record = record.as_ref().filter(|r| wait_id.is_some() && r.paused_wait_id == wait_id);
     Ok(Some(AgentLiveExecution {
+        work_queued: record.as_ref().is_some_and(|r| r.source == "work")
+            && read_stage(session_id).as_deref() == Some("work:queued"),
         run_id,
         goal: record.as_ref().map(|r| r.goal_preview.clone()),
         started_at: record.as_ref().map(|r| r.started_at.clone()),

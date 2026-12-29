@@ -196,12 +196,13 @@ pub(crate) async fn run_agent_main_loop_in_workspace(
     crate::agent::reviewer_gatekeeper::LLM_REQUEST_ATTEMPTS
         .store(retries, std::sync::atomic::Ordering::Relaxed);
 
-    let run_guard = crate::agent::channel::SessionRunGuard::new(
+    let run_guard = crate::agent::channel::SessionRunGuard::for_execution(
         &app,
         &final_session_id,
         &run_id,
         &goal,
         retries,
+        matches!(task_start_mode, Some(crate::agent::conversation::TaskStartMode::Work { .. })),
     );
 
     let cleanup_db = DbState(state.0.clone());

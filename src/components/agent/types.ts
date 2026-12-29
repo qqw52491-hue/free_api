@@ -26,6 +26,7 @@ export interface AgentModelOption {
 
 export type AgentRunState =
     | "idle"
+    | "queued"
     | "preparing"
     | "planning"
     | "executing"
@@ -327,6 +328,7 @@ export interface LlmParseErrorItem {
 
 export const AGENT_RUN_STATE_CATALOG: Record<AgentRunState, AgentRunStateMeta> = {
     idle: { label: "Idle", category: "就绪", description: "等待新的任务目标。" },
+    queued: { label: "Queued", category: "排队中", description: "后台任务已受理，工作区空闲后将自动开始。" },
     preparing: { label: "Preparing", category: "准备", description: "正在初始化会话、模型路由和运行上下文。" },
     planning: { label: "Planning", category: "规划", description: "正在分析目标并生成下一步行动。" },
     executing: { label: "Executing", category: "执行", description: "正在调用工具并处理执行结果。" },

@@ -608,6 +608,8 @@ pub async fn run_tool_phase(
 
     let dispatch_result = if let Some(result) = request_metadata_result(&instruction_tool, ctx.context) {
         result
+    } else if instruction_tool.eq_ignore_ascii_case("work") {
+        Box::pin(crate::agent::work::dispatch(&mut ctx, inst)).await?
     } else if instruction_tool.eq_ignore_ascii_case("request_stage_review") {
         Box::pin(crate::agent::stage_review::request(&mut ctx, inst)).await?
     } else if inst.get_tool().eq_ignore_ascii_case("child_task")

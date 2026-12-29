@@ -20,6 +20,12 @@ impl Drop for Fixture {
 
 impl Fixture {
     async fn new(responses: Vec<Value>) -> Self {
+        Self::with_responder(move |index, _| responses[index.min(responses.len() - 1)].clone()).await
+    }
+
+    async fn with_responder(
+        respond: impl Fn(usize, &Value) -> Value + Send + Sync + Clone + 'static,
+    ) -> Self {
         let data = TestDb::new();
         std::fs::write(data.root.join("evidence.txt"), "existing evidence").unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -29,12 +35,12 @@ impl Fixture {
         let server = axum::Router::new().route(
             "/{*path}",
             axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
-                let index = {
+                let chunk = {
                     let mut requests = captured.lock().unwrap();
+                    let chunk = respond(requests.len(), &body);
                     requests.push(body);
-                    requests.len() - 1
+                    chunk
                 };
-                let chunk = responses[index.min(responses.len() - 1)].clone();
                 async move {
                     if chunk["fixture_delay"].as_bool().unwrap_or(false) {
                         tokio::time::sleep(std::time::Duration::from_secs(30)).await;
@@ -895,6 +901,21 @@ async fn interrupt_remains_distinct_from_exhausted_generation_and_is_not_retried
     assert_eq!(f.requests.lock().unwrap().len(), 1);
 }
 
+// The registry also discovers YAML plugins absent from a fresh database.
+// Override those names in the temporary fixture before launching a desktop run.
+#[cfg(target_os = "linux")]
+fn disable_fixture_plugins(db: &DbState) {
+    let plugins = crate::commands::load_managed_mcp_plugins(db).unwrap();
+    let conn = db.writer().unwrap();
+    for plugin in plugins {
+        conn.execute(
+            "INSERT INTO mcp_plugins(id,name,command,enabled,created_at) VALUES(?1,?2,'',0,'now')
+             ON CONFLICT(name) DO UPDATE SET enabled=0",
+            rusqlite::params![uuid::Uuid::new_v4().to_string(), plugin.config.name],
+        ).unwrap();
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 #[ignore = "uses the desktop runtime; run explicitly with a Linux display"]
@@ -915,7 +936,7 @@ fn desktop_direct_plan_batch_inherits_only_for_the_selected_member() {
         let f = Fixture::new(vec![response(&action.to_string(), Some("stop")), response(&finish.to_string(), Some("stop"))]).await;
         f.data.db.0.lock().unwrap().execute("UPDATE models SET provider_capabilities=?1 WHERE id='mock'",
             [r#"{"mid_conversation_system":true}"#]).unwrap();
-        f.data.db.0.lock().unwrap().execute_batch("UPDATE mcp_plugins SET enabled=0").unwrap();
+        disable_fixture_plugins(&f.data.db);
         crate::agent::review_team::tests::seed_cards(&f.data.db, 2);
         let app: tauri::App = tauri::Builder::default().any_thread()
             .manage(f.data.db.clone())
@@ -1100,14 +1121,7 @@ fn desktop_history_rechecks_and_memory_requests_reach_next_decisions() {
                 .collect(),
         )
         .await;
-        fixture
-            .data
-            .db
-            .0
-            .lock()
-            .unwrap()
-            .execute_batch("UPDATE mcp_plugins SET enabled=0")
-            .unwrap();
+        disable_fixture_plugins(&fixture.data.db);
         {
             let conn = fixture.data.db.writer().unwrap();
             conn.execute("INSERT INTO chat_sessions(id,title,model_id,created_at,updated_at)
@@ -1191,3 +1205,6 @@ fn desktop_history_rechecks_and_memory_requests_reach_next_decisions() {
         assert!(bodies[10].contains("original-only-728"));
     });
 }
+
+#[cfg(target_os = "linux")]
+mod background_work;

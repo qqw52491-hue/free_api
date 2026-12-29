@@ -1,0 +1,247 @@
+//! Detached Work uses the normal root executor. A conversation owns only the
+//! Work it started. A cross-session read or a child run grants no control.
+mod admission;
+mod runtime;
+#[cfg(test)]
+mod tests;
+mod views;
+
+use crate::agent::{
+    checkpoint::save_checkpoint,
+    control,
+    loop_runner::DispatchCtx,
+    types::{AgentInstruction, DispatchResult},
+};
+use crate::db::DbState;
+pub(crate) use runtime::{enter_workspace, opening_message};
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+pub(crate) use views::{dismiss_notice, notices, pending_updates, record_entry};
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Workspace {
+    #[default]
+    Private,
+    CurrentProject,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum Request {
+    Start {
+        goal: String,
+        title: Option<String>,
+        #[serde(default)]
+        workspace: Workspace,
+        request_id: Option<String>,
+    },
+    List {
+        #[serde(default)]
+        offset: u32,
+        limit: Option<u32>,
+    },
+    Status {
+        work_id: String,
+        #[serde(default)]
+        offset: u32,
+    },
+    Supplement {
+        work_id: String,
+        run_id: String,
+        message: String,
+    },
+    Cancel {
+        work_id: String,
+        run_id: String,
+    },
+    Resume {
+        work_id: String,
+        run_id: String,
+    },
+}
+
+pub(crate) fn parse(action: &str, params: &Value) -> Result<Request, String> {
+    let mut args = params
+        .as_object()
+        .cloned()
+        .ok_or("work 的 params 必须是对象。")?;
+    let outer = action.trim().to_ascii_lowercase();
+    if !outer.is_empty() && outer != "work" {
+        if args
+            .get("action")
+            .is_some_and(|v| !v.as_str().is_some_and(|s| s.eq_ignore_ascii_case(&outer)))
+        {
+            return Err("work 的两处 action 不一致，请只传 params.action。".into());
+        }
+        args.insert("action".into(), json!(outer));
+    }
+    for value in args.values_mut() {
+        if let Value::String(s) = value {
+            *s = s.trim().to_string();
+        }
+    }
+    if let Some(Value::String(s)) = args.get_mut("action") {
+        s.make_ascii_lowercase();
+        if s == "answer" {
+            return Err("人工回答只能由用户在 Work 原问题上提交。用 work.status 查看等待状态和会话编号，补充要求不能代答。".into());
+        }
+    }
+    let req: Request = serde_json::from_value(Value::Object(args))
+        .map_err(|e| format!("work 参数错误（{e}）。action 可用 start/list/status/supplement/cancel/resume，未执行。"))?;
+    let check = |name: &str, s: &str| {
+        if s.is_empty() {
+            Err(format!("work 的 {name} 不能为空。"))
+        } else {
+            Ok(())
+        }
+    };
+    match &req {
+        Request::Start {
+            goal, request_id, ..
+        } => {
+            check("goal", goal)?;
+            if let Some(key) = request_id {
+                check("request_id", key)?;
+            }
+        }
+        Request::List { limit: Some(n), .. } if !(1..=30).contains(n) => {
+            return Err("work.list 的 limit 范围是 1 到 30。".into())
+        }
+        Request::List { .. } => {}
+        Request::Status { work_id, .. } => check("work_id", work_id)?,
+        Request::Supplement {
+            work_id, run_id, ..
+        }
+        | Request::Cancel { work_id, run_id }
+        | Request::Resume { work_id, run_id } => {
+            check("work_id", work_id)?;
+            check("run_id", run_id)?;
+            if let Request::Supplement { message, .. } = &req {
+                check("message", message)?;
+            }
+        }
+    }
+    Ok(req)
+}
+
+struct Source<'a> {
+    session: &'a str,
+    run: &'a str,
+    task: &'a str,
+    step: usize,
+}
+
+impl Source<'_> {
+    /// Only a live, host-owned root may create or control detached work.
+    fn verify(&self, conn: &Connection) -> Result<(), String> {
+        let allowed: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM agent_run_traces t JOIN chat_sessions s ON s.id=t.session_id
+             WHERE t.id=?1 AND t.session_id=?2 AND t.history_task_id=?3 AND t.status='running'
+               AND s.id NOT LIKE 'agent-evaluation-%'
+               AND NOT EXISTS(SELECT 1 FROM agent_child_runs c WHERE c.id=t.id)
+               AND NOT EXISTS(SELECT 1 FROM agent_child_runs c WHERE c.id=substr(s.id,6) AND s.id='task-'||c.id))",
+            params![self.run,self.session,self.task], |r|r.get(0),
+        ).map_err(|e| e.to_string())?;
+        if !allowed
+            || self.task.is_empty()
+            || control::active_execution_run_id(self.session)?.as_deref() != Some(self.run)
+        {
+            return Err(
+                "work 仅供执行中的普通主对话和独立 Work 使用。子任务和审查员请交给所属主对话处理。"
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+}
+
+fn target(conn: &Connection, owner: &str, id: &str, run: &str) -> Result<String, String> {
+    conn.query_row(
+        "SELECT w.session_id FROM agent_works w JOIN chat_sessions s ON s.id=w.session_id
+         WHERE w.owner_session_id=?1 AND w.id=?2 AND w.run_id=?3",
+        params![owner, id, run],
+        |r| r.get(0),
+    )
+    .optional()
+    .map_err(|e| e.to_string())?
+    .ok_or_else(|| {
+        "当前对话没有这次 Work 执行，未提交操作。请用 work.list 核对 work_id 和最新 run_id。".into()
+    })
+}
+
+async fn execute(ctx: &DispatchCtx<'_>, req: Request) -> Result<Value, String> {
+    let db = ctx.state.inner();
+    let source = Source {
+        session: ctx.final_session_id,
+        run: ctx.parent_run_id,
+        task: &ctx.context.history_task_id,
+        step: ctx.step_id,
+    };
+    {
+        let conn = db.0.lock().map_err(|e| e.to_string())?;
+        source.verify(&conn)?;
+    }
+    match &req {
+        Request::Start { .. } | Request::Resume { .. } => {
+            let settings = admission::Settings::capture(ctx)?;
+            let (receipt, launch) = admission::admit(db, &source, &req, settings)?;
+            if let Some(launch) = launch {
+                runtime::spawn(ctx.app.clone(), launch);
+            }
+            Ok(receipt)
+        }
+        Request::List { offset, limit } => {
+            views::list(db, source.session, *offset, limit.unwrap_or(10))
+        }
+        Request::Status { work_id, offset } => views::status(db, source.session, work_id, *offset),
+        Request::Supplement { .. } => admission::supplement(db, &source, &req),
+        Request::Cancel { work_id, run_id } => cancel(db, source.session, work_id, run_id).await,
+    }
+}
+
+async fn cancel(db: &DbState, owner: &str, work: &str, run: &str) -> Result<Value, String> {
+    let session = {
+        let conn = db.0.lock().map_err(|e| e.to_string())?;
+        target(&conn, owner, work, run)?
+    };
+    let ack = control::cancel_run(&session, Some(run)).await?;
+    if !ack.delivered {
+        return Err("停止请求未送达，请用 work.status 核对当前执行。".into());
+    }
+    Ok(
+        json!({"work_id":work,"run_id":run,"session_id":session,"stop_requested":true,
+        "note":"停止请求已送达，终态以 work.status 为准。独立启动的其他 Work 不受影响。"}),
+    )
+}
+
+pub(super) async fn dispatch(
+    ctx: &mut DispatchCtx<'_>,
+    inst: &AgentInstruction,
+) -> Result<DispatchResult, String> {
+    let req = match parse(&inst.get_action(), &inst.get_params()) {
+        Ok(req) => req,
+        Err(e) => return Ok(crate::agent::tools::input_validation::rejection(e)),
+    };
+    let action = inst.get_action().to_ascii_lowercase();
+    if ctx
+        .checkpoint
+        .prepare_tool(inst.clone(), ctx.context)
+        .requires_pending()
+    {
+        save_checkpoint(ctx.state.inner(), ctx.checkpoint)?;
+    }
+    let result = execute(ctx, req).await;
+    let (success, stdout, stderr) = match result {
+        Ok(body) => (true, body.to_string(), String::new()),
+        Err(error) => (false, String::new(), error),
+    };
+    Ok(DispatchResult {
+        success,
+        stdout,
+        stderr,
+        route: format!("work:{action}"),
+        view: None,
+    })
+}

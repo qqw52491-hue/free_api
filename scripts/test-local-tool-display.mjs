@@ -35,6 +35,7 @@ const cases = [
     ['pipeline', { tool:'pipeline', params:{}, description:'检查两项信息' }, '串行'],
     ['commands', { tool:'commands', params:{}, description:'检查两项信息' }, '串行'],
     ['plan_tree', { tool:'plan_tree', params:{}, description:'检查两项信息' }, '操作集合'],
+    ['background work', {tool:'work', action:'work', params:{action:'start',goal:'汇总'}}, 'Work'],
     ['local shell', { tool:'local_shell', action:'local_shell', params:{command:'pwd'} }, '终端'],
 ];
 for (const [name,step,label] of cases) {
@@ -42,6 +43,8 @@ for (const [name,step,label] of cases) {
     assert.equal(display.badgeLabel,label,name);
     assert.notEqual(display.badgeIcon,'🧩',name);
 }
+assert.equal(format({tool:'work', params:{action:'start',goal:'汇总'}}).actionText, '发起后台任务 · 汇总');
+assert.equal(format({tool:'work', action:'cancel', params:{work_id:'12345678-abcd'}}).actionText, '请求停止任务 · #12345678');
 assert.equal(format(cases[0][1]).lineRange,'#L440-560');
 assert.equal(format({ tool:'remote/custom_tool',params:{} }).badgeIcon,'🧩');
 // Execute the actual pure Vue classifier, without mounting the UI.
@@ -52,7 +55,7 @@ const code = ts.transpileModule(`${classifier}\nexports.isMcpStep = isMcpStep;`,
     compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}
 }).outputText;
 const box = { exports:{} };vm.runInNewContext(code,box);
-for (const tool of ['local_file','local_shell','parallel','pipeline','commands','plan_tree']) {
+for (const tool of ['local_file','local_shell','parallel','pipeline','commands','plan_tree','work']) {
     assert.equal(box.exports.isMcpStep({tool,source:'MCP'},{badgeIcon:'🧩'}),false);
 }
 assert.equal(box.exports.isMcpStep({tool:'remote/local_file',source:'MCP'}),true);

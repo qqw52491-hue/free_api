@@ -1039,12 +1039,19 @@ pub(crate) fn bind_run_and_save_checkpoint(
     context: &mut crate::agent::context::SandwichContext,
 ) -> Result<(), String> {
     let session_id = checkpoint.run_id.clone();
+    // 读取独立 Work 的通知失败时，本轮仍按原目标执行。未核销的更新下次可再取。
+    let updates = crate::agent::work::pending_updates(db, &session_id, context)
+        .unwrap_or_else(|error| {
+            eprintln!("[work] 本轮未能读取后台任务通知 {error}");
+            Vec::new()
+        });
     save_checkpoint_in_tx(db, checkpoint, context, "任务身份绑定冲突，请重新加载", |tx, _| {
         let updated = tx.execute(
             "UPDATE agent_run_traces SET history_task_id=?1 WHERE id=?2 AND session_id=?3 AND (history_task_id IS NULL OR history_task_id=?1)",
             params![context.history_task_id, run_id, session_id],
         ).map_err(|error| error.to_string())?;
         if updated != 1 { return Err("无法绑定当前运行的任务身份".into()); }
+        crate::agent::work::record_entry(tx, &session_id, run_id, &context.history_task_id, &updates)?;
         crate::agent::conversation::claim_messages_on(tx, &session_id, run_id, &context.pending_claim_chat_ids)
     })?;
     context.pending_claim_chat_ids.clear();

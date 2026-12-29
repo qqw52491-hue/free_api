@@ -4,6 +4,18 @@ use tauri::{AppHandle, Manager, State};
 
 // ==================== TASK STORE & TRACE COMMANDS ====================
 
+#[tauri::command]
+pub async fn agent_work_notices(state: State<'_, DbState>) -> Result<serde_json::Value, String> {
+    crate::agent::work::notices(state.inner())
+}
+
+#[tauri::command]
+pub async fn dismiss_agent_work_notice(
+    state: State<'_, DbState>, work_id: String, event_id: String,
+) -> Result<(), String> {
+    crate::agent::work::dismiss_notice(state.inner(), &work_id, &event_id)
+}
+
 /// 和 Agent 共用只读会话投影。浏览不切换、不恢复目标会话。
 #[tauri::command]
 pub async fn browse_agent_sessions(

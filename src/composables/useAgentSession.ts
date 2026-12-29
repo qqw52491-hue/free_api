@@ -56,6 +56,7 @@ type HumanWaitTarget =
 interface AgentExecutionSnapshot {
     active: {
         run_id: string;
+        work_queued?: boolean;
         goal?: string | null;
         started_at?: string | null;
         wait_id?: string | null;
@@ -2391,6 +2392,12 @@ export function useAgentSession(sessionId: string, options?: UseAgentSessionOpti
                             active.form,
                         );
                     }
+                } else if (active.work_queued) {
+                    isThinking.value = false;
+                    setRunState("queued");
+                } else if (runState.value === "queued") {
+                    isThinking.value = true;
+                    setRunState("preparing");
                 } else if (isWaitingForHuman.value) {
                     clearHumanWait();
                     setRunState("executing");
@@ -2448,6 +2455,10 @@ export function useAgentSession(sessionId: string, options?: UseAgentSessionOpti
         // 否则"人的回答"只在 run 边界（started/done）才刷新上屏。
         registrations.push(register("channel-session-event", async (payload: any) => {
             if (payload?.session_id !== sid) return;
+            if (payload?.kind === "work_queued" || payload?.kind === "work_started") {
+                await syncExecutionSnapshot();
+                return;
+            }
             if (payload?.kind !== "message") return;
             try {
                 await loadConversation();

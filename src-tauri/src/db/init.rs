@@ -437,6 +437,35 @@ pub fn init_db(path: &PathBuf) -> Result<Connection> {
         CREATE INDEX IF NOT EXISTS idx_agent_run_traces_session
             ON agent_run_traces(session_id, started_at ASC);
 
+        -- Work 是独立普通对话。只有创建它的会话可经 work 工具控制这个逻辑任务。
+        -- 执行状态、目标、结果仍以本次 trace 与聊天记录为准。
+        CREATE TABLE IF NOT EXISTS agent_works (
+            id TEXT PRIMARY KEY,
+            session_id TEXT NOT NULL UNIQUE REFERENCES chat_sessions(id) ON DELETE CASCADE,
+            owner_session_id TEXT REFERENCES chat_sessions(id) ON DELETE SET NULL,
+            family_id TEXT NOT NULL,
+            run_id TEXT NOT NULL UNIQUE,
+            project_id TEXT,
+            project_root TEXT,
+            settings_json TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            seen_event TEXT,
+            dismissed_event TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_agent_works_owner ON agent_works(owner_session_id,created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_agent_works_family ON agent_works(family_id);
+
+        -- 受理凭据归发起方所有，只存摘要及标识。删掉目标会话后重放不会复活它。
+        CREATE TABLE IF NOT EXISTS agent_work_requests (
+            session_id TEXT NOT NULL,
+            request_key TEXT NOT NULL,
+            payload_hash TEXT NOT NULL,
+            work_id TEXT NOT NULL,
+            target_session_id TEXT NOT NULL,
+            run_id TEXT NOT NULL,
+            PRIMARY KEY(session_id, request_key)
+        );
+
         -- A submitted request keeps its receipt even if its conversation is later removed.
         -- Only opaque IDs, a normalized payload fingerprint and the original receipt fields are stored.
         CREATE TABLE IF NOT EXISTS channel_mobile_submissions (

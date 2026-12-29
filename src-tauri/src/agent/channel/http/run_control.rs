@@ -199,7 +199,7 @@ pub(crate) async fn handler_run_supplement(
     Ok(Json(json!({"ok": true, "session_id": session_id})))
 }
 
-fn validate_supplement_target(run: &RunRecord) -> Result<(), &'static str> {
+pub(crate) fn validate_supplement_target(run: &RunRecord) -> Result<(), &'static str> {
     if run.status == "waiting_human" {
         return Err("当前任务正在等你回答，请发送「回答：内容」。");
     }

@@ -320,6 +320,24 @@ export function computeFormatStepOperation(step: AgentStepItem): StepOperationDi
         };
     }
 
+    if (t === "work") {
+        const action = String(p.action || act).toLowerCase();
+        const labels: Record<string, string> = {
+            start: "发起后台任务", list: "查看后台任务", status: "查看任务进度",
+            supplement: "补充任务要求", cancel: "请求停止任务", resume: "恢复后台任务",
+        };
+        const label = labels[action] || "后台任务";
+        const title = String(p.title || p.goal || "").replace(/\s+/g, " ").trim();
+        const target = p.work_id ? `#${String(p.work_id).slice(0, 8)}` : "";
+        const detail = action === "start" ? title.slice(0, 60) : target;
+        return {
+            badgeIcon: "💼",
+            badgeLabel: "Work",
+            actionText: detail ? `${label} · ${detail}` : label,
+            hasDiff: false,
+        };
+    }
+
     // 7. 子智能体 (审查 / 写入 / 协同任务 / 追问对质)
     if (t.includes("child_task")) {
         const subAct = String(p.action || act || "dispatch").toLowerCase();

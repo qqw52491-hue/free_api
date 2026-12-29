@@ -218,6 +218,8 @@ pub fn run() {
             crate::agent::workspace_lock::force_release_workspace_lock,
             commands::get_agent_task_resources,
             commands::browse_agent_sessions,
+            commands::agent_work_notices,
+            commands::dismiss_agent_work_notice,
             commands::get_agent_task_records,
             commands::get_session_run_traces,
             commands::get_session_first_goal,
