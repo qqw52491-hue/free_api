@@ -66,11 +66,26 @@ impl ModelConfig {
         self
     }
 
+    /// A configured deadline is shared by all keys and includes reading the response.
+    /// Unconfigured probes and auxiliary requests retain their old per-key limits.
+    pub(super) fn remaining_http_timeout(&self, started: Instant, fallback: u64) -> Result<Duration, String> {
+        if self.request_timeout_secs == 0 {
+            return Ok(Duration::from_secs(fallback));
+        }
+        let total = Duration::from_secs(u64::from(self.request_timeout_secs));
+        let remaining = total.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            return Err(format!("模型调用超时，已用完 {} 秒。", self.request_timeout_secs));
+        }
+        Ok(remaining)
+    }
+
     // Auxiliary, non-streaming requests have their own outer timeouts.
     pub(crate) async fn post_json(
         &self,
         body: &serde_json::Value,
     ) -> Result<reqwest::Response, String> {
+        let started = Instant::now();
         let client = self.build_client()?;
         let keys = Keys::new(self)?;
         let mut tried = Vec::new();
@@ -79,10 +94,12 @@ impl ModelConfig {
             if tried.contains(&lease.index) {
                 return Err("可用 Key 已尝试完毕".into());
             }
+            let remaining = self.remaining_http_timeout(started, 300)?;
             lease.record_request();
             let resp = client
                 .post(self.endpoint_url())
                 .headers(self.auth_headers_for_key(lease.key()))
+                .timeout(remaining)
                 .json(body)
                 .send()
                 .await

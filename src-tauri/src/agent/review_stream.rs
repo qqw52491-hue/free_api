@@ -207,8 +207,9 @@ pub(crate) async fn stream_review<F: FnMut(StreamEvent<'_>) -> bool>(
     on_event: &mut F,
 ) -> Result<StreamResult, ReviewStreamFailure> {
     let budget = Budget {
-        idle: Duration::from_secs(idle_secs),
-        total: Duration::from_millis(llm::llm_call_total_budget_ms()),
+        // 显式设为长调用时，不让旧的默认静默计时提前切断首包。
+        idle: Duration::from_secs(config.request_timeout_or(idle_secs)),
+        total: Duration::from_millis(config.call_budget_ms()),
     };
     // 仅审查调用副本：底层 HTTP 不再用 120s 固定时长切断仍在输出的流。
     // 连接超时仍由共享客户端保持 15s，整次调用仍受现有总预算限制。

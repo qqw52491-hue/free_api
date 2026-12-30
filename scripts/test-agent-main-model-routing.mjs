@@ -10,9 +10,9 @@ import '/src/style.css';
 import '/src/themes.css';
 import AgentView from '/src/views/AgentView.vue';
 
-const model = (id, label) => ({ id, name: id, display_name: label, platform_name: '测试平台' });
-const existing = model('existing', '已有模型');
-const addedModels = [model('new-pro', '新规划'), model('new-flash', '新执行'), model('new-vision', '新视觉')];
+const model = (id, label, effort_tiers = ['auto']) => ({ id, name: id, display_name: label, platform_name: '测试平台', effort_tiers });
+const existing = model('existing', '已有模型', ['auto','off','high']);
+const addedModels = [model('new-pro', '新规划', ['auto','max','none','深度']), model('new-flash', '新执行', ['auto','极速','精细工作模式特别长']), model('new-vision', '新视觉')];
 window.fixture = {
     models: sessionStorage.getItem('models-added') ? [existing, ...addedModels] : [existing],
     addModels() {
@@ -116,6 +116,21 @@ await withAgentBrowser({ entry }, async ({ call, evaluate, waitFor }) => {
     const { pro, flash, vision } = await stored();
     assert.deepEqual({ pro, flash, vision }, { pro: 'new-pro', flash: 'new-flash', vision: 'new-vision' });
 
+    const proTiers = () => evaluate(`Array.from(document.querySelectorAll('.model-routing-popover .pro-tier .effort-step-btn'), b=>b.title)`);
+    const flashTier = '.model-routing-popover .flash-tier .effort-segmented-wrap select';
+    const chooseFlash = value => evaluate(`(() => { const menu = ${element(flashTier)};
+        menu.value = ${JSON.stringify(value)}; menu.dispatchEvent(new Event("change",{bubbles:true})); })()`);
+    const pickTier = (role, tier) => click('.model-routing-popover .' + role + '-tier .effort-step-btn[title="' + tier + '"]');
+    assert.deepEqual(await proTiers(), ['auto','max','none','深度']);
+    assert.deepEqual(await evaluate(`Array.from(${element(flashTier)}.options, option=>option.value)`), ['auto','极速','精细工作模式特别长']);
+    assert.equal(await evaluate('!!document.querySelector(".vision-tier .effort-segmented-wrap")'), false);
+    assert.equal((await stored()).pro_reasoning_effort,'auto');
+    assert.equal((await stored()).flash_reasoning_effort,'auto');
+    await pickTier('pro', 'max');
+    await chooseFlash('极速');
+    assert.equal((await stored()).pro_reasoning_effort, 'max');
+    assert.equal((await stored()).flash_reasoning_effort, '极速');
+    assert.match(await text('[data-testid=active-reasoning-policy]'), /推理 max · 执行 极速/);
     const beforeRefresh = await evaluate('fixture.modelReads');
     await evaluate('fixture.catalogFails = true');
     await click('.model-routing-popover .close-popover-btn');
@@ -123,6 +138,7 @@ await withAgentBrowser({ entry }, async ({ call, evaluate, waitFor }) => {
     await waitFor(`fixture.modelReads > ${beforeRefresh}`, 'catalog refresh');
     assert.deepEqual(await selections(), ['新规划', '新执行', '新视觉']);
     assert.equal(await text(chipName), '新规划', 'a failed refresh must preserve the last successful catalog');
+    assert.equal((await stored()).pro_reasoning_effort,'max','temporarily unavailable catalog retains custom choices');
     await evaluate('fixture.catalogFails = false');
     await click('.model-routing-popover .vision-tier .btn-trigger-clear');
     assert.equal((await stored()).vision, '');
@@ -145,12 +161,16 @@ await withAgentBrowser({ entry }, async ({ call, evaluate, waitFor }) => {
     assert.deepEqual(await selections(), ['新规划', '', '']);
     assert.equal(await text(hint), '请选择执行模型。');
     await enterGoal();
+    assert.equal((await stored()).pro_reasoning_effort, 'max','reload must not translate max to high');
     await choose('flash', '新规划');
+    await pickTier('flash','none');
     await click('.model-routing-popover .close-popover-btn');
     await click(submit);
     await waitFor('fixture.launches.length > 0', 'desktop task launch');
     const launched = await evaluate('fixture.launches[0]');
     assert.deepEqual([launched.pro, launched.flash, launched.vision], ['new-pro', 'new-pro', '']);
+    assert.equal(launched.pro_reasoning_effort, 'max');
+    assert.equal(launched.flash_reasoning_effort, 'none');
     assert.equal(launched.state_card_level, 'minimal', 'valid preference survives reload and reaches launch');
     assert(!Object.hasOwn(launched, 'context_budget_mode'));
     assert(!Object.hasOwn(await stored(), 'context_budget_mode'));
@@ -170,15 +190,22 @@ await withAgentBrowser({ entry }, async ({ call, evaluate, waitFor }) => {
     const beforeProjectRefresh = await evaluate('fixture.modelReads');
     await click('.project-workspace-view .model-chip');
     await waitFor(`fixture.modelReads > ${beforeProjectRefresh}`, 'project catalog refresh');
-    await evaluate(`fixture.models.push({ id: 'project-pro', name: 'project-pro', display_name: '项目规划' })`);
+    assert.deepEqual(await proTiers(), ['auto','max','none','深度']);
+    await pickTier('pro','深度');
+    assert.equal((await stored()).pro_reasoning_effort, '深度');
+    await evaluate(`fixture.models.push({ id: 'project-pro', name: 'project-pro', display_name: '项目规划', effort_tiers: ['auto','审阅'] })`);
     await choose('pro', '项目规划');
     assert.equal(await text('.project-workspace-view .model-badge-chip'), '项目规划');
     assert.equal((await stored()).pro, 'project-pro');
+    assert.deepEqual(await proTiers(), ['auto','审阅']);
+    assert.equal((await stored()).pro_reasoning_effort,'auto');
     await click('.model-routing-popover .pro-tier .btn-trigger-clear');
     assert.equal(await text('.project-workspace-view .model-badge-chip'), '未配置规划模型');
     assert.equal((await stored()).pro, '');
     await choose('pro', '项目规划');
     await choose('flash', '新执行');
+    await pickTier('pro','审阅');
+    await chooseFlash('极速');
 
     await click('.nav-row[title="Agent 对话"]');
     await waitFor(`${element(chipName)}?.textContent.trim() === '项目规划'`, 'model change in the already open conversation');
@@ -188,10 +215,15 @@ await withAgentBrowser({ entry }, async ({ call, evaluate, waitFor }) => {
     await click(submit);
     await waitFor('fixture.launches.length === 2', 'second launch from the same conversation');
     const next = await evaluate('fixture.launches[1]');
+    assert.equal(next.pro_reasoning_effort,'审阅');
+    assert.equal(next.flash_reasoning_effort,'极速');
     assert.deepEqual([next.pro, next.flash, next.vision], ['project-pro', 'new-flash', '']);
     assert.deepEqual([launched.pro, launched.flash], ['new-pro', 'new-pro'], 'first launch kept the old choice');
 
+    await evaluate("fixture.models.find(m=>m.id==='project-pro').effort_tiers = ['auto']");
     await click(chip);
+    await waitFor(`JSON.parse(localStorage.getItem(${JSON.stringify(storageKey)})).pro_reasoning_effort === "auto"`, 'removed tier reconciled');
+    assert.deepEqual(await proTiers(), []);
     await choose('pro', '新规划');
     await click('.model-routing-popover .close-popover-btn');
     await click('.project-details-btn');

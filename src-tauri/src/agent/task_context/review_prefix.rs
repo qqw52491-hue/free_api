@@ -898,14 +898,13 @@ mod tests {
             model_name: "same-name".into(),
             max_tokens: 16_384,
             temperature: 0.0,
-            is_ollama: false,
-            is_lmstudio: false,
             context_window: 100_000,
             provider_capabilities: r#"{
                 "mid_conversation_system":true,
                 "thinking":{"effort":{"map":{"auto":"auto","high":"high"}}}
             }"#
             .into(),
+            request_timeout_secs: 0,
             timeout_secs: 10,
             routing: Default::default(),
             requires_alternating_roles: 0,

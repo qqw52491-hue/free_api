@@ -151,11 +151,11 @@ fn desktop_work_finishes_foreground_then_waits_for_real_scoped_reply_and_notifie
         .await
         .unwrap();
         assert!(
-            control::send_human_reply(db, &target, "旧回答".into(), Some((&run, "stale")))
+            control::send_human_reply(db, &target, "旧回答".into(), (&run, "stale"))
                 .await
                 .is_err()
         );
-        control::send_human_reply(db, &target, "按月份汇总".into(), Some((&run, &wait)))
+        control::send_human_reply(db, &target, "按月份汇总".into(), (&run, &wait))
             .await
             .unwrap();
         wait_for_exit(&target).await;
@@ -260,7 +260,7 @@ fn desktop_private_work_overlaps_foreground_and_resumes_without_an_invented_repl
                             db,
                             other,
                             ANSWER.into(),
-                            Some((&current, &wait))
+                            (&current, &wait)
                         )
                         .await
                         .is_err());
@@ -270,7 +270,7 @@ fn desktop_private_work_overlaps_foreground_and_resumes_without_an_invented_repl
                             db,
                             &session,
                             ANSWER.into(),
-                            Some((&current, &wait)),
+                            (&current, &wait),
                         )
                         .await
                         .unwrap();
@@ -425,7 +425,7 @@ fn desktop_cross_project_messages_reopen_stale_finishes_then_wake_the_idle_sourc
                             db,
                             &session,
                             "只答前台".into(),
-                            Some((&run, &wait)),
+                            (&run, &wait),
                         )
                         .await
                         .unwrap();
@@ -626,6 +626,7 @@ async fn send_dot(app: &tauri::App, input: &Value) -> Value {
     crate::agent::dot::dot_send(
         app.handle().clone(),
         serde_json::from_value(input.clone()).unwrap(),
+        None,
     )
     .await
     .unwrap()
@@ -687,7 +688,14 @@ fn desktop_dot_replies_use_json_and_recover_empty_text_without_dispatching() {
             ("测试截断", "没有返回完整", 9),
             ("你好啊", "还能接着聊。", 10),
         ] {
-            let input = dot_message(text, json!({"kind":"chat"}));
+            let mut input = dot_message(text, json!({"kind":"chat"}));
+            if count == 3 {
+                db.writer().unwrap().execute(
+                    "UPDATE models SET provider_capabilities=?1 WHERE id='mock'",
+                    [json!({"tiers":{"轻快":{"tier_test":true},"off":{"tier_test":false}}}).to_string()],
+                ).unwrap();
+                input["effort"] = json!("轻快");
+            }
             send_dot(&app, &input).await;
             let snap = dot_idle(&app).await;
             let rows = snap["messages"].as_array().unwrap();
@@ -701,9 +709,13 @@ fn desktop_dot_replies_use_json_and_recover_empty_text_without_dispatching() {
             assert_eq!(send_dot(&app, &input).await["replayed"], true);
         }
         let requests = fixture.requests.lock().unwrap();
-        assert!(requests
-            .iter()
-            .all(|r| r["response_format"]["type"] == "json_object"));
+        // The correction uses the same tier. Later unselected turns do not pick "off".
+        for (i, request) in requests.iter().enumerate() {
+            assert_eq!(request.get("tier_test").and_then(Value::as_bool), matches!(i, 1 | 2).then_some(true));
+        }
+        // Dot's response contract lives in its messages. An empty model
+        // profile must not silently force an API-specific output format.
+        assert!(requests.iter().all(|r| r.get("response_format").is_none()));
         let msgs = |i: usize| requests[i]["messages"].as_array().unwrap();
         assert!(msgs(0)[0]["content"]
             .as_str()
@@ -740,9 +752,6 @@ fn desktop_dot_chat_replaces_slow_generation_and_keeps_work_and_approval_indepen
     tauri::async_runtime::block_on(async {
         let fixture=Fixture::with_responder(move |index,body|{
             let messages=&body["messages"];
-            if body["stream"]==false {
-                return json!({"fixture_json":{"choices":[{"message":{"content":"已验证返回 Dot-357"},"finish_reason":"stop"}]}});
-            }
             let command=match index {
                 0=>return json!({"fixture_delay":true}),
                 1=>json!({"tool":"work","params":{"action":"projects","query":"移动端"}}),
@@ -752,12 +761,16 @@ fn desktop_dot_chat_replaces_slow_generation_and_keeps_work_and_approval_indepen
                         "workspace":"project","project_id":observed["result"]["projects"][0]["project_id"]}})
                 },
                 3=>json!({"route":"direct","reason":"后台任务"}),
-                4=>json!({"tool":"ask_human","params":{"message":"请确认测试范围-602"}}),
-                5=>{
+                4=>json!({"tool":"ask_human","params":{"message":"检查哪一端？","form":{"kind":"single_select",
+                    "options":[{"id":"mobile","label":"移动端"},{"id":"desktop","label":"桌面"}]}}}),
+                5=>json!({"choices":["mobile"]}),
+                6=>json!({"tool":"ask_human","params":{"message":"请确认测试范围-602"}}),
+                7=>json!({"ask_user":true}),
+                8=>{
                     let context:Value=serde_json::from_str(messages[1]["content"].as_str().unwrap()).unwrap();
                     json!({"tool":"work","params":{"action":"status","work_id":context["recent_work"]["works"][0]["work_id"]}})
                 },
-                6=>return response("还在等你确认，咱们可以继续聊。",Some("stop")),
+                9=>return response("还在等你确认，咱们可以继续聊。",Some("stop")),
                 _=>json!({"tool":"finish","params":{"summary":"只测移动端-476"}})
             };
             response(&command.to_string(),Some("stop"))
@@ -805,6 +818,10 @@ fn desktop_dot_chat_replaces_slow_generation_and_keeps_work_and_approval_indepen
         send_dot(&app, &request).await;
         let snap = dot_idle(&app).await;
         assert_eq!(snap["works"][0]["status"], "waiting_human");
+        let question = &snap["works"][0]["questions"][0];
+        assert_eq!(question["wait_id"], wait);
+        assert_eq!(question["question"], "请确认测试范围-602");
+        assert_eq!(question["can_reply"], true);
         assert_eq!(
             snap["messages"][4]["content"], "还在等你确认，咱们可以继续聊。",
             "{snap}"
@@ -826,26 +843,29 @@ fn desktop_dot_chat_replaces_slow_generation_and_keeps_work_and_approval_indepen
             control::current_human_wait(target, run).as_deref(),
             Some(wait.as_str())
         );
-        control::send_human_reply(db, target, "原始回答-425".into(), Some((run, &wait)))
+        control::send_human_reply(db, target, "原始回答-425".into(), (run, &wait))
             .await
             .unwrap();
         wait_for_exit(target).await;
         assert!(wait_for_report(db, SESSION)
             .await
-            .contains("已验证返回 Dot-357"));
+            .contains("只测移动端-476"));
         let done = dot_idle(&app).await;
         assert_eq!(done["works"][0]["status"], "succeeded");
         assert_eq!(done["messages"][7]["links"][0], reference);
         assert_eq!(send_dot(&app, &first).await["replayed"], true);
         let requests = fixture.requests.lock().unwrap();
-        assert_eq!(requests.len(), 9);
+        assert_eq!(requests.len(), 11);
         let prompt = |i: usize| requests[i]["messages"].to_string();
         assert!(!prompt(0).contains("就看移动端项目-398"));
         assert!(prompt(1).contains("帮我排查重试-892") && prompt(1).contains("就看移动端项目-398"));
         assert!(prompt(2).contains(&project.id));
-        assert!(prompt(6).contains("waiting_human"));
-        assert!(!prompt(7).contains("不能代答-245") && prompt(7).contains("原始回答-425"));
-        assert!(!prompt(7).contains("它还在跑吗-471"));
+        assert!(prompt(5).contains("帮我排查重试-892") && prompt(5).contains("就看移动端项目-398"));
+        assert!(prompt(6).contains("Dot 代为判断") && prompt(6).contains("mobile（移动端）"));
+        assert!(prompt(9).contains("waiting_human"));
+        assert!(!prompt(10).contains("不能代答-245") && prompt(10).contains("原始回答-425"));
+        assert!(!prompt(10).contains("它还在跑吗-471"));
+        assert!(requests.iter().all(|req| req["stream"] == true));
     });
 }
 
@@ -855,8 +875,7 @@ fn desktop_dot_explicit_project_keeps_chat_live_while_queued_and_delivers_the_or
 ) {
     use crate::agent::{dot::SESSION, workspace_lock};
     tauri::async_runtime::block_on(async {
-        let fixture=Fixture::with_responder(move |index,body|{
-            if body["stream"]==false { return json!({"fixture_json":{"choices":[{"message":{"content":"工作已完成-196"}}]}}); }
+        let fixture=Fixture::with_responder(move |index,_body|{
             match index {
                 0=> json!({"fixture_delay":true}),
                 1=> response("聊天没有等工作区。",Some("stop")),
@@ -933,7 +952,7 @@ fn desktop_dot_explicit_project_keeps_chat_live_while_queued_and_delivers_the_or
         wait_for_exit(target).await;
         assert!(wait_for_report(db, SESSION)
             .await
-            .contains("工作已完成-196"));
+            .contains("按补充执行"));
         assert_eq!(db.writer().unwrap().query_row(
             "SELECT count(*) FROM chat_messages WHERE session_id=?1 AND role='user' AND content='补充原文-374'",
             [target],|r|r.get::<_,i64>(0)).unwrap(),1);
@@ -941,5 +960,118 @@ fn desktop_dot_explicit_project_keeps_chat_live_while_queued_and_delivers_the_or
         let last = requests.iter().rfind(|b| b["stream"] != false).unwrap()["messages"].to_string();
         assert!(last.contains("排队的目标-383") && last.contains("补充原文-374"));
         assert!(!last.contains("聊点别的-268"));
+    });
+}
+
+#[test]
+#[ignore = "uses the desktop runtime; run explicitly with a Linux display"]
+fn desktop_dot_child_replies_share_one_live_question_with_the_work_panel() {
+    use crate::agent::{child_task::control_child_task, dot::SESSION};
+
+    async fn questions(app: &tauri::App, expected: &str) -> (Value, Value) {
+        tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                let snap = dot_idle(app).await;
+                if let Some(items) = snap["works"][0]["questions"].as_array() {
+                    let child = items
+                        .iter()
+                        .find(|q| q["child"] == true && q["question"] == expected);
+                    let root = items.iter().find(|q| q["child"] == false);
+                    if let (Some(root), Some(child)) = (root, child) {
+                        assert_eq!(root["can_reply"], false);
+                        assert_eq!(child["can_reply"], true);
+                        break (root.clone(), child.clone());
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap()
+    }
+
+    tauri::async_runtime::block_on(async {
+        let fixture = Fixture::with_responder(|index, body| {
+            let messages = body["messages"].as_array().unwrap();
+            let text = body["messages"].to_string();
+            let parent = messages.iter().any(|m| m["role"] == "assistant"
+                && m["content"].as_str().and_then(|s| serde_json::from_str::<Value>(s).ok())
+                    .is_some_and(|instruction| instruction["tool"] == "child_task"));
+            let action = if index == 0 {
+                json!({"route":"direct","reason":"后台任务"})
+            } else if index == 1 {
+                json!({"tool":"child_task","params":{"action":"dispatch","task":"挑选颜色-421",
+                    "profile":"task","inherit_parent_context":false,
+                    "execution":{"workflow":{"entry_triage":false,"completion":"handoff"}}}})
+            } else if let Some(question) = messages.get(1)
+                .and_then(|m| m["content"].as_str())
+                .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                .filter(|v| v["question"].is_string() && v["user"].is_array()) {
+                if question["question"] == "配色-813" {
+                    json!({"answer":"选蓝色-613"})
+                } else {
+                    json!({"ask_user":true})
+                }
+            } else if parent || !text.contains("挑选颜色-421") {
+                if text.contains("继续主任务-829") {
+                    json!({"tool":"finish","params":{"summary":"完成-459"}})
+                } else {
+                    json!({"tool":"ask_human","params":{"message":"主任务等确认","form":{"kind":"confirm"}}})
+                }
+            } else if text.contains("答复B-385") {
+                json!({"tool":"finish","params":{"summary":"子任务已收尾-223"}})
+            } else {
+                let question = if text.contains("答复A-216") { "问题B" }
+                    else if text.contains("选蓝色-613") { "问题A" } else { "配色-813" };
+                json!({"tool":"ask_human","params":{"message":question}})
+            };
+            response(&action.to_string(), Some("stop"))
+        }).await;
+        let db = &fixture.data.db;
+        let app = desktop(db);
+        send_dot(&app, &dot_message("做个离线页面", json!({"kind":"work"}))).await;
+        let (root, a) = questions(&app, "问题A").await;
+        let session = root["session_id"].as_str().unwrap();
+        let child = a["session_id"].as_str().unwrap();
+        let run = a["run_id"].as_str().unwrap();
+        let panel = |action: &str, wait: &Value| {
+            control_child_task(
+                app.state(),
+                session.into(),
+                action.into(),
+                json!({"child_run_id":run, "wait_id":wait, "message":"答复B-385"}),
+            )
+        };
+        assert_eq!(
+            panel("status", &Value::Null).await.unwrap()["human_request"]["wait_id"],
+            a["wait_id"]
+        );
+        control::send_human_intervention(
+            app.state(),
+            child.into(),
+            run.into(),
+            a["wait_id"].as_str().unwrap().into(),
+            "答复A-216".into(),
+        )
+        .await
+        .unwrap();
+        let (same_root, b) = questions(&app, "问题B").await;
+        assert_eq!(root, same_root);
+        assert_ne!(a["wait_id"], b["wait_id"]);
+        assert!(panel("answer", &Value::Null).await.is_err());
+        assert!(panel("answer", &a["wait_id"]).await.is_err());
+        panel("answer", &b["wait_id"]).await.unwrap();
+        wait_for_exit(child).await;
+        control::send_human_intervention(
+            app.state(),
+            session.into(),
+            root["run_id"].as_str().unwrap().into(),
+            root["wait_id"].as_str().unwrap().into(),
+            "继续主任务-829".into(),
+        )
+        .await
+        .unwrap();
+        wait_for_exit(session).await;
+        assert!(wait_for_report(db, SESSION).await.contains("完成-459"));
     });
 }

@@ -451,10 +451,6 @@ fn default_tier() -> String {
     "flash".to_string()
 }
 
-fn default_effort() -> String {
-    "high".to_string()
-}
-
 fn default_timeout_secs() -> u64 {
     DEFAULT_DISPATCH_TIMEOUT_SECS
 }
@@ -496,8 +492,8 @@ pub struct DispatchEnvelope {
     /// 模型 Tier（如 "flash", "pro"）
     #[serde(default = "default_tier")]
     pub model_tier: String,
-    /// 推理强度（如 "high", "medium", "low"）
-    #[serde(default = "default_effort")]
+    /// 模型配置中的档位名，缺省使用 auto
+    #[serde(default = "crate::llm::default_effort")]
     pub reasoning_effort: String,
     /// 角色提示词设定
     #[serde(default)]
@@ -546,7 +542,7 @@ impl DispatchEnvelope {
             parent_session_id: parent_session_id.into(),
             model_id: model_id.into(),
             model_tier: default_tier(),
-            reasoning_effort: default_effort(),
+            reasoning_effort: crate::llm::default_effort(),
             persona: String::new(),
             timeout_secs: default_timeout_secs(),
             purpose: None,

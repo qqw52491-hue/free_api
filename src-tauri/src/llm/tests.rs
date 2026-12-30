@@ -19,6 +19,9 @@
         // 老代码在这里会报 no such column；自愈后应成功且取默认值 -1
         let cfg = ModelConfig::from_conn(&conn, "m1").expect("缺列时应自愈补列并成功");
         assert_eq!(cfg.requires_alternating_roles, -1);
+        assert_eq!(cfg.request_timeout_secs, 0);
+        assert_eq!(cfg.http_timeout_secs(), 120);
+        assert_eq!(cfg.call_budget_ms(), super::llm_call_total_budget_ms());
         assert!(!cfg.routing.round_robin && !cfg.routing.shared_limit);
         conn.execute("UPDATE platforms SET key_round_robin=1, shared_rate_limit=1", []).unwrap();
 
@@ -52,10 +55,7 @@
             assert_eq!(config.agent_output_limit("auto"), output as usize);
             let body = config.build_body(&[], "auto");
             assert_eq!(body["max_tokens"], output);
-            if config.is_ollama {
-                assert_eq!(body["options"]["num_ctx"], window);
-                assert_eq!(body["options"]["num_predict"], output);
-            }
+            assert!(body.get("options").is_none());
         }
         let stored: (i64, i64) = conn.query_row(
             "SELECT max_tokens, context_window FROM models WHERE id = 'unset'",
@@ -73,13 +73,62 @@
             model_name: model_name.to_string(),
             max_tokens: 512,
             temperature: 0.7,
-            is_ollama: false,
-            is_lmstudio: false,
             context_window: 128_000,
             provider_capabilities: "{}".to_string(),
+            request_timeout_secs: 0,
             timeout_secs: 120,
             routing: Default::default(),
             requires_alternating_roles: -1,
+        }
+    }
+
+    // Advance Tokio only after the local server has the full HTTP request.
+    // The transport, timer, and SSE parser are real. No provider is called.
+    #[tokio::test]
+    async fn model_timeout_replaces_both_the_global_budget_and_the_http_default() {
+        use axum::{routing::post, Json, Router};
+        use std::sync::Arc;
+        use tokio::sync::{watch, Notify};
+        use tokio::time::{advance, pause, resume, timeout, Duration};
+
+        for (seconds, elapsed, expect_ok) in [(600, 301, true), (2, 3, false)] {
+            let ready = Arc::new(Notify::new());
+            let release = Arc::new(Notify::new());
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut cfg = config("fixture", &format!("http://{}/v1", listener.local_addr().unwrap()));
+            cfg.timeout_secs = 300;
+            cfg.request_timeout_secs = seconds;
+            cfg.model_id = uuid::Uuid::new_v4().to_string();
+            let received = ready.clone();
+            let respond = release.clone();
+            let route = post(move |Json(body): Json<serde_json::Value>| async move {
+                assert!(body.get("request_timeout_secs").is_none());
+                received.notify_one();
+                respond.notified().await;
+                "data: {\"choices\":[{\"delta\":{\"content\":\"done\"}}]}\n\ndata: [DONE]\n\n"
+            });
+            let server = tokio::spawn(async move {
+                axum::serve(listener, Router::new().route("/v1/chat/completions", route)).await.unwrap();
+            });
+            let (_keep, mut rx) = watch::channel(0u64);
+            let call = tokio::spawn(async move {
+                super::stream_with_attempt_limit(&cfg, &[], "auto", &mut rx, 1, &mut |_| true)
+                    .await.map(|r| r.full_response)
+            });
+            timeout(Duration::from_secs(5), ready.notified()).await.unwrap();
+            pause();
+            advance(Duration::from_secs(elapsed)).await;
+            for _ in 0..3 { tokio::task::yield_now().await; }
+            resume();
+            if expect_ok {
+                assert!(!call.is_finished(), "600s must outlive the old 240s and 300s limits");
+                release.notify_one();
+                assert_eq!(timeout(Duration::from_secs(3), call).await.unwrap().unwrap().unwrap(), "done");
+            } else {
+                let error = timeout(Duration::from_secs(1), call).await.unwrap().unwrap().unwrap_err();
+                assert!(error.contains("2s") && !error.contains("unexpected EOF"), "{error}");
+            }
+            server.abort();
         }
     }
 
@@ -111,7 +160,7 @@
         assert_eq!(cfg.build_body(&[], "high")["max_completion_tokens"], 128_000);
 
         let mut local = config("local", "http://localhost:11434/v1");
-        local.is_ollama = true;
+        local.provider_capabilities = r#"{"base":{"options":{"num_ctx":128000,"num_predict":128000}}}"#.into();
         local.max_tokens = 128_000;
         let (body, limit) = local.agent_request(&[], "auto");
         assert_eq!(limit, 64_000);
@@ -134,8 +183,7 @@
             assert!(body.get(key).is_none(), "{key}");
         }
         assert_eq!(cfg.agent_request(&[], "auto").0["max_output_tokens"], 16384);
-        cfg.provider_capabilities = "{}".into();
-        cfg.is_ollama = true;
+        cfg.provider_capabilities = r#"{"base":{"options":{"num_predict":16000}}}"#.into();
         let local = cfg.summary_request(&[], 128);
         assert_eq!(local["options"]["num_predict"], 128);
         assert_eq!(local["max_tokens"], 128);
@@ -274,25 +322,79 @@
     }
 
     #[test]
-    fn unrelated_profiles_do_not_disable_family_defaults() {
-        let mut cfg = config("gpt-5", "https://example.test/v1");
-        cfg.max_tokens = 4096;
-        let original = cfg.build_body(&[], "off");
-        assert_eq!(original["max_completion_tokens"],4096);
-        assert!(original.get("temperature").is_none());
-        for raw in [
-            r#"{"temperature":0.2,"max_tokens":1234}"#,
-            r#"{"cache":{"block_size":64},"mid_conversation_system":true}"#,
-            r#"{"tiers":{"high":{"temperature":0.2}},"tier_options":{"high":{"remove_fields":["top_p"]}}}"#,
-            r#"{"base":{"stream":false},"remove_fields":["messages"],"thinking":{"field":"model","disabled_value":"x"}}"#,
-            r#"{"tiers":{"off":[]},"base":{},"remove_fields":["nonexistent"]}"#,
+    fn empty_profile_is_identical_across_model_names_endpoints_and_efforts() {
+        let sample = ModelConfig::diagnostic_messages();
+        for (model, url) in [
+            ("gpt-6-2-thinking-wm", "http://127.0.0.1:8320/v1"),
+            ("o1-mini", "https://proxy.example/v1"),
+            ("o3", "https://proxy.example/v1"),
+            ("gpt-4o-mini", "http://localhost:11434/v1"),
+            ("claude-opus-4.6", "http://localhost:1234/v1"),
+            ("kimi-k3", "https://api.moonshot.cn/v1"),
+            ("deepseek-reasoner", "https://example.invalid/v1"),
+            ("ordinary", "https://api.sensenova.cn/v1"),
         ] {
-            cfg.provider_capabilities = raw.into();
-            assert_eq!(cfg.build_body(&[],"off"),original,"{raw}");
-            assert_eq!(cfg.preview_requests(Some("off"))["diagnostics"]["off"]["normalization_applied"],true);
+            let cfg = config(model, url);
+            let expected = serde_json::json!({
+                "model":model, "messages":sample, "stream":true,
+                "max_tokens":512,"temperature":0.7,"top_p":1.0,
+                "stream_options":{"include_usage":true}
+            });
+            let preview = cfg.preview_requests(None);
+            assert_eq!(preview["tiers"], serde_json::json!(["auto"]));
+            assert_eq!(preview["requests"]["auto"], expected, "{model}");
+            for effort in ["auto","off","high","max","custom"] {
+                assert_eq!(cfg.agent_request(&sample,effort).0, expected, "{model}/{effort}");
+            }
         }
-        cfg.provider_capabilities = r#"{"foo":"ignored","base":{"stream":false}}"#.into();
-        assert_eq!(cfg.preview_requests(None)["warnings"].as_array().unwrap().len(),2);
+    }
+
+    #[test]
+    fn explicit_profile_wins_even_for_previously_special_names() {
+        for model in ["kimi-k3","gpt-6-2-thinking-wm","o3","claude-4-opus","deepseek-r1"] {
+            let mut cfg = config(model, "https://api.moonshot.cn/v1");
+            cfg.provider_capabilities = r#"{
+                "base":{"temperature":0.2,"reasoning_effort":"normal","extra":{"keep":1}},
+                "tiers":{"省心":{"extra":{"x":2},"reasoning_effort":"none"},"max":{"reasoning_effort":"xhigh"}},
+                "tier_options":{"省心":{"remove_fields":["top_p","messages","stream","model"]}}
+            }"#.into();
+            let body = cfg.build_body(&[], "省心");
+            assert_eq!(body,serde_json::json!({
+                "model":model,"messages":[],"stream":true,"stream_options":{"include_usage":true},
+                "max_tokens":512,"temperature":0.2,"reasoning_effort":"none","extra":{"keep":1,"x":2}
+            }));
+            assert_eq!(cfg.build_body(&[], "max")["reasoning_effort"], "xhigh");
+            cfg.provider_capabilities = r#"{"max_tokens_field":"max_completion_tokens","response_format":{"type":"json_object"},"remove_fields":["temperature","top_p","reasoning_effort"]}"#.into();
+            let preserved = cfg.build_body(&[], "auto");
+            assert_eq!(preserved["max_completion_tokens"],512);
+            assert_eq!(preserved["response_format"]["type"],"json_object");
+            for field in ["temperature","top_p","max_tokens","reasoning_effort","thinking"] {
+                assert!(preserved.get(field).is_none(),"{field}");
+            }
+        }
+    }
+
+    #[test]
+    fn per_model_tiers_match_preview_and_ignore_non_request_metadata() {
+        let cfg = with_capabilities(r#"{
+          "tiers":{"default":{"label":1},"max":{"label":2},"bad":1," ":{}},
+          "tier_options":{"max":{"remove_fields":["temperature"]},"轻量":{"max_tokens_field":"limit"}},
+          "thinking":{"effort":{"map":{"tiny":"001","default":"normal"}}},
+          "cache":{"block_size":64}
+        }"#);
+        let out = cfg.preview_requests(None);
+        assert_eq!(out["tiers"], serde_json::json!(["auto","max","轻量","tiny"]));
+        assert_eq!(out["requests"]["auto"]["label"],1);
+        assert_eq!(out["requests"]["max"]["label"],2);
+        assert_eq!(out["requests"]["轻量"]["limit"],512);
+        assert_eq!(out["requests"]["tiny"]["reasoning_effort"],"001");
+        assert_eq!(out["requests"].as_object().unwrap().len(),4);
+        assert!(out["requests"]["auto"].get("cache").is_none());
+        assert_eq!(with_capabilities(r#"{"thinking":{"field":"switch","enabled_value":true,"disabled_value":false}}"#)
+            .preview_requests(None)["tiers"],serde_json::json!(["auto","off"]));
+        let ignored = with_capabilities(r#"{"foo":"ignored","base":{"stream":false}}"#).preview_requests(None);
+        assert_eq!(ignored["warnings"].as_array().unwrap().len(),2);
+        assert_eq!(ignored["diagnostics"]["auto"]["profile_applied"],false);
     }
 
     #[test]

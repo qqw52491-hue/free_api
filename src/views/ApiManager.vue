@@ -93,7 +93,7 @@
             <div class="panel-header">
               <div>
                 <h3 class="panel-title">{{ currentPlatform.name }} — 模型管理</h3>
-                <p class="panel-subtitle">Key 和请求地址自动继承平台配置，可在模型配置中调整上下文窗口与协议能力</p>
+                <p class="panel-subtitle">模型共用平台的 Key 和地址。点击「配置」可设置上下文窗口、档位和请求 JSON。</p>
               </div>
               <div class="model-header-actions" style="flex-wrap: wrap; justify-content: flex-end">
                 <PlatformKeyUsage :key="currentPlatform.id" :platform-id="currentPlatform.id" :name="currentPlatform.name" />
@@ -104,7 +104,10 @@
                   <span>{{ isFetchingRemoteModels ? '正在拉取…' : '🔄 从接口拉取模型' }}</span>
                 </button>
                 <span v-if="batchTestSummary && batchTestPlatformId === selectedPlatformId" class="batch-test-summary" data-testid="batch-test-summary" role="status" aria-live="polite">{{ batchTestSummary }}</span>
-                <button class="btn btn-primary btn-sm" type="button" data-testid="test-current-platform" :disabled="isTestingCurrentPlatform || models.length === 0" :aria-busy="isTestingCurrentPlatform ? 'true' : 'false'" @click="testCurrentPlatform">
+                <button class="btn btn-primary btn-sm" type="button" data-testid="test-current-platform"
+                  title="逐个使用已保存的默认档发送测试请求，可能消耗额度"
+                  :disabled="isTestingCurrentPlatform || !models.length || models.some(m => m.status === 'testing')"
+                  :aria-busy="isTestingCurrentPlatform ? 'true' : 'false'" @click="testCurrentPlatform">
                   {{ isTestingCurrentPlatform ? `检测中 ${batchTestCompleted}/${batchTestTotal}` : '检测当前平台' }}
                 </button>
               </div>
@@ -147,6 +150,7 @@
                       <button v-if="m.status === 'offline' || m.diagnostics" type="button" class="btn-diag-badge" @click="openDiagnostics(m)" title="查看详细网络与请求头诊断">
                         🔍 诊断详情
                       </button>
+                      <span v-if="m.request_timeout_secs" class="m-tokens">超时 {{ m.request_timeout_secs }} 秒</span>
                       <span class="m-tokens">输出上限: {{ m.max_tokens > 0 ? m.max_tokens : DEFAULT_MODEL_MAX_TOKENS }} tok</span>
                       <span class="m-tokens" :style="{ color: m.context_window > 0 ? 'var(--accent-light)' : 'var(--text-4)' }">
                         上下文窗口: {{ m.context_window > 0 ? formatTok(m.context_window) : '默认 ' + formatTok(DEFAULT_MODEL_CONTEXT_WINDOW) }}
@@ -155,11 +159,12 @@
                   </div>
                 </div>
                 <div class="m-actions">
-                  <button class="btn btn-ghost btn-sm" @click="editModel(m)" title="配置">
+                  <button class="btn btn-ghost btn-sm" @click="editingModel = m" title="配置">
                     <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/></svg>
                     配置
                   </button>
-                  <button class="btn btn-success btn-sm" @click="testSingleModel(m)" :disabled="m.status === 'testing'">
+                  <button class="btn btn-success btn-sm" title="使用已保存的默认档发送测试请求，可能消耗额度"
+                    @click="testSingleModel(m)" :disabled="m.status === 'testing' || (isTestingCurrentPlatform && m.platform_id === batchTestPlatformId)">
                     <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" :class="{ spinning: m.status === 'testing' }">
                       <path d="M21 2v6h-6M3 12a9 9 0 0 1 15-6.7L21 8"/>
                     </svg>
@@ -338,287 +343,14 @@
         </div>
       </Transition>
 
-      <!-- 编辑模型配置弹窗 -->
-      <Transition name="fade">
-        <div class="modal-overlay" v-if="editingModel" @click.self="editingModel = null">
-          <div class="modal model-config-modal">
-            <div class="modal-header">
-              <span class="modal-title">配置模型 — {{ editingModel.name }}</span>
-              <button class="btn-icon" @click="editingModel = null">
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6L6 18M6 6l12 12"/></svg>
-              </button>
-            </div>
-            <div class="modal-body">
-              <div class="form-group">
-                <label class="form-label">显示名称</label>
-                <input class="form-input" v-model="mForm.display_name" placeholder="前端界面显示的别名" />
-              </div>
-
-              <div class="model-limits-grid">
-                <div class="form-group">
-                  <label class="form-label">上下文窗口 (context_window) <span style="color:var(--accent)">*</span></label>
-                  <input
-                    class="form-input"
-                    type="number"
-                    v-model.number="mForm.context_window"
-                    placeholder="如 128000、256000"
-                    min="0"
-                    step="1024"
-                  />
-                  <div class="quick-pills">
-                    <button type="button" class="quick-pill" :class="{ active: mForm.context_window === 32768 }" @click="mForm.context_window = 32768">32k</button>
-                    <button type="button" class="quick-pill" :class="{ active: mForm.context_window === 65536 }" @click="mForm.context_window = 65536">64k</button>
-                    <button type="button" class="quick-pill" :class="{ active: mForm.context_window === 128000 }" @click="mForm.context_window = 128000">128k</button>
-                    <button type="button" class="quick-pill" :class="{ active: mForm.context_window === 200000 }" @click="mForm.context_window = 200000">200k</button>
-                    <button type="button" class="quick-pill" :class="{ active: mForm.context_window === DEFAULT_MODEL_CONTEXT_WINDOW }" @click="mForm.context_window = DEFAULT_MODEL_CONTEXT_WINDOW">256k</button>
-                    <button type="button" class="quick-pill" :class="{ active: mForm.context_window === 1048576 }" @click="mForm.context_window = 1048576">1M</button>
-                  </div>
-                  <div class="form-tip">Agent 压缩历史时以模型上下文窗口为基准。</div>
-                </div>
-
-                <div class="form-group">
-                  <label class="form-label">单次最大输出 (max_tokens)</label>
-                  <input
-                    class="form-input"
-                    type="number"
-                    v-model.number="mForm.max_tokens"
-                    placeholder="默认 16384"
-                    min="256"
-                    step="256"
-                  />
-                  <div class="quick-pills">
-                    <button type="button" class="quick-pill" :class="{ active: mForm.max_tokens === 4096 }" @click="mForm.max_tokens = 4096">4k</button>
-                    <button type="button" class="quick-pill" :class="{ active: mForm.max_tokens === 8192 }" @click="mForm.max_tokens = 8192">8k</button>
-                    <button type="button" class="quick-pill" :class="{ active: mForm.max_tokens === DEFAULT_MODEL_MAX_TOKENS }" @click="mForm.max_tokens = DEFAULT_MODEL_MAX_TOKENS">16k</button>
-                    <button type="button" class="quick-pill" :class="{ active: mForm.max_tokens === 32768 }" @click="mForm.max_tokens = 32768">32k</button>
-                    <button type="button" class="quick-pill" :class="{ active: mForm.max_tokens === 65536 }" @click="mForm.max_tokens = 65536">64k</button>
-                  </div>
-                </div>
-              </div>
-
-              <div class="capability-panel">
-                <div class="capability-panel-header">
-                  <div class="capability-title-group">
-                    <label class="form-label" style="margin:0">请求协议能力</label>
-                    <span class="capability-badge" :class="{ invalid: !capForm.valid }">{{ capabilitySummary }}</span>
-                  </div>
-                  <button
-                    type="button"
-                    class="btn-text-action"
-                    @click="showRawCapabilitiesJson = !showRawCapabilitiesJson"
-                  >
-                    {{ showRawCapabilitiesJson ? '收起原始 JSON' : '编辑原始 JSON' }}
-                  </button>
-                </div>
-
-                <div class="form-group">
-                  <label class="form-label" for="thinking-protocol-mode">思考 / 推理参数格式</label>
-                  <select
-                    id="thinking-protocol-mode"
-                    class="form-select"
-                    :value="capForm.thinkingMode"
-                    @change="onThinkingModeChange"
-                  >
-                    <option v-for="opt in THINKING_PROTOCOL_OPTIONS" :key="opt.value" :value="opt.value">
-                      {{ opt.label }}
-                    </option>
-                    <option value="custom">自定义档位与参数映射</option>
-                  </select>
-                  <div class="capability-hint">{{ activeThinkingOptionHint }}</div>
-                </div>
-
-                <div v-if="capForm.thinkingMode !== 'standard'" class="capability-custom-box">
-                  <div class="form-group">
-                    <div class="capability-subhead">
-                      <label class="form-label" for="effort-param-field" style="margin:0">档位参数字段名</label>
-                      <button
-                        v-if="!showSwitchFields && !capForm.switchField.trim()"
-                        type="button"
-                        class="btn-text-action"
-                        :disabled="!capForm.valid"
-                        @click="showSwitchFields = true"
-                      >
-                        + 配置开关字段（thinking.field）
-                      </button>
-                    </div>
-                    <input
-                      id="effort-param-field"
-                      class="form-input form-input-sm"
-                      v-model="capForm.effortField"
-                      :disabled="!capForm.valid"
-                      placeholder="如 reasoning_effort、budget_tokens（留空则不传档位）"
-                      @input="onCapabilityFieldInput"
-                    />
-                  </div>
-
-                  <div v-if="capForm.effortField.trim()" class="form-group">
-                    <label class="form-label" style="margin:0">各档位发送值</label>
-                    <div class="effort-tier-grid">
-                      <label
-                        v-for="tier in EFFORT_TIER_FIELDS"
-                        :key="tier.key"
-                        class="effort-tier-item"
-                      >
-                        <span class="effort-tier-label">{{ tier.label }}</span>
-                        <input
-                          class="form-input form-input-sm"
-                          v-model="capForm.effortMap[tier.key]"
-                          :placeholder="tier.placeholder"
-                          :disabled="!capForm.valid"
-                          @input="onCapabilityFieldInput"
-                        />
-                      </label>
-                    </div>
-                    <div class="capability-hint">
-                      留空表示该档位不传值；纯数字（如 8192）自动存为数值，其余存为字符串。
-                    </div>
-                  </div>
-
-                  <div v-if="showSwitchFields || capForm.switchField.trim()" class="form-group">
-                    <label class="form-label" style="margin:0">开关字段（可选）</label>
-                    <div class="switch-field-grid">
-                      <label class="effort-tier-item">
-                        <span class="effort-tier-label">开关字段名</span>
-                        <input
-                          class="form-input form-input-sm"
-                          v-model="capForm.switchField"
-                          placeholder="如 thinking / enable_thinking"
-                          :disabled="!capForm.valid"
-                          @input="onCapabilityFieldInput"
-                        />
-                      </label>
-                      <label class="effort-tier-item">
-                        <span class="effort-tier-label">开启值</span>
-                        <input
-                          class="form-input form-input-sm"
-                          v-model="capForm.enabledValue"
-                          placeholder='如 true / {"type":"enabled"}'
-                          :disabled="!capForm.valid"
-                          @input="onCapabilityFieldInput"
-                        />
-                      </label>
-                      <label class="effort-tier-item">
-                        <span class="effort-tier-label">关闭值</span>
-                        <input
-                          class="form-input form-input-sm"
-                          v-model="capForm.disabledValue"
-                          placeholder='如 false / {"type":"disabled"}'
-                          :disabled="!capForm.valid"
-                          @input="onCapabilityFieldInput"
-                        />
-                      </label>
-                    </div>
-                  </div>
-                </div>
-
-                <div class="capability-checks">
-                  <label v-if="capForm.thinkingMode !== 'standard'" class="capability-check-row">
-                    <input
-                      type="checkbox"
-                      v-model="capForm.removeSampling"
-                      :disabled="!capForm.valid"
-                      @change="onCapabilityToggle"
-                    />
-                    <span>开启思考时移除采样参数（<code>temperature</code> / <code>top_p</code>）</span>
-                  </label>
-
-                  <label
-                    v-if="capForm.thinkingMode !== 'standard' && capForm.thinkingMode !== 'force_only'"
-                    class="capability-check-row"
-                  >
-                    <input
-                      type="checkbox"
-                      v-model="capForm.forceEnabled"
-                      :disabled="!capForm.valid"
-                      @change="onCapabilityToggle"
-                    />
-                    <span>强制开启思考（忽略关闭档位）</span>
-                  </label>
-
-                  <label class="capability-check-row">
-                    <input
-                      type="checkbox"
-                      v-model="capForm.forceJsonOutput"
-                      :disabled="!capForm.valid"
-                      @change="onCapabilityToggle"
-                    />
-                    <span>强制结构化 JSON 输出（<code>response_format: json_object</code>）</span>
-                  </label>
-                </div>
-
-                <div v-if="showRawCapabilitiesJson || !capForm.valid" class="capability-json-wrap">
-                  <div class="capability-json-toolbar">
-                    <span class="capability-hint">上游字段写入 <code>base</code> 或 <code>tiers</code>，分档控制项写入 <code>tier_options</code></span>
-                    <button
-                      type="button"
-                      class="btn-text-action"
-                      @click="applyPureJsonTiersTemplate"
-                    >
-                      插入纯 JSON 档位模板
-                    </button>
-                  </div>
-                  <textarea
-                    class="form-input capability-json-input"
-                    v-model="mForm.provider_capabilities"
-                    @input="onRawCapabilitiesInput"
-                    rows="7"
-                    spellcheck="false"
-                    placeholder="{}"
-                  ></textarea>
-                  <div class="form-tip">
-                    空对象 <code>{}</code> 为标准兼容请求；<code>base</code> 为通用字段，<code>tiers</code> 按档位深度合并，<code>tier_options.high</code> 等可单独指定 <code>max_tokens_field</code> 与 <code>remove_fields</code>，<code>remove_fields</code> 指定需移除字段（自动保护 <code>model</code>/<code>messages</code>/<code>stream</code>）。
-                  </div>
-                </div>
-
-                <div class="request-preview-box">
-                  <div class="request-preview-header">
-                    <div class="capability-title-group">
-                      <span class="form-label" style="margin:0">首次请求体预览</span>
-                      <div class="preview-effort-pills">
-                        <button
-                          v-for="eff in previewData?.tiers ?? PREVIEW_EFFORT_TIERS"
-                          :key="eff"
-                          type="button"
-                          class="preview-effort-pill"
-                          :class="{ active: previewEffort === eff }"
-                          @click="previewEffort = eff"
-                        >
-                          {{ eff }}
-                        </button>
-                      </div>
-                    </div>
-                    <button
-                      type="button"
-                      class="btn-text-action"
-                      @click="showRequestPreview = !showRequestPreview"
-                    >
-                      {{ showRequestPreview ? '收起' : '展开' }}
-                    </button>
-                  </div>
-                  <template v-if="showRequestPreview">
-                    <div v-if="previewError" class="form-error">{{ previewError }}</div>
-                    <template v-else-if="previewData && previewInfo">
-                      <div class="form-tip">
-                        命中档位 {{ previewInfo.matched_tier ?? '无' }} · 档位规则 {{ previewInfo.matched_options ?? '无' }} ·
-                        自动规范化 {{ previewInfo.normalization_applied ? '已执行' : '未执行' }}
-                      </div>
-                      <div v-for="warning in previewData.warnings" :key="warning" class="form-tip">⚠ {{ warning }}</div>
-                      <pre class="request-preview-pre"><code>{{ JSON.stringify(previewData.requests[previewEffort], null, 2) }}</code></pre>
-                    </template>
-                    <div v-else class="form-tip">正在构造请求体…</div>
-                  </template>
-                </div>
-              </div>
-
-              <div v-if="modelConfigError" class="form-error">⚠️ {{ modelConfigError }}</div>
-            </div>
-            <div class="modal-footer">
-              <button class="btn btn-ghost" @click="editingModel = null">取消</button>
-              <button class="btn btn-primary" @click="saveModelConfig">保存</button>
-            </div>
-          </div>
-        </div>
-      </Transition>
+      <ModelConfigDialog
+        v-if="editingModel"
+        :key="editingModel.id"
+        :model="editingModel"
+        :platform-name="currentPlatform?.name"
+        @close="editingModel = null"
+        @saved="onModelSaved"
+      />
 
       <!-- 确认删除弹窗 (平台 / 模型) -->
       <Transition name="fade">
@@ -668,25 +400,33 @@
                   <span class="diag-label">HTTP 状态:</span>
                   <span :class="diagModalModel.status === 'online' ? 'status-text-online' : 'status-text-offline'">
                     {{ diagModalModel.diagnostics?.http_status ? `HTTP ${diagModalModel.diagnostics.http_status}` : (diagModalModel.status === 'online' ? 'HTTP 200 OK' : '连接失败 (网络/超时/拒绝)') }}
+                    <template v-if="diagModalModel.diagnostics?.upstream_status && diagModalModel.diagnostics.upstream_status !== diagModalModel.diagnostics.http_status">
+                      · 上游 HTTP {{ diagModalModel.diagnostics.upstream_status }}
+                    </template>
                   </span>
                   <span style="margin-left:auto;font-size:11.5px;color:var(--text-3)">耗时: {{ diagModalModel.latency_ms }} ms</span>
                 </div>
+                <p v-if="diagModalModel.error_msg" class="diag-code">{{ diagModalModel.error_msg }}</p>
+                <p v-for="warning in diagModalModel.test_warnings" :key="warning" class="diag-code">{{ warning }}</p>
               </div>
 
               <!-- 智能排查建议 -->
-              <div class="diag-suggestion-box">
+              <div v-if="diagModalModel.status === 'offline'" class="diag-suggestion-box">
                 <div class="diag-suggestion-title">💡 排查分析与建议:</div>
                 <ul class="diag-suggestion-list">
-                  <li v-if="diagModalModel.diagnostics?.http_status === 401">
+                  <li v-if="diagnosticStatus === 422">
+                    上游拒绝了请求。请在「配置 → 请求预览」核对当前档位发送的参数。
+                  </li>
+                  <li v-else-if="diagnosticStatus === 401">
                     <strong>401 Unauthorized</strong>: API Key 错误或已过期。请确认中转站填写的令牌是否正确。
                   </li>
-                  <li v-else-if="diagModalModel.diagnostics?.http_status === 402 || diagModalModel.diagnostics?.response_body?.includes('insufficient')">
+                  <li v-else-if="diagnosticStatus === 402 || diagModalModel.diagnostics?.response_body?.includes('insufficient')">
                     <strong>402 Insufficient Balance</strong>: <strong>中转站账户钱包余额不足</strong>。请前往中转站控制台充值。
                   </li>
-                  <li v-else-if="diagModalModel.diagnostics?.http_status === 404">
+                  <li v-else-if="diagnosticStatus === 404">
                     <strong>404 Not Found</strong>: 接口路径不存在。请检查平台 Base URL 是否遗漏了 <code>/v1</code>。
                   </li>
-                  <li v-else-if="diagModalModel.diagnostics?.http_status === 429">
+                  <li v-else-if="diagnosticStatus === 429">
                     <strong>429 Rate Limit / Quota</strong>: 触发频率限制或中转站额度耗尽。
                   </li>
                   <li v-else-if="diagModalModel.diagnostics?.raw_error?.includes('error sending request') || !diagModalModel.diagnostics?.http_status">
@@ -854,24 +594,13 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, onMounted, watch } from 'vue'
+import { ref, computed, onMounted } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
 import PlatformKeyUsage from '../components/PlatformKeyUsage.vue'
 import ModelConfigTransfer from '../components/ModelConfigTransfer.vue'
 import { DEFAULT_MODEL_CONTEXT_WINDOW, DEFAULT_MODEL_MAX_TOKENS } from '../utils/modelConfigTransfer'
-import {
-  EFFORT_TIER_FIELDS,
-  PREVIEW_EFFORT_TIERS,
-  addTierTemplate,
-  THINKING_PROTOCOL_OPTIONS,
-  applyThinkingPreset,
-  parseCapabilityForm,
-  type ModelPreview,
-  serializeCapabilityForm,
-  summarizeCapabilityForm,
-  type CapabilityFormState,
-  type ThinkingProtocolMode,
-} from '../utils/modelCapabilities'
+import ModelConfigDialog from '../components/ModelConfigDialog.vue'
+import type { ConfigurableModel, ModelDiagnostics, ModelTestResult } from '../utils/modelCapabilities'
 
 const emit = defineEmits<{
   'models-updated': [];
@@ -886,24 +615,11 @@ interface PlatformData {
   id: string; name: string; base_url: string; api_key: string; key_round_robin: boolean; shared_rate_limit: boolean; created_at: string;
 }
 
-interface DiagnosticsData {
-  endpoint_url: string;
-  method: string;
-  headers: Record<string, string>;
-  payload: any;
-  http_status: number | null;
-  response_body: string;
-  raw_error: string | null;
-  latency_ms: number;
-}
-
-interface ModelData {
-  id: string; platform_id: string; name: string; display_name: string;
-  max_tokens: number; temperature: number; enabled: boolean; status: string; latency_ms: number;
-  context_window: number;
-  provider_capabilities: string;
+interface ModelData extends ConfigurableModel {
+  platform_id: string; temperature: number; enabled: boolean; status: string; latency_ms: number;
   error_msg?: string;
-  diagnostics?: DiagnosticsData;
+  diagnostics?: ModelDiagnostics;
+  test_warnings?: string[];
 }
 
 interface RemoteModelItem {
@@ -932,6 +648,7 @@ interface FetchRemoteModelsResult {
 // 响应式数据
 const platforms = ref<PlatformData[]>([])
 const models = ref<ModelData[]>([])
+const listProbes = new Map<string, symbol>()
 const selectedPlatformId = ref('')
 
 // 远程拉取模型状态
@@ -955,6 +672,10 @@ const deletingModelItem = ref<ModelData | null>(null)
 
 // 诊断模态
 const diagModalModel = ref<ModelData | null>(null)
+const diagnosticStatus = computed(() => {
+  const data = diagModalModel.value?.diagnostics
+  return data?.upstream_status ?? data?.http_status
+})
 const copiedDiag = ref(false)
 
 // 快速添加模型
@@ -969,57 +690,13 @@ const batchTestCompleted = ref(0)
 const batchTestTotal = ref(0)
 const batchTestSummary = ref('')
 const batchTestPlatformId = ref('')
-const modelConfigError = ref('')
 const configRefreshError = ref('')
-const showRawCapabilitiesJson = ref(false)
-const showSwitchFields = ref(false)
-const showRequestPreview = ref(true)
-const previewEffort = ref<string>('high')
-const capForm = ref<CapabilityFormState>(parseCapabilityForm('{}'))
 
 // 表单对象
 const pForm = ref({ name: '', base_url: '', api_key: '', key_round_robin: false, shared_rate_limit: false })
-const mForm = ref({
-  display_name: '',
-  max_tokens: DEFAULT_MODEL_MAX_TOKENS,
-  context_window: DEFAULT_MODEL_CONTEXT_WINDOW,
-  provider_capabilities: '{}',
-})
 
 // 计算属性
 const currentPlatform = computed(() => platforms.value.find(p => p.id === selectedPlatformId.value))
-const capabilitySummary = computed(() => summarizeCapabilityForm(capForm.value))
-const activeThinkingOptionHint = computed(() => {
-  const matched = THINKING_PROTOCOL_OPTIONS.find(opt => opt.value === capForm.value.thinkingMode)
-  if (matched) return matched.hint
-  return '检测到自定义 JSON 结构，可直接展开编辑纯 JSON 或通过上方档位辅助调整。'
-})
-const previewData = ref<ModelPreview>()
-const previewError = ref('')
-const previewInfo = computed(() => previewData.value?.diagnostics[previewEffort.value])
-watch(() => ({
-  id: editingModel.value?.id,
-  providerCapabilities: mForm.value.provider_capabilities,
-  maxTokens: mForm.value.max_tokens || DEFAULT_MODEL_MAX_TOKENS,
-  contextWindow: mForm.value.context_window || DEFAULT_MODEL_CONTEXT_WINDOW,
-  visible: showRequestPreview.value,
-}), ({ visible, ...draft }, _, onCleanup) => {
-  previewData.value = undefined
-  previewError.value = ''
-  if (!visible || !draft.id) return
-  let current = true
-  const timer = window.setTimeout(async () => {
-    try {
-      const result = await invoke<ModelPreview>('preview_model_request', draft)
-      if (!current) return
-      if (!result.tiers.includes(previewEffort.value)) previewEffort.value = 'high'
-      previewData.value = result
-    } catch (error) {
-      if (current) previewError.value = String(error)
-    }
-  }, 180)
-  onCleanup(() => { current = false; window.clearTimeout(timer) })
-})
 
 interface ApiKeyItem {
   key: string;
@@ -1189,9 +866,15 @@ async function loadPlatforms() {
 }
 
 async function selectPlatform(id: string) {
+  if (id !== selectedPlatformId.value) models.value = []
   selectedPlatformId.value = id
-  models.value = await invoke<ModelData[]>('get_models', { platformId: id })
-  platformModelCounts.value[id] = models.value.length
+  const rows = await invoke<ModelData[]>('get_models', { platformId: id })
+  platformModelCounts.value[id] = rows.length
+  if (id !== selectedPlatformId.value) return
+  for (const row of rows) {
+    if (listProbes.has(row.id)) row.status = 'testing'
+  }
+  models.value = rows
 }
 
 // ==================== 平台增删改 ====================
@@ -1266,116 +949,18 @@ async function addModel() {
   emit('models-updated')
 }
 
-function editModel(m: ModelData) {
-  editingModel.value = m
-  let formattedCapabilities = (m.provider_capabilities || '{}').trim() || '{}'
-  try {
-    const parsed = JSON.parse(formattedCapabilities)
-    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-      formattedCapabilities = Object.keys(parsed).length === 0 ? '{}' : JSON.stringify(parsed, null, 2)
+function onModelSaved(updated: ConfigurableModel, requestChanged: boolean) {
+  const target = models.value.find(model => model.id === updated.id)
+  if (target) {
+    Object.assign(target, updated)
+    if (requestChanged) {
+      listProbes.delete(updated.id)
+      Object.assign(target, { status: 'unknown', latency_ms: 0, error_msg: '', diagnostics: undefined, test_warnings: [] })
+      batchTestSummary.value = ''
     }
-  } catch {}
-  mForm.value = {
-    display_name: m.display_name || m.name,
-    max_tokens: m.max_tokens > 0 ? m.max_tokens : DEFAULT_MODEL_MAX_TOKENS,
-    context_window: m.context_window > 0 ? m.context_window : DEFAULT_MODEL_CONTEXT_WINDOW,
-    provider_capabilities: formattedCapabilities,
   }
-  capForm.value = parseCapabilityForm(formattedCapabilities)
-  showSwitchFields.value = Boolean(capForm.value.switchField.trim())
-  showRawCapabilitiesJson.value =
-    !capForm.value.valid || capForm.value.thinkingMode === 'custom' || capForm.value.hasExtraFields
-  modelConfigError.value = ''
-}
-
-function syncCapabilitiesFromForm() {
-  mForm.value.provider_capabilities = serializeCapabilityForm(
-    mForm.value.provider_capabilities,
-    capForm.value,
-  )
-  capForm.value = parseCapabilityForm(mForm.value.provider_capabilities)
-}
-
-function onThinkingModeChange(event: Event) {
-  const mode = (event.target as HTMLSelectElement).value as ThinkingProtocolMode
-  mForm.value.provider_capabilities = applyThinkingPreset(
-    mForm.value.provider_capabilities,
-    mode,
-  )
-  capForm.value = parseCapabilityForm(mForm.value.provider_capabilities)
-  showSwitchFields.value = mode === 'custom' || Boolean(capForm.value.switchField.trim())
-}
-
-function onCapabilityFieldInput() {
-  mForm.value.provider_capabilities = serializeCapabilityForm(
-    mForm.value.provider_capabilities,
-    capForm.value,
-  )
-  const nextParsed = parseCapabilityForm(mForm.value.provider_capabilities)
-  capForm.value.thinkingMode = nextParsed.thinkingMode
-  capForm.value.valid = nextParsed.valid
-  capForm.value.hasExtraFields = nextParsed.hasExtraFields
-}
-
-function onCapabilityToggle() {
-  syncCapabilitiesFromForm()
-}
-
-function onRawCapabilitiesInput() {
-  capForm.value = parseCapabilityForm(mForm.value.provider_capabilities)
-  if (capForm.value.switchField.trim()) {
-    showSwitchFields.value = true
-  }
-}
-
-function applyPureJsonTiersTemplate() {
-  try {
-    mForm.value.provider_capabilities = addTierTemplate(mForm.value.provider_capabilities)
-    modelConfigError.value = ''
-  } catch (error) {
-    modelConfigError.value = String(error)
-    return
-  }
-  capForm.value = parseCapabilityForm(mForm.value.provider_capabilities)
-  showSwitchFields.value = false
-  showRawCapabilitiesJson.value = true
-}
-
-async function saveModelConfig() {
-  if (!editingModel.value) return
-  const providerCapabilities = mForm.value.provider_capabilities.trim() || '{}'
-  try {
-    const parsed = JSON.parse(providerCapabilities)
-    if (!parsed || Array.isArray(parsed) || typeof parsed !== 'object') {
-      throw new Error('必须是 JSON 对象')
-    }
-  } catch (error: any) {
-    modelConfigError.value = `Provider 能力配置无效：${error?.message || error}`
-    return
-  }
-  modelConfigError.value = ''
-  const maxTokens = mForm.value.max_tokens > 0 ? mForm.value.max_tokens : DEFAULT_MODEL_MAX_TOKENS
-  const contextWindow = mForm.value.context_window > 0 ? mForm.value.context_window : DEFAULT_MODEL_CONTEXT_WINDOW
-  try {
-    await invoke('update_model', {
-      id: editingModel.value.id,
-      maxTokens,
-      contextWindow,
-      displayName: mForm.value.display_name,
-      providerCapabilities,
-    })
-    const idx = models.value.findIndex(x => x.id === editingModel.value!.id)
-    if (idx >= 0) {
-      models.value[idx].display_name = mForm.value.display_name
-      models.value[idx].max_tokens = maxTokens
-      models.value[idx].context_window = contextWindow
-      models.value[idx].provider_capabilities = providerCapabilities
-    }
-    editingModel.value = null
-    emit('models-updated')
-  } catch (error: any) {
-    modelConfigError.value = `保存失败：${error?.message || error}`
-  }
+  editingModel.value = null
+  emit('models-updated')
 }
 
 function confirmDeleteModel(m: ModelData) {
@@ -1431,26 +1016,28 @@ function copyDiagnosticsText() {
 }
 
 async function testSingleModel(m: ModelData): Promise<boolean> {
-  const idx = models.value.findIndex(x => x.id === m.id)
-  if (idx >= 0) {
-    models.value[idx].status = 'testing'
-    models.value[idx].error_msg = ''
-  }
+  if (listProbes.has(m.id)) return false
+  const probe = Symbol()
+  listProbes.set(m.id, probe)
+  // A platform switch can replace the rows, and saving can start a newer test.
+  const row = () => models.value.find(model => model.id === m.id) ?? m
+  const current = () => listProbes.get(m.id) === probe
+  Object.assign(row(), { status: 'testing', error_msg: '', diagnostics: undefined, test_warnings: [] })
   try {
-    const result = await invoke<{ status: string; latency_ms: number; message: string; diagnostics?: DiagnosticsData }>('test_model', { modelId: m.id })
-    if (idx >= 0) {
-      models.value[idx].status = result.status
-      models.value[idx].latency_ms = result.latency_ms
-      models.value[idx].error_msg = result.status === 'offline' ? result.message : ''
-      models.value[idx].diagnostics = result.diagnostics
-    }
+    const result = await invoke<ModelTestResult>('test_model', { modelId: m.id })
+    if (!current()) return false
+    const target = row()
+    target.status = result.status
+    target.latency_ms = result.latency_ms
+    target.error_msg = result.status === 'offline' ? result.message : ''
+    target.diagnostics = result.diagnostics
+    target.test_warnings = result.warnings
     return result.status === 'online'
-  } catch (err: any) {
-    if (idx >= 0) {
-      models.value[idx].status = 'offline'
-      models.value[idx].error_msg = String(err)
-    }
+  } catch (err) {
+    if (current()) Object.assign(row(), { status: 'offline', latency_ms: 0, error_msg: String(err) })
     return false
+  } finally {
+    if (current()) listProbes.delete(m.id)
   }
 }
 
@@ -1471,7 +1058,7 @@ async function testCurrentPlatform() {
     }
   } finally {
     isTestingCurrentPlatform.value = false
-    if (selectedPlatformId.value === platformId) await selectPlatform(platformId)
+    batchTestSummary.value = `已检测 ${targets.length} 个：${onlineCount} 可用，${targets.length - onlineCount} 不可用`
   }
 }
 
@@ -1557,13 +1144,13 @@ async function executeImportRemoteModels() {
   importSuccessMsg.value = ''
 
   try {
+    // The remote model catalog does not describe local request profiles.
     const payload = selected.map(m => ({
       name: m.name,
       display_name: m.display_name,
       context_window: m.exists && !m.matched_spec_id ? undefined : m.context_window,
       max_tokens: m.exists && !m.matched_spec_id ? undefined : m.max_tokens,
       temperature: m.temperature,
-      provider_capabilities: '{}',
     }))
 
     const res = await invoke<{ added_count: number; updated_count: number; total_processed: number }>('import_remote_models', {

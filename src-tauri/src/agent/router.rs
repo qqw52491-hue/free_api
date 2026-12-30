@@ -10,7 +10,7 @@ pub struct ModelRoutingConfig {
     pub flash: String,
     pub vision: String,
     /// 旧版统一思考策略；保留用于反序列化及对缺失独立字段的兼容回退。
-    #[serde(default = "default_reasoning_effort")]
+    #[serde(default = "crate::llm::default_effort")]
     pub reasoning_effort: String,
     /// 三个模型角色的独立策略；空值时兼容回退到 reasoning_effort。
     #[serde(default)]
@@ -70,7 +70,7 @@ impl Default for ModelRoutingConfig {
             pro: String::new(),
             flash: String::new(),
             vision: String::new(),
-            reasoning_effort: "auto".to_string(),
+            reasoning_effort: crate::llm::default_effort(),
             pro_reasoning_effort: String::new(),
             flash_reasoning_effort: String::new(),
             vision_reasoning_effort: String::new(),
@@ -96,9 +96,6 @@ pub mod roles {
     pub const REVIEWER: &str = "reviewer";
     pub const SCOUT: &str = "scout";
     pub const WRITER: &str = "writer";
-}
-fn default_reasoning_effort() -> String {
-    "auto".to_string()
 }
 /// 从 model_id 启发式判断模型家族。跨家族异构审查的前提是能识别家族；
 /// 私有部署名无法识别时返回 "other"（按同家族保守处理，不做切换）。

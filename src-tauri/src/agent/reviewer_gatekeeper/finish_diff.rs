@@ -263,6 +263,11 @@ pub(crate) async fn evaluate_finish_diff<R: tauri::Runtime>(
     FinishReviewEvaluation { result, snapshot, independent: true }
 }
 
+enum ReviewerOverride<'a> {
+    Backup(&'a str),
+    Dot { model: &'a str, effort: &'a str },
+}
+
 pub(super) async fn evaluate_finish_diff_single<R: tauri::Runtime>(
     app: &AppHandle<R>,
     db: &DbState,
@@ -325,27 +330,62 @@ pub(super) async fn evaluate_finish_diff_single<R: tauri::Runtime>(
             None
         }
     };
-    if backup.is_none() && !excluded { return result; }
+    let primary_cancelled = result.verdict == "cancelled";
+    if backup.is_some() || excluded {
+        if *interrupt_rx.borrow() != interrupt_generation { return result; }
+        let label = backup.as_ref().map_or_else(
+            || "按本任务排除名单重新选型".to_string(),
+            |(_, name)| format!("备用 Reviewer（{name}）"),
+        );
+        let _ = app.emit_agent_log(session_id, format!("Reviewer（{}）未取得结论，继续终审（{label}）。", result.model_id));
+        let mut alternate = evaluate_finish_diff_once(
+            app, db, context, model_routing, step_id, workspace, baseline, run_started_at,
+            session_id, interrupt_rx, None, None, stage_carry_over, host_verification,
+            human_waivers, gate_notices, approved_target_files, triage, review_focus,
+            finish_summary, snapshot, mechanical_anomalies,
+            backup.as_ref().map(|(id, _)| ReviewerOverride::Backup(id)), log_suffix,
+            verification_lock.as_ref(), &mut selected_role,
+        ).await;
+        if alternate.is_service_failure() {
+            alternate.summary = format!(
+                "主 Reviewer（{}）：{}\n{label}：{}",
+                result.model_id, result.summary, alternate.summary,
+            );
+        }
+        result = alternate;
+    }
+
+    // A Dot-owned Work can replace a failed reviewer once, on this exact seat.
+    // Keep its role, tools and contract. Never replace a verdict, a human stop
+    // or the committee as a whole. A second service failure still goes to the user.
+    if primary_cancelled || result.verdict != "failed_open" || !result.blocking_issues.is_empty()
+        || *interrupt_rx.borrow() != interrupt_generation
+        || selected_role.as_ref().and_then(|card| card.locked_model()).is_some()
+        || (model_routing.stage_review_committee && verification_lock.is_none())
+    {
+        return result;
+    }
+    let Some((model, effort)) = crate::agent::child_reviewer::main_executor::parent_run()
+        .and_then(|run| crate::agent::dot::delegate::review_model(db, session_id, &run))
+    else {
+        return result;
+    };
     if *interrupt_rx.borrow() != interrupt_generation { return result; }
-    let label = backup.as_ref().map_or_else(
-        || "按本任务排除名单重新选型".to_string(),
-        |(_, name)| format!("备用 Reviewer（{name}）"),
-    );
-    let _ = app.emit_agent_log(session_id, format!("Reviewer（{}）未取得结论，继续终审（{label}）。", result.model_id));
-    let mut alternate = evaluate_finish_diff_once(
+    let _ = app.emit_agent_log(session_id, "终审未取得结论，Dot 将按原审查要求独立复核。");
+    let mut delegated = evaluate_finish_diff_once(
         app, db, context, model_routing, step_id, workspace, baseline, run_started_at,
         session_id, interrupt_rx, None, None, stage_carry_over, host_verification,
         human_waivers, gate_notices, approved_target_files, triage, review_focus,
-        finish_summary, snapshot, mechanical_anomalies, backup.as_ref().map(|(id, _)| id.as_str()), log_suffix,
+        finish_summary, snapshot, mechanical_anomalies,
+        Some(ReviewerOverride::Dot { model: &model, effort: &effort }), log_suffix,
         verification_lock.as_ref(), &mut selected_role,
     ).await;
-    if alternate.is_service_failure() {
-        alternate.summary = format!(
-            "主 Reviewer（{}）：{}\n{label}：{}",
-            result.model_id, result.summary, alternate.summary,
-        );
-    }
-    alternate
+    delegated.summary = if delegated.is_service_failure() {
+        format!("{}\n【Dot 独立复核】{}", result.summary, delegated.summary)
+    } else {
+        format!("【Dot 独立复核】{}", delegated.summary)
+    };
+    delegated
 }
 
 fn finish_review_uses_main_executor<R: tauri::Runtime>(app: &AppHandle<R>) -> bool {
@@ -573,12 +613,17 @@ async fn evaluate_finish_diff_once<R: tauri::Runtime>(
     finish_summary: Option<&str>,
     snapshot: &ReviewMaterialSnapshot,
     mechanical_anomalies: &[String],
-    model_override: Option<&str>,
+    reviewer_override: Option<ReviewerOverride<'_>>,
     log_suffix: &str,
     verification_lock: Option<&std::sync::Arc<tokio::sync::Mutex<()>>>,
     selected_role: &mut Option<crate::agent::tools::role_manager::RoleCard>,
 ) -> ReviewResult {
     let started_at = std::time::Instant::now();
+    let (model_override, dot_effort) = match reviewer_override {
+        None => (None, None),
+        Some(ReviewerOverride::Backup(id)) => (Some(id), None),
+        Some(ReviewerOverride::Dot { model, effort }) => (Some(model), Some(effort)),
+    };
 
     let mut review_material = snapshot.material.clone();
     let diff_hash = &snapshot.hash;
@@ -856,7 +901,10 @@ async fn evaluate_finish_diff_once<R: tauri::Runtime>(
         return ReviewResult::failed_open(NO_REVIEW_MODEL, "none", &review_fingerprint);
     };
     let reviewer_role = resolved_card.map(|c| c.name.clone());
-    let reviewer_label = resolved_card.map(|c| c.label.clone()).unwrap_or_else(|| "基础审查员".into());
+    let mut reviewer_label = resolved_card.map(|c| c.label.clone()).unwrap_or_else(|| "基础审查员".into());
+    if let Some(effort) = dot_effort {
+        reviewer_label = format!("Dot 独立复核 · {reviewer_label} · {effort}");
+    }
     let mut role_schema = resolved_card.and_then(|card| card.parse_custom_schema());
     if let Some(schema) = role_schema.as_mut() {
         crate::agent::child_reviewer::retire_consumer_schema(schema);
@@ -891,6 +939,8 @@ async fn evaluate_finish_diff_once<R: tauri::Runtime>(
             "phase": "reviewing",
             "description": if model_routing.stage_review_committee {
                 format!("🧐 多人终审 · {} 正在独立核验（实际结果以收口回执为准）", reviewer_label)
+            } else if dot_effort.is_some() {
+                "Dot 正在独立复核任务变更与成果。".to_string()
             } else { "🧐 专家评审员正在对任务变更与成果进行终审...".to_string() },
             "diff_hash": diff_hash
         }),
@@ -1037,6 +1087,7 @@ async fn evaluate_finish_diff_once<R: tauri::Runtime>(
             progress.phase("preparing", "终审 Agent 正在准备");
             let parent_prefix = inherited_candidate.filter(|prefix| {
                 role_execution.as_ref().is_none_or(|execution| execution.workspace.is_none() && execution.allowed_tools.is_none())
+                    && dot_effort.is_none_or(|effort| effort == prefix.effort)
                     && prefix.for_submission(context, &model_config)
             })
                 .map(|prefix| {
@@ -1076,6 +1127,7 @@ async fn evaluate_finish_diff_once<R: tauri::Runtime>(
                     &model_config,
                     &messages,
                     parent_prefix,
+                    dot_effort,
                     visual,
                     &review_fingerprint,
                     verify_obligations.clone(),
@@ -1107,7 +1159,11 @@ async fn evaluate_finish_diff_once<R: tauri::Runtime>(
                 }
                 Err(error) => {
                     progress.fail(error.kind, &error.message);
-                    ReviewResult::failed_open(&error.message, &model_id, &review_fingerprint)
+                    if error.kind == "cancelled" {
+                        ReviewResult::cancelled(&error.message, &model_id, &review_fingerprint)
+                    } else {
+                        ReviewResult::failed_open(&error.message, &model_id, &review_fingerprint)
+                    }
                 }
             };
         }
@@ -1123,7 +1179,7 @@ async fn evaluate_finish_diff_once<R: tauri::Runtime>(
     // 与 child reviewer 同一超时：取证环让上下文逐轮变大，35s 固定值实测
     // 会在收敛判决那一步超时（gemini-3.1-pro 终审末轮超时即此因）。
     let review_timeout_secs =
-        crate::agent::child_reviewer::child_timeout_secs(&model_config.model_name);
+        crate::agent::child_reviewer::child_timeout_secs();
     // 首输出/流静默超时：同一消息集按 2× 静默时限重试一次（幂等只读调用），
     // 调用总预算仍由传输层与活动守卫共同约束，持续输出不刷新总预算。实测 35s 时代超时率 41%（pro-high），
     // 无重试意味着近半数审查直接沦为橡皮图章。
@@ -1143,7 +1199,7 @@ async fn evaluate_finish_diff_once<R: tauri::Runtime>(
         progress.request(llm_call_index, tool_steps_used, forensic_budget);
         let mut observe_stream = |event: llm::StreamEvent<'_>| progress.observe(event);
         let stream_result = progress.wait(crate::agent::review_stream::stream_review(
-            &model_config.clone().for_session(session_id), &messages, "auto", interrupt_rx,
+            &model_config.clone().for_session(session_id), &messages, dot_effort.unwrap_or("auto"), interrupt_rx,
             Some(request_attempt_limit), cur_timeout_secs, &mut observe_stream,
         )).await;
         let output = match stream_result {
@@ -1223,11 +1279,13 @@ async fn evaluate_finish_diff_once<R: tauri::Runtime>(
         if is_tool_request {
             if forced_final {
                 progress.fail("format", "要求最终判决后仍返回取证请求，未获得有效审查结论");
-                return ReviewResult::failed_open(
+                let mut failed = ReviewResult::failed_open(
                     "Reviewer 强制收敛后仍请求取证工具，未获得有效审查结论",
                     &model_id,
                     &review_fingerprint,
                 );
+                enforce_failed_rechecks(&mut failed, &rechecked_obligations);
+                return failed;
             }
             let req = as_value.unwrap();
             let tool_name = req.get("tool").and_then(|t| t.as_str()).unwrap_or("").to_string();
@@ -1391,7 +1449,9 @@ async fn evaluate_finish_diff_once<R: tauri::Runtime>(
                 }
                 progress.fail("format", "模型输出格式纠正仍失败，未获得有效审查结论");
                 let reason = format!("Reviewer 判决格式错误：{error}；已连续纠正 {format_retries} 次，未获得有效审查结论");
-                return ReviewResult::failed_open(&reason, &model_id, &review_fingerprint);
+                let mut failed = ReviewResult::failed_open(&reason, &model_id, &review_fingerprint);
+                enforce_failed_rechecks(&mut failed, &rechecked_obligations);
+                return failed;
             }
         }
     }
@@ -1577,7 +1637,7 @@ mod finish_review_regression_tests {
             app.handle(), &mock.db, &context, &ModelRoutingConfig::default(), 1,
             &workspace, &baseline, start, &sid, &mut rx,
             None, None, &[], None, None, &[], None, None, None,
-            Some("回查早期子任务"), &snapshot, &[], Some("mock"), "finish-review", None, &mut None,
+            Some("回查早期子任务"), &snapshot, &[], Some(ReviewerOverride::Backup("mock")), "finish-review", None, &mut None,
         )).await;
         assert!(result.is_passed(), "{result:?}");
         let requests = mock.requests.lock().unwrap();
@@ -1618,7 +1678,7 @@ mod finish_review_regression_tests {
             app.handle(), &mock.db, &context, &ModelRoutingConfig::default(), 1,
             &workspace, &baseline, start, &sid, &mut rx,
             None, None, &[], None, None, &[], None, None, None,
-            Some("核对附加工程文件"), &snapshot, &[], Some("mock"), "finish-review", None, &mut None,
+            Some("核对附加工程文件"), &snapshot, &[], Some(ReviewerOverride::Backup("mock")), "finish-review", None, &mut None,
         ).await;
         assert!(result.is_passed(), "{result:?}");
         let requests = mock.requests.lock().unwrap();
@@ -1705,7 +1765,7 @@ mod finish_review_regression_tests {
                 Some("preview"),
                 &snapshot,
                 &[],
-                Some("mock"),
+                Some(ReviewerOverride::Backup("mock")),
                 "finish-review",
                 None,
                 &mut None,
@@ -1895,7 +1955,7 @@ mod finish_review_regression_tests {
             Some(summary),
             &snapshot,
             &sniff_task_file_anomalies(&selected.paths),
-            Some("mock"),
+            Some(ReviewerOverride::Backup("mock")),
             "finish-review",
             None,
             &mut None,

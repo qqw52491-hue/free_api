@@ -65,6 +65,32 @@ pub(super) async fn dispatch_ask_human(
             .and_then(|v| v.as_str())
             .unwrap_or("AI 请求人类协助与指示")
             .to_string();
+        // A Dot recommendation is a regular tool result. It must never enter
+        // the channel that records human replies, waivers or command approvals.
+        let ordinary = crate::agent::dot::delegate::Question::ordinary(
+            ctx.checkpoint, &params, &ask_kind, &ask_msg,
+        );
+        if let Some(question) = &ordinary {
+            let mut interrupt = ctx.interrupt_rx.clone();
+            let answer = tokio::select! {
+                biased;
+                // Non-Dot tasks return synchronously without polling the interrupt receiver.
+                answer = Box::pin(question.consult(ctx.state.inner(), ctx.final_session_id,
+                    ctx.parent_run_id, ctx.context.effective_goal())) => answer,
+                _ = interrupt.changed() => {
+                    return Ok(ArmOutcome::Early(DispatchResult {
+                        view: None, success: true, stderr: String::new(),
+                        stdout: take_pending_interrupt(ctx.rx)
+                            .unwrap_or_else(|| "执行中断，已停止等待 Dot 判断。".into()),
+                        route: RUN_INTERRUPTED_ROUTE.into(),
+                    }));
+                }
+            };
+            if let Some(answer) = answer {
+                ctx.app.emit_agent_log(ctx.final_session_id, "Dot 已代为回答当前工作中的普通问题。").ok();
+                return Ok(ArmOutcome::Done(answer));
+            }
+        }
         // 人工特赦带上「当时问了什么」：只记「确认执行」这类回复，审查员看不出批准的是什么。
         let mut waiver_question: String = form_val
             .and_then(|f| f.get("description"))
@@ -198,7 +224,15 @@ pub(super) async fn dispatch_ask_human(
                 question: ask_msg.clone(),
             },
         )?;
-        let wait = crate::agent::control::HumanWait::open(ctx.final_session_id, ctx.parent_run_id);
+        let credential = [&params, &params["form"], &params["command"]].iter().any(|p| {
+            p["kind"].as_str().is_some_and(crate::agent::checkpoint::is_credential_inquiry_kind)
+        });
+        let notice = if credential {
+            "请在原任务里补充所需的凭据。"
+        } else { &ask_msg };
+        let wait = crate::agent::control::HumanWait::for_question(
+            ctx.state.inner(), ctx.final_session_id, ctx.parent_run_id, notice, ordinary.as_ref(),
+        );
         // 通知前端进入暂停状态
         ctx.app.emit_agent_log(
             &ctx.final_session_id,

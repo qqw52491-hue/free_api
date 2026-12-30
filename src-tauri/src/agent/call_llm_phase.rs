@@ -430,7 +430,7 @@ pub async fn run_call_llm_and_run_tool_phases(
         // 返回错误，让主循环以失败步继续心跳而非永久冻结。
         let routed = crate::llm::ModelConfig::from_db(&state, &routing.model_id).ok();
         let llm_watchdog_secs = {
-            let base = 120u64.max(routed.as_ref().map_or(120, |c| c.timeout_secs));
+            let base = 120u64.max(routed.as_ref().map_or(120, |c| c.http_timeout_secs()));
             base.saturating_mul(transient_llm_request_retries as u64 + 1)
                 .saturating_add(180)
         };
@@ -511,9 +511,8 @@ pub async fn run_call_llm_and_run_tool_phases(
                 return Ok(interrupted_outcome(last_thinking_duration_ms, &last_thinking_text));
             }
             Err(e) => {
-                // 指令补正已在 call_llm 内消耗完；保留类型传给主循环，
-                // 本层及整阶段重试都不能重新开启同一生成预算。
-                if e.instruction_recovery_exhausted() {
+                // 保留补正耗尽或上游明确拒绝的原始原因，避免外层重新发起相同请求。
+                if e.stops_planning_retries() {
                     crate::agent::advance_run_state(
                         &app,
                         final_session_id,

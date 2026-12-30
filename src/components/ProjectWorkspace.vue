@@ -187,7 +187,7 @@
                     <div class="popover-body">
                       <!-- Tab 1: 模型分工 (前三个推理、执行、视觉合并展示) -->
                       <div v-if="activeRoutingTab === 'models'" class="tab-pane-content models-unified-pane">
-                        <p class="model-choice-note">规划和执行都需要选择，可使用同一个已配置模型，无需名称中带 Pro 或 Flash。</p>
+                        <p class="model-choice-note">规划和执行可以使用同一模型。可选档位由各模型的请求 JSON 决定。</p>
                         <!-- 1. 推理规划模型 (Pro) -->
                         <div class="route-item pro-tier">
                           <div class="route-item-head">
@@ -195,23 +195,9 @@
                               <span class="route-badge pro">🧠 规划模型（必选）</span>
                               <small>负责制定方案与复杂推理</small>
                             </div>
-                            <!-- 🎯 Codex / Claude 风格档位切换器 -->
-                            <div class="effort-segmented-wrap" title="思考档位切换">
-                              <span class="effort-label">思考:</span>
-                              <div class="effort-slider-group">
-                                <button
-                                  v-for="eff in reasoningEffortOptions"
-                                  :key="eff.value"
-                                  type="button"
-                                  class="effort-step-btn"
-                                  :class="{ active: (modelRouting.pro_reasoning_effort || 'auto') === eff.value }"
-                                  :title="eff.tooltip"
-                                  @click="setReasoningEffort('pro', eff.value)"
-                                >
-                                  {{ eff.label }}
-                                </button>
-                              </div>
-                            </div>
+                            <ModelEffortPicker :models="allModels" :model-id="modelRouting.pro"
+                              :model-value="modelRouting.pro_reasoning_effort"
+                              @update:model-value="setReasoningEffort('pro', $event)" />
                           </div>
                           <div class="route-controls">
                             <ModelSelectDropdown
@@ -234,23 +220,9 @@
                               <span class="route-badge flash">⚡ 执行模型（必选）</span>
                               <small>高频工具调用与快速改码</small>
                             </div>
-                            <!-- 🎯 Codex / Claude 风格档位切换器 -->
-                            <div class="effort-segmented-wrap" title="思考档位切换">
-                              <span class="effort-label">思考:</span>
-                              <div class="effort-slider-group">
-                                <button
-                                  v-for="eff in reasoningEffortOptions"
-                                  :key="eff.value"
-                                  type="button"
-                                  class="effort-step-btn"
-                                  :class="{ active: (modelRouting.flash_reasoning_effort || 'auto') === eff.value }"
-                                  :title="eff.tooltip"
-                                  @click="setReasoningEffort('flash', eff.value)"
-                                >
-                                  {{ eff.label }}
-                                </button>
-                              </div>
-                            </div>
+                            <ModelEffortPicker :models="allModels" :model-id="modelRouting.flash"
+                              :model-value="modelRouting.flash_reasoning_effort"
+                              @update:model-value="setReasoningEffort('flash', $event)" />
                           </div>
                           <div class="route-controls">
                             <ModelSelectDropdown
@@ -273,23 +245,9 @@
                               <span class="route-badge vision">👁️ 多模态视觉模型 (Vision)</span>
                               <small>截图分析与图表识别</small>
                             </div>
-                            <!-- 🎯 Codex / Claude 风格档位切换器 -->
-                            <div class="effort-segmented-wrap" title="思考档位切换">
-                              <span class="effort-label">思考:</span>
-                              <div class="effort-slider-group">
-                                <button
-                                  v-for="eff in reasoningEffortOptions"
-                                  :key="eff.value"
-                                  type="button"
-                                  class="effort-step-btn"
-                                  :class="{ active: (modelRouting.vision_reasoning_effort || 'auto') === eff.value }"
-                                  :title="eff.tooltip"
-                                  @click="setReasoningEffort('vision', eff.value)"
-                                >
-                                  {{ eff.label }}
-                                </button>
-                              </div>
-                            </div>
+                            <ModelEffortPicker :models="allModels" :model-id="modelRouting.vision"
+                              :model-value="modelRouting.vision_reasoning_effort"
+                              @update:model-value="setReasoningEffort('vision', $event)" />
                           </div>
                           <div class="route-controls">
                             <ModelSelectDropdown
@@ -576,9 +534,10 @@
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
-import { useModelRoutingPreferences } from "../composables/useModelRoutingPreferences";
+import { useModelRoutingPreferences, reconcileModelTiers } from "../composables/useModelRoutingPreferences";
 import ProjectDirectoryAccess from "./ProjectDirectoryAccess.vue";
 import ProjectExternalAgent from "./ProjectExternalAgent.vue";
+import ModelEffortPicker from "./common/ModelEffortPicker.vue";
 import ModelSelectDropdown from "./common/ModelSelectDropdown.vue";
 import RichContentRenderer from "./charts/RichContentRenderer.vue";
 import {
@@ -726,14 +685,6 @@ function toggleModelMenu() {
 type RoleKey = "planner" | "executor" | "reviewer" | "scout" | "writer";
 const activeRoutingTab = ref<"models" | "roles">("models");
 
-const reasoningEffortOptions: Array<{ value: ReasoningEffort; label: string; tooltip: string }> = [
-  { value: "auto", label: "自", tooltip: "自动思考预算 (Auto)" },
-  { value: "off", label: "关", tooltip: "关闭思考 (off)" },
-  { value: "low", label: "低", tooltip: "低度思考 (low)" },
-  { value: "medium", label: "中", tooltip: "中度思考 (medium)" },
-  { value: "high", label: "高", tooltip: "深度思考 (high)" },
-];
-
 const roleMappingItems: Array<{ key: RoleKey; label: string; desc: string }> = [
   { key: "planner", label: "🧭 规划 L1", desc: "首步全局规划与任务拆解" },
   { key: "executor", label: "⚙️ 执行 L2", desc: "常规工具步骤" },
@@ -753,7 +704,7 @@ const modelRouting = useModelRoutingPreferences();
 const routingMode = computed(() => modelRouting.value.routing_mode);
 
 function updateRouteValue(route: "pro" | "flash" | "vision", modelId: string) {
-  modelRouting.value[route] = modelId;
+  modelRouting.value = reconcileModelTiers({ ...modelRouting.value, [route]: modelId }, props.allModels);
 }
 
 function setRoutingMode(mode: "rules" | "scored") {
@@ -785,11 +736,8 @@ function getRoleTagLabel(key: RoleKey): string {
 }
 
 function syncAllToPro() {
-  modelRouting.value = {
-    ...modelRouting.value,
-    flash: modelRouting.value.pro,
-    vision: modelRouting.value.pro,
-  };
+  const { pro } = modelRouting.value;
+  modelRouting.value = reconcileModelTiers({ ...modelRouting.value, flash: pro, vision: pro }, props.allModels);
 }
 
 const currentProModelName = computed(() => {
@@ -1591,6 +1539,7 @@ defineExpose({
 }
 
 .route-item-head {
+  flex-wrap: wrap;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -1612,56 +1561,6 @@ defineExpose({
 .head-left small {
   font-size: 10.5px;
   color: var(--theme-text-muted, #71717a);
-}
-
-.effort-segmented-wrap {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-}
-
-.effort-label {
-  font-size: 10.5px;
-  color: var(--theme-text-muted, #71717a);
-  font-weight: 550;
-}
-
-.effort-slider-group {
-  display: inline-flex;
-  background: var(--theme-inset-bg, rgba(0, 0, 0, 0.4));
-  border: 1px solid rgba(var(--theme-foreground-rgb), 0.08);
-  border-radius: 5px;
-  padding: 1px;
-  gap: 1px;
-}
-
-.effort-step-btn {
-  display: inline-flex !important;
-  align-items: center !important;
-  justify-content: center !important;
-  min-width: 22px !important;
-  height: 20px !important;
-  line-height: 1 !important;
-  padding: 0 3px !important;
-  border-radius: 4px !important;
-  border: 0 !important;
-  background: transparent !important;
-  color: var(--theme-text-secondary, #a1a1aa) !important;
-  font-size: 10.5px !important;
-  font-weight: 600 !important;
-  cursor: pointer;
-  transition: all 0.12s ease;
-}
-
-.effort-step-btn:hover:not(:disabled) {
-  color: var(--theme-text-primary, #ffffff) !important;
-}
-
-.effort-step-btn.active {
-  background: rgba(var(--highlight-rgb, 99, 102, 241), 0.35) !important;
-  border: 1px solid rgba(var(--highlight-rgb, 99, 102, 241), 0.5) !important;
-  color: var(--theme-text-primary, #ffffff) !important;
-  box-shadow: var(--theme-shadow, 0 1px 3px rgba(0, 0, 0, 0.35));
 }
 
 .route-controls {

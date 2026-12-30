@@ -143,8 +143,12 @@ fn delivery(
     session: &str,
     run: &str,
     offset: u32,
-    limit: usize,
+    limit: Option<usize>,
 ) -> Result<(String, usize, Option<String>), String> {
+    // Pages read a lookahead character. A Dot result is a complete Markdown
+    // document and can only be paged between messages, never inside a table.
+    // Bundled SQLite reads substr lengths as signed 32-bit values.
+    let length = limit.map_or(i32::MAX as usize, |n| n + 1);
     conn.query_row(
             "SELECT substr(t.goal,1,360),(SELECT count(*) FROM agent_run_steps WHERE run_id=t.id),
                 substr(CASE WHEN t.status='succeeded' THEN coalesce(
@@ -154,13 +158,41 @@ fn delivery(
                 WHEN t.status IN ('cancelled','failed') AND json_valid(t.completion_json) THEN coalesce(
                     json_extract(t.completion_json,'$.reason'),json_extract(t.completion_json,'$.summary')) END,?3,?4)
              FROM agent_run_traces t WHERE t.id=?1 AND t.session_id=?2",
-            params![run,session,i64::from(offset)+1,limit+1],
+            params![run,session,i64::from(offset)+1,length],
             |r|Ok((r.get::<_,String>(0)?,r.get::<_,usize>(1)?,r.get::<_,Option<String>>(2)?))
         ).map_err(|e|e.to_string())
 }
 
-/// Reuse the same authoritative attempt and saved-question projection as
-/// work.status. A wake only reads a bounded excerpt, never raw execution logs.
+/// Old Dot cards may refer to an earlier run after a resume. Match that
+/// precise task and attempt, never the current attempt by title or Work ID.
+pub(super) fn prior_dot_item(conn: &Connection, link: &Value) -> Option<super::wake::Item> {
+    let id = link["work_id"].as_str()?;
+    let run = link["run_id"].as_str()?;
+    let (session, title, status): (String, String, String) = conn
+        .query_row(
+            "SELECT w.session_id,s.title,t.status FROM agent_works w
+         JOIN chat_sessions s ON s.id=w.session_id
+         JOIN agent_run_traces t ON t.session_id=w.session_id AND t.history_task_id=w.id
+         WHERE w.owner_session_id=?1 AND w.id=?2 AND t.id=?3
+             AND t.status IN ('succeeded','cancelled','failed')",
+            params![crate::agent::dot::SESSION, id, run],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .ok()?;
+    let (goal, _, text) = delivery(conn, &session, run, 0, None).ok()?;
+    Some(super::wake::Item {
+        id: id.to_owned(),
+        run: run.to_owned(),
+        title,
+        goal,
+        status,
+        model: None,
+        body: text.unwrap_or_default(),
+    })
+}
+
+/// Ordinary owners get bounded excerpts. Only Dot renders completed replies
+/// directly, without sending them through the report model.
 pub(super) fn reports(conn: &Connection, owner: &str) -> Result<Vec<super::wake::Item>, String> {
     let mut stmt = conn
         .prepare(&format!(
@@ -173,12 +205,21 @@ pub(super) fn reports(conn: &Connection, owner: &str) -> Result<Vec<super::wake:
         .query_map([owner], summary)
         .map_err(|e| e.to_string())?;
     let mut items = Vec::new();
+    let mut bytes = 0;
     for row in rows {
         let item = row.map_err(|e| e.to_string())?;
         if item.saved_wait {
             continue;
         }
-        let (goal, _, text) = delivery(conn, &item.session_id, &item.run_id, 0, 1200)?;
+        let full = owner == crate::agent::dot::SESSION && item.status == "succeeded";
+        let (goal, _, text) = delivery(
+            conn,
+            &item.session_id,
+            &item.run_id,
+            0,
+            (!full).then_some(1200),
+        )?;
+        bytes += text.as_ref().map_or(0, String::len);
         let model = conn
             .query_row(
                 "SELECT CASE WHEN json_valid(settings_json) THEN
@@ -196,7 +237,7 @@ pub(super) fn reports(conn: &Connection, owner: &str) -> Result<Vec<super::wake:
             model,
             body: text.unwrap_or_default(),
         });
-        if items.len() == 6 {
+        if items.len() == 6 || bytes >= 256 * 1024 {
             break;
         }
     }
@@ -218,7 +259,8 @@ pub(super) fn status(db: &DbState, owner: &str, id: &str, offset: u32) -> Result
             .map_err(|e| e.to_string())?
             .ok_or("当前对话找不到该 Work，请先用 work.list。")?;
         let mut value = json!(item);
-        let (goal, count, body) = delivery(&tx, &item.session_id, &item.run_id, offset, PAGE)?;
+        let (goal, count, body) =
+            delivery(&tx, &item.session_id, &item.run_id, offset, Some(PAGE))?;
         value["goal_preview"] = json!(goal);
         value["step_count"] = json!(count);
         if let Some(text) = body.filter(|_| !item.saved_wait) {

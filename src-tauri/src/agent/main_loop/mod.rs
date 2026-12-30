@@ -1422,7 +1422,9 @@ pub(crate) async fn run_agent_main_loop_in_workspace_inner(
                     question: reason.clone(),
                 },
             )?;
-            let wait = crate::agent::control::HumanWait::open(&final_session_id, &run_id);
+            let wait = crate::agent::control::HumanWait::for_question(
+                state.inner(), &final_session_id, &run_id, "恢复任务前需要你核对上次执行。", None,
+            );
             app.emit_agent_progress(
                 &final_session_id,
                 json!({

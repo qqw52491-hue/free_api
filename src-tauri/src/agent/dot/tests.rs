@@ -89,7 +89,12 @@ fn identical_text_has_distinct_ids_and_only_a_compatible_prefix_joins() {
     let inbox = Inbox::default();
     let mut other = chat("独立后台");
     other.action = Action::Work { project_id: None };
-    let mut changed = chat("换配置");
+    assert_eq!(first.effort, "auto");
+    let mut changed = chat("换档位");
+    changed.effort = "自定义".into();
+    assert!(!changed.joins(&first));
+    assert_eq!(changed.settings().routing.reasoning_effort, "auto");
+    changed = chat("换配置");
     changed.routing.stages.final_review = Some(false);
     assert!(!changed.joins(&first));
     changed = chat("换模型");
@@ -157,4 +162,68 @@ async fn thread_is_hidden_from_tabs_pages_by_insertion_and_keeps_exact_namesakes
         "改目标"
     )
     .is_err());
+}
+
+#[test]
+fn legacy_work_excerpt_only_expands_the_linked_attempt_without_rewriting_history() {
+    let fixture = TestDb::new();
+    let db = &fixture.db;
+    store::accept(db, &chat("旧消息")).unwrap();
+    let title = "Work · 表格  ·  已完成\n\n";
+    let prefix = "中".repeat(520);
+    let original = format!("{title}{prefix}…（节选）");
+    let document = format!(
+        "{prefix}{}\n\n| 项目 |\n|---|\n| 表尾 |",
+        "字".repeat(180_000)
+    );
+    {
+        let conn = db.writer().unwrap();
+        conn.execute_batch(
+            "INSERT INTO chat_sessions(id,title,model_id,created_at,updated_at)
+                VALUES('work-session','Work · 表格','mock','now','now');
+             INSERT INTO agent_works(id,session_id,owner_session_id,family_id,run_id,settings_json,created_at)
+                VALUES('task','work-session','dot-home','family','new','{}','now');
+             INSERT INTO agent_run_traces(id,session_id,goal,status,steps_json,started_at,updated_at,history_task_id)
+                VALUES('old','work-session','goal','succeeded','[]','now','now','task'),
+                      ('new','work-session','goal','succeeded','[]','now','now','task');"
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO chat_messages(id,session_id,role,content,created_at,run_id) VALUES
+                ('previous','work-session','assistant',?1,'now','old'),
+                ('later','work-session','assistant',?2,'now','new'),
+                ('work-report-fallback','dot-home','assistant',?3,'now',NULL)",
+            rusqlite::params![document, format!("{prefix}错误的后续交付"), original],
+        )
+        .unwrap();
+        link(
+            &conn,
+            "work-report-fallback",
+            &[json!({"work_id":"task","run_id":"old"})],
+        )
+        .unwrap();
+    }
+    let page = store::snapshot(db, None, false, vec![]).unwrap();
+    assert_eq!(page["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(page["messages"][0]["content"], format!("{title}{document}"));
+    let older = store::snapshot(db, page["next_before_id"].as_str(), false, vec![]).unwrap();
+    assert_eq!(older["messages"][0]["content"], "旧消息");
+    {
+        let conn = db.writer().unwrap();
+        assert_eq!(
+            conn.query_row(
+                "SELECT content FROM chat_messages WHERE id='work-report-fallback'",
+                [],
+                |r| r.get::<_, String>(0)
+            )
+            .unwrap(),
+            original
+        );
+        conn.execute(
+            "UPDATE agent_run_traces SET history_task_id='different' WHERE id='old'",
+            [],
+        )
+        .unwrap();
+    }
+    let restored = store::snapshot(db, None, false, vec![]).unwrap();
+    assert_eq!(restored["messages"][1]["content"], original);
 }

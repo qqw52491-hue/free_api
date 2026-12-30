@@ -201,33 +201,45 @@ pub(super) fn snapshot(
         ORDER BY m.rowid DESC LIMIT 61",
         )
         .map_err(err)?;
-    let mut rows = stmt
-        .query_map(params![SESSION, bound], |row| {
-            let links: Vec<Value> = row
-                .get::<_, Option<String>>(4)?
-                .and_then(|s| serde_json::from_str(&s).ok())
-                .unwrap_or_default();
-            refs.extend(
-                links
-                    .iter()
-                    .filter_map(|v| v["work_id"].as_str().map(str::to_owned)),
-            );
-            let role: String = row.get(1)?;
-            let id: String = row.get(0)?;
-            let content = stored_text(&id, &role, row.get(6)?, row.get(2)?)
-                .unwrap_or_else(|| "这条历史回复没有正文。".into());
-            let state: Option<String> = row.get(5)?;
-            let interrupted = role == "user"
-                && (state.as_deref() == Some("cancelled")
-                    || (!busy && matches!(state.as_deref(), None | Some("running" | "queued"))));
-            Ok(json!({"id":id,"role":role,"content":content,
-            "created_at":row.get::<_,String>(3)?,"links":links,"interrupted":interrupted}))
-        })
-        .map_err(err)?
-        .collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(err)?;
-    let more = rows.len() > 60;
-    rows.truncate(60);
+    let mut messages = stmt.query(params![SESSION, bound]).map_err(err)?;
+    let mut rows = Vec::new();
+    let mut bytes = 0;
+    let mut more = false;
+    while let Some(row) = messages.next().map_err(err)? {
+        // Complete Work documents may be large. Finish the current bubble
+        // and start a new page rather than splitting a table or code block.
+        if rows.len() == 60 || bytes >= 512 * 1024 {
+            more = true;
+            break;
+        }
+        let links: Vec<Value> = row
+            .get::<_, Option<String>>(4)
+            .map_err(err)?
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        refs.extend(
+            links
+                .iter()
+                .filter_map(|v| v["work_id"].as_str().map(str::to_owned)),
+        );
+        let role: String = row.get(1).map_err(err)?;
+        let id: String = row.get(0).map_err(err)?;
+        let has_model = row.get(6).map_err(err)?;
+        let mut content = stored_text(&id, &role, has_model, row.get(2).map_err(err)?)
+            .unwrap_or_else(|| "这条历史回复没有正文。".into());
+        if !has_model && role == "assistant" && id.starts_with("work-report-") {
+            if let Some(full) = work::wake::restore_dot_excerpt(&tx, &links, &content) {
+                content = full;
+            }
+        }
+        bytes += content.len();
+        let state: Option<String> = row.get(5).map_err(err)?;
+        let interrupted = role == "user"
+            && (state.as_deref() == Some("cancelled")
+                || (!busy && matches!(state.as_deref(), None | Some("running" | "queued"))));
+        rows.push(json!({"id":id,"role":role,"content":content,
+            "created_at":row.get::<_,String>(3).map_err(err)?,"links":links,"interrupted":interrupted}));
+    }
     rows.reverse();
     let next = more.then(|| rows[0]["id"].clone());
     let works = work::dot_works(&tx, &refs)?;

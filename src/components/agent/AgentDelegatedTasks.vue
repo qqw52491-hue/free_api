@@ -120,13 +120,18 @@
             <div v-if="fullFor(task)?.summary || task.summary" class="task-summary-box">{{ fullFor(task)?.summary || task.summary }}</div>
 
             <AgentHumanInterventionCard
-              v-if="task.human_request && !task.external_agent"
+              v-if="task.human_request?.wait_id && !task.external_agent"
+              :key="task.human_request.wait_id"
+              :wait-key="task.human_request.wait_id"
               :human-form="form(task)"
               :pause-reason="task.human_request.message"
               :is-sending="busy[task.child_run_id]"
-              @submit="answer(task, $event)"
+              @submit="(message, waitId) => perform(task, 'answer', message, waitId)"
               @cancel="cancel(task)"
             />
+            <p v-else-if="task.human_request && !task.external_agent" class="error-notice" role="alert">
+              缺少问题编号，暂时无法回答。<button type="button" class="link-btn" @click="refresh">刷新</button>
+            </p>
 
             <form v-if="!task.execution_ended" class="subagent-msg-form" @submit.prevent="send(task)">
               <template v-if="!task.external_agent">
@@ -154,7 +159,7 @@ import { invoke } from '@tauri-apps/api/core';
 import AgentHumanInterventionCard from './AgentHumanInterventionCard.vue';
 import { normalizeHumanForm } from '../../composables/useAgentSession';
 import {
-  createSerialRefresher, detectAutoOpen, fullCacheIsFresh, isSettled, mergeSnapshot,
+  childWaitKey, createSerialRefresher, detectAutoOpen, fullCacheIsFresh, isSettled, mergeSnapshot,
   type ChildTaskListSnapshot, type ChildTaskSnapshot, type FullDetailCache,
 } from './delegatedTaskState';
 type StepTrace = { seq: number; tool: string; target?: string | null; description?: string | null; status?: string };
@@ -188,7 +193,6 @@ type Task = ChildTaskSnapshot & {
   duration_ms?: number;
   queued_messages?: number;
   runtime_attached?: boolean;
-  human_request?: { message?: string; form?: unknown };
 };
 type Receipt = { message_id: string; delivery: string };
 
@@ -387,7 +391,7 @@ async function doRefresh() {
     const previous = new Map(tasks.value.map((t) => [t.child_run_id, t]));
     const merged = result.tasks.map((t) => mergeSnapshot(previous.get(t.child_run_id), t));
     for (const task of merged) {
-      if (task.human_request && !seenWaitingIds.has(task.child_run_id)) delete expandedMap.value[task.child_run_id];
+      if (task.human_request && !seenWaitingIds.has(childWaitKey(task))) delete expandedMap.value[task.child_run_id];
     }
     // 仅新任务启动或新出现人工请求才自动展开；持续存在的等待项不会重置手动收起。
     if (detectAutoOpen(seenActiveIds, seenWaitingIds, merged)) userDockOpen.value = null;
@@ -416,11 +420,19 @@ async function doRefresh() {
 const refresher = createSerialRefresher(doRefresh);
 function refresh() { return refresher.request(); }
 
-async function perform(t: Task, action: string, message?: string) {
+async function perform(t: Task, action: string, message?: string, waitId?: string | null) {
+  if (busy.value[t.child_run_id]) return;
+  if (action === 'answer' && (!waitId || !tasks.value.some(current =>
+    current.child_run_id === t.child_run_id && current.human_request?.wait_id === waitId))) {
+    errors.value[t.child_run_id] = '此问题已处理或已更换，回答未提交。';
+    return;
+  }
   busy.value[t.child_run_id] = true;
   errors.value[t.child_run_id] = '';
   try {
-    const result = await call<Receipt>(action, { child_run_id: t.child_run_id, message });
+    const result = await call<Receipt>(action, {
+      child_run_id: t.child_run_id, message, ...(action === 'answer' && { wait_id: waitId }),
+    });
     if (action === 'send') {
       receipts.value[t.child_run_id] = result;
       drafts.value[t.child_run_id] = '';
@@ -434,7 +446,6 @@ async function perform(t: Task, action: string, message?: string) {
 }
 
 function send(t: Task) { return perform(t, 'send', drafts.value[t.child_run_id]); }
-function answer(t: Task, message: string) { return perform(t, 'answer', message); }
 function cancel(t: Task) { return perform(t, 'cancel'); }
 
 function onProgressEvent(e: Event) {

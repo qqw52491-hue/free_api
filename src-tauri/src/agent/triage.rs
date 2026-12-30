@@ -560,8 +560,9 @@ pub(crate) async fn run_triage<R: tauri::Runtime>(
         &mut ignore_stream,
     );
 
+    let timeout_secs = model_config.request_timeout_or(TRIAGE_TIMEOUT_SECS);
     let stream_result =
-        match tokio::time::timeout(Duration::from_secs(TRIAGE_TIMEOUT_SECS), call).await {
+        match tokio::time::timeout(Duration::from_secs(timeout_secs), call).await {
             Ok(res) => res,
             Err(_) => {
                 crate::agent::utils::llm_client::log_auxiliary_llm_exchange(
@@ -574,7 +575,7 @@ pub(crate) async fn run_triage<R: tauri::Runtime>(
                     "request_error",
                     Some("timeout"),
                 );
-                let mut v = TriageVerdict::fallback("分流模型调用超时(>45s)");
+                let mut v = TriageVerdict::fallback(&format!("分流模型调用超时(>{timeout_secs}s)"));
                 v.model_id = model_id;
                 return v;
             }

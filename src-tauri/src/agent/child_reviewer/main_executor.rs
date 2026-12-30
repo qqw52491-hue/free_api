@@ -100,6 +100,16 @@ pub(crate) fn load(db: &DbState, id: &str) -> Result<Option<ReviewProgram>, Stri
         .transpose()
 }
 
+fn enforce_recorded_rechecks(
+    snapshot: &Snapshot,
+    result: &mut crate::agent::reviewer_gatekeeper::ReviewResult,
+) -> Result<(), String> {
+    let rechecks = serde_json::from_value(snapshot.state.get("rechecks").cloned().unwrap_or(json!({})))
+        .map_err(|e| e.to_string())?;
+    crate::agent::reviewer_gatekeeper::enforce_failed_rechecks(result, &rechecks);
+    Ok(())
+}
+
 pub(crate) fn validate(
     db: &DbState,
     id: &str,
@@ -116,12 +126,7 @@ pub(crate) fn validate(
             program.role.as_ref().and_then(Value::as_str).zip(program.schema.as_ref()),
         )?;
         let snapshot = Snapshot::load(db, id, "reviewer")?.ok_or("审查执行记录缺失")?;
-        let rechecks: std::collections::BTreeMap<
-            String,
-            crate::agent::host_verify::ObligationVerifyResult,
-        > = serde_json::from_value(snapshot.state.get("rechecks").cloned().unwrap_or(json!({})))
-            .map_err(|e| e.to_string())?;
-        crate::agent::reviewer_gatekeeper::enforce_failed_rechecks(&mut result, &rechecks);
+        enforce_recorded_rechecks(&snapshot, &mut result)?;
         if snapshot.state["verification_pending"] == true {
             let note =
                 "此前宿主复验已发起但结果未确认；本轮未自动重放该命令，不能把它当作已通过的验证。";
@@ -665,6 +670,24 @@ impl From<String> for FinalReviewError {
     fn from(message: String) -> Self { Self { message, kind: "unknown" } }
 }
 
+// A failed model request cannot undo a failed host verification from this
+// very attempt. Only a recorded failure can preempt failover.
+fn final_review_failure(
+    db: &DbState,
+    id: &str,
+    model: &str,
+    fingerprint: &str,
+    error: FinalReviewError,
+) -> Result<crate::agent::reviewer_gatekeeper::ReviewResult, FinalReviewError> {
+    if error.kind == "cancelled" { return Err(error); }
+    let Some(snapshot) = Snapshot::load(db, id, "reviewer")? else { return Err(error); };
+    let mut result = crate::agent::reviewer_gatekeeper::ReviewResult::failed_open(
+        &error.message, model, fingerprint,
+    );
+    enforce_recorded_rechecks(&snapshot, &mut result)?;
+    if result.is_service_failure() { Err(error) } else { Ok(result) }
+}
+
 // Only a result from an interrupted earlier run of this exact task can be
 // recovered. Compare the complete review input as well as the host fingerprint:
 // a changed role, evidence window, prompt, workspace or obligation needs a new review.
@@ -725,6 +748,7 @@ pub(crate) async fn run_final(
     config: &ModelConfig,
     messages: &[Value],
     parent_prefix: Option<crate::agent::task_context::ParentRequestPrefix>,
+    dot_effort: Option<&str>,
     visual: Option<crate::agent::review_visual::Delivery>,
     fingerprint: &str,
     obligations: Vec<crate::agent::review_contract::ReviewObligation>,
@@ -746,7 +770,8 @@ pub(crate) async fn run_final(
             }).count()
         })
     });
-    let effort = parent_prefix.as_ref().map_or("auto", |prefix| prefix.effort.as_str()).to_owned();
+    let effort = dot_effort.or_else(|| parent_prefix.as_ref().map(|prefix| prefix.effort.as_str()))
+        .unwrap_or("auto").to_owned();
     let program = ReviewProgram {
         parent_session: session.into(),
         workspace: workspace.into(),
@@ -821,16 +846,18 @@ pub(crate) async fn run_final(
     // not reinterpret a final ReviewResult as a child findings contract.
     db.0.lock().map_err(|e|e.to_string())?.execute("UPDATE agent_child_runs SET consumed_at=COALESCE(consumed_at,?2),applied_at=COALESCE(applied_at,?2) WHERE id=?1",params![id,chrono::Utc::now().to_rfc3339()]).map_err(|e|e.to_string())?;
     if status != "succeeded" {
-        return Err(FinalReviewError {
+        let error = FinalReviewError {
             message: format!("通用终审执行未成功（{status}）；未获得有效审查结论。"),
             kind: match failure_kind.as_deref() {
+                _ if status == "cancelled" => "cancelled",
                 Some("invalid_output") => "instruction_recovery",
                 Some("timeout") => "timeout",
                 Some("request_or_stream") => "request",
                 Some("cancelled" | "interrupted") => "cancelled",
                 _ => "unknown",
             },
-        });
+        };
+        return final_review_failure(db, &id, &config.model_id, fingerprint, error);
     }
     serde_json::from_str(raw.as_deref().ok_or_else(|| FinalReviewError::from("终审回执缺失".to_string()))?).map_err(|e| FinalReviewError::from(e.to_string()))
 }

@@ -27,10 +27,10 @@ pub const STREAM_INTERRUPTED_ERROR: &str = "agent_stream_interrupted";
 /// HTTP chunks can end inside a UTF-8 code point. Only decode complete SSE
 /// lines (or the final unterminated line), retaining just the unfinished bytes.
 #[derive(Default)]
-struct SseLines(Vec<u8>);
+pub(super) struct SseLines(Vec<u8>);
 
 impl SseLines {
-    fn feed(&mut self, chunk: &[u8], mut emit: impl FnMut(&str) -> bool) -> bool {
+    pub(super) fn feed(&mut self, chunk: &[u8], mut emit: impl FnMut(&str) -> bool) -> bool {
         for part in chunk.split_inclusive(|&byte| byte == b'\n') {
             self.0.extend_from_slice(part);
             if part.ends_with(b"\n") {
@@ -44,7 +44,7 @@ impl SseLines {
         true
     }
 
-    fn finish(self, mut emit: impl FnMut(&str) -> bool) {
+    pub(super) fn finish(self, mut emit: impl FnMut(&str) -> bool) {
         if !self.0.is_empty() {
             emit(String::from_utf8_lossy(&self.0).trim());
         }
@@ -76,13 +76,21 @@ pub async fn stream_once_with_key<F: FnMut(StreamEvent) -> bool>(
     lease.record_request();
     let request = client
         .post(&url)
-        .headers(headers.clone())
+        .headers(headers)
         .json(body)
-        .timeout(std::time::Duration::from_secs(config.timeout_secs))
+        .timeout(std::time::Duration::from_secs(config.http_timeout_secs()))
         .send();
     tokio::pin!(request);
-    let mut resp = tokio::select! {
-        result = &mut request => result.map_err(|e| format!("请求失败: {}", e))?,
+    let resp = tokio::select! {
+        result = &mut request => result.map_err(|e| {
+            if e.is_timeout() && e.is_connect() {
+                "连接模型接口超时，尚未收到 HTTP 响应".to_string()
+            } else if e.is_timeout() {
+                format!("等待模型响应超时（请求上限 {}s）", config.http_timeout_secs())
+            } else {
+                format!("请求失败: {}", e.without_url())
+            }
+        })?,
         changed = interrupt_rx.changed() => {
             if changed.is_ok() {
                 return Err(STREAM_INTERRUPTED_ERROR.to_string());
@@ -100,49 +108,9 @@ pub async fn stream_once_with_key<F: FnMut(StreamEvent) -> bool>(
         *failure = Some((status.as_u16(), key_pool::retry_after(&resp)));
         let err_body = resp.text().await.unwrap_or_default();
 
-        // 🩹 自愈检测：若为 400 Bad Request 且检测到敏感参数被拒，就地修正 payload 重发 1 次
-        let mut retry_body = std::borrow::Cow::Borrowed(body);
-        if status == reqwest::StatusCode::BAD_REQUEST
-            && crate::agent::model_filter::self_heal_bad_request_payload(retry_body.to_mut(), &err_body)
-        {
-            println!(
-                "🔄 [参数自愈重试] 已自动剔除/修正非法字段，正在向 [{}] 原地重试...",
-                config.model_name
-            );
-            *failure = None;
-            lease.record_request();
-            let retry_req = client
-                .post(&url)
-                .headers(headers)
-                .json(retry_body.as_ref())
-                .timeout(std::time::Duration::from_secs(config.timeout_secs))
-                .send();
-            tokio::pin!(retry_req);
-            let retry_resp = tokio::select! {
-                result = &mut retry_req => result.map_err(|e| format!("自愈重试请求失败: {}", e))?,
-                changed = interrupt_rx.changed() => {
-                    if changed.is_ok() {
-                        return Err(STREAM_INTERRUPTED_ERROR.to_string());
-                    } else {
-                        // sender 已销毁（会话控制被释放）——通道永远等不到值，
-                        // pending() 会把任务永久挂死并废掉 reqwest 超时与主循环
-                        // 时限兜底；按"已中断"干净返回。
-                        return Err(STREAM_INTERRUPTED_ERROR.to_string());
-                    }
-                }
-            };
-            if retry_resp.status().is_success() {
-                println!("✅ [参数自愈成功] [{}] 自愈重试成功接入！", config.model_name);
-                resp = retry_resp;
-            } else {
-                let s2 = retry_resp.status();
-                *failure = Some((s2.as_u16(), key_pool::retry_after(&retry_resp)));
-                let b2 = retry_resp.text().await.unwrap_or_default();
-                return Err(format!("API 错误 {}: {}", s2, b2));
-            }
-        } else {
-            return Err(format!("API 错误 {}: {}", status, err_body));
-        }
+        // Never silently replace a configured tier or change the payload and
+        // retry behind the preview. The normal transport policy sees the error.
+        return Err(format!("API 错误 {}: {}", status, err_body));
     }
 
     let mut stream = resp.bytes_stream();
@@ -151,12 +119,16 @@ pub async fn stream_once_with_key<F: FnMut(StreamEvent) -> bool>(
     let mut lines = SseLines::default();
     let mut usage_data: Option<RawUsage> = None;
     let mut finish_reason = None;
+    let mut stream_error = None;
 
     let mut process = |line: &str, thinking: &mut String, content: &mut String| {
         process_sse_line(
             line, thinking, content, &mut usage_data, &mut finish_reason,
             &mut first_token_instant, on_event,
-        )
+        ).unwrap_or_else(|error| {
+            stream_error = Some(error);
+            false
+        })
     };
     loop {
         let item = tokio::select! {
@@ -177,6 +149,9 @@ pub async fn stream_once_with_key<F: FnMut(StreamEvent) -> bool>(
         };
         let chunk = match item {
             Ok(c) => c,
+            Err(e) if e.is_timeout() => {
+                return Err(format!("读取模型流式响应超时（请求上限 {}s）", config.http_timeout_secs()));
+            }
             Err(e) => {
                 let err_str = e.to_string();
                 // 如果上游在输出完成前意外掐断了连接 (unexpected EOF)，但本地已接收到了完整 JSON 或实质内容，尝试优雅自愈
@@ -200,6 +175,17 @@ pub async fn stream_once_with_key<F: FnMut(StreamEvent) -> bool>(
         }
     }
     lines.finish(|line| process(line, &mut thinking_text, &mut full_response));
+    if let Some(mut error) = stream_error {
+        if let Some(status) = error.status {
+            *failure = Some((status, None));
+        }
+        for key in config.api_keys() {
+            error.message = error.message.replace(&key, "[redacted]");
+        }
+        let status = error.status.map(|code| format!(" {code}")).unwrap_or_default();
+        let message: String = error.message.chars().take(512).collect();
+        return Err(format!("API 错误{status} (上游流式响应): {message}"));
+    }
 
     let total_duration_ms = start_instant.elapsed().as_millis() as u64;
     let ttft_ms = first_token_instant
@@ -250,7 +236,7 @@ mod tests {
             let (mut usage, mut reason, mut first) = (None, None, None);
             let mut emit = |line: &str| process_sse_line(
                 line, &mut thinking, &mut content, &mut usage, &mut reason, &mut first, &mut |_| true,
-            );
+            ).unwrap();
             for chunk in wire.as_bytes().chunks(width) {
                 assert!(lines.feed(chunk, &mut emit));
             }

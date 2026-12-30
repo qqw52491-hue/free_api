@@ -1206,22 +1206,7 @@ pub(crate) fn provider_requires_alternating_roles(config: &crate::llm::ModelConf
     match config.requires_alternating_roles {
         1 => true,
         0 => false,
-        // 自动探测：除 base_url 嗅探外，按模型家族识别 Claude 系——
-        // 中转站（如本地反代）base_url 不含 "anthropic"，但上游仍是严格交替协议；
-        // 连续同角色消息经其转换会给 assistant 轮注入无签名 thinking 块（实测 400:
-        // messages.N.content.0.thinking.signature: Field required）。
-        _ => {
-            if config.base_url.to_ascii_lowercase().contains("anthropic") {
-                return true;
-            }
-            matches!(
-                crate::agent::model_filter::detect_model_family(
-                    &config.model_name,
-                    &config.base_url
-                ),
-                crate::agent::model_filter::ModelFamily::ClaudeThinking
-            )
-        }
+        _ => config.base_url.to_ascii_lowercase().contains("anthropic"),
     }
 }
 
@@ -1251,10 +1236,9 @@ mod provider_normalization_tests {
             model_name: "n".to_string(),
             max_tokens: 1024,
             temperature: 0.7,
-            is_ollama: false,
-            is_lmstudio: false,
             context_window: 200_000,
             provider_capabilities: "{}".to_string(),
+            request_timeout_secs: 0,
             timeout_secs: 60,
             routing: Default::default(),
             requires_alternating_roles: -1,

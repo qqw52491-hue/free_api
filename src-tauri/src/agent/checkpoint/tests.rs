@@ -765,7 +765,9 @@
         let legacy = cp.plan_reviewer_dispatch_snapshot().unwrap();
         assert_eq!(legacy.model, "gemini-flash");
         assert_eq!(legacy.tier, "flash");
-        assert_eq!(legacy.effort, "high");
+        assert_eq!(legacy.effort, "auto");
+        cp.plan_reviewer_last_dispatch = Some(r#"{"model":"m","effort":"深度"}"#.to_string());
+        assert_eq!(cp.plan_reviewer_dispatch_snapshot().unwrap().effort, "深度");
 
         // 5. 损坏 JSON 安全降级返回 None，绝不 panic
         cp.plan_reviewer_last_dispatch = Some(r#"{"corrupted json"#.to_string());

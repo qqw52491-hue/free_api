@@ -16,7 +16,7 @@ export interface ChildTaskSnapshot {
     delivery_accepted?: boolean;
     handoff_accepted?: boolean;
     summary?: string;
-    human_request?: unknown;
+    human_request?: { wait_id?: string; message?: string; form?: unknown } | null;
     external_agent?: AgentExternalWorker;
     external_wait_reason?: string | null;
     started_at?: string;
@@ -44,6 +44,11 @@ export function mergeSnapshot<T extends ChildTaskSnapshot>(previous: T | undefin
     return next;
 }
 
+// A child can move directly to a new question between two UI snapshots.
+export function childWaitKey(task: ChildTaskSnapshot): string {
+    return JSON.stringify([task.child_run_id, task.human_request?.wait_id]);
+}
+
 /**
  * 只有第一次看到的活动任务 / 第一次出现的人工请求才触发自动展开。
  * 轮询中持续存在的等待项不会重新展开用户已手动收起的面板。
@@ -60,8 +65,9 @@ export function detectAutoOpen(
             if (!seenActive.has(task.child_run_id)) open = true;
         }
         if (task.human_request) {
-            waiting.add(task.child_run_id);
-            if (!seenWaiting.has(task.child_run_id)) open = true;
+            const key = childWaitKey(task);
+            waiting.add(key);
+            if (!seenWaiting.has(key)) open = true;
         }
     }
     seenActive.clear(); active.forEach((id) => seenActive.add(id));

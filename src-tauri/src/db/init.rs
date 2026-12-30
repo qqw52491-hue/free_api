@@ -116,6 +116,7 @@ pub fn init_db(path: &PathBuf) -> Result<Connection> {
             latency_ms INTEGER NOT NULL DEFAULT 0,
             context_window INTEGER NOT NULL DEFAULT 256000,
             provider_capabilities TEXT NOT NULL DEFAULT '{}',
+            request_timeout_secs INTEGER NOT NULL DEFAULT 0,
             created_at TEXT NOT NULL,
             FOREIGN KEY (platform_id) REFERENCES platforms(id) ON DELETE CASCADE
         );
@@ -714,6 +715,10 @@ pub fn init_db(path: &PathBuf) -> Result<Connection> {
     );
     let _ = conn.execute(
         "ALTER TABLE models ADD COLUMN provider_capabilities TEXT NOT NULL DEFAULT '{}';",
+        [],
+    );
+    let _ = conn.execute(
+        "ALTER TABLE models ADD COLUMN request_timeout_secs INTEGER NOT NULL DEFAULT 0;",
         [],
     );
     let _ = conn.execute(

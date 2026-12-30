@@ -111,21 +111,45 @@ async fn summarize(config: &ModelConfig, items: &[Item]) -> Option<String> {
     .ok()
 }
 
-fn body(items: &[Item], summary: Option<&str>) -> String {
-    let mut lines = Vec::new();
-    for item in items {
-        lines.push(format!("{}  ·  {}", item.title, item.label()));
-        if summary.is_none() {
-            let excerpt = item.excerpt(520);
-            if !excerpt.is_empty() {
-                lines.push(excerpt);
+fn body(items: &[Item], summary: Option<&str>, direct: bool) -> String {
+    let mut text = String::new();
+    let mut append = |part: &str| {
+        if !part.is_empty() {
+            if !text.is_empty() {
+                text.push_str("\n\n");
             }
+            text.push_str(part);
+        }
+    };
+    for item in items {
+        append(&format!("{}  ·  {}", item.title, item.label()));
+        if direct && item.status == "succeeded" {
+            append(&item.body);
+        } else if summary.is_none() {
+            append(&item.excerpt(520));
         }
     }
-    if let Some(text) = summary {
-        lines.push(text.trim().to_string());
+    if let Some(summary) = summary {
+        append(summary.trim());
     }
-    lines.join("\n\n")
+    text
+}
+
+/// Only repair the old host-generated fallback, never a model summary or
+/// arbitrary text containing an ellipsis. Leave stored messages untouched.
+pub(crate) fn restore_dot_excerpt(
+    conn: &Connection,
+    links: &[Value],
+    stored: &str,
+) -> Option<String> {
+    if !(1..=6).contains(&links.len()) || !stored.contains("…（节选）") {
+        return None;
+    }
+    let items: Vec<_> = links
+        .iter()
+        .map(|link| views::prior_dot_item(conn, link))
+        .collect::<Option<_>>()?;
+    (body(&items, None, false) == stored).then(|| body(&items, None, true))
 }
 
 pub(super) fn commit(
@@ -202,13 +226,17 @@ pub(super) async fn deliver(db: &DbState, owner: &str, allow_model: bool) -> Res
         if items.is_empty() {
             return Ok(());
         }
-        let config = allow_model.then(|| report_model(db, &items)).flatten();
+        let direct = owner == crate::agent::dot::SESSION;
+        let config = (allow_model && !direct)
+            .then(|| report_model(db, &items))
+            .flatten();
         let summary = match config.as_ref() {
             Some(config) => summarize(config, &items).await,
             None => None,
         };
         let model = summary.as_ref().and_then(|_| items[0].model.as_deref());
-        if commit(db, owner, &items, &body(&items, summary.as_deref()), model)? {
+        let text = body(&items, summary.as_deref(), direct);
+        if commit(db, owner, &items, &text, model)? {
             channel::notify_session_event(owner, "message");
         } else {
             // Re-read a changed batch. Busy owners return immediately and the

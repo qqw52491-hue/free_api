@@ -51,6 +51,11 @@ fn is_rate_limit_error(err: &str) -> bool {
     lower.contains("api 错误 429") || lower.contains("429 too many") || lower.contains("too many requests") || lower.contains("rpm exhausted") || lower.contains("quota")
 }
 
+/// Both direct HTTP responses and errors inside a 200 stream use this prefix.
+pub(crate) fn is_unprocessable_request(error: &str) -> bool {
+    error.starts_with("API 错误 422 ")
+}
+
 /// 带自动重试与多 Key 故障转移的流式请求。
 /// 当遇到 401/402/429、余额不足或限流时，自动切换至该平台下的下一个可用 Key 重试；
 /// 全部尝试与退避共享单次调用总预算：预算耗尽立即放弃，避免端点挂起拖垮整个运行。
@@ -113,8 +118,8 @@ async fn stream_with_attempt_budget<F: FnMut(StreamEvent) -> bool>(
     let keys = Keys::new(config)?;
     let slot = crate::llm_breaker::slot_key(&config.platform_name, &config.model_id);
 
-    let budget_ms = llm_call_total_budget_ms();
-    let started = std::time::Instant::now();
+    let budget_ms = config.call_budget_ms();
+    let started = tokio::time::Instant::now();
     let budget_exhausted = || {
         format!(
             "单次调用总预算 {}s 耗尽（含重试与Key轮换），已放弃本次调用",
@@ -175,6 +180,9 @@ async fn stream_with_attempt_budget<F: FnMut(StreamEvent) -> bool>(
                     last_error = e.clone();
 
                     let status = failure.map(|f| f.0);
+                    if status == Some(422) {
+                        return Err(format!("{e}\n上游拒绝了请求，请在「模型配置 → 请求预览」中核对当前档位的参数。"));
+                    }
                     if status == Some(400) || e.contains("API 错误 400") || e.contains("400 Bad Request") {
                         return Err(e);
                     }
@@ -268,8 +276,8 @@ pub async fn stream_with_resilient_retry<F: FnMut(StreamEvent) -> bool>(
     .await;
     let mut attempt = 0u32;
     while let Err(err) = &result {
-        // 用户取消不是端点问题：立即上抛
-        if err == STREAM_INTERRUPTED_ERROR {
+        // 取消和明确的参数拒绝都不等待端点恢复，也不受上游错误正文影响。
+        if err == STREAM_INTERRUPTED_ERROR || is_unprocessable_request(err) {
             break;
         }
         // 两类可等待恢复的硬失败：传输层彻底失败（含预算耗尽），以及熔断快速失败
@@ -387,7 +395,7 @@ mod exact_attempt_tests {
                         let body = json!({"error": {"message": if failure_status == 403 {
                             "upstream 403: WAF Block Page; retry after the block window"
                         } else {
-                            "invalid request payload"
+                            "invalid request payload: temperature not allowed; unsupported reasoning_effort"
                         }}}).to_string();
                         (format!("{} {}", failure_status, if failure_status == 403 { "Forbidden" } else { "Bad Request" }), "application/json", body)
                     };
@@ -410,10 +418,9 @@ mod exact_attempt_tests {
                     model_name: "test-model".into(),
                     max_tokens: 512,
                     temperature: 0.7,
-                    is_ollama: false,
-                    is_lmstudio: false,
                     context_window: 128_000,
                     provider_capabilities: "{}".into(),
+                    request_timeout_secs: 0,
                     timeout_secs: 10,
                     routing: Default::default(),
                     requires_alternating_roles: 0,
@@ -470,13 +477,13 @@ mod exact_attempt_tests {
         endpoint.config.model_name = "gpt-5".into();
         endpoint.config.max_tokens = 4096;
         endpoint.config.provider_capabilities = json!({
-            "tiers":{"high":{"thinking":{"level":3}}, "extended":{"flags":["a","b"]}},
+            "tiers":{"off":{},"high":{"thinking":{"level":3}}, "extended":{"flags":["a","b"]}},
             "tier_options":{"high":{"max_tokens_field":"limit","remove_fields":["temperature","top_p"]}},
             "cache":{"block_size":64}
         }).to_string();
         let preview = endpoint.config.preview_requests(None);
         let (_sender,mut rx) = watch::channel(0u64);
-        let messages = [json!({"role":"user","content":"<preview>"})];
+        let messages = crate::llm::ModelConfig::diagnostic_messages();
         for (index, effort) in ["off","high","extended"].into_iter().enumerate() {
             stream_with_attempt_limit(&endpoint.config, &messages,effort,&mut rx,1,&mut |_|true).await.unwrap();
             let bodies=endpoint.bodies.lock().unwrap();
@@ -484,7 +491,8 @@ mod exact_attempt_tests {
             assert!(bodies[index].get("cache").is_none());
         }
         assert_eq!(preview["requests"]["high"]["limit"],4096);
-        assert_eq!(preview["requests"]["off"]["max_completion_tokens"],4096);
+        assert_eq!(preview["requests"]["off"]["max_tokens"],4096);
+        assert!(preview["requests"]["off"].get("max_completion_tokens").is_none());
     }
 
     #[tokio::test]
@@ -644,11 +652,25 @@ mod exact_attempt_tests {
     }
 
     #[tokio::test]
+    async fn direct_http_422_never_rotates_keys_or_retries_the_rejected_body() {
+        let endpoint = MockEndpoint::start(vec![2], 422).await;
+        let (_sender, mut interrupt) = watch::channel(0u64);
+        let error = endpoint.call(&mut interrupt, 6).await.err().unwrap();
+        assert!(is_unprocessable_request(&error), "{error}");
+        assert_eq!(endpoint.requests.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
     async fn invalid_400_payload_keeps_existing_fast_failure_policy() {
-        let endpoint = MockEndpoint::start(vec![], 400).await;
+        let mut endpoint = MockEndpoint::start(vec![2], 400).await;
+        endpoint.config.provider_capabilities =
+            json!({"tiers":{"auto":{"reasoning_effort":"max","temperature":0.25}}}).to_string();
         let (_sender, mut interrupt) = watch::channel(0u64);
         let error = endpoint.call(&mut interrupt, 6).await.err().unwrap();
         assert_eq!(endpoint.requests.load(Ordering::SeqCst), 1);
         assert!(error.contains("API 错误 400"), "{}", error);
+        let sent = endpoint.bodies.lock().unwrap();
+        assert_eq!(sent[0]["reasoning_effort"], "max");
+        assert_eq!(sent[0]["temperature"], 0.25);
     }
 }

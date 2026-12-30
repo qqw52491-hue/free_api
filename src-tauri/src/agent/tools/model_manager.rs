@@ -61,6 +61,7 @@ struct ResolvedModelRow {
     max_tokens: i64,
     temperature: f64,
     provider_capabilities: String,
+    request_timeout_secs: u32,
     enabled: bool,
 }
 
@@ -72,7 +73,7 @@ fn query_model_rows(
     let sql = format!(
         "SELECT m.id, m.platform_id, p.name, p.base_url,
                 m.name, m.display_name, m.context_window, m.max_tokens, m.temperature,
-                COALESCE(m.provider_capabilities, '{{}}'), m.enabled
+                COALESCE(m.provider_capabilities, '{{}}'), m.enabled, m.request_timeout_secs
          FROM models m
          JOIN platforms p ON p.id = m.platform_id
          WHERE {}
@@ -95,6 +96,7 @@ fn query_model_rows(
                 max_tokens: row.get(7)?,
                 temperature: row.get(8)?,
                 provider_capabilities: row.get(9)?,
+                request_timeout_secs: row.get(11)?,
                 enabled: row.get::<_, i64>(10)? != 0,
             })
         })
@@ -188,6 +190,15 @@ pub fn dispatch(db: &DbState, action: &str, params: &serde_json::Value) -> Dispa
     let invalid = |error: String| DispatchResult {
         view: None, stdout: String::new(), stderr: error, success: false,
         route: format!("model_manager:{act}"),
+    };
+    let timeout = match params.get("request_timeout_secs") {
+        Some(value) if matches!(act, "add_model" | "update_model" | "preview_request") => {
+            match value.as_u64().and_then(|v| u32::try_from(v).ok()) {
+                Some(seconds) => Some(seconds),
+                None => return invalid("request_timeout_secs 应为非负整数秒，0 沿用默认，未写入".into()),
+            }
+        }
+        _ => None,
     };
     let round_robin = params.get("key_round_robin").and_then(|v| v.as_bool());
     let shared = params.get("shared_rate_limit").and_then(|v| v.as_bool());
@@ -641,9 +652,9 @@ pub fn dispatch(db: &DbState, action: &str, params: &serde_json::Value) -> Dispa
             let now = chrono::Utc::now().to_rfc3339();
 
             match conn.execute(
-                "INSERT INTO models (id, platform_id, name, display_name, context_window, max_tokens, temperature, provider_capabilities, enabled, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, ?9)",
-                rusqlite::params![model_id, platform_id, model_name, display_name, cw, mt, temp, provider_capabilities, now],
+                "INSERT INTO models (id, platform_id, name, display_name, context_window, max_tokens, temperature, provider_capabilities, enabled, created_at, request_timeout_secs)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, ?9, ?10)",
+                rusqlite::params![model_id, platform_id, model_name, display_name, cw, mt, temp, provider_capabilities, now, timeout.unwrap_or_default()],
             ) {
                 Ok(_) => DispatchResult { view: None,
                     stdout: format!(
@@ -695,6 +706,7 @@ pub fn dispatch(db: &DbState, action: &str, params: &serde_json::Value) -> Dispa
                                 "context_window": m.context_window,
                                 "max_tokens": m.max_tokens,
                                 "temperature": m.temperature,
+                                "request_timeout_secs": m.request_timeout_secs,
                                 "enabled": m.enabled,
                                 "provider_capabilities": cap_json,
                             })
@@ -746,6 +758,7 @@ pub fn dispatch(db: &DbState, action: &str, params: &serde_json::Value) -> Dispa
                 .map(str::to_string)
                 .unwrap_or_else(|| existing.display_name.clone());
 
+            let new_timeout = timeout.unwrap_or(existing.request_timeout_secs);
             let new_enabled = match params.get("enabled") {
                 Some(v) if !v.is_null() => match v.as_bool() {
                     Some(flag) => flag,
@@ -768,7 +781,10 @@ pub fn dispatch(db: &DbState, action: &str, params: &serde_json::Value) -> Dispa
                      max_tokens = ?3,
                      temperature = ?4,
                      provider_capabilities = ?5,
-                     enabled = ?6
+                     enabled = ?6,
+                     request_timeout_secs = ?8,
+                     status = CASE WHEN request_timeout_secs != ?8 THEN 'unknown' ELSE status END,
+                     latency_ms = CASE WHEN request_timeout_secs != ?8 THEN 0 ELSE latency_ms END
                  WHERE id = ?7",
                 rusqlite::params![
                     new_display_name,
@@ -777,7 +793,8 @@ pub fn dispatch(db: &DbState, action: &str, params: &serde_json::Value) -> Dispa
                     new_temperature,
                     new_capabilities,
                     if new_enabled { 1 } else { 0 },
-                    existing.id
+                    existing.id,
+                    new_timeout
                 ],
             ) {
                 Ok(_) => {
@@ -792,6 +809,7 @@ pub fn dispatch(db: &DbState, action: &str, params: &serde_json::Value) -> Dispa
                         "context_window": new_context_window,
                         "max_tokens": new_max_tokens,
                         "temperature": new_temperature,
+                        "request_timeout_secs": new_timeout,
                         "enabled": new_enabled,
                         "warnings": crate::llm::profile_warnings(&cap_json),
                         "provider_capabilities": cap_json,
@@ -846,6 +864,7 @@ pub fn dispatch(db: &DbState, action: &str, params: &serde_json::Value) -> Dispa
             cfg.context_window = model_limit_or_default(window, DEFAULT_MODEL_CONTEXT_WINDOW);
             cfg.max_tokens = model_limit_or_default(limit, DEFAULT_MODEL_MAX_TOKENS);
             cfg.temperature = temp;
+            cfg.request_timeout_secs = timeout.unwrap_or(existing.request_timeout_secs);
 
             let requested_effort = params
                 .get("reasoning_effort")
@@ -1111,6 +1130,14 @@ mod tests {
         let updated=dispatch(&state,"update_model",&args);
         assert!(updated.success,"{}",updated.stderr);
         assert_eq!(read("preview_request",json!({"model_id":"example-model-id"})),preview);
+        let timeout_params = json!({"model_id":"example-model-id", "request_timeout_secs":600});
+        let timed = read("preview_request", timeout_params.clone());
+        assert_eq!(timed["call_budget_secs"], 600);
+        assert_eq!(timed["http_timeout_secs"], 600);
+        assert_eq!(timed["requests"], preview["requests"]);
+        assert_eq!(read("list_models",json!({}))[0]["request_timeout_secs"],0);
+        assert!(dispatch(&state,"update_model",&timeout_params).success);
+        assert_eq!(read("preview_request",json!({"model_id":"example-model-id"})),timed);
         let now=saved();
         for k in ["cache","mid_conversation_system","base","other_metadata"] {assert_eq!(now[k], initial[k]);}
         for bad in [
@@ -1119,6 +1146,8 @@ mod tests {
             json!({"capabilities_patch":{"tiers":[]}}),
             json!({"provider_capabilities":{},"capabilities_patch":{}}),
             json!({"max_tokens":-1,"capabilities_patch":{"tiers":{"low":null}}}),
+            json!({"request_timeout_secs":-1}),
+            json!({"request_timeout_secs":0.5}),
         ] {
             let mut params=bad;
             params["model_id"]=json!("example-model-id");
@@ -1131,6 +1160,7 @@ mod tests {
         assert_eq!(saved()["tiers"]["high"]["reasoning_effort"],"high");
         assert!(dispatch(&state,"update_model",&json!({"model_id":"example-model-id","provider_capabilities":{},"replace_capabilities":true})).success);
         assert_eq!(saved(),json!({}));
+        assert_eq!(read("list_models",json!({}))[0]["request_timeout_secs"],600);
         assert!(dispatch(&state,"update_platform",&json!({"platform_id":"p","shared_rate_limit":true})).success);
         assert_eq!(read("list_platforms",json!({}))[0]["shared_rate_limit"],true);
         assert_eq!(read("key_usage",json!({"platform_id":"p"}))["keys"][0]["calls"],0);

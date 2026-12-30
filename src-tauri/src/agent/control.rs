@@ -196,11 +196,17 @@ pub async fn send_human_intervention(
     wait_id: String,
     message: String,
 ) -> Result<Option<crate::agent::conversation::ConversationCursor>, String> {
-    send_human_reply(state.inner(), &session_id, message, Some((&run_id, &wait_id))).await
+    send_human_reply(state.inner(), &session_id, message, (&run_id, &wait_id)).await
 }
 
-fn human_waits() -> &'static std::sync::Mutex<HashMap<String, (String, String)>> {
-    static WAITS: OnceLock<std::sync::Mutex<HashMap<String, (String, String)>>> = OnceLock::new();
+struct WaitEntry {
+    run: String,
+    id: String,
+    dot: Option<super::dot::delegate::Notice>,
+}
+
+fn human_waits() -> &'static std::sync::Mutex<HashMap<String, WaitEntry>> {
+    static WAITS: OnceLock<std::sync::Mutex<HashMap<String, WaitEntry>>> = OnceLock::new();
     WAITS.get_or_init(Default::default)
 }
 
@@ -209,35 +215,144 @@ fn human_waits() -> &'static std::sync::Mutex<HashMap<String, (String, String)>>
 pub(crate) struct HumanWait<'a> {
     session_id: &'a str,
     pub id: String,
+    notify_dot: bool,
 }
 
 impl<'a> HumanWait<'a> {
+    #[cfg(test)]
     pub(crate) fn open(session_id: &'a str, run_id: &str) -> Self {
+        Self::register(session_id, run_id, None)
+    }
+
+    pub(crate) fn for_question(
+        db: &DbState,
+        session_id: &'a str,
+        run_id: &str,
+        question: &str,
+        ordinary: Option<&super::dot::delegate::Question>,
+    ) -> Self {
+        let notice = super::dot::delegate::Notice::new(db, session_id, run_id, question, ordinary);
+        Self::register(session_id, run_id, notice)
+    }
+
+    fn register(
+        session_id: &'a str,
+        run_id: &str,
+        dot: Option<super::dot::delegate::Notice>,
+    ) -> Self {
         let id = uuid::Uuid::new_v4().to_string();
-        human_waits().lock().unwrap().insert(session_id.to_string(), (run_id.to_string(), id.clone()));
-        Self { session_id, id }
+        let notify_dot = dot.is_some();
+        human_waits().lock().unwrap().insert(
+            session_id.to_string(),
+            WaitEntry {
+                run: run_id.to_string(),
+                id: id.clone(),
+                dot,
+            },
+        );
+        if notify_dot {
+            super::channel::notify_session_event(super::dot::SESSION, "dot_question");
+        }
+        Self {
+            session_id,
+            id,
+            notify_dot,
+        }
     }
 }
 
 impl Drop for HumanWait<'_> {
     fn drop(&mut self) {
         let mut waits = human_waits().lock().unwrap();
-        if waits.get(self.session_id).is_some_and(|(_, id)| id == &self.id) {
+        if waits
+            .get(self.session_id)
+            .is_some_and(|entry| entry.id == self.id)
+        {
             waits.remove(self.session_id);
+        }
+        drop(waits);
+        if self.notify_dot {
+            super::channel::notify_session_event(super::dot::SESSION, "dot_question_closed");
         }
     }
 }
 
 pub(crate) fn current_human_wait(session_id: &str, run_id: &str) -> Option<String> {
-    human_waits().lock().ok()?.get(session_id)
-        .filter(|(run, _)| run == run_id).map(|(_, id)| id.clone())
+    human_waits()
+        .lock()
+        .ok()?
+        .get(session_id)
+        .filter(|entry| entry.run == run_id)
+        .map(|entry| entry.id.clone())
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum DotQuestions {
+    Cards,
+    Counts,
+}
+
+// Snapshot only live, unanswered questions. Removing the wait at delivery
+// immediately invalidates both the Work card and the Dot shortcut.
+pub(super) fn project_dot_questions(works: &mut [serde_json::Value], view: DotQuestions) {
+    let waits = human_waits().lock().unwrap_or_else(|e| e.into_inner());
+    if waits.is_empty() {
+        return;
+    }
+    for work in works
+        .iter_mut()
+        .filter(|w| matches!(w["status"].as_str(), Some("running" | "waiting_human")))
+    {
+        let mut questions = waits
+            .iter()
+            .filter_map(|(session, entry)| {
+                let notice = entry.dot.as_ref()?;
+                notice.belongs_to(work).then_some((session, entry, notice))
+            })
+            .collect::<Vec<_>>();
+        if questions.is_empty() {
+            continue;
+        }
+        work["status"] = serde_json::json!("waiting_human");
+        match view {
+            DotQuestions::Cards => {
+                questions.sort_by_key(|(session, _, _)| *session);
+                work["questions"] = serde_json::Value::Array(
+                    questions
+                        .into_iter()
+                        .map(|(session, entry, notice)| notice.card(session, &entry.run, &entry.id))
+                        .collect(),
+                );
+            }
+            DotQuestions::Counts => {
+                let child = questions
+                    .iter()
+                    .filter(|(s, _, _)| work["session_id"] != s.as_str())
+                    .count();
+                let direct = questions.iter().filter(|(_, _, n)| n.can_reply).count();
+                work["pending_questions"] = serde_json::json!({
+                    "total":questions.len(), "child":child, "answerable_in_dot":direct,
+                });
+                if questions
+                    .iter()
+                    .any(|(s, _, n)| work["session_id"] == s.as_str() && !n.can_reply)
+                {
+                    if let Some(row) = work.as_object_mut() {
+                        row.remove("question");
+                    }
+                }
+                work["note"] =
+                    serde_json::json!("普通问题可在 Dot 提醒卡回答，其余请打开原 Work。");
+            }
+        }
+    }
 }
 
 pub(crate) async fn send_human_reply(
     state: &DbState,
     session_id: &str,
     message: String,
-    expected_wait: Option<(&str, &str)>,
+    (run_id, wait_id): (&str, &str),
 ) -> Result<Option<crate::agent::conversation::ConversationCursor>, String> {
     let message = message.trim().to_string();
     if message.is_empty() {
@@ -249,10 +364,8 @@ pub(crate) async fn send_human_reply(
         .ok_or_else(|| "任务已结束或通道不存在".to_string())?;
     {
         let mut waits = human_waits().lock().map_err(|e| e.to_string())?;
-        if let Some((run_id, wait_id)) = expected_wait {
-            if !waits.get(session_id).is_some_and(|(run, wait)| run == run_id && wait == wait_id) {
-                return Err("此人工问题已处理或已更换，回答未提交".into());
-            }
+        if !waits.get(session_id).is_some_and(|entry| entry.run == run_id && entry.id == wait_id) {
+            return Err("此人工问题已处理或已更换，回答未提交".into());
         }
         waits.remove(session_id);
     }
@@ -288,18 +401,18 @@ mod human_wait_tests {
         register_run_channels(&session, "run", tx, interrupt).await;
 
         let first = HumanWait::open(&session, "run");
-        send_human_reply(&db, &session, "desktop answered".into(), None).await.unwrap();
+        send_human_reply(&db, &session, "desktop answered".into(), ("run", &first.id)).await.unwrap();
         assert!(matches!(rx.recv().await, Some(HumanControl::Answer(_, _))));
 
         let second = HumanWait::open(&session, "run");
-        assert!(send_human_reply(&db, &session, "old card".into(), Some(("run", &first.id))).await.is_err());
+        assert!(send_human_reply(&db, &session, "old card".into(), ("run", &first.id)).await.is_err());
         drop(first);
         assert_eq!(current_human_wait(&session, "run").as_deref(), Some(second.id.as_str()));
         assert!(rx.try_recv().is_err());
 
-        send_human_reply(&db, &session, "matched decision".into(), Some(("run", &second.id))).await.unwrap();
+        send_human_reply(&db, &session, "matched decision".into(), ("run", &second.id)).await.unwrap();
         assert!(matches!(rx.recv().await, Some(HumanControl::Answer(text, _)) if text == "matched decision"));
-        assert!(send_human_reply(&db, &session, "duplicate".into(), Some(("run", &second.id))).await.is_err());
+        assert!(send_human_reply(&db, &session, "duplicate".into(), ("run", &second.id)).await.is_err());
         assert!(rx.try_recv().is_err());
         release_run_channels(&session, "run", false).await;
     }

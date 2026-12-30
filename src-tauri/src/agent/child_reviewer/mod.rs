@@ -686,7 +686,7 @@ pub(crate) async fn spawn_child_reviewer_with_plan_reuse(
         // 再超时才落 timed_out 交给编排层 failover——实测取证环末轮判决
         // 带着膨胀后的全量历史最慢，恰好是最不该直接超时放弃的一棒。
         let timeout_retried = false;
-        let cur_timeout_secs = child_timeout_secs(&config.model_name);
+        let cur_timeout_secs = child_timeout_secs();
         // 覆盖型契约违例的知情重试计数：缺项清单喂回重答，最多 2 次，
         // 超限后不再判死——带疤收敛（缺项写入 missing_evidence + 留痕标记）。
         let coverage_fix_attempts: u32 = 0;
@@ -761,7 +761,7 @@ pub(crate) async fn spawn_child_reviewer_with_plan_reuse(
                 Ok(result) => {
                     replay_images.clear();
                     timeout_retried = false;
-                    cur_timeout_secs = child_timeout_secs(&config.model_name);
+                    cur_timeout_secs = child_timeout_secs();
                     result
                 }
                 Err(failure) => {

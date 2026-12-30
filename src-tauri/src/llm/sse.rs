@@ -164,7 +164,34 @@ fn parse_usage(json: &serde_json::Value) -> Option<RawUsage> {
     }
 }
 
-/// 处理一行 SSE 数据
+#[derive(Debug)]
+pub(crate) struct StreamApiError {
+    pub(super) status: Option<u16>,
+    pub(super) message: String,
+}
+
+// A proxy may start a 200 stream before the upstream returns an HTTP error.
+// Only inspect an explicit error envelope, never text from the assistant.
+pub(super) fn stream_api_error(frame: &Value) -> Option<StreamApiError> {
+    let error = frame.get("error")?;
+    let message = [error.as_str(), error["message"].as_str(), error["detail"].as_str(), error["type"].as_str()]
+        .into_iter().flatten().map(str::trim).find(|s| !s.is_empty());
+    let status = ["status", "status_code", "code"].iter().find_map(|key| {
+        let value = error.get(*key)?;
+        value.as_u64().and_then(|n| u16::try_from(n).ok())
+            .or_else(|| value.as_str()?.parse().ok())
+            .filter(|n| (400..600).contains(n))
+    }).or_else(|| {
+        // chatgpt2api reports the original status in "... failed: HTTP 422: ...".
+        let (_, rest) = message?.split_once("HTTP ")?;
+        rest.split([':', ' ']).next()?.parse::<u16>().ok()
+            .filter(|n| (400..600).contains(n))
+    });
+    let message = message.or(status.map(|_| "上游未提供错误详情"))?;
+    Some(StreamApiError { status, message: message.to_owned() })
+}
+
+/// 处理一行 SSE 数据。Ok(false) 仅表示消费方停止，供应商报错单独返回。
 pub(crate) fn process_sse_line<F: FnMut(StreamEvent) -> bool>(
     line: &str,
     thinking_text: &mut String,
@@ -173,13 +200,16 @@ pub(crate) fn process_sse_line<F: FnMut(StreamEvent) -> bool>(
     finish_reason: &mut Option<String>,
     first_token_instant: &mut Option<std::time::Instant>,
     on_event: &mut F,
-) -> bool {
+) -> Result<bool, StreamApiError> {
     if line.is_empty() || line == "data: [DONE]" {
-        return true;
+        return Ok(true);
     }
 
-    if let Some(data_str) = line.strip_prefix("data: ") {
+    if let Some(data_str) = line.strip_prefix("data:") {
         if let Ok(json) = serde_json::from_str::<serde_json::Value>(data_str) {
+            if let Some(error) = stream_api_error(&json) {
+                return Err(error);
+            }
             if let Some(reason) = json["choices"][0]["finish_reason"].as_str().filter(|s| !s.is_empty()) {
                 *finish_reason = Some(reason.to_owned());
             }
@@ -195,7 +225,7 @@ pub(crate) fn process_sse_line<F: FnMut(StreamEvent) -> bool>(
                         chunk: t,
                         accumulated: thinking_text,
                     }) {
-                        return false;
+                        return Ok(false);
                     }
                 }
             }
@@ -211,7 +241,7 @@ pub(crate) fn process_sse_line<F: FnMut(StreamEvent) -> bool>(
                         accumulated_content: full_response,
                         full_thinking: thinking_text,
                     }) {
-                        return false;
+                        return Ok(false);
                     }
                 }
             }
@@ -221,11 +251,37 @@ pub(crate) fn process_sse_line<F: FnMut(StreamEvent) -> bool>(
             }
         }
     }
-    true
+    Ok(true)
 }
 
 #[cfg(test)]
 mod response_end_tests {
+    #[test]
+    fn error_envelopes_are_distinct_from_model_text_and_empty_metadata() {
+        use serde_json::json;
+        for frame in [
+            json!({"choices":[{"delta":{"content":"HTTP 422: Invalid conversation body"}}]}),
+            json!({"error":null,"choices":[{"delta":{"content":"ok"}}]}),
+            json!({"error":{},"usage":{"completion_tokens":0}}),
+        ] {
+            assert!(super::stream_api_error(&frame).is_none());
+        }
+        for (error, expected) in [
+            (json!({"code":422}), Some(422)),
+            (json!({"status":"429","message":"Too many requests"}), Some(429)),
+            (json!({"status_code":503,"message":"Service unavailable"}), Some(503)),
+            (json!("HTTP 4220: another code"), None),
+            (json!({"type":"upstream_error","message":"No response"}), None),
+        ] {
+            let frame = format!("data:{}", json!({"error":error}));
+            let err = super::process_sse_line(
+                &frame, &mut String::new(), &mut String::new(), &mut None, &mut None,
+                &mut None, &mut |_| panic!("an error is not model output"),
+            ).unwrap_err();
+            assert_eq!(err.status, expected);
+        }
+    }
+
     #[test]
     fn streamed_usage_merges_input_and_output_without_losing_reported_zero() {
         let mut thinking = String::new();
@@ -240,7 +296,7 @@ mod response_end_tests {
         ] {
             assert!(super::process_sse_line(
                 frame, &mut thinking, &mut content, &mut usage, &mut reason, &mut started, &mut |_| true,
-            ));
+            ).unwrap());
         }
         let usage = usage.unwrap();
         assert!(usage.has_reported_totals());
@@ -261,7 +317,7 @@ mod response_end_tests {
             "data: [DONE]",
         ] {
             super::process_sse_line(line, &mut thinking, &mut content, &mut usage,
-                &mut reason, &mut first, &mut |_| true);
+                &mut reason, &mut first, &mut |_| true).unwrap();
         }
         assert_eq!(reason.as_deref(), Some("length"));
         assert_eq!(thinking, "planning");

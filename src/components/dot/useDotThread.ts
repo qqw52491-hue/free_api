@@ -1,4 +1,5 @@
 import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch, type Ref } from "vue";
+import { useStorage } from "@vueuse/core";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { createSerialRefresher } from "../agent/delegatedTaskState";
@@ -8,11 +9,20 @@ import { newDesktopId } from "../../utils/desktopId";
 export type WorkLink = { work_id: string; run_id: string };
 export type DotAction = { kind: "chat" } | { kind: "work"; project_id?: string }
     | ({ kind: "supplement" } & WorkLink);
+export interface DotQuestion {
+    session_id: string;
+    run_id: string;
+    wait_id: string;
+    question: string;
+    can_reply: boolean;
+    child: boolean;
+}
 export interface DotWork extends WorkLink {
     title: string;
     session_id: string;
     project_id?: string;
     status: "queued" | "running" | "waiting_human" | "succeeded" | "failed" | "cancelled";
+    questions?: DotQuestion[];
 }
 export interface DotMessage {
     id: string;
@@ -37,20 +47,21 @@ export const workLabels: Record<DotWork["status"], string> = {
 export const ongoing = (work: DotWork) => ["queued", "running", "waiting_human"].includes(work.status);
 export const workName = (work: DotWork) => work.title.replace(/^Work · /, "");
 
-function submission(text: string, action: DotAction, model: string) {
+function submission(text: string, action: DotAction, model: string, effort: string, delegate: boolean) {
     const routing = useModelRoutingPreferences().value;
     const saved = localStorage.getItem("free_api_plan_mode");
     const planMode = saved === "cross_review" || saved === "plan_approval" || saved === "auto"
         ? saved : localStorage.getItem("free_api_auto_pilot") === "false" ? "plan_approval" : "auto";
     const retries = Number(localStorage.getItem("agent_llm_retries"));
     return {
-        id: newDesktopId(), text, action: { ...action }, model, plan_mode: planMode,
+        id: newDesktopId(), text, action: { ...action }, model, effort, delegate, plan_mode: planMode,
         retries: Number.isInteger(retries) && retries >= 0 && retries <= 100 ? Math.min(100, retries + 1) : 4,
         routing: { ...routing, pro: routing.pro ?? "", flash: routing.flash ?? "", vision: routing.vision ?? "" },
     };
 }
 
 export function useDotThread(active: Ref<boolean>, following: Ref<boolean>) {
+    const delegate = useStorage("free-api.dot.delegate", true);
     const messages = shallowRef<DotMessage[]>([]);
     const works = shallowRef<DotWork[]>([]);
     const before = ref<string>();
@@ -120,7 +131,10 @@ export function useDotThread(active: Ref<boolean>, following: Ref<boolean>) {
         // Only serialize admission. Model generation and Work run outside IPC.
         delivery = delivery.then(async () => {
             try {
-                await invoke("dot_send", { input });
+                // Keep the strict message envelope readable by a running
+                // desktop build while the development UI is hot-reloaded.
+                const { delegate: enabled, ...message } = input;
+                await invoke("dot_send", { input: message, delegate: enabled });
                 void refresh();
             } catch (e) {
                 if (!sending.has(id)) return;
@@ -129,8 +143,8 @@ export function useDotThread(active: Ref<boolean>, following: Ref<boolean>) {
             }
         });
     }
-    function send(text: string, action: DotAction, model: string) {
-        const input = submission(text, action, model);
+    function send(text: string, action: DotAction, model: string, effort: string) {
+        const input = submission(text, action, model, effort, delegate.value);
         const id = "dot-user-" + input.id;
         sending.set(id, input);
         messages.value = [...messages.value, {
@@ -153,7 +167,8 @@ export function useDotThread(active: Ref<boolean>, following: Ref<boolean>) {
         try {
             const stop = await listen<{session_id: string; kind: string}>("channel-session-event", ({ payload }) => {
                 if (!active.value || disposed || payload.kind === "progress" || payload.kind === "state") return;
-                if (payload.session_id === "dot-home" || works.value.some(w => w.session_id === payload.session_id)) {
+                if (payload.session_id === "dot-home" || works.value.some(w => w.session_id === payload.session_id
+                    || w.questions?.some(q => q.session_id === payload.session_id))) {
                     void refresh();
                 }
             });
@@ -170,5 +185,5 @@ export function useDotThread(active: Ref<boolean>, following: Ref<boolean>) {
         window.removeEventListener("focus", onFocus);
         document.removeEventListener("visibilitychange", onFocus);
     });
-    return { messages, works, byId, ready, busy, error, before, paging, refresh, older, send, retry };
+    return { messages, works, byId, ready, busy, error, before, paging, delegate, refresh, older, send, retry };
 }

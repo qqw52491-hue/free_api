@@ -163,7 +163,7 @@ pub(super) async fn wait_for_gate_intervention(
 ) -> Result<Option<String>, String> {
     let question = cp.last_error.clone().unwrap_or_else(|| "操作连续被拒绝，任务已暂停。".into());
     advance_run_state(app, session, run, machine, AgentRunEvent::WaitForHuman { question: question.clone() })?;
-    let wait = crate::agent::control::HumanWait::open(session, run);
+    let wait = crate::agent::control::HumanWait::for_question(db, session, run, "后台任务连续遇到阻塞，请在原任务中处理。", None);
     app.emit_agent_progress(session, json!({
         "run_id":run, "type":"agent_paused", "wait_id":wait.id, "message":question,
         "form":cp.gate_intervention_form()

@@ -122,9 +122,9 @@ pub async fn get_models(
 ) -> Result<Vec<Model>, String> {
     let conn = state.reader()?;
     let (query, p): (String, Vec<String>) = if let Some(pid) = platform_id {
-        ("SELECT id, platform_id, name, display_name, max_tokens, temperature, enabled, status, latency_ms, context_window, provider_capabilities FROM models WHERE platform_id = ?1 ORDER BY created_at DESC".into(), vec![pid])
+        ("SELECT id, platform_id, name, display_name, max_tokens, temperature, enabled, status, latency_ms, context_window, provider_capabilities, request_timeout_secs FROM models WHERE platform_id = ?1 ORDER BY created_at DESC".into(), vec![pid])
     } else {
-        ("SELECT id, platform_id, name, display_name, max_tokens, temperature, enabled, status, latency_ms, context_window, provider_capabilities FROM models ORDER BY created_at DESC".into(), vec![])
+        ("SELECT id, platform_id, name, display_name, max_tokens, temperature, enabled, status, latency_ms, context_window, provider_capabilities, request_timeout_secs FROM models ORDER BY created_at DESC".into(), vec![])
     };
     let mut stmt = conn.prepare(&query).map_err(|e| e.to_string())?;
     let list = stmt
@@ -141,6 +141,7 @@ pub async fn get_models(
                 latency_ms: row.get(8)?,
                 context_window: row.get(9)?,
                 provider_capabilities: row.get(10)?,
+                request_timeout_secs: row.get(11)?,
             })
         })
         .map_err(|e| e.to_string())?
@@ -157,7 +158,7 @@ pub async fn get_all_models_with_platform(
     let conn = state.0.lock().map_err(|e| e.to_string())?;
     let mut stmt = conn
         .prepare(
-            "SELECT m.id, m.name, m.display_name, m.platform_id, p.name as platform_name, m.enabled
+            "SELECT m.id, m.name, m.display_name, m.platform_id, p.name as platform_name, m.enabled, m.provider_capabilities
          FROM models m JOIN platforms p ON p.id = m.platform_id
          WHERE m.enabled = 1
          ORDER BY p.name, m.name",
@@ -165,6 +166,7 @@ pub async fn get_all_models_with_platform(
         .map_err(|e| e.to_string())?;
     let list = stmt
         .query_map([], |row| {
+            let profile = serde_json::from_str::<Value>(&row.get::<_, String>(6)?).unwrap_or_default();
             Ok(json!({
                 "id": row.get::<_, String>(0)?,
                 "name": row.get::<_, String>(1)?,
@@ -172,6 +174,7 @@ pub async fn get_all_models_with_platform(
                 "platform_id": row.get::<_, String>(3)?,
                 "platform_name": row.get::<_, String>(4)?,
                 "enabled": row.get::<_, i64>(5)? == 1,
+                "effort_tiers": crate::llm::profile_tiers(&profile),
             }))
         })
         .map_err(|e| e.to_string())?
@@ -207,10 +210,43 @@ pub async fn add_model(
         latency_ms: 0,
         context_window: DEFAULT_MODEL_CONTEXT_WINDOW,
         provider_capabilities: "{}".to_string(),
+        request_timeout_secs: 0,
     })
 }
 
-/// 更新模型参数（输出/窗口与 provider capability profile）。
+/// Only request settings are editable. Resolve the model, endpoint and keys locally.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelRequestDraft {
+    provider_capabilities: String,
+    max_tokens: i64,
+    context_window: i64,
+    request_timeout_secs: Option<u32>,
+}
+
+impl ModelRequestDraft {
+    fn apply(self, config: &mut crate::llm::ModelConfig) -> Result<(), String> {
+        config.provider_capabilities = normalize_provider_capabilities(self.provider_capabilities)?;
+        if let Some(seconds) = self.request_timeout_secs {
+            config.request_timeout_secs = seconds;
+        }
+        config.max_tokens = model_limit_or_default(self.max_tokens, DEFAULT_MODEL_MAX_TOKENS);
+        config.context_window = model_limit_or_default(self.context_window, DEFAULT_MODEL_CONTEXT_WINDOW);
+        Ok(())
+    }
+}
+
+// The webview parses normal IPC numbers as doubles. Keep a verbatim rendering
+// for requests containing e.g. a 64-bit seed so copy/preview match the wire.
+fn needs_exact_preview(value: &Value) -> bool {
+    match value {
+        Value::Number(n) => n.as_f64().is_some_and(|v| v.abs() >= 9_007_199_254_740_992.0),
+        Value::Array(items) => items.iter().any(needs_exact_preview),
+        Value::Object(items) => items.values().any(needs_exact_preview),
+        _ => false,
+    }
+}
+
 #[tauri::command]
 pub async fn preview_model_request(
     state: State<'_, DbState>,
@@ -218,15 +254,28 @@ pub async fn preview_model_request(
     provider_capabilities: String,
     max_tokens: i64,
     context_window: i64,
+    request_timeout_secs: Option<u32>,
 ) -> Result<Value, String> {
     let conn = state.reader()?;
     let mut config = crate::llm::ModelConfig::from_conn_readonly(&conn, &id)?;
-    config.provider_capabilities = normalize_provider_capabilities(provider_capabilities)?;
-    config.max_tokens = model_limit_or_default(max_tokens, DEFAULT_MODEL_MAX_TOKENS);
-    config.context_window = model_limit_or_default(context_window, DEFAULT_MODEL_CONTEXT_WINDOW);
-    Ok(config.preview_requests(None))
+    ModelRequestDraft { provider_capabilities, max_tokens, context_window, request_timeout_secs }.apply(&mut config)?;
+    let mut preview = config.preview_requests(None);
+    let mut exact = serde_json::Map::new();
+    if let Some(requests) = preview["requests"].as_object() {
+        for (tier, body) in requests {
+            if needs_exact_preview(body) {
+                let text = serde_json::to_string_pretty(body).map_err(|e| e.to_string())?;
+                exact.insert(tier.clone(), Value::String(text));
+            }
+        }
+    }
+    if !exact.is_empty() {
+        preview["exact_json"] = Value::Object(exact);
+    }
+    Ok(preview)
 }
 
+/// Validate the whole draft before writing. A display-name edit keeps the last probe.
 #[tauri::command]
 pub async fn update_model(
     state: State<'_, DbState>,
@@ -235,38 +284,32 @@ pub async fn update_model(
     context_window: Option<i64>,
     display_name: Option<String>,
     provider_capabilities: Option<String>,
-) -> Result<(), String> {
+    request_timeout_secs: Option<u32>,
+) -> Result<bool, String> {
+    let profile = provider_capabilities.map(normalize_provider_capabilities).transpose()?;
     let conn = state.0.lock().map_err(|e| e.to_string())?;
-    if let Some(v) = max_tokens {
-        conn.execute(
-            "UPDATE models SET max_tokens = ?1 WHERE id = ?2",
-            params![v, id],
-        )
-        .map_err(|e| e.to_string())?;
-    }
-    if let Some(v) = context_window {
-        conn.execute(
-            "UPDATE models SET context_window = ?1 WHERE id = ?2",
-            params![v, id],
-        )
-        .map_err(|e| e.to_string())?;
-    }
-    if let Some(v) = display_name {
-        conn.execute(
-            "UPDATE models SET display_name = ?1 WHERE id = ?2",
-            params![v, id],
-        )
-        .map_err(|e| e.to_string())?;
-    }
-    if let Some(v) = provider_capabilities {
-        let normalized = normalize_provider_capabilities(v)?;
-        conn.execute(
-            "UPDATE models SET provider_capabilities = ?1 WHERE id = ?2",
-            params![normalized, id],
-        )
-        .map_err(|e| e.to_string())?;
-    }
-    Ok(())
+    let (old_max, old_window, old_profile, old_timeout) = conn.query_row(
+        "SELECT max_tokens, context_window, provider_capabilities, request_timeout_secs FROM models WHERE id = ?",
+        [&id],
+        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, String>(2)?, row.get::<_, u32>(3)?)),
+    ).map_err(|e| e.to_string())?;
+    let changed_profile = profile.filter(|p| {
+        normalize_provider_capabilities(old_profile).as_ref().ok() != Some(p)
+    });
+    let changed = max_tokens.is_some_and(|n| n != old_max)
+        || context_window.is_some_and(|n| n != old_window)
+        || request_timeout_secs.is_some_and(|n| n != old_timeout)
+        || changed_profile.is_some();
+    conn.execute(
+        "UPDATE models SET max_tokens = COALESCE(?1, max_tokens),
+            context_window = COALESCE(?2, context_window), display_name = COALESCE(?3, display_name),
+            provider_capabilities = COALESCE(?4, provider_capabilities),
+            request_timeout_secs = COALESCE(?7, request_timeout_secs),
+            status = CASE WHEN ?5 THEN 'unknown' ELSE status END,
+            latency_ms = CASE WHEN ?5 THEN 0 ELSE latency_ms END WHERE id = ?6",
+        params![max_tokens, context_window, display_name, changed_profile, changed, id, request_timeout_secs],
+    ).map_err(|e| e.to_string())?;
+    Ok(changed)
 }
 
 #[tauri::command]
@@ -354,6 +397,7 @@ pub async fn add_model_with_spec(
         latency_ms: 0,
         context_window,
         provider_capabilities: "{}".to_string(),
+        request_timeout_secs: 0,
     })
 }
 
@@ -361,157 +405,39 @@ pub async fn add_model_with_spec(
 pub async fn test_model(
     state: State<'_, DbState>,
     model_id: String,
-) -> Result<serde_json::Value, String> {
-    let config = crate::llm::ModelConfig::from_db(&state, &model_id)?;
-    let model_name = &config.model_name;
-    let clean_base = config.base_url.trim().trim_end_matches('/');
-    let keys = Keys::new(&config)?;
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(15))
-        .connect_timeout(std::time::Duration::from_secs(10))
-        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36")
-        .build()
-        .map_err(|e| e.to_string())?;
-
-    let url = format!("{}/chat/completions", clean_base);
-    let body = json!({
-        "model": model_name,
-        "messages": [{"role": "user", "content": "Hi"}],
-        "max_tokens": 16
-    });
-
-    let mut status = "offline";
-    let mut msg = String::new();
-    let mut http_code: Option<u16> = None;
-    let mut resp_body = String::new();
-    let mut raw_err: Option<String> = None;
-    let mut latency: i64 = 0;
-    let mut active_key_used = String::new();
-    let mut tried = Vec::new();
-
-    for k_idx in 0..keys.len() {
-        let lease = match keys.acquire(&tried, None) {
-            Ok(lease) if !tried.contains(&lease.index) => lease,
-            Err(wait) if tried.is_empty() => return Err(cooling_message(wait)),
-            _ => break,
-        };
-        tried.push(lease.index);
-        let key = lease.key();
-        active_key_used = key.to_owned();
-        let clean_key = key.trim();
-        let auth_header = if clean_key.is_empty() {
-            "".to_string()
-        } else if clean_key.starts_with("Bearer ") {
-            clean_key.to_string()
-        } else {
-            format!("Bearer {}", clean_key)
-        };
-
-        let start = std::time::Instant::now();
-        let mut req = client
-            .post(&url)
-            .header("HTTP-Referer", "https://free-api-chat.app")
-            .header("X-OpenRouter-Title", "Free API Chat")
-            .json(&body);
-
-        if !auth_header.is_empty() {
-            req = req.header("Authorization", &auth_header);
-        }
-
-        lease.record_request();
-        let resp = req.send().await;
-        latency = start.elapsed().as_millis() as i64;
-
-        match resp {
-            Ok(r) if r.status().is_success() => {
-                let s = r.status().as_u16();
-                let b = r.text().await.unwrap_or_default();
-                http_code = Some(s);
-                resp_body = b;
-                raw_err = None;
-                status = "online";
-                if keys.len() > 1 && k_idx > 0 {
-                    msg = format!("连接正常 (已自动故障转移至第 {} 个 Key: {})", lease.index + 1, crate::llm::mask_api_key(key));
-                } else {
-                    msg = "连接正常".to_string();
-                }
-                break;
-            }
-            Ok(r) => {
-                let s = r.status().as_u16();
-                let shared = lease.failure(s, retry_after(&r));
-                let b = r.text().await.unwrap_or_default();
-                http_code = Some(s);
-                resp_body = b.clone();
-                raw_err = None;
-                status = "offline";
-                msg = format!("HTTP {} - {}", s, b);
-
-                let is_rotatable = crate::llm::is_key_rotatable_error(Some(s), &b);
-                if shared || !is_rotatable { break; }
-                if k_idx + 1 < keys.len() {
-                    println!(
-                        "🔄 [检测故障转移] 模型 [{}] 的 API Key [{}] 失败 ({}), 尝试下一个 Key...",
-                        model_name,
-                        crate::llm::mask_api_key(key),
-                        s
-                    );
-                    continue;
-                }
-            }
-            Err(e) => {
-                let err_str = e.to_string();
-                http_code = None;
-                resp_body = String::new();
-                raw_err = Some(err_str.clone());
-                status = "offline";
-                msg = err_str.clone();
-
-                if k_idx + 1 < keys.len() {
-                    continue;
-                }
-            }
+    draft: Option<ModelRequestDraft>,
+    effort: Option<String>,
+) -> Result<Value, String> {
+    let mut config = crate::llm::ModelConfig::from_db(&state, &model_id)?;
+    let effort = effort.as_deref().unwrap_or("auto");
+    let saved_test = draft.is_none() && effort == "auto";
+    if let Some(draft) = draft {
+        draft.apply(&mut config)?;
+    }
+    let result = config.probe_request(effort).await?;
+    if saved_test {
+        // An editor test must never affect the saved badge. A list test can
+        // finish after a different model profile or endpoint has been saved.
+        let conn = state.0.lock().map_err(|e| e.to_string())?;
+        let updated = conn.execute(
+            "UPDATE models SET status=?1, latency_ms=?2
+             WHERE id=?3 AND name=?4 AND temperature=?7
+               AND (CASE WHEN max_tokens > 0 THEN max_tokens ELSE ?12 END)=?5
+               AND (CASE WHEN context_window > 0 THEN context_window ELSE ?13 END)=?6
+               AND provider_capabilities=?8 AND platform_id=?9 AND request_timeout_secs=?14
+               AND EXISTS (SELECT 1 FROM platforms WHERE id=?9 AND base_url=?10 AND api_key=?11)",
+            params![
+                result["status"].as_str(), result["latency_ms"].as_i64(), model_id, config.model_name,
+                config.max_tokens, config.context_window, config.temperature, config.provider_capabilities,
+                config.routing.platform, config.base_url, config.api_key,
+                DEFAULT_MODEL_MAX_TOKENS, DEFAULT_MODEL_CONTEXT_WINDOW, config.request_timeout_secs
+            ],
+        ).map_err(|e| e.to_string())?;
+        if updated == 0 {
+            return Err("检测期间配置已变更，本次结果已丢弃，请重新检测。".into());
         }
     }
-
-    let masked_auth = if active_key_used.is_empty() {
-        "None".to_string()
-    } else {
-        format!("Bearer {}", crate::llm::mask_api_key(&active_key_used))
-    };
-
-    let diagnostics = json!({
-        "endpoint_url": url,
-        "method": "POST",
-        "headers": {
-            "Authorization": masked_auth,
-            "Content-Type": "application/json",
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/128.0.0.0",
-            "HTTP-Referer": "https://free-api-chat.app",
-            "X-OpenRouter-Title": "Free API Chat"
-        },
-        "payload": body,
-        "http_status": http_code,
-        "response_body": resp_body,
-        "raw_error": raw_err,
-        "latency_ms": latency,
-        "total_keys_configured": keys.len(),
-    });
-
-    // 更新数据库
-    let conn = state.0.lock().map_err(|e| e.to_string())?;
-    conn.execute(
-        "UPDATE models SET status=?1, latency_ms=?2 WHERE id=?3",
-        params![status, latency, model_id],
-    )
-    .map_err(|e| e.to_string())?;
-
-    Ok(json!({
-        "status": status,
-        "latency_ms": latency,
-        "message": msg,
-        "diagnostics": diagnostics
-    }))
+    Ok(result)
 }
 
 // ==================== REMOTE MODEL SYNC & IMPORT ====================
@@ -908,10 +834,9 @@ pub async fn import_remote_models(
         } else {
             m.display_name.trim().to_string()
         };
-        let prov_cap = m
-            .provider_capabilities
-            .clone()
-            .unwrap_or_else(|| "{}".to_string());
+        // A catalog refresh has no local request JSON. Only an explicitly
+        // supplied profile may replace the saved per-tier settings.
+        let prov_cap = m.provider_capabilities.as_deref();
 
         let mut find_stmt = conn
             .prepare("SELECT id FROM models WHERE platform_id = ?1 AND name = ?2")
@@ -925,7 +850,7 @@ pub async fn import_remote_models(
                 "UPDATE models SET display_name = ?1,
                  max_tokens = CASE WHEN ?2 > 0 THEN ?2 ELSE max_tokens END, temperature = ?3,
                  context_window = CASE WHEN ?4 > 0 THEN ?4 ELSE context_window END,
-                 provider_capabilities = ?5 WHERE id = ?6",
+                 provider_capabilities = COALESCE(?5, provider_capabilities) WHERE id = ?6",
                 params![disp, m.max_tokens, m.temperature, m.context_window, prov_cap, id],
             ).map_err(|e| e.to_string())?;
             updated_count += 1;
@@ -936,7 +861,7 @@ pub async fn import_remote_models(
             conn.execute(
                 "INSERT INTO models (id, platform_id, name, display_name, max_tokens, temperature, enabled, status, latency_ms, context_window, provider_capabilities, created_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, 'unknown', 0, ?7, ?8, ?9)",
-                params![new_id, platform_id, name, disp, max_tokens, m.temperature, context_window, prov_cap, now],
+                params![new_id, platform_id, name, disp, max_tokens, m.temperature, context_window, prov_cap.unwrap_or("{}"), now],
             ).map_err(|e| e.to_string())?;
             added_count += 1;
         }
@@ -948,6 +873,9 @@ pub async fn import_remote_models(
         total_processed: added_count + updated_count,
     })
 }
+
+#[cfg(test)]
+mod probe_tests;
 
 #[cfg(test)]
 mod tests {

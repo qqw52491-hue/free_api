@@ -1,6 +1,6 @@
-//! A permanent desktop thread. Only short replies and read-only lookups run
-//! here. Work is admitted through the standard root executor, without waiting
-//! for its workspace, review, human answer or completion.
+//! A permanent desktop thread. Work uses the standard root executor. Questions
+//! and independent review fallback run on Work's side, never on the chat queue.
+pub(crate) mod delegate;
 mod store;
 #[cfg(test)]
 mod tests;
@@ -33,9 +33,17 @@ pub(crate) struct Input {
     text: String,
     action: Action,
     model: String,
+    #[serde(default = "crate::llm::default_effort")]
+    effort: String,
+    #[serde(skip, default = "default_delegate")]
+    delegate: bool,
     routing: ModelRoutingConfig,
     plan_mode: PlanExecutionMode,
     retries: u32,
+}
+
+fn default_delegate() -> bool {
+    true
 }
 
 // A missing or null reply in this exact envelope means no text. Never
@@ -73,12 +81,19 @@ impl Input {
             retries: self.retries.clamp(1, 100),
             mobile: false,
             mobile_role: None,
+            dot: (self.delegate && !self.model.trim().is_empty()).then(|| delegate::Binding {
+                model: self.model.clone(),
+                effort: self.effort.clone(),
+                source_message: self.message_id(),
+            }),
         }
     }
 
     fn joins(&self, first: &Self) -> bool {
         matches!(self.action, Action::Chat)
             && self.model == first.model
+            && self.effort == first.effort
+            && self.delegate == first.delegate
             && self.plan_mode == first.plan_mode
             && self.retries == first.retries
             && json!(self.routing) == json!(first.routing)
@@ -120,7 +135,12 @@ impl Inbox {
 }
 
 #[tauri::command]
-pub(crate) async fn dot_send(app: AppHandle, mut input: Input) -> Result<Value, String> {
+pub(crate) async fn dot_send(
+    app: AppHandle,
+    mut input: Input,
+    delegate: Option<bool>,
+) -> Result<Value, String> {
+    input.delegate = delegate.unwrap_or_else(default_delegate);
     input.id = Uuid::parse_str(&input.id)
         .map_err(|_| "消息编号无效，未发送。")?
         .to_string();

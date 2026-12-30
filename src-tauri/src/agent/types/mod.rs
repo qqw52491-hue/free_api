@@ -19,6 +19,13 @@ impl StepExecutionError {
         matches!(self, Self::InstructionRecoveryExhausted { .. })
     }
 
+    /// An explicit request rejection is not an instruction generation failure.
+    /// Keep the original reason instead of restarting planning with the same payload.
+    pub(crate) fn stops_planning_retries(&self) -> bool {
+        self.instruction_recovery_exhausted()
+            || matches!(self, Self::RequestFailure(message) if crate::llm::is_unprocessable_request(message))
+    }
+
     pub fn message(&self) -> &str {
         match self {
             Self::Other(message) | Self::RequestFailure(message) | Self::WatchdogTimeout(message) => message,

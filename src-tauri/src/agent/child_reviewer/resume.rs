@@ -252,7 +252,7 @@ pub(crate) async fn run_resumed_review(
             &effort,
             &mut interrupt_rx,
             None,
-            child_timeout_secs(&config.model_name),
+            child_timeout_secs(),
             &mut on_event,
         )
         .await;

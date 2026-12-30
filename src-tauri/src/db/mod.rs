@@ -149,6 +149,9 @@ pub struct Model {
     /// 每模型的 provider 能力配置（JSON）。空对象表示仅使用通用 OpenAI 兼容字段。
     #[serde(default = "default_provider_capabilities")]
     pub provider_capabilities: String,
+    /// 0 沿用各调用路径的默认时限，正数按模型覆盖（秒）。
+    #[serde(default)]
+    pub request_timeout_secs: u32,
 }
 
 fn default_provider_capabilities() -> String {

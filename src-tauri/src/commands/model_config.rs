@@ -43,6 +43,8 @@ pub struct ConfigModel {
     pub enabled: bool,
     #[serde(default = "default_capabilities")]
     pub provider_capabilities: Value,
+    #[serde(default)]
+    pub request_timeout_secs: u32,
 }
 
 fn default_max_tokens() -> i64 {
@@ -152,7 +154,7 @@ fn export_config(conn: &Connection, include_api_keys: bool) -> Result<ModelConfi
         .map_err(|e| e.to_string())?;
     let mut result = Vec::new();
     for (id, name, base_url, key, key_round_robin, shared_rate_limit) in platforms {
-        let mut statement = conn.prepare("SELECT name, display_name, max_tokens, temperature, context_window, enabled, provider_capabilities FROM models WHERE platform_id = ?1 ORDER BY name, id")
+        let mut statement = conn.prepare("SELECT name, display_name, max_tokens, temperature, context_window, enabled, provider_capabilities, request_timeout_secs FROM models WHERE platform_id = ?1 ORDER BY name, id")
             .map_err(|e| e.to_string())?;
         let rows = statement
             .query_map([id], |row| {
@@ -165,6 +167,7 @@ fn export_config(conn: &Connection, include_api_keys: bool) -> Result<ModelConfi
                         context_window: row.get(4)?,
                         enabled: row.get::<_, i64>(5)? == 1,
                         provider_capabilities: Value::Null,
+                        request_timeout_secs: row.get(7)?,
                     },
                     row.get::<_, String>(6)?,
                 ))
@@ -252,10 +255,10 @@ fn import_config(conn: &mut Connection, config: ModelConfig) -> Result<ConfigImp
                 result.skipped_models += 1;
                 continue;
             }
-            tx.execute("INSERT INTO models (id, platform_id, name, display_name, max_tokens, temperature, context_window, enabled, provider_capabilities, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            tx.execute("INSERT INTO models (id, platform_id, name, display_name, max_tokens, temperature, context_window, enabled, provider_capabilities, created_at, request_timeout_secs) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
                 params![Uuid::new_v4().to_string(), platform_id, model.name, model.display_name,
                     model.max_tokens, model.temperature, model.context_window, model.enabled,
-                    model.provider_capabilities.to_string(), now]).map_err(|e| e.to_string())?;
+                    model.provider_capabilities.to_string(), now, model.request_timeout_secs]).map_err(|e| e.to_string())?;
             result.added_models += 1;
         }
     }
@@ -299,7 +302,7 @@ mod tests {
                 "key_round_robin":true, "shared_rate_limit":true,
                 "api_key":"[{\"key\":\"secret-one\",\"enabled\":false},{\"key\":\"secret-two\",\"enabled\":true}]",
                 "models":[{"name":"model-a", "display_name":"模型 A", "enabled":false,
-                    "max_tokens":8192, "context_window":128000, "temperature":0.2,
+                    "max_tokens":8192, "context_window":128000, "temperature":0.2, "request_timeout_secs":600,
                     "provider_capabilities":{"stream":false, "extra_body":{"thinking":{"type":"enabled"}}}},
                     {"name":"model-b"}]}]
         })).unwrap()
@@ -318,6 +321,8 @@ mod tests {
         assert!(!public.contains("platform_id"));
         let private = export_config(&source, true).unwrap();
         let original = serde_json::to_value(&private).unwrap();
+        assert_eq!(original["platforms"][0]["models"][0]["request_timeout_secs"],600);
+        assert_eq!(original["platforms"][0]["models"][1]["request_timeout_secs"],0);
         let mut target = database();
         import_config(&mut target, private).unwrap();
         assert_eq!(

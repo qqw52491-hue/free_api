@@ -41,7 +41,7 @@ fn emit(activity: &Arc<Mutex<Activity>>, thinking: bool, text: &str) {
         &mut None,
         &mut None,
         &mut on_event,
-    );
+    ).unwrap();
 }
 
 #[tokio::test(start_paused = true)]
@@ -117,7 +117,7 @@ async fn keepalive_and_empty_deltas_do_not_extend_the_idle_deadline() {
                 &mut None,
                 &mut None,
                 &mut callback,
-            );
+            ).unwrap();
         }
     };
     let failure = wait_for_stream(call, state, budget()).await.err().unwrap();
@@ -207,10 +207,9 @@ async fn real_stream_outlives_old_http_timeout_and_user_stop_still_interrupts_it
         model_name: "mock".into(),
         max_tokens: 8192,
         temperature: 0.0,
-        is_ollama: false,
-        is_lmstudio: false,
         context_window: 32_768,
         provider_capabilities: "{}".into(),
+        request_timeout_secs: 0,
         timeout_secs: 1,
         routing: Default::default(),
         requires_alternating_roles: 0,

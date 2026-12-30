@@ -19,7 +19,11 @@ pub(crate) use runtime::{enter_workspace, opening_message};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-pub(crate) use views::dot_works;
+pub(crate) fn dot_works(conn: &Connection, links: &[String]) -> Result<Vec<Value>, String> {
+    let mut works = views::dot_works(conn, links)?;
+    control::project_dot_questions(&mut works, control::DotQuestions::Cards);
+    Ok(works)
+}
 pub(crate) use views::{dismiss_notice, notices, pending_updates, record_entry};
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -280,7 +284,18 @@ async fn execute_for(
 // Dot can read the same local projections without taking a root lease while
 // waiting for the chat model. A query cannot change or launch a Work.
 pub(super) fn dot_query(db: &DbState, req: &Request) -> Result<Value, String> {
-    read_query(db, super::dot::SESSION, req)
+    let mut result = read_query(db, super::dot::SESSION, req)?;
+    // The parent may still be running while a child waits for the user.
+    // Chat needs to know that without receiving the child's form or reply handle.
+    let rows = match req {
+        Request::List { .. } => result["works"].as_array_mut().map(Vec::as_mut_slice),
+        Request::Status { .. } => Some(std::slice::from_mut(&mut result)),
+        _ => None,
+    };
+    if let Some(rows) = rows {
+        control::project_dot_questions(rows, control::DotQuestions::Counts);
+    }
+    Ok(result)
 }
 
 fn read_query(db: &DbState, session: &str, req: &Request) -> Result<Value, String> {

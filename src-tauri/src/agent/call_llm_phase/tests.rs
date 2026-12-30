@@ -51,9 +51,12 @@ impl Fixture {
                     if chunk["fixture_delay"].as_bool().unwrap_or(false) {
                         tokio::time::sleep(std::time::Duration::from_secs(30)).await;
                     }
+                    let frames = chunk["fixture_events"].as_array()
+                        .map(Vec::as_slice).unwrap_or_else(|| std::slice::from_ref(&chunk));
+                    let wire: String = frames.iter().map(|frame| format!("data: {frame}\n\n")).collect();
                     (
                         [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
-                        format!("data: {chunk}\n\ndata: [DONE]\n\n"),
+                        format!("{wire}data: [DONE]\n\n"),
                     )
                 }
             }),
@@ -745,6 +748,41 @@ async fn generation_exhaustion_does_not_restart_the_inner_budget() {
         assert!(error.message().contains("第 1 次："));
         assert!(error.message().contains("第 2 次："));
     }
+}
+
+#[tokio::test]
+async fn proxy_422_in_successful_sse_is_not_an_empty_instruction() {
+    // A streaming proxy has already sent HTTP 200 when the upstream rejects the body.
+    let f = Fixture::new(vec![
+        json!({"fixture_events":[
+            {"choices":[{"delta":{"role":"assistant"},"finish_reason":null}]},
+            {"error":{"type":"upstream_error","message":r#"/backend-api/f/conversation failed: HTTP 422: {"detail":"Invalid conversation body"}"#}},
+            {"choices":[],"usage":{"prompt_tokens":13528,"completion_tokens":0}}
+        ]}),
+        response(&read("evidence.txt"), Some("stop")),
+    ]).await;
+    let error = f.run().await.expect_err("an explicit upstream rejection must stop this request");
+    assert!(error.message().contains("422") && error.message().contains("Invalid conversation body"), "{error}");
+    assert!(error.stops_planning_retries());
+    assert!(!error.instruction_recovery_exhausted());
+    assert_eq!(f.requests.lock().unwrap().len(), 1);
+    let outcome: String = f.data.db.0.lock().unwrap().query_row(
+        "SELECT group_concat(outcome) FROM agent_llm_calls", [], |r| r.get(0),
+    ).unwrap();
+    assert_eq!(outcome, "request_error");
+}
+
+#[tokio::test]
+async fn partial_instruction_before_a_stream_error_is_not_dispatched() {
+    let f = Fixture::new(vec![json!({"fixture_events":[
+        {"choices":[{"delta":{"content":read("evidence.txt")}}]},
+        {"error":{"code":"422","message":"fixture refused the request"}},
+        {"choices":[{"delta":{},"finish_reason":"stop"}]}
+    ]})]).await;
+    let error = f.run().await.expect_err("even a complete-looking instruction is invalid on stream failure");
+    assert!(error.stops_planning_retries() && error.message().contains("请求预览"));
+    assert!(!error.message().contains("fixture"), "do not echo a configured key");
+    assert_eq!(f.requests.lock().unwrap().len(), 1);
 }
 
 #[tokio::test]

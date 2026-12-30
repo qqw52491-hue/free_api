@@ -74,8 +74,9 @@ pub(crate) async fn generate_llm_summary(
 
     // send + body 读取整体限时：仅包 send() 时，端点收下连接不吐 body 会让
     // resp.json() 无限挂起（实测整轮评测卡死在压缩路径）
+    let timeout_secs = config.request_timeout_or(90);
     let json_resp: serde_json::Value = tokio::time::timeout(
-        std::time::Duration::from_secs(90),
+        std::time::Duration::from_secs(timeout_secs),
         async {
             let resp = config.post_json(&body)
                 .await
@@ -93,7 +94,7 @@ pub(crate) async fn generate_llm_summary(
         },
     )
     .await
-    .map_err(|_| "LLM 摘要请求超时 (超过 90s，含响应体读取)".to_string())??;
+    .map_err(|_| format!("LLM 摘要请求超时 (超过 {timeout_secs}s，含响应体读取)"))??;
 
     summary_text(&json_resp)
 }

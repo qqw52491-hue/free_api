@@ -89,6 +89,9 @@ pub struct FinalReviewRoleOutput {
 mod tests;
 
 #[cfg(test)]
+mod dot_review_tests;
+
+#[cfg(test)]
 mod runtime_log_tests;
 
 #[cfg(test)]

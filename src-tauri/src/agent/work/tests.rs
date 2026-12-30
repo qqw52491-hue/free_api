@@ -65,6 +65,7 @@ fn settings() -> Settings {
         retries: 7,
         mobile: false,
         mobile_role: None,
+        dot: None,
     }
 }
 
@@ -538,7 +539,7 @@ async fn supplement_is_bound_to_live_attempt_and_never_replies_to_human_question
     dismiss_notice(f.db(), &work, "wrong-wait").unwrap();
     assert_eq!(notices(f.db()).unwrap()[0], notice);
     assert!(
-        control::send_human_reply(f.db(), &l.session, "同意".into(), Some((&l.run, "stale")))
+        control::send_human_reply(f.db(), &l.session, "同意".into(), (&l.run, "stale"))
             .await
             .is_err()
     );
@@ -550,7 +551,7 @@ async fn supplement_is_bound_to_live_attempt_and_never_replies_to_human_question
         f.db(),
         &l.session,
         "暂不批准".into(),
-        Some((&l.run, &wait.id)),
+        (&l.run, &wait.id),
     )
     .await
     .unwrap();
@@ -1345,4 +1346,57 @@ async fn upgrading_skips_historical_reports_but_recovers_new_interruptions_only_
         .as_str()
         .unwrap()
         .contains("旧版结束"));
+}
+
+#[tokio::test]
+async fn dot_wake_keeps_complete_markdown_while_other_owners_get_bounded_excerpts() {
+    use crate::agent::dot::SESSION;
+    let f = Fixture::new();
+    let (id, launch) = f.start(1, Workspace::Private);
+    let text = format!(
+        "{}\n\n| 来源 | 说明 |\n|---|---|\n| [链接](https://example.org/full) | 表格尾段 |\n",
+        "完整结果".repeat(1150)
+    );
+    run_trace::upsert_snapshot(
+        f.db(),
+        &launch.run,
+        &launch.session,
+        &launch.goal,
+        "succeeded",
+        &[],
+        Some(&json!({"summary":"摘要"})),
+    )
+    .unwrap();
+    {
+        let conn = f.db().writer().unwrap();
+        conn.execute(
+            "INSERT INTO chat_messages(id,session_id,role,content,created_at,run_id)
+             VALUES('full',?1,'assistant',?2,'now',?3)",
+            params![launch.session, text, launch.run],
+        )
+        .unwrap();
+        assert_eq!(
+            views::reports(&conn, &f.parent).unwrap()[0]
+                .body
+                .chars()
+                .count(),
+            1201
+        );
+        conn.execute(
+            "INSERT INTO chat_sessions(id,title,model_id,created_at,updated_at)
+             VALUES(?1,'Dot','mock','now','now')",
+            [SESSION],
+        )
+        .unwrap();
+        conn.execute("UPDATE agent_works SET owner_session_id=?1", [SESSION])
+            .unwrap();
+    }
+    drop(launch);
+    wake::deliver(f.db(), SESSION, true).await.unwrap();
+    wake::deliver(f.db(), SESSION, false).await.unwrap();
+    let messages = report_messages(f.db(), SESSION);
+    assert_eq!(messages, [format!("Work · 检查  ·  已完成\n\n{text}")]);
+    let status = views::status(f.db(), SESSION, &id, 0).unwrap();
+    assert_eq!(status["next_offset"], 4000);
+    assert_eq!(status["result"].as_str().unwrap().chars().count(), 4000);
 }

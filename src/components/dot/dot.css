@@ -275,6 +275,7 @@ html[data-theme="light"] .dot-chat {
     scrollbar-width: thin;
 }
 .dot-popup-head, .dot-setting { display: flex; justify-content: space-between; align-items: center; padding: 2px 5px 10px; }
+.dot-chat-tier { margin: 10px 5px 0; }
 .dot-popup-head strong { font-size: 14px; font-weight: 550; }
 .dot-popup p { padding: 10px 5px; color: var(--dot-hint); font-size: 13px; }
 .settings { top: 94px; left: 50%; translate: -50% 0; }

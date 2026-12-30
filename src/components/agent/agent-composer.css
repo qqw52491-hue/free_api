@@ -791,6 +791,7 @@ textarea::placeholder {
 }
 
 .route-item-head {
+    flex-wrap: wrap;
     display: flex;
     align-items: center;
     justify-content: space-between;
@@ -823,65 +824,6 @@ textarea::placeholder {
 .route-item-head small {
     font-size: 10.5px;
     color: var(--theme-text-muted, #71717a);
-}
-
-/* 🎯 Codex / Claude 风格平滑档位滑动切换器 */
-.effort-segmented-wrap {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    flex-shrink: 0;
-}
-
-.effort-label {
-    font-size: 11px;
-    color: var(--theme-text-muted, #71717a);
-    font-weight: 550;
-}
-
-.effort-slider-group {
-    display: inline-flex;
-    align-items: center;
-    background: var(--theme-inset-bg, rgba(0, 0, 0, 0.5));
-    border: 1px solid rgba(var(--theme-foreground-rgb), 0.1);
-    border-radius: 7px;
-    padding: 2px 3px;
-    gap: 3px;
-}
-
-.effort-step-btn {
-    min-width: 26px !important;
-    height: 22px !important;
-    padding: 0 4px !important;
-    display: inline-flex !important;
-    align-items: center !important;
-    justify-content: center !important;
-    border: 0 !important;
-    border-radius: 5px !important;
-    background: transparent !important;
-    color: var(--theme-text-secondary, #a1a1aa) !important;
-    font-size: var(--agent-caption, 12px);
-    line-height: 1 !important;
-    font-weight: 600 !important;
-    cursor: pointer;
-    transition: all 0.15s cubic-bezier(0.16, 1, 0.3, 1);
-}
-
-.effort-step-btn:hover:not(:disabled) {
-    color: var(--theme-text-primary, #ffffff) !important;
-    background: rgba(var(--theme-foreground-rgb), 0.08) !important;
-}
-
-.effort-step-btn.active {
-    background: rgba(99, 102, 241, 0.32) !important;
-    border: 1px solid rgba(99, 102, 241, 0.5) !important;
-    color: var(--theme-text-primary, #ffffff) !important;
-    box-shadow: var(--theme-shadow, 0 1px 4px rgba(0, 0, 0, 0.4));
-}
-
-.effort-step-btn.active:hover {
-    background: rgba(99, 102, 241, 0.45) !important;
-    color: var(--theme-text-primary, #ffffff) !important;
 }
 
 .route-controls {

@@ -484,7 +484,12 @@ pub(crate) fn status(db: &DbState, parent: &str, id: &str) -> Result<Value, Stri
         }
     }
     body["stage"] = json!(crate::agent::control::read_stage(&session));
-    body["human_request"] = json!(runtime::paused(id));
+    // A relay can retain the old card until step_done, even when the user
+    // already answered in Dot. Only expose the corresponding live wait.
+    body["human_request"] = json!(runtime::paused(id).filter(|request| {
+        crate::agent::control::current_human_wait(&session, id)
+            .is_some_and(|wait| request["wait_id"] == wait)
+    }));
     let conn = db.0.lock().map_err(|e| e.to_string())?;
     let meta:Option<(String,String,String,Option<String>)>=conn.query_row("SELECT goal,started_at,updated_at,completed_at FROM agent_run_traces WHERE id=?1 AND session_id=?2",params![id,session],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional().map_err(|e|e.to_string())?;
     if let Some((goal, start, updated, end)) = meta {
@@ -782,12 +787,11 @@ pub(crate) async fn control_child_task(
             Ok(json!({"cancel_requested":true,"execution_ended":false}))
         }
         "answer" => {
-            if runtime::paused(id).is_none() {
-                return Err("该子任务当前没有待回答的人工请求；回答未发送。".into());
-            }
+            let wait = params["wait_id"].as_str().filter(|s| !s.is_empty())
+                .ok_or("缺少原问题的 wait_id，请刷新子任务卡片后再回答。")?;
             let message = params["message"].as_str().ok_or("缺少回答内容。")?;
             crate::agent::control::send_human_reply(
-                state.inner(), &format!("task-{id}"), message.into(), None,
+                state.inner(), &format!("task-{id}"), message.into(), (id, wait),
             )
             .await?;
             Ok(json!({"answer_sent":true}))

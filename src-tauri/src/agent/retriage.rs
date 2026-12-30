@@ -212,8 +212,9 @@ pub(crate) async fn run_retriage<R: tauri::Runtime>(
     );
 
     let started = std::time::Instant::now();
+    let timeout_secs = model_config.request_timeout_or(RETRIAGE_TIMEOUT_SECS);
     let stream_result =
-        match tokio::time::timeout(Duration::from_secs(RETRIAGE_TIMEOUT_SECS), call).await {
+        match tokio::time::timeout(Duration::from_secs(timeout_secs), call).await {
             Ok(res) => res,
             Err(_) => {
                 crate::agent::utils::llm_client::log_auxiliary_llm_exchange(
@@ -228,7 +229,7 @@ pub(crate) async fn run_retriage<R: tauri::Runtime>(
                 );
                 revision.decision = "continue".to_string();
                 revision.model_id = model_id;
-                revision.fallback = Some("分流复核调用超时(>45s)".to_string());
+                revision.fallback = Some(format!("分流复核调用超时(>{timeout_secs}s)"));
                 return revision;
             }
         };

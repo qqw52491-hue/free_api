@@ -492,7 +492,7 @@ const ChildWorkflowView = defineAsyncComponent(() => import("./ChildWorkflowView
 const RoleManagerView = defineAsyncComponent(() => import("./RoleManagerView.vue"));
 const ExternalAgentsView = defineAsyncComponent(() => import("./ExternalAgentsView.vue"));
 
-interface ModelOption { id: string; name: string; display_name: string; platform_id: string; platform_name: string; }
+import type { AgentModelOption as ModelOption } from "../components/agent/types";
 interface ChatSessionRow { id: string; title: string; model_id: string; created_at: string; updated_at: string; message_count: number; project_id?: string | null; }
 interface TabInfo { uid: string; id: string; label: string; running: boolean; projectId?: string; isDraft?: boolean; }
 interface FloatingToast { id: number; text: string; type: "success" | "info" | "warning"; }

@@ -424,7 +424,7 @@ pub(super) async fn turn_main<'a, 'b>(
                 crate::agent::types::StepExecutionError::WatchdogTimeout(_) => Some("timeout"),
                 _ => None,
             };
-            if let Some(kind) = failure_kind.filter(|_| phases_err.instruction_recovery_exhausted() || phases_failure_count >= 2) {
+            if let Some(kind) = failure_kind.filter(|_| phases_err.stops_planning_retries() || phases_failure_count >= 2) {
                 if let Ok(Some(mut snapshot)) = crate::agent::execution::runtime::Snapshot::load(state.inner(), &run_id, "reviewer") {
                     snapshot.state["terminal_failure_kind"] = json!(kind);
                     if let Err(error) = snapshot.save(state.inner()) {
@@ -432,7 +432,7 @@ pub(super) async fn turn_main<'a, 'b>(
                     }
                 }
             }
-            if phases_err.instruction_recovery_exhausted()
+            if phases_err.stops_planning_retries()
                 || phases_err
                     .message()
                     .contains(crate::llm::STREAM_INTERRUPTED_ERROR)

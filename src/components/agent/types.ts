@@ -22,6 +22,7 @@ export interface AgentModelOption {
     display_name: string;
     platform_id: string;
     platform_name: string;
+    effort_tiers?: string[];
 }
 
 export type AgentRunState =
@@ -348,7 +349,7 @@ export const AGENT_TASK_PRESETS = [
     { label: "系统信息", goal: "获取系统版本、主机名、当前用户名和 IP 地址。" },
 ] as const;
 
-export type ReasoningEffort = "auto" | "off" | "low" | "medium" | "high";
+export type ReasoningEffort = string;
 
 export type RoutingMode = "rules" | "scored";
 
@@ -643,4 +644,3 @@ export interface StageActionCapsule {
     verdict?: "pass" | "fail";
     tooltip?: string;
 }
-

@@ -68,8 +68,9 @@ console.log('PASS config search: platform/endpoint/model/alias matching, case an
 
 // Execute the real model-add handlers and verify no spec-dictionary or hardcoded vendor UI remains.
 const managerSource = fs.readFileSync('src/views/ApiManager.vue', 'utf8');
+const dialogSource = fs.readFileSync('src/components/ModelConfigDialog.vue', 'utf8');
 for (const forbidden of ['SpecSelectDropdown', '规格词典', 'Moonshot', 'GPT-5', 'Anthropic', '火山方舟']) {
-  assert(!managerSource.includes(forbidden), `ApiManager.vue must not contain ${forbidden}`);
+  assert(!managerSource.includes(forbidden) && !dialogSource.includes(forbidden), `Model management must not contain ${forbidden}`);
 }
 const managerScript = managerSource.split('<script setup lang="ts">')[1].split('</script>')[0];
 const ast = ts.createSourceFile('manager.ts', managerScript, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
@@ -113,160 +114,48 @@ function testModelCapabilities() {
   const capCompiled = ts.transpileModule(capSource, {compilerOptions: {module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022}}).outputText;
   const capContext = {exports: {}};
   vm.runInNewContext(capCompiled, capContext);
-  const {
-    EFFORT_TIER_FIELDS,
-    PURE_JSON_TIERS_TEMPLATE,
-    THINKING_PROTOCOL_OPTIONS,
-    applyThinkingPreset,
-    defaultTogglesForMode,
-    parseCapabilityForm,
-    addTierTemplate,
-    serializeCapabilityForm,
-    summarizeCapabilityForm,
-  } = capContext.exports;
-
-  assert.equal(EFFORT_TIER_FIELDS.length, 6);
-  assert.equal(THINKING_PROTOCOL_OPTIONS.length, 6);
-  for (const opt of THINKING_PROTOCOL_OPTIONS) {
-    assert(!/openai|anthropic|claude|gemini|deepseek|kimi|moonshot|gpt-|火山|字节/i.test(opt.label + opt.hint), `option should be vendor/model agnostic: ${opt.label}`);
+  const { MODEL_REQUEST_TEMPLATES, tierLabel, inspectProfile, formatRequestJson } = capContext.exports;
+  const profiles = new Map(MODEL_REQUEST_TEMPLATES.map(({id, label, profile}) => {
+    assert(!/openai|anthropic|claude|gemini|deepseek|kimi|moonshot|gpt-|火山|字节/i.test(label));
+    const inspected = inspectProfile(JSON.stringify(profile));
+    assert.equal(inspected.error, '');
+    return [id, JSON.parse(inspected.formatted)];
+  }));
+  assert.equal(profiles.size, MODEL_REQUEST_TEMPLATES.length);
+  assert.deepEqual(profiles.get('auto'), {});
+  assert.equal(profiles.get('json').base.response_format.type, 'json_object');
+  assert.equal(profiles.get('json-no-effort').response_format.type, 'json_object');
+  assert(profiles.get('json-no-effort').remove_fields.includes('reasoning_effort'));
+  assert.equal(profiles.get('switch').tiers.off.thinking, false);
+  assert.equal(typeof profiles.get('budget').tiers.high.thinking.budget_tokens, 'number');
+  for (const tier of ['auto','off','low','medium','high']) {
+    assert(profiles.get('effort').tiers[tier].reasoning_effort);
   }
-
-  for (const mode of ['standard', 'reasoning_effort', 'reasoning_effort_max', 'budget_tokens', 'thinking_bool', 'force_only']) {
-    for (const forceJsonOutput of [false, true]) {
-      const toggles = defaultTogglesForMode(mode);
-      const serialized = serializeCapabilityForm('{}', {
-        thinkingMode: mode,
-        removeSampling: toggles.removeSampling,
-        forceEnabled: toggles.forceEnabled,
-        forceJsonOutput,
-      });
-      const reparsed = parseCapabilityForm(serialized);
-      assert.equal(reparsed.valid, true);
-      assert.equal(reparsed.thinkingMode, mode);
-      assert.equal(reparsed.removeSampling, mode === 'standard' ? false : toggles.removeSampling);
-      assert.equal(reparsed.forceEnabled, mode === 'standard' ? false : toggles.forceEnabled);
-      assert.equal(reparsed.forceJsonOutput, forceJsonOutput);
-    }
+  assert.deepEqual(Object.keys(profiles.get('custom').tiers), ['快速', '深度']);
+  assert.equal(tierLabel('auto'), '默认');
+  assert.equal(tierLabel('high', ['auto','high','高']), 'high');
+  assert.equal(tierLabel('高', ['auto','high','高']), '高');
+  for (const name of ['max', 'none', '快速', 'constructor', '__proto__']) assert.equal(tierLabel(name), name);
+  for (const invalid of ['[1]', '"x"', 'null', '0', 'true', '{bad', '{"base": {},}']) {
+    assert(inspectProfile(invalid).error, invalid);
+    assert.equal(inspectProfile(invalid).formatted, invalid);
   }
-
-  const withExtra = serializeCapabilityForm('{"mid_conversation_system":true}', {
-    thinkingMode: 'reasoning_effort',
-    removeSampling: true,
-    forceEnabled: false,
-    forceJsonOutput: true,
-  });
-  const parsedWithExtra = parseCapabilityForm(withExtra);
-  assert.equal(parsedWithExtra.valid, true);
-  assert.equal(parsedWithExtra.thinkingMode, 'reasoning_effort');
-  assert.equal(parsedWithExtra.forceJsonOutput, true);
-  assert.equal(parsedWithExtra.hasExtraFields, true);
-  assert.equal(JSON.parse(withExtra).mid_conversation_system, true);
-
-  const customRaw = JSON.stringify({thinking: {field: 'custom_think', enabled_value: 'yes', disabled_value: 'no'}});
-  const customParsed = parseCapabilityForm(customRaw);
-  assert.equal(customParsed.valid, true);
-  assert.equal(customParsed.thinkingMode, 'custom');
-  const customUpdated = serializeCapabilityForm(customRaw, {
-    thinkingMode: 'custom',
-    removeSampling: true,
-    forceEnabled: false,
-    forceJsonOutput: true,
-  });
-  const customJson = JSON.parse(customUpdated);
-  assert.equal(customJson.thinking.field, 'custom_think');
-  assert.equal(customJson.thinking.remove_sampling_when_enabled, true);
-  assert.deepEqual(customJson.response_format, {type: 'json_object'});
-
-  const invalidParsed = parseCapabilityForm('{broken');
-  assert.equal(invalidParsed.valid, false);
-  assert.equal(summarizeCapabilityForm(invalidParsed), 'JSON 格式错误');
-
-  for (const mode of ['standard', 'reasoning_effort', 'reasoning_effort_max', 'budget_tokens', 'thinking_bool', 'force_only', 'custom']) {
-    const presetRaw = applyThinkingPreset('{"mid_conversation_system":true}', mode);
-    const presetObj = JSON.parse(presetRaw);
-    assert.equal(presetObj.mid_conversation_system, true);
-    const reparsed = parseCapabilityForm(presetRaw);
-    assert.equal(reparsed.valid, true);
-    assert.equal(reparsed.thinkingMode, mode);
-    assert.equal(reparsed.hasExtraFields, true);
-  }
-
-  const customizedRaw = serializeCapabilityForm('{}', {
-    thinkingMode: 'custom',
-    removeSampling: true,
-    forceEnabled: false,
-    forceJsonOutput: false,
-    switchField: 'enable_thinking',
-    enabledValue: 'true',
-    disabledValue: 'false',
-    effortField: 'thinking_level',
-    effortMap: {
-      auto: '',
-      off: '',
-      low: '1024',
-      medium: 'medium',
-      high: 'xhigh',
-      default: 'medium',
-    },
-  });
-  const customizedJson = JSON.parse(customizedRaw);
-  assert.equal(customizedJson.thinking.field, 'enable_thinking');
-  assert.strictEqual(customizedJson.thinking.enabled_value, true);
-  assert.strictEqual(customizedJson.thinking.disabled_value, false);
-  assert.equal(customizedJson.thinking.effort.field, 'thinking_level');
-  assert.strictEqual(customizedJson.thinking.effort.map.low, 1024);
-  assert.equal(customizedJson.thinking.effort.map.high, 'xhigh');
-  assert.equal(customizedJson.thinking.effort.default, 'medium');
-  assert(!('auto' in customizedJson.thinking.effort.map));
-  assert(!('off' in customizedJson.thinking.effort.map));
-
-  const customizedParsed = parseCapabilityForm(customizedRaw);
-  assert.equal(customizedParsed.switchField, 'enable_thinking');
-  assert.equal(customizedParsed.enabledValue, 'true');
-  assert.equal(customizedParsed.disabledValue, 'false');
-  assert.equal(customizedParsed.effortField, 'thinking_level');
-  assert.equal(customizedParsed.effortMap.low, '1024');
-  assert.equal(customizedParsed.effortMap.high, 'xhigh');
-  assert.equal(customizedParsed.effortMap.default, 'medium');
-
-  const objectSwitchRaw = serializeCapabilityForm('{}', {
-    thinkingMode: 'custom',
-    removeSampling: false,
-    forceEnabled: false,
-    forceJsonOutput: false,
-    switchField: 'thinking',
-    enabledValue: '{"type":"enabled"}',
-    disabledValue: '{"type":"disabled"}',
-    effortField: '',
-    effortMap: {auto: '', off: '', low: '', medium: '', high: '', default: ''},
-  });
-  assert.deepEqual(JSON.parse(objectSwitchRaw).thinking.enabled_value, {type: 'enabled'});
-  assert.deepEqual(JSON.parse(objectSwitchRaw).thinking.disabled_value, {type: 'disabled'});
-
-  const maxSeed = applyThinkingPreset('{"mid_conversation_system":true}', 'reasoning_effort_max');
-  const maxParsed = parseCapabilityForm(maxSeed);
-  maxParsed.effortMap.high = 'ultra';
-  const maxUpdatedRaw = serializeCapabilityForm(maxSeed, maxParsed);
-  const maxUpdatedJson = JSON.parse(maxUpdatedRaw);
-  assert.equal(maxUpdatedJson.mid_conversation_system, true);
-  assert.equal(maxUpdatedJson.thinking.effort.map.max, 'max');
-  assert.equal(maxUpdatedJson.thinking.effort.map.high, 'ultra');
-
-  const pureJsonParsed = parseCapabilityForm(PURE_JSON_TIERS_TEMPLATE);
-  assert.equal(pureJsonParsed.valid, true);
-  assert.equal(pureJsonParsed.thinkingMode, 'custom');
-  assert.equal(summarizeCapabilityForm(pureJsonParsed), '纯 JSON 自定义');
-
+  assert.equal(inspectProfile('  ').formatted, '{}');
+  const escaped = { 'a"b': ['我说 "hi"', '\n,]}', null, { empty: [], zero: 0, quoted: '\\n' }] };
+  assert.deepEqual(JSON.parse(formatRequestJson(escaped)), escaped);
+  assert(formatRequestJson(profiles.get('effort')).split('\n').length <= 12);
   const existing = {
     cache: {block_size: 128}, custom: 'keep', base: {temperature: 0.2},
+    thinking: {field:'switch', enabled_value:'true', disabled_value:'false',
+      effort:{field:'level', extra:{key:'keep'}, map:{low:'001', high:'high', default:'012', max:'max'}}},
     tiers: {default: {reasoning_effort:'low'}, high: {reasoning_effort:'max'}},
     tier_options: {high: {remove_fields:['temperature']}}, remove_fields: ['top_p'],
   };
-  assert.deepEqual(JSON.parse(addTierTemplate(JSON.stringify(existing))), existing);
-  assert.throws(() => addTierTemplate('{'));
-  assert.equal(parseCapabilityForm('{"tier_options":{"high":{"remove_fields":["top_p"]}}}').thinkingMode, 'custom');
-  assert.equal(JSON.parse(addTierTemplate('{"tiers":{"high":{"x":1}}}')).tiers.high.x, 1);
-  console.log('PASS model capabilities: protocol presets, custom tiers, template preservation and backend preview wiring');
+  assert.deepEqual(JSON.parse(inspectProfile(JSON.stringify(existing)).formatted), existing);
+  const bigSeed = '{"base":{"seed":9123456789123456789}}';
+  assert.equal(inspectProfile(bigSeed).formatted,bigSeed);
+  assert(!/thinking-protocol-mode|model-panel-advanced|serializeCapabilityForm/.test(dialogSource));
+  console.log('PASS JSON profiles: editable presets, strict objects, existing maps, custom fields and large integers');
 }
 
 async function testRemoteDefaults() {
@@ -281,6 +170,8 @@ async function testRemoteDefaults() {
   const [existing, added] = JSON.parse(JSON.stringify(request.args.models));
   assert(!Object.hasOwn(existing, 'context_window'));
   assert(!Object.hasOwn(existing, 'max_tokens'));
+  assert(!Object.hasOwn(existing, 'provider_capabilities'), 'Remote sync must not clear local tier JSON');
+  assert(!Object.hasOwn(existing, 'request_timeout_secs'));
   assert.equal(added.context_window, 256000);
   assert.equal(added.max_tokens, 16384);
   console.log('PASS remote import: fallback limits apply to new models and preserve existing limits');
@@ -305,17 +196,23 @@ async function testPlatformRouting() {
 }
 
 async function testPreviewTransport() {
-  const watcher = ast.statements.find(n => ts.isExpressionStatement(n)
-    && n.getText(ast).startsWith('watch(') && n.getText(ast).includes('preview_model_request'));
+  const dialogScript = dialogSource.split('<script setup lang="ts">')[1].split('</script>')[0];
+  const dialogAst = ts.createSourceFile('dialog.ts', dialogScript, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+  const watcher = dialogAst.statements.find(n => ts.isExpressionStatement(n)
+    && n.getText(dialogAst).startsWith('watch(') && n.getText(dialogAst).includes('preview_model_request'));
   assert(watcher);
-  const { ref, watch, nextTick } = require('vue');
+  const { ref, watch, nextTick, computed } = require('vue');
   const editingModel = ref({id: 'draft-a'}), previewData = ref(), previewError = ref('');
   const mForm = ref({provider_capabilities: '{"tiers":{"max":{"x":1}}}', max_tokens: 4096, context_window: 65536});
-  const previewEffort = ref('max'), showRequestPreview = ref(true);
+  const previewEffort = ref('max'), tab = ref('preview'), problem = ref('');
+  const draftStatement = dialogAst.statements.find(n => ts.isVariableStatement(n) && n.getText(dialogAst).startsWith('const draft ='));
+  const draft = vm.runInNewContext(ts.transpileModule(draftStatement.getText(dialogAst) + '\ndraft;', {
+    compilerOptions: {target: ts.ScriptTarget.ES2022}
+  }).outputText, {computed, mForm, raw:ref(mForm.value.provider_capabilities), ...context.exports});
   const requests = [];
   let scheduled;
-  const stop = vm.runInNewContext(ts.transpileModule(watcher.getText(ast), {compilerOptions: {target: ts.ScriptTarget.ES2022}}).outputText, {
-    watch, editingModel, mForm, previewData, previewError, showRequestPreview, previewEffort,
+  const stop = vm.runInNewContext(ts.transpileModule(watcher.getText(dialogAst), {compilerOptions: {target: ts.ScriptTarget.ES2022}}).outputText, {
+    watch, props: { get model() { return editingModel.value; } }, draft, previewData, previewError, tab, problem, previewEffort,
     window: {setTimeout(fn) { scheduled = fn; }, clearTimeout() { scheduled = undefined; }},
     invoke: (name, args) => new Promise(resolve => requests.push({name, args, resolve})),
   });
@@ -336,7 +233,7 @@ async function testPreviewTransport() {
   await old;
   assert.equal(previewData.value.requests.max.limit,2048);
   assert.equal(previewEffort.value,'max');
-  showRequestPreview.value=false;
+  tab.value='json';
   await nextTick();
   assert.equal(scheduled, undefined);
   stop();

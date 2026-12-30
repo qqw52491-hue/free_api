@@ -377,6 +377,7 @@ import AgentProgressDeck from "./agent/AgentProgressDeck.vue";
 import AgentInspector from "./agent/AgentInspector.vue";
 import AgentRecordPreview from "./agent/AgentRecordPreview.vue";
 import AgentSettingsDrawer from "./agent/AgentSettingsDrawer.vue";
+import { tierLabel } from "../utils/modelCapabilities";
 import type { AgentModelOption, FileDiffPayload, AgentWorkerItem } from "./agent/types";
 import { formatMs, formatTokens } from "./agent/formatUtils";
 import { useAgentSession } from "../composables/useAgentSession";
@@ -611,17 +612,12 @@ const hasStartModels = computed(() =>
         !!id && props.allModels.some((model) => model.id === id),
     ),
 );
-const reasoningEffortLabel = (value: string) => ({
-    auto: "自动",
-    off: "关闭",
-    low: "低",
-    medium: "中",
-    high: "高",
-    max: "高",
-}[value] || "自动");
 const activeReasoningProfileLabel = computed(() => {
     const routing = session.modelRouting.value;
-    return `推理 ${reasoningEffortLabel(routing.pro_reasoning_effort)} · 执行 ${reasoningEffortLabel(routing.flash_reasoning_effort)} · 视觉 ${reasoningEffortLabel(routing.vision_reasoning_effort)}`;
+    const label = (slot: "pro" | "flash" | "vision") => tierLabel(
+        routing[`${slot}_reasoning_effort`], props.allModels.find(m => m.id === routing[slot])?.effort_tiers,
+    );
+    return `推理 ${label("pro")} · 执行 ${label("flash")} · 视觉 ${label("vision")}`;
 });
 // The composer accepts the next message while the first run is being registered.
 const composerBusy = computed(() => session.isRunning.value || Boolean(session.messageRunId.value));

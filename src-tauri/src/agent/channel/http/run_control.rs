@@ -153,7 +153,7 @@ pub(crate) async fn handler_run_answer(
         .or(legacy_wait)
         .ok_or_else(|| bad_request("缺少人工问题标识，请刷新任务状态"))?;
     let answer_state = state.app.state::<DbState>();
-    crate::agent::control::send_human_reply(answer_state.inner(), &session_id, text, Some((&run_id, wait_id)))
+    crate::agent::control::send_human_reply(answer_state.inner(), &session_id, text, (&run_id, wait_id))
         .await.map_err(|error| (StatusCode::CONFLICT, Json(json!({ "error": error }))))?;
     patch_run(&run_id, |record| {
         // A fast continuation may already have displayed a different question

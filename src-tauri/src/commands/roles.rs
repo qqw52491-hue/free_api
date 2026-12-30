@@ -336,14 +336,15 @@ pub async fn chat_iterate_role_card_ai(
         "stream": false
     });
 
-    model_cfg.apply_provider_capabilities(&mut body, "off");
+    model_cfg.apply_provider_capabilities(&mut body, "auto");
 
+    let timeout_secs = model_cfg.request_timeout_or(90);
     let resp = tokio::time::timeout(
-        std::time::Duration::from_secs(90),
+        std::time::Duration::from_secs(timeout_secs),
         model_cfg.post_json(&body),
     )
     .await
-    .map_err(|_| "LLM 生成角色配置超时 (90s)".to_string())?
+    .map_err(|_| format!("LLM 生成角色配置超时 ({timeout_secs}s)"))?
     .map_err(|e| format!("LLM 生成角色配置网络请求失败: {}", e))?;
 
     let json_resp: Value = resp.json().await.map_err(|e| format!("解析 LLM 返回格式失败: {}", e))?;
@@ -432,14 +433,15 @@ pub async fn polish_persona_prompt_ai(
         "stream": false
     });
 
-    model_cfg.apply_provider_capabilities(&mut body, "off");
+    model_cfg.apply_provider_capabilities(&mut body, "auto");
 
+    let timeout_secs = model_cfg.request_timeout_or(90);
     let resp = tokio::time::timeout(
-        std::time::Duration::from_secs(90),
+        std::time::Duration::from_secs(timeout_secs),
         model_cfg.post_json(&body),
     )
     .await
-    .map_err(|_| "LLM 润色提示词超时 (90s)".to_string())?
+    .map_err(|_| format!("LLM 润色提示词超时 ({timeout_secs}s)"))?
     .map_err(|e| format!("LLM 润色提示词网络请求失败: {}", e))?;
 
     let json_resp: Value = resp.json().await.map_err(|e| format!("解析 LLM 返回格式失败: {}", e))?;

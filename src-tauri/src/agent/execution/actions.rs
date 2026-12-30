@@ -296,7 +296,7 @@ async fn turn(mut s: Session, started: Instant) -> ControlFlow<Session, Session>
         true
     };
     let response = tokio::time::timeout(
-        Duration::from_secs(s.profile.call_timeout_secs),
+        Duration::from_secs(config.request_timeout_or(s.profile.call_timeout_secs)),
         llm::stream_with_retry(
             &config,
             &s.messages,

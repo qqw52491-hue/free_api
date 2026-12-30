@@ -183,14 +183,15 @@ pub async fn generate_llm_skill_summary(
         "stream": false
     });
 
-    config.apply_provider_capabilities(&mut body, "off");
+    config.apply_provider_capabilities(&mut body, "auto");
 
+    let timeout_secs = config.request_timeout_or(120);
     let resp = tokio::time::timeout(
-        std::time::Duration::from_secs(120),
+        std::time::Duration::from_secs(timeout_secs),
         config.post_json(&body),
     )
     .await
-    .map_err(|_| "LLM 生成 Skill 卡片超时 (120s)".to_string())?
+    .map_err(|_| format!("LLM 生成 Skill 卡片超时 ({timeout_secs}s)"))?
     .map_err(|e| format!("LLM 生成 Skill 卡片网络请求失败: {}", e))?;
 
     let json_resp: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;

@@ -6,6 +6,7 @@ export interface ConfigModel {
   context_window: number
   enabled: boolean
   provider_capabilities: Record<string, unknown>
+  request_timeout_secs?: number
 }
 
 export interface ConfigPlatform {

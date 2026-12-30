@@ -3,12 +3,9 @@ use serde_json::{json, Map, Value};
 
 fn matched<'a>(map: &'a Value, effort: &str) -> Option<(&'a String, &'a Value)> {
     let map = map.as_object()?;
-    let key = if map.contains_key(effort) {
-        effort
-    } else {
-        "default"
-    };
-    map.iter().find(|(k, v)| *k == key && v.is_object())
+    map.get_key_value(effort)
+        .or_else(|| map.get_key_value("default"))
+        .filter(|(_, v)| v.is_object())
 }
 
 pub(super) fn tier<'a>(map: &'a Value, effort: &str) -> Option<&'a Value> {
@@ -26,6 +23,21 @@ pub(super) fn token_field<'a>(profile: &'a Value, effort: &str) -> Option<&'a st
     tier(&profile["tier_options"], effort)
         .and_then(|o| valid_token_field(&o["max_tokens_field"]))
         .or_else(|| valid_token_field(&profile["max_tokens_field"]))
+}
+
+/// Global and per-tier omissions run after all request patches.
+pub(super) fn remove_fields(body: &mut Value, profile: &Value, effort: &str) -> bool {
+    let Some(object) = body.as_object_mut() else { return false };
+    let options = tier(&profile["tier_options"], effort);
+    let mut changed = false;
+    for source in std::iter::once(profile).chain(options) {
+        if let Some(fields) = source["remove_fields"].as_array() {
+            for key in fields.iter().filter_map(valid_token_field) {
+                changed |= object.remove(key).is_some();
+            }
+        }
+    }
+    changed
 }
 
 // Identify ignored controls without copying unknown metadata into the wire body.
@@ -115,34 +127,58 @@ pub(crate) fn profile_warnings(profile: &Value) -> Vec<String> {
     out
 }
 
-impl ModelConfig {
-    pub(crate) fn preview_requests(&self, effort: Option<&str>) -> Value {
-        let profile: Value =
-            serde_json::from_str(&self.provider_capabilities).unwrap_or(Value::Null);
-        let mut tiers = vec!["auto", "off", "low", "medium", "high"];
-        for table in [
-            &profile["tiers"],
-            &profile["tier_options"],
-            &profile["thinking"]["effort"]["map"],
-        ] {
-            if let Some(map) = table.as_object() {
-                for key in map.keys() {
-                    if key != "default" && !tiers.contains(&key.as_str()) {
-                        tiers.push(key);
-                    }
+/// Shared by the model picker and preview. "auto" is the default entry, even
+/// for a base-only model. "default" is a fallback patch, never a selector.
+pub(crate) fn profile_tiers(profile: &Value) -> Vec<&str> {
+    let mut tiers = vec!["auto"];
+    if profile.as_object().is_none_or(Map::is_empty) {
+        return tiers;
+    }
+    let mut seen = std::collections::HashSet::from(["auto", "default"]);
+    let thinking = &profile["thinking"];
+    if thinking.get("disabled_value").is_some() || thinking.get("enabled_value").is_some() {
+        seen.insert("off");
+        tiers.push("off");
+    }
+    for (table, needs_object) in [
+        (&profile["tiers"], true),
+        (&profile["tier_options"], true),
+        (&thinking["effort"]["map"], false),
+    ] {
+        if let Some(map) = table.as_object() {
+            for (key, entry) in map {
+                if !key.trim().is_empty() && (!needs_object || entry.is_object())
+                    && seen.insert(key.as_str())
+                {
+                    tiers.push(key);
                 }
             }
         }
+    }
+    tiers
+}
+
+impl ModelConfig {
+    // The preview is also the exact input of a manual connection test.
+    // Keep it independent of the active conversation, including in JSON mode.
+    pub(crate) fn diagnostic_messages() -> [Value; 1] {
+        [json!({"role":"user","content":r#"请只回 JSON {"ok":true}"#})]
+    }
+
+    pub(crate) fn preview_requests(&self, effort: Option<&str>) -> Value {
+        let profile = self.provider_profile();
+        let tiers = profile_tiers(&profile);
         let mut requests = Map::new();
         let mut diagnostics = Map::new();
-        let sample = [json!({"role":"user","content":"<preview>"})];
+        let mut warnings = profile_warnings(&profile);
+        let sample = Self::diagnostic_messages();
         let selected = if effort.is_some() {
             effort.as_slice()
         } else {
             &tiers[..]
         };
         for &name in selected {
-            let (body, normalized) = self.construct_request(&sample, name);
+            let (body, applied) = self.construct_request(&sample, name, &profile);
             let mut fields = Map::new();
             for key in ["max_tokens", "max_completion_tokens"]
                 .into_iter()
@@ -155,19 +191,26 @@ impl ModelConfig {
             if let Some(value) = body.pointer("/options/num_predict") {
                 fields.insert("options.num_predict".into(), value.clone());
             }
+            if fields.contains_key("max_tokens") && fields.contains_key("max_completion_tokens") {
+                warnings.push(format!(
+                    "档位 {name} 同时发送 max_tokens 和 max_completion_tokens。若只需后者，可用 max_tokens_field 改名。"
+                ));
+            }
             diagnostics.insert(
                 name.into(),
                 json!({
                     "matched_tier": matched(&profile["tiers"],name).map(|p|p.0),
                     "matched_options": matched(&profile["tier_options"],name).map(|p|p.0),
-                    "normalization_applied": normalized,
+                    "profile_applied": applied,
                     "token_fields":fields,
                 }),
             );
             requests.insert(name.into(), body);
         }
         json!({"model":self.model_name,"platform":self.platform_name,"context_window":self.context_window,
+            "request_timeout_secs":self.request_timeout_secs, "http_timeout_secs":self.http_timeout_secs(),
+            "call_budget_secs":self.call_budget_ms()/1000,
             "max_tokens":self.max_tokens,"tiers":tiers,"requests":requests,"diagnostics":diagnostics,
-            "warnings":profile_warnings(&profile)})
+            "warnings":warnings})
     }
 }

@@ -8,13 +8,14 @@ import {
 } from "../components/agent/types";
 
 const STORAGE_KEY = "free-api.agent.model-routing.v1";
-const EFFORTS: ReasoningEffort[] = ["auto", "off", "low", "medium", "high"];
 
 function migrateEffort(value: unknown, fallback: ReasoningEffort, legacy: boolean): ReasoningEffort {
-    if (value === "none") return "off"; // Older project page option.
-    if (value === "max") return "high";
-    if (legacy && value === "high") return "medium";
-    return EFFORTS.includes(value as ReasoningEffort) ? value as ReasoningEffort : fallback;
+    if (legacy) {
+        if (value === "none") return "off";
+        if (value === "max") return "high";
+        if (value === "high") return "medium";
+    }
+    return typeof value === "string" && value.trim() ? value : fallback;
 }
 
 function loadPreferences(): ModelRouting {
@@ -73,20 +74,30 @@ export function useModelRoutingPreferences() {
     return modelRouting;
 }
 
+// Only a known catalog entry can invalidate a saved tier. A missing model may
+// have been disabled, so don't silently send an existing task to a different one.
+export function reconcileModelTiers(routing: ModelRouting, models: AgentModelOption[] = []): ModelRouting {
+    const next = { ...routing };
+    for (const role of ["pro", "flash", "vision"] as const) {
+        const field = `${role}_reasoning_effort` as const;
+        const model = models.find(item => item.id === next[role]);
+        if (!next[role] || (model && !model.effort_tiers?.includes(next[field]))) next[field] = "auto";
+    }
+    return next;
+}
+
 export function fillDefaultModelRoutes(models: AgentModelOption[]) {
     const first = models[0]?.id;
+    if (!first) return;
     const current = modelRouting.value;
-    if (!first || (current.pro !== undefined && current.flash !== undefined && current.vision !== undefined)) return;
-
-    const label = (model: AgentModelOption) => `${model.display_name} ${model.name}`;
-    const flash = /flash|mini|haiku|speed|turbo/i;
-    const pro = /pro|opus|claude-3-5|gpt-4o|deepseek/i;
-    modelRouting.value = {
+    const next = reconcileModelTiers({
         ...current,
-        pro: current.pro ?? models.find(model => /deepseek.*v4.*pro|v4.*pro.*deepseek/i.test(label(model)))?.id
-            ?? models.find(model => !flash.test(label(model)) && pro.test(label(model)))?.id ?? first,
-        flash: current.flash ?? models.find(model => /deepseek.*v4.*flash|v4.*flash.*deepseek/i.test(label(model)))?.id
-            ?? models.find(model => flash.test(label(model)))?.id ?? first,
-        vision: current.vision ?? models.find(model => /vision|vl|multimodal|gpt-4o/i.test(label(model)))?.id ?? first,
-    };
+        pro: current.pro ?? first,
+        flash: current.flash ?? first,
+        vision: current.vision ?? first,
+    }, models);
+    if ((["pro", "flash", "vision"] as const).some(role =>
+        next[role] !== current[role] || next[`${role}_reasoning_effort`] !== current[`${role}_reasoning_effort`])) {
+        modelRouting.value = next;
+    }
 }

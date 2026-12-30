@@ -18,11 +18,16 @@
                 <div class="dot-popup-head"><strong>聊天模型</strong><button @click="emit('models')">管理模型</button></div>
                 <ModelSelectDropdown v-model="preferredModel" :models="models" :auto-fetch="false" size="sm"
                     clear-option-label="跟随执行模型" placeholder="跟随执行模型" />
+                <ModelEffortPicker v-model="chatTier" :models="models" :model-id="currentModel" class="dot-chat-tier" />
                 <p>后台 Work 沿用 Agent 的模型和审查设置。</p>
                 <label class="dot-setting">消息回弹
                     <input type="checkbox" v-model="motion" aria-label="消息回弹" />
                 </label>
                 <p v-if="systemReduced === 'reduce'">系统已开启减少动态效果。</p>
+                <label class="dot-setting">后台判断交给 Dot
+                    <input type="checkbox" v-model="delegate" aria-label="后台判断交给 Dot" />
+                </label>
+                <p>仅影响新建的 Work。普通问题和终审故障会交给这里的聊天模型判断或复核，可能产生额外调用。审批仍由你确认。</p>
             </aside>
             <aside v-else-if="menu === 'works'" class="dot-popup work-drawer" aria-label="Dot 发起的工作" @click.stop>
                 <div class="dot-popup-head"><strong>后台工作</strong><button @click="refresh">刷新</button></div>
@@ -47,7 +52,7 @@
                 </div>
                 <div v-for="(row, i) in timeline" :key="row.id" class="dot-line"
                     :class="row.role" :data-dot-id="row.id">
-                    <time v-if="showDate(row, messages[i - 1])" :datetime="row.created_at">{{ stamp(row.created_at) }}</time>
+                    <time v-if="showDate(row, timeline[i - 1])" :datetime="row.created_at">{{ stamp(row.created_at) }}</time>
                     <div class="dot-bundle">
                         <div v-if="row.role === 'user'" class="dot-bubble">{{ row.content }}</div>
                         <div v-else-if="row.content" class="dot-bubble dot-answer" v-memo="[row.content]"
@@ -81,6 +86,8 @@
             <div v-if="!available && !target" class="dot-alert">
                 请选择可用的聊天模型<button @click.stop="toggle('settings')">选择模型</button>
             </div>
+            <DotQuestions :works="works" :expanded="menu === 'questions'" @toggle="toggle('questions')"
+                @close="closeMenu" @open="open" @refresh="refresh" />
             <Transition name="dot-menu">
                 <aside v-if="menu === 'projects'" class="dot-popup dot-projects" aria-label="直接交给后台" @click.stop>
                     <div class="dot-popup-head"><strong>交给后台做</strong><button @click="closeMenu">取消</button></div>
@@ -120,20 +127,29 @@ import DOMPurify from "dompurify";
 import { Marked } from "marked";
 import { useModelRoutingPreferences } from "../../composables/useModelRoutingPreferences";
 import type { AgentProject, TreeSessionItem } from "../ProjectSidebarTree.vue";
+import ModelEffortPicker from "../common/ModelEffortPicker.vue";
 import ModelSelectDropdown from "../common/ModelSelectDropdown.vue";
 import type { AgentModelOption } from "../agent/types";
 import DotFace from "./DotFace.vue";
+import DotQuestions from "./DotQuestions.vue";
 import { useDotThread, workLabels, workName, ongoing, type DotMessage, type DotAction, type DotWork } from "./useDotThread";
 import { makeRoom, popMessage, tap } from "./motion";
 
 const props = defineProps<{ active: boolean; models: AgentModelOption[] }>();
 const emit = defineEmits<{ open: [item: TreeSessionItem]; models: [] }>();
 const following = ref(true);
-const { messages, ready, works, before, paging, byId, busy, error, refresh, send, older, retry } = useDotThread(toRef(props, "active"), following);
+const { messages, ready, works, before, paging, byId, busy, error, delegate, refresh, send, older, retry } = useDotThread(toRef(props, "active"), following);
 const preferredModel = useStorage("free-api.dot.model", "");
 const routing = useModelRoutingPreferences();
 const currentModel = computed(() => preferredModel.value || routing.value.flash || routing.value.pro || "");
-const available = computed(() => props.models.some(m => m.id === currentModel.value));
+const selectedModel = computed(() => props.models.find(m => m.id === currentModel.value));
+const available = computed(() => !!selectedModel.value);
+const savedTier = useStorage("free-api.dot.tier", { model: "", tier: "auto" });
+const chatTier = computed({
+    get: () => savedTier.value.model === currentModel.value && selectedModel.value?.effort_tiers?.includes(savedTier.value.tier)
+        ? savedTier.value.tier : "auto",
+    set: (tier: string) => { savedTier.value = { model: currentModel.value, tier }; },
+});
 const motion = useStorage("free-api.dot.motion", true);
 const systemReduced = usePreferredReducedMotion();
 const input = ref<HTMLTextAreaElement | null>(null);
@@ -142,7 +158,7 @@ const button = ref<HTMLElement | null>(null);
 const face = ref<HTMLElement | null>(null);
 const scroll = ref<HTMLElement | null>(null);
 const thread = ref<HTMLElement | null>(null);
-const menu = ref<"projects" | "settings" | "works" | null>(null);
+const menu = ref<"projects" | "settings" | "works" | "questions" | null>(null);
 const projects = ref<AgentProject[]>([]);
 const live = computed(() => works.value.filter(ongoing));
 const hasWait = computed(() => live.value.some(w => w.status === "waiting_human"));
@@ -169,23 +185,33 @@ function followLink(event: MouseEvent) {
     if (href && /^https?:\/\//i.test(href)) void openUrl(href).catch(e => { error.value = String(e); });
 }
 
-const timeline = computed(() => messages.value.map(row => {
-    // A report on a previous attempt cannot become a control for a new run.
-    const cards = row.links.flatMap(link => {
-        const work = byId.value.get(link.work_id);
-        return work && work.run_id === link.run_id ? [work] : [];
+const timeline = computed(() => {
+    // Keep one live card at the earliest loaded reference. If the receipt is
+    // on an older page, the report keeps its link until we load that page.
+    const shown = new Set<string>();
+    return messages.value.flatMap(row => {
+        const linked = row.links.flatMap(link => {
+            const work = byId.value.get(link.work_id);
+            return work && work.run_id === link.run_id ? [work] : [];
+        });
+        const cards = linked.filter(work => {
+            if (shown.has(work.work_id)) return false;
+            shown.add(work.work_id);
+            return true;
+        });
+        let content = row.content;
+        // Only strip the exact host heading for a single current attempt.
+        // Older attempts retain their original title and outcome in the text.
+        if (row.id.startsWith("work-report-") && row.links.length === 1 && linked.length === 1) {
+            const work = linked[0];
+            const heading = work.title + "  ·  " + workLabels[work.status];
+            if (content === heading) content = "";
+            else if (content.startsWith(heading + "\n\n")) content = content.slice(heading.length + 2);
+        }
+        if (!content && !cards.length && !row.failed && !row.interrupted) return [];
+        return [{ ...row, cards, content }];
     });
-    let content = row.content;
-    // Keep the full report in history. Only omit the exact host heading when
-    // the accompanying card already presents that same title and outcome.
-    if (row.id.startsWith("work-report-") && row.links.length === 1 && cards.length === 1) {
-        const work = cards[0];
-        const heading = work.title + "  ·  " + workLabels[work.status];
-        if (content === heading) content = "";
-        else if (content.startsWith(heading + "\n\n")) content = content.slice(heading.length + 2);
-    }
-    return { ...row, cards, content };
-}));
+});
 function canAdd(w: DotWork) { return w.status === "running" || w.status === "queued"; }
 function open(w: DotWork) {
     menu.value = null;
@@ -215,7 +241,7 @@ async function toggle(which: NonNullable<typeof menu.value>) {
         try { projects.value = await invoke<AgentProject[]>("list_agent_projects"); }
         catch (e) { error.value = String(e); }
     }
-    if (menu.value === "works") void refresh();
+    if (menu.value === "works" || menu.value === "questions") void refresh();
 }
 function showDate(m: DotMessage, prior?: DotMessage) {
     return !prior || Date.parse(m.created_at) - Date.parse(prior.created_at) > 5 * 60_000;
@@ -239,7 +265,7 @@ function enter(e: KeyboardEvent) {
 }
 function submit() {
     if (!canSend.value) return;
-    const id = send(text.value.trim(), target.value?.action || { kind: "chat" }, currentModel.value);
+    const id = send(text.value.trim(), target.value?.action || { kind: "chat" }, currentModel.value, chatTier.value);
     if (composer.value) origins.set(id, composer.value.getBoundingClientRect());
     if (motion.value) track(tap(button.value));
     text.value = "";
@@ -263,7 +289,9 @@ function bottom() {
 async function loadEarlier() {
     const el = scroll.value;
     if (!el || paging.value) return;
-    const anchor = el.querySelector<HTMLElement>(".dot-line .dot-bundle");
+    // A status-only row may disappear when its original receipt arrives.
+    const anchor = el.querySelector<HTMLElement>(".dot-line .dot-bubble")
+        ?? el.querySelector<HTMLElement>(".dot-line .dot-bundle");
     const position = anchor?.getBoundingClientRect().top;
     await older();
     await nextTick();
@@ -286,7 +314,7 @@ function stopMotion() {
 watch([motion, systemReduced], () => {
     if (!motion.value || systemReduced.value === "reduce") stopMotion();
 });
-watch([messages, busy], ([rows], [previous]) => {
+watch([timeline, busy], ([rows], [previous]) => {
     const prior = new Set(previous.map(row => row.id));
     const added = rows.filter(row => !prior.has(row.id));
     const animate = hydrated && motion.value && systemReduced.value !== "reduce" && added.length <= 4;

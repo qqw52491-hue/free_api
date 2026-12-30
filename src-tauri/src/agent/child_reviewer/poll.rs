@@ -143,9 +143,10 @@ fn poll_delivery_receipts_one(db: &DbState, parent_run_id: &str, targets: Option
 /// 宽限上限 = 各 kind 自身预算的数倍，正常慢任务不会误伤。
 pub fn reap_stale_child_runs(db: &DbState, parent_run_id: &str) -> usize {
     let Ok(conn) = db.0.lock() else { return 0; };
-    let rows: Vec<(String, Option<String>, String, Option<String>)> = {
+    let rows: Vec<(String, Option<String>, String, Option<String>, i64)> = {
         let mut stmt = match conn.prepare(
-            "SELECT c.id, c.kind, c.started_at, s.updated_at FROM agent_child_runs c \
+            "SELECT c.id, c.kind, c.started_at, s.updated_at, COALESCE(m.request_timeout_secs, 0) FROM agent_child_runs c \
+             LEFT JOIN models m ON m.id = c.model_id \
              LEFT JOIN agent_stage_marks s ON s.session_id = 'child:' || c.id \
              WHERE c.parent_run_id = ?1 AND c.status IN ('queued','running')",
         ) {
@@ -153,7 +154,7 @@ pub fn reap_stale_child_runs(db: &DbState, parent_run_id: &str) -> usize {
             Err(_) => return 0,
         };
         stmt.query_map(params![parent_run_id], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?, row.get::<_, String>(2)?, row.get::<_, Option<String>>(3)?))
+            Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?, row.get::<_, String>(2)?, row.get::<_, Option<String>>(3)?, row.get::<_, i64>(4)?))
         })
         .map(|mapped| mapped.filter_map(|r| r.ok()).collect())
         .unwrap_or_default()
@@ -173,14 +174,14 @@ pub fn reap_stale_child_runs(db: &DbState, parent_run_id: &str) -> usize {
         configured.max(max_child_timeout_secs() as i64 + 30)
     };
     let mut reaped = 0usize;
-    for (child_run_id, kind, started_at, last_activity_at) in rows {
+    for (child_run_id, kind, started_at, last_activity_at, model_timeout) in rows {
         // 通用任务由完整主循环的看门狗与取消路径管理，不套短审查预算。
         if kind.as_deref() == Some("task") { continue; }
         let budget_secs: i64 = match kind.as_deref() {
             Some("writer") => 1200,
             Some("worker") => 900,
             _ => reviewer_budget_secs,
-        };
+        }.max(model_timeout.saturating_add(30));
         let started = chrono::DateTime::parse_from_rfc3339(&started_at)
             .map(|t| t.with_timezone(&chrono::Utc)).unwrap_or(now);
         let age_secs = (now - started).num_seconds();
@@ -236,6 +237,11 @@ mod activity_reap_tests {
         let old = (now - chrono::Duration::hours(2)).to_rfc3339();
         {
             let conn = db.0.lock().unwrap();
+            conn.execute("INSERT INTO platforms(id,name,base_url,api_key,created_at) VALUES('p','mock','http://localhost','','now')", []).unwrap();
+            conn.execute("INSERT INTO models(id,platform_id,name,display_name,created_at,request_timeout_secs)
+                VALUES('custom','p','long','long','now',7200)", []).unwrap();
+            conn.execute("INSERT INTO agent_child_runs(id,parent_run_id,parent_session_id,workspace_root,model_id,status,kind,started_at)
+                VALUES('long-review','reap-parent','test-session','/tmp','custom','running','review',?1)", [&old]).unwrap();
             for (id, kind, stamp) in [
                 ("active-review", "review", Some(now.to_rfc3339())),
                 ("stale-review", "review", Some(old.clone())),
@@ -253,6 +259,8 @@ mod activity_reap_tests {
         }
         assert_eq!(reap_stale_child_runs(&db, "reap-parent"), 4);
         let conn = db.0.lock().unwrap();
+        let long: String = conn.query_row("SELECT status FROM agent_child_runs WHERE id='long-review'", [], |r| r.get(0)).unwrap();
+        assert_eq!(long,"running");
         let status: String = conn.query_row("SELECT status FROM agent_child_runs WHERE id='active-review'", [], |r| r.get(0)).unwrap();
         assert_eq!(status, "running");
         drop(conn);

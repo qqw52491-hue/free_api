@@ -21,6 +21,9 @@ pub(crate) struct Settings {
     pub retries: u32,
     pub mobile: bool,
     pub mobile_role: Option<String>,
+    // Bound at Dot dispatch, never inherited by a Work that starts its own Work.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dot: Option<crate::agent::dot::delegate::Binding>,
 }
 
 impl Settings {
@@ -34,6 +37,7 @@ impl Settings {
             .map(|r| r.llm_retries)
             .unwrap_or(crate::agent::main_loop::DEFAULT_TRANSIENT_LLM_REQUEST_RETRIES);
         Ok(Self {
+            dot: None,
             mobile: routing.mobile_run.is_some(),
             mobile_role: routing
                 .mobile_run

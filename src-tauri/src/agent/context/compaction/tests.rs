@@ -40,7 +40,8 @@ fn summary_model(url: String) -> ModelConfig {
         model_id: "summary".into(), platform_name: "local-test".into(),
         base_url: url, api_key: "test".into(), model_name: "summary".into(),
         max_tokens: 8192, temperature: 0.3, context_window: 1_000_000,
-        is_ollama: false, is_lmstudio: false, provider_capabilities: "{}".into(),
+        provider_capabilities: "{}".into(),
+        request_timeout_secs: 0,
         timeout_secs: 10, routing: Default::default(), requires_alternating_roles: 0,
     }
 }

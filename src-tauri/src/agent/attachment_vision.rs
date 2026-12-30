@@ -355,7 +355,7 @@ pub(crate) async fn prepare(
                     &mut ignore,
                 );
                 let response = match tokio::time::timeout(
-                    std::time::Duration::from_secs(config.timeout_secs.max(1)),
+                    std::time::Duration::from_secs(config.http_timeout_secs().max(1)),
                     call,
                 )
                 .await

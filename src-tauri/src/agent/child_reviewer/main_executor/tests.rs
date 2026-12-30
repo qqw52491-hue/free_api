@@ -482,6 +482,11 @@ async fn failed_final_recheck_survives_a_passed_model_verdict() {
     program.final_fingerprint = Some("fingerprint".into());
     program.verify_obligations=vec![serde_json::from_value(json!({"id":"verify-one","question":"verify","status":"open","verify_command":"exit 7","closure_form":"command"})).unwrap()];
     prepare(&f.db, &f.id, &program).unwrap();
+    let failed_call = |kind| final_review_failure(
+        &f.db, &f.id, &program.model, "fingerprint",
+        FinalReviewError { kind, message: "未能取得回复".into() },
+    );
+    assert!(failed_call("timeout").is_err());
     let (_tx, mut interrupt) = watch::channel(0);
     let inst =
         serde_json::from_value(json!({"tool":"verify","params":{"id":"verify-one"}})).unwrap();
@@ -491,6 +496,10 @@ async fn failed_final_recheck_survives_a_passed_model_verdict() {
             .success
     );
     let result=validate(&f.db,&f.id,&program,&json!({"verdict":"passed","score":100,"summary":"fine","blocking_issues":[],"nit_issues":[],"missing_evidence":[]}),1).unwrap();
+    let blocked = failed_call("timeout").ok().unwrap();
+    assert_eq!(blocked.verdict, "rejected");
+    assert!(blocked.blocking_issues[0].issue.contains("退出码 7"));
+    assert!(matches!(failed_call("cancelled"), Err(error) if error.kind == "cancelled"));
     let mut snapshot = Snapshot::load(&f.db, &f.id, "reviewer").unwrap().unwrap();
     snapshot.state["verification_pending"] = json!(true);
     snapshot.save(&f.db).unwrap();

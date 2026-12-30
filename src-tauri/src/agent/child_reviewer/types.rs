@@ -18,43 +18,22 @@ pub const MAX_CHILDREN_PER_KIND_PER_RUN: u8 = 2;
 pub const MAX_TOTAL_CHILDREN_PER_RUN: u8 = 6;
 // 向后兼容原有常量别名
 pub const MAX_CHILD_REVIEWS_PER_PARENT_RUN: u8 = MAX_CHILDREN_PER_KIND_PER_RUN;
-    /// reviewer 首个正文/思考与后续静默时限（秒），可通过 FREE_API_REVIEWER_TIMEOUT_SECS 调整。
-    /// 持续输出刷新静默计时，但不延长 FREE_API_LLM_CALL_BUDGET_SECONDS 的调用总预算。
-    /// 实测教训：45s 对慢平台/大证据包太紧——审查超时→退款→重派→再超时，死循环到模型弃疗。
-    /// 慢思考家族（Claude thinking 等）默认放宽到 120s：单审常超 45s，实测流错误+超时连发。
-    /// pub(crate)：resume_child 复审路径（loop_runner）同样复用本模型感知超时。
-    pub(crate) fn child_timeout_secs(model_name: &str) -> u64 {
-        std::env::var("FREE_API_REVIEWER_TIMEOUT_SECS")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .map(|v| v.clamp(30, 600))
-            .unwrap_or_else(|| {
-                let thinking_class = matches!(
-                    crate::agent::model_filter::detect_model_family(model_name, ""),
-                    crate::agent::model_filter::ModelFamily::ClaudeThinking
-                )
-                // "-high" 等推理档位后缀：实测 finish-review 落账 gemini-3.1-pro-high
-                // 35s 超时率 29/70（41%），同会话普通 pro 仅 1/12——高档位必须按
-                // 慢思考家族给超时，否则取证环每轮都在赌延迟。
-                || model_name.to_lowercase().contains("-high");
-                if thinking_class {
-                    120
-                } else {
-                    // 60s：实测 pro 审查大证据包 45s 下 2/4 超时（quota 健康时也逼近上限）
-                    60
-                }
-            })
-    }
 
-    /// reap 宽限覆盖最长的静默重试等待，并受既有调用总预算约束。
-    pub(crate) fn max_child_timeout_secs() -> u64 {
-        let base = std::env::var("FREE_API_REVIEWER_TIMEOUT_SECS")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .map(|v| v.clamp(30, 600))
-            .unwrap_or(120);
-        base.saturating_mul(2).min(llm::llm_call_total_budget_ms().div_ceil(1000))
-    }
+/// A model name cannot establish a safe response deadline. Use the existing
+/// slow-stream allowance for all reviewers, bounded by the total call budget.
+pub(crate) fn child_timeout_secs() -> u64 {
+    std::env::var("FREE_API_REVIEWER_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|v| v.clamp(30, 600))
+        .unwrap_or(120)
+}
+
+/// reap 宽限覆盖最长的静默重试等待，并受既有调用总预算约束。
+pub(crate) fn max_child_timeout_secs() -> u64 {
+    let base = child_timeout_secs();
+    base.saturating_mul(2).min(llm::llm_call_total_budget_ms().div_ceil(1000))
+}
 
 pub(crate) const CHILD_MAX_OUTPUT_TOKENS: i64 = 900;
 pub(crate) const MAX_QUESTION_CHARS: usize = 2_000;
@@ -82,17 +61,13 @@ pub(crate) fn default_dispatch_tier() -> String {
     "flash".to_string()
 }
 
-pub(crate) fn default_dispatch_effort() -> String {
-    "high".to_string()
-}
-
 /// 方案审查派发参数快照（强类型 DTO，用于审查员故障转移与重派）
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PlanReviewerDispatchSnapshot {
     pub model: String,
     #[serde(default = "default_dispatch_tier")]
     pub tier: String,
-    #[serde(default = "default_dispatch_effort")]
+    #[serde(default = "crate::llm::default_effort")]
     pub effort: String,
     #[serde(default)]
     pub persona: String,

@@ -231,7 +231,7 @@
                                 <div class="popover-body">
                                     <!-- Station 1: 🧠 主脑算力基线 (推理规划、极速执行、视觉模型) -->
                                     <div v-if="activeRoutingTab === 'brain'" class="tab-pane-content models-unified-pane">
-                                        <p class="model-choice-note">规划和执行都需要选择，可使用同一个已配置模型，无需名称中带 Pro 或 Flash。</p>
+                                        <p class="model-choice-note">规划和执行可以使用同一模型。可选档位由各模型的请求 JSON 决定。</p>
                                         <!-- 1. 推理规划模型 (Pro / 模型 1) -->
                                         <div class="route-item pro-tier">
                                             <div class="route-item-head">
@@ -239,23 +239,9 @@
                                                     <span class="route-badge pro">🧠 规划模型（必选）</span>
                                                     <small>负责制定方案与复杂推理</small>
                                                 </div>
-                                                <div class="effort-segmented-wrap" title="思考档位切换">
-                                                    <span class="effort-label">思考:</span>
-                                                    <div class="effort-slider-group">
-                                                        <button
-                                                            v-for="eff in reasoningEffortOptions"
-                                                            :key="eff.value"
-                                                            type="button"
-                                                            class="effort-step-btn"
-                                                            :class="{ active: (modelRouting.pro_reasoning_effort || 'auto') === eff.value }"
-                                                            :title="eff.tooltip"
-                                                            :disabled="isRunning"
-                                                            @click="setReasoningEffort('pro', eff.value)"
-                                                        >
-                                                            {{ eff.label }}
-                                                        </button>
-                                                    </div>
-                                                </div>
+                                                <ModelEffortPicker :models="allModels" :model-id="modelRouting.pro"
+                                                  :model-value="modelRouting.pro_reasoning_effort" :disabled="isRunning"
+                                                  @update:model-value="setReasoningEffort('pro', $event)" />
                                             </div>
                                             <div class="route-controls">
                                                 <ModelSelectDropdown
@@ -279,23 +265,9 @@
                                                     <span class="route-badge flash">⚡ 执行模型（必选）</span>
                                                     <small>高频工具调用与快速推进</small>
                                                 </div>
-                                                <div class="effort-segmented-wrap" title="思考档位切换">
-                                                    <span class="effort-label">思考:</span>
-                                                    <div class="effort-slider-group">
-                                                        <button
-                                                            v-for="eff in reasoningEffortOptions"
-                                                            :key="eff.value"
-                                                            type="button"
-                                                            class="effort-step-btn"
-                                                            :class="{ active: (modelRouting.flash_reasoning_effort || 'auto') === eff.value }"
-                                                            :title="eff.tooltip"
-                                                            :disabled="isRunning"
-                                                            @click="setReasoningEffort('flash', eff.value)"
-                                                        >
-                                                            {{ eff.label }}
-                                                        </button>
-                                                    </div>
-                                                </div>
+                                                <ModelEffortPicker :models="allModels" :model-id="modelRouting.flash"
+                                                  :model-value="modelRouting.flash_reasoning_effort" :disabled="isRunning"
+                                                  @update:model-value="setReasoningEffort('flash', $event)" />
                                             </div>
                                             <div class="route-controls">
                                                 <ModelSelectDropdown
@@ -319,23 +291,9 @@
                                                     <span class="route-badge vision">👁️ 视觉模型（可选）</span>
                                                     <small>截图分析与图表识别</small>
                                                 </div>
-                                                <div class="effort-segmented-wrap" title="思考档位切换">
-                                                    <span class="effort-label">思考:</span>
-                                                    <div class="effort-slider-group">
-                                                        <button
-                                                            v-for="eff in reasoningEffortOptions"
-                                                            :key="eff.value"
-                                                            type="button"
-                                                            class="effort-step-btn"
-                                                            :class="{ active: (modelRouting.vision_reasoning_effort || 'auto') === eff.value }"
-                                                            :title="eff.tooltip"
-                                                            :disabled="isRunning"
-                                                            @click="setReasoningEffort('vision', eff.value)"
-                                                        >
-                                                            {{ eff.label }}
-                                                        </button>
-                                                    </div>
-                                                </div>
+                                                <ModelEffortPicker :models="allModels" :model-id="modelRouting.vision"
+                                                  :model-value="modelRouting.vision_reasoning_effort" :disabled="isRunning"
+                                                  @update:model-value="setReasoningEffort('vision', $event)" />
                                             </div>
                                             <div class="route-controls">
                                                 <ModelSelectDropdown
@@ -1211,12 +1169,14 @@
 </template>
 
 <script setup lang="ts">
+import { reconcileModelTiers } from "../../composables/useModelRoutingPreferences";
 import StageSettingsFields from "./StageSettingsFields.vue";
 import { stageReviewerIsDisabled, withFixedStageChange } from "./stageSettings";
 import { formatFileSize, formatTokens } from "./formatUtils";
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
+import ModelEffortPicker from "../common/ModelEffortPicker.vue";
 import ModelSelectDropdown from "../common/ModelSelectDropdown.vue";
 import AttachmentCard from "./AttachmentCard.vue";
 import ConversationChips from "./ConversationChips.vue";
@@ -2311,19 +2271,8 @@ function togglePlanMenu() {
     }
 }
 
-const reasoningEffortOptions: Array<{ value: ReasoningEffort; label: string; tooltip: string }> = [
-    { value: "auto", label: "自", tooltip: "自动：按模型自适应" },
-    { value: "off", label: "关", tooltip: "关闭思考" },
-    { value: "low", label: "低", tooltip: "低思考：更快、更省 Token" },
-    { value: "medium", label: "中", tooltip: "中思考：平衡效率与质量" },
-    { value: "high", label: "高", tooltip: "高思考：深入推理与规划" },
-];
-
 function updateRouteValue(role: "pro" | "flash" | "vision", modelId: string) {
-    emit("update:model-routing", {
-        ...props.modelRouting,
-        [role]: modelId,
-    });
+    emit("update:model-routing", reconcileModelTiers({ ...props.modelRouting, [role]: modelId }, props.allModels));
 }
 
 function setReasoningEffort(role: "pro" | "flash" | "vision", value: ReasoningEffort) {
@@ -2344,11 +2293,10 @@ function setRoutingMode(mode: "rules" | "scored") {
 }
 
 function syncAllToPro() {
-    emit("update:model-routing", {
-        ...props.modelRouting,
-        flash: props.modelRouting.pro,
-        vision: props.modelRouting.pro,
-    });
+    const { pro } = props.modelRouting;
+    emit("update:model-routing", reconcileModelTiers({
+        ...props.modelRouting, flash: pro, vision: pro,
+    }, props.allModels));
 }
 
 function selectCardLevel(level: StateCardLevel) {

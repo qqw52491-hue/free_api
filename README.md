@@ -101,17 +101,51 @@ npm run dev:wayland
 <a id="models"></a>
 ## 模型与协作配置
 
-### 按供应商文档配置推理档位
+### 自定义模型档位和请求 JSON
 
-可以把供应商的 Chat Completions 文档链接、平台名和模型名交给 Agent。例如
+打开 **LLM 管理 → 模型配置 → 请求 JSON**。新模型的配置是 `{}`，默认的流式请求只带 `model`、`messages`、`max_tokens`、`temperature`、`top_p`、`stream` 和 `stream_options.include_usage`。模型名不会触发推理强度、JSON 输出或输出上限字段替换。
 
-> 根据这份接口文档，配置平台 P 上模型 M 的 low、medium、high 三档。先看已有配置，只改这三档。保留其他档位和缓存设置，保存后回读预览，说明文档不支持的档位。
+可以直接编辑完整 JSON，也可以点 **新增档位**，输入名称后单独填写这一档的请求字段。下面的例子定义了「快速」和「深度」。使用前请核对自己的接口是否支持这些参数。
 
-Agent 的 `model_manager` 和管理页使用同一套 Rust 请求构造逻辑。展开模型配置中的 **首次请求体预览** 可以查看档位匹配、规范化结果和忽略字段。预览使用示例消息，不会发送网络请求。供应商是否接受需要实际调用验证。
+```json
+{
+  "base": { "temperature": 0.3 },
+  "tiers": {
+    "快速": { "max_tokens": 4096 },
+    "深度": { "reasoning_effort": "high", "max_tokens": 16384 }
+  },
+  "tier_options": {
+    "深度": {
+      "max_tokens_field": "max_completion_tokens",
+      "remove_fields": ["temperature", "top_p"]
+    }
+  }
+}
+```
 
-- 调整已有配置时，在 `preview_request` 和 `update_model` 中使用相同的 `capabilities_patch`。对象逐层合并，未提供的成员保留，数组整体替换，`null` 删除对应配置成员。完整的 `provider_capabilities` 会替换整份配置，若会删掉已有成员，工具要求显式指定 `replace_capabilities: true`。
-- 供应商请求字段放在 `base` 和 `tiers.<档位>`。单档删除请求字段、改输出上限字段名用 `tier_options.<档位>` 下的 `remove_fields` 和 `max_tokens_field`。两个档位表各自优先精确匹配，缺档才回退到 `default`。完整示例见 [模型管理工具说明](src-tauri/prompts/tools/model_manager.md)。
-- 正数输出上限按配置值起算，不再统一抬高到 8192。模型家族规则或显式档位补丁仍可能调整最终参数。
+- `base` 是公共参数。`tiers` 的键是本地档位名，选中后只把对应的 JSON 合并到请求体。对象逐层合并，数组整体替换。模型、消息、流式开关由应用管理。
+- 「默认」对应 `auto`。没有匹配项时才会用 `default` 兜底，`default` 不显示为可选档位。上例的默认请求只在基础参数上调整了温度。
+- `remove_fields` 和 `max_tokens_field` 放在顶层时对全部档位生效。只想调整某档时放在 `tier_options` 下，匹配规则与 `tiers` 相同。Agent 执行时仍会按上下文窗口限制输出预算。
+- **请求预览** 使用一条独立的示例消息，在本地生成各档请求。**检测当前档位** 会把预览的草稿发给接口，可能消耗额度。模型列表的检测使用已保存配置的默认档。
+- 保存后，Agent 对话和项目页的规划、执行、视觉模型分别显示自己的档位。Dot 头像里的聊天设置可单独选档，后台 Work 继续使用 Agent 的设置。
+
+也可以把供应商的 Chat Completions 文档、平台名和模型名交给 Agent，要求它用 `model_manager` 先预览再保存。增量调整用 `capabilities_patch`，未提供的成员保留，`null` 删除对应成员。用 `provider_capabilities` 整份替换且会删掉已有成员时，需显式指定 `replace_capabilities: true`。详见[模型管理工具说明](src-tauri/prompts/tools/model_manager.md)。
+
+### 单次调用超时
+
+在 **模型配置 → 基础设置 → 单次调用超时** 填写秒数。例如填入 `600`，该模型所有档位的单次调用最多等待 10 分钟。超时和请求 JSON 分开存储，替换模板不会重置超时，导入和导出模型配置会保留它。使用 `model_manager` 时可在动作参数里设置 `request_timeout_secs`。
+
+- 留空或填 `0` 沿用原来的默认时限。普通流式调用总预算默认 240 秒，可通过 `FREE_API_LLM_CALL_BUDGET_SECONDS` 设置。未覆盖时每次 HTTP 请求本机默认 300 秒、远端默认 120 秒，分流、Dot 等入口各有默认时限。
+- 显式设置会覆盖该模型的请求超时和本轮调用预算，包括本轮 Key 轮换和退避。单次连接、用户取消和任务整体时限仍然有效。Agent 在传输失败后可能另外发起新一轮调用，所以整个任务耗时可能更长。
+- 预览只在本机展示时限。超时不会作为请求参数发给供应商。检测当前档位时使用未保存的超时草稿。
+
+### Dot 后台判断
+
+点 Dot 头像可切换 **后台判断交给 Dot**。默认开启，仅对随后从 Dot 新建的 Work 生效。每项 Work 记住派发时的 Dot 聊天模型和档位。普通会话创建的 Work 不受影响。
+
+- Work 或其普通子任务提出文字问题或选择题时，Dot 会根据派发时的用户原话、当前目标和问题先回答一次。回答标为「Dot 代为判断」。若它需要你决定、回答无效或等待超过 25 秒，可在 Dot 输入框上方的提醒卡里回答对应问题。直接聊天不会替你提交。
+- 主审和已配置的备用审查都因服务故障没拿到结论时，允许替换模型的席位可由 Dot 按原要求独立复核一次。复核仍失败时保留人工接管。已有驳回和验证失败依然有效。审批、凭据和人工仲裁请在原 Work 处理。
+- 代答和复核会额外调用派发时选定的聊天模型，分别发送相关问题上下文或终审材料。若该模型使用其他供应商，请确认相关材料适合发给它。
 
 ### 多 Key 分配与统计
 

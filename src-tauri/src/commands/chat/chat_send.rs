@@ -148,7 +148,7 @@ pub async fn send_chat(
     let stream_result = llm::stream_with_retry(
         &config,
         &api_messages,
-        "high",
+        "auto",
         &mut interrupt_rx,
         3,
         &mut on_event,
