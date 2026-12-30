@@ -204,10 +204,16 @@ fn create(
     };
     let work = Uuid::new_v4().to_string();
     let message = Uuid::new_v4().to_string();
-    tx.execute("INSERT INTO agent_works(id,session_id,owner_session_id,family_id,run_id,settings_json,project_id,project_root,created_at)
-        VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",params![work,session.id,src.session,family,run,
+    // Project sessions and launches outside Dot always remain independent.
+    let activity = settings
+        .handoff
+        .as_ref()
+        .filter(|_| project.is_none())
+        .and_then(|brief| brief.dot_activity());
+    tx.execute("INSERT INTO agent_works(id,session_id,owner_session_id,family_id,run_id,settings_json,project_id,project_root,created_at,dot_activity)
+        VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",params![work,session.id,src.session,family,run,
             serde_json::to_string(settings).map_err(|e|e.to_string())?,
-            project.as_ref().map(|p|&p.id),project.as_ref().map(|p|&p.root_path),session.created_at]).map_err(|e|e.to_string())?;
+            project.as_ref().map(|p|&p.id),project.as_ref().map(|p|&p.root_path),session.created_at,activity]).map_err(|e|e.to_string())?;
     tx.execute(
         "INSERT INTO chat_messages(id,session_id,role,content,created_at,model_id,run_id)
         VALUES(?1,?2,'user',?3,?4,?5,?6)",

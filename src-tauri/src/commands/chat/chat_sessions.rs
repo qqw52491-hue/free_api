@@ -28,7 +28,9 @@ pub async fn get_sessions(state: State<'_, DbState>) -> Result<Vec<SessionListEn
     let mut stmt = conn.prepare(
         "SELECT s.id, s.title, s.model_id, s.created_at, s.updated_at, s.message_count, ps.project_id
          FROM chat_sessions s LEFT JOIN agent_project_sessions ps ON ps.session_id = s.id
-         WHERE s.id<>?1 AND NOT EXISTS (
+         WHERE s.id<>?1
+         AND NOT EXISTS (SELECT 1 FROM agent_dot_subtasks d WHERE d.session_id=s.id)
+         AND NOT EXISTS (
              SELECT 1 FROM agent_child_runs c
              WHERE c.id = substr(s.id, 6) AND s.id = 'task-' || c.id
          )

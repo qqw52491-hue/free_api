@@ -10,7 +10,7 @@ fn add_work(db: &DbState, id: &str, owner: &str, state: &str) {
     let c = db.writer().unwrap();
     c.execute(
         "INSERT INTO chat_sessions(id,title,model_id,created_at,updated_at)
-        VALUES(?1,'Work · 同名','mock','now','now')",
+        VALUES(?1,'Work · 同名','mock','2000-01-01','2000-01-01')",
         [format!("s-{id}")],
     )
     .unwrap();
@@ -25,6 +25,199 @@ fn begin(db: &DbState, text: &str, run: &str) -> Input {
     store::accept(db, &user).unwrap();
     store::begin(db, run, &user).unwrap();
     user
+}
+
+#[tokio::test]
+async fn only_registered_dot_subtasks_leave_ordinary_lists_and_promotion_keeps_the_run() {
+    let fixture = TestDb::new();
+    let db = &fixture.db;
+    store::accept(db, &chat("查天气")).unwrap();
+    add_work(db, "old", SESSION, "succeeded");
+    add_work(db, "search", SESSION, "succeeded");
+    add_work(db, "file", SESSION, "failed");
+    add_work(db, "foreign", "s-old", "succeeded");
+    db.writer()
+        .unwrap()
+        .execute_batch(
+            "UPDATE agent_works SET dot_activity='search' WHERE id IN ('search','foreign');
+         UPDATE agent_works SET dot_activity='task' WHERE id='file';",
+        )
+        .unwrap();
+    let app = tauri::test::mock_app();
+    app.manage(db.clone());
+    let visible = crate::commands::get_sessions(app.state()).await.unwrap();
+    assert_eq!(visible.len(), 2);
+    assert!(visible
+        .iter()
+        .all(|s| matches!(s.session.id.as_str(), "s-old" | "s-foreign")));
+    let mobile = channel::http::list_channel_sessions(&db.reader().unwrap(), None, false).unwrap();
+    assert_eq!(mobile.len(), 2);
+    assert!(mobile
+        .iter()
+        .all(|s| s["id"] == "s-old" || s["id"] == "s-foreign"));
+    let reference = json!({"session_id":"s-search"});
+    assert!(crate::agent::task_store::sessions::browse(db, "s-old", &reference).is_err());
+    let alerts = work::notices(db).unwrap();
+    assert!(!alerts
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|n| n["work_id"] == "search"));
+    assert!(alerts
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|n| n["work_id"] == "file" && n["status"] == "failed"));
+    for (id, run) in [
+        ("foreign", "r-foreign"),
+        ("old", "r-old"),
+        ("search", "stale"),
+    ] {
+        assert!(store::promote(db, id, run).is_err());
+    }
+    assert_eq!(
+        store::promote(db, "search", "r-search").unwrap(),
+        "s-search"
+    );
+    assert!(store::promote(db, "search", "r-search").is_err());
+    assert!(
+        !work::notices(db)
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["work_id"] == "search"),
+        "promotion must not replay a completed notification"
+    );
+    let listed = crate::commands::get_sessions(app.state()).await.unwrap();
+    assert_eq!(listed.len(), 3);
+    assert!(listed.iter().any(|s| s.session.id == "s-search"));
+    assert!(crate::agent::task_store::sessions::browse(db, "s-old", &reference).is_ok());
+    let snapshot = store::snapshot(
+        db,
+        None,
+        false,
+        vec![],
+        Some(Tray {
+            subtasks: false,
+            limit: 30,
+        }),
+    )
+    .unwrap();
+    assert_eq!(snapshot["tray"]["ids"], json!(["search", "old"]));
+    let item = snapshot["works"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["work_id"] == "search")
+        .unwrap();
+    assert!(item["dot_activity"].is_null());
+    assert_eq!(item["run_id"], "r-search");
+    assert_eq!(snapshot["messages"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn promoting_a_distant_subtask_surfaces_it_without_rewriting_its_history() {
+    let fixture = TestDb::new();
+    let db = &fixture.db;
+    store::accept(db, &chat("查天气")).unwrap();
+    add_work(db, "archived", SESSION, "running");
+    add_work(db, "recent", SESSION, "succeeded");
+    db.writer()
+        .unwrap()
+        .execute_batch(
+            "UPDATE agent_works SET dot_activity='search' WHERE id='archived';
+             UPDATE chat_sessions SET updated_at='2010-01-01' WHERE id='s-recent';
+             WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n<1001)
+             INSERT INTO chat_sessions(id,title,model_id,created_at,updated_at)
+             SELECT 'between-'||n,'其他','mock','2005-01-01','2005-01-01' FROM seq;",
+        )
+        .unwrap();
+    store::promote(db, "archived", "r-archived").unwrap();
+    let app = tauri::test::mock_app();
+    app.manage(db.clone());
+    let list = crate::commands::get_sessions(app.state()).await.unwrap();
+    assert_eq!(list[0].session.id, "s-archived");
+    assert_eq!(list[0].session.created_at, "2000-01-01");
+    let page = store::snapshot(
+        db,
+        None,
+        false,
+        vec![],
+        Some(Tray {
+            subtasks: false,
+            limit: 1,
+        }),
+    )
+    .unwrap();
+    assert_eq!(page["tray"]["ids"], json!(["archived"]));
+    assert_eq!(page["tray"]["more"], true);
+    assert!(page["works"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|w| w["run_id"] == "r-archived" && w["status"] == "running"));
+}
+
+#[test]
+fn dot_activity_upgrade_keeps_old_work_visible_and_pages_subtasks_after_reopening() {
+    let fixture = TestDb::new();
+    let db = &fixture.db;
+    store::accept(db, &chat("第一条")).unwrap();
+    add_work(db, "old", SESSION, "succeeded");
+    db.writer()
+        .unwrap()
+        .execute_batch(
+            "DROP VIEW agent_dot_subtasks; ALTER TABLE agent_works DROP COLUMN dot_activity;",
+        )
+        .unwrap();
+    let reopen = || {
+        DbState(std::sync::Arc::new(Mutex::new(
+            crate::db::init_db(&fixture.root.join("test.db")).unwrap(),
+        )))
+    };
+    let upgraded = reopen();
+    for i in 0..36 {
+        add_work(&upgraded, &format!("q{i:02}"), SESSION, "succeeded");
+    }
+    upgraded
+        .writer()
+        .unwrap()
+        .execute(
+            "UPDATE agent_works SET dot_activity='search' WHERE id LIKE 'q%'",
+            [],
+        )
+        .unwrap();
+    drop(upgraded);
+    let db = reopen();
+    let load = |subtasks, limit| {
+        store::snapshot(&db, None, false, vec![], Some(Tray { subtasks, limit })).unwrap()
+    };
+    let first = load(true, 30);
+    assert_eq!(first["tray"]["more"], true);
+    assert_eq!(first["tray"]["ids"].as_array().unwrap().len(), 30);
+    let all = load(true, 60);
+    assert_eq!(all["tray"]["more"], false);
+    assert_eq!(all["tray"]["ids"][35], "q00");
+    assert!(all["works"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|w| w["work_id"] == "q00" && w["dot_activity"] == "search"));
+    let independent = load(false, 30);
+    assert_eq!(independent["tray"]["ids"], json!(["old"]));
+    assert!(independent["works"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|w| w["work_id"] == "old" && w["dot_activity"].is_null()));
+    assert_eq!(
+        work::dot_context(&db, &[]).unwrap()["works"]
+            .as_array()
+            .unwrap()
+            .len(),
+        8
+    );
 }
 
 #[tokio::test]
@@ -182,7 +375,7 @@ fn live_works_and_distinct_owned_attempts_survive_the_recent_cut_and_progress_de
     assert!(!post("a", 2, "milestone", "再次投递"));
     assert!(!post("a", 3, "milestone", "已完成第一步"));
     assert!(post("a", 4, "blocker", "缺少数据"));
-    let view = store::snapshot(db, None, true, vec![]).unwrap();
+    let view = store::snapshot(db, None, true, vec![], None).unwrap();
     assert_eq!(view["messages"].as_array().unwrap().len(), 3);
     assert_eq!(view["messages"][1]["links"][0]["work_id"], "a");
     assert_eq!(view["messages"][2]["links"][0]["finding_kind"], "blocker");
@@ -456,7 +649,7 @@ fn a_requested_supplement_keeps_its_recipient_but_never_fakes_a_delivery() {
     }
     store::begin(db, "late", &input).unwrap();
     store::finish(db, "late", "该工作已经结束", &[], None, true).unwrap();
-    let snapshot = store::snapshot(db, None, false, vec![]).unwrap();
+    let snapshot = store::snapshot(db, None, false, vec![], None).unwrap();
     let intended = json!({"work_id":"old","run_id":"r-old"});
     assert_eq!(snapshot["messages"][0]["supplement_to"], intended);
     assert!(snapshot["messages"][0]["supplement"].is_null());

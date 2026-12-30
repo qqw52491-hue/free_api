@@ -284,11 +284,71 @@ pub(super) fn project_action(item: &mut Value, raw: Option<String>) {
     }
 }
 
+pub(super) fn promote(db: &DbState, work: &str, run: &str) -> Result<String, String> {
+    let mut conn = db.writer()?;
+    let tx = conn.transaction().map_err(err)?;
+    let session: String = tx
+        .query_row(
+            "UPDATE agent_works SET dot_activity=NULL,
+           dismissed_event=CASE WHEN EXISTS(
+             SELECT 1 FROM agent_run_traces t WHERE t.id=?3 AND t.session_id=agent_works.session_id
+             AND t.status='succeeded') THEN ?3||':succeeded' ELSE dismissed_event END
+         WHERE owner_session_id=?1 AND id=?2 AND run_id=?3 AND project_id IS NULL
+           AND dot_activity IN ('search','task')
+         RETURNING session_id",
+            params![SESSION, work, run],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(err)?
+        .ok_or("这项子任务已变化，请刷新后再试。")?;
+    // An old subtask can be outside the sidebar's most recent 1,000 sessions.
+    // Mark the user's move as a session update, preserving all run/message times.
+    tx.execute(
+        "UPDATE chat_sessions SET updated_at=?1 WHERE id=?2",
+        params![Utc::now().to_rfc3339(), session],
+    )
+    .map_err(err)?;
+    tx.commit().map_err(err)?;
+    Ok(session)
+}
+
+// Browse either group without expanding the model's recent_work or loading
+// all earlier chat pages. Resolve every selected ID in the same snapshot.
+fn tray_window(
+    conn: &Connection,
+    tray: super::Tray,
+    refs: &mut Vec<String>,
+) -> Result<Value, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT w.id FROM agent_works w JOIN chat_sessions s ON s.id=w.session_id
+         JOIN agent_run_traces t ON t.id=w.run_id AND t.session_id=w.session_id
+         LEFT JOIN agent_dot_subtasks d ON d.session_id=w.session_id
+         WHERE w.owner_session_id=?1 AND (d.dot_activity IS NOT NULL)=?2
+         ORDER BY s.updated_at DESC,w.created_at DESC,w.id DESC LIMIT ?3",
+        )
+        .map_err(err)?;
+    let limit = tray.limit.max(1);
+    let mut ids = stmt
+        .query_map(params![SESSION, tray.subtasks, i64::from(limit) + 1], |r| {
+            r.get::<_, String>(0)
+        })
+        .map_err(err)?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(err)?;
+    let more = ids.len() > limit as usize;
+    ids.truncate(limit as usize);
+    refs.extend(ids.iter().cloned());
+    Ok(json!({"subtasks":tray.subtasks,"ids":ids,"more":more}))
+}
+
 pub(super) fn snapshot(
     db: &DbState,
     before: Option<&str>,
     busy: bool,
     mut refs: Vec<String>,
+    tray: Option<super::Tray>,
 ) -> Result<Value, String> {
     let reader = db.reader()?;
     let tx = reader.unchecked_transaction().map_err(err)?;
@@ -361,8 +421,14 @@ pub(super) fn snapshot(
     }
     rows.reverse();
     let next = more.then(|| rows[0]["id"].clone());
+    let tray = tray
+        .map(|window| tray_window(&tx, window, &mut refs))
+        .transpose()?;
     let works = work::dot_works(&tx, &refs)?;
-    Ok(json!({"messages":rows,"works":works,"next_before_id":next,"busy":busy}))
+    Ok(
+        json!({"messages":rows,"works":works,"next_before_id":next,"busy":busy,
+        "subtasks_supported":true,"tray":tray}),
+    )
 }
 
 fn err(e: impl std::fmt::Display) -> String {

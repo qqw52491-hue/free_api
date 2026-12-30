@@ -57,7 +57,7 @@ export function useDotDraft(models: () => AgentModelOption[], close: () => void)
         address({ label: "后台 · " + (project?.name || "独立临时目录"), action: { kind: "work", project_id: project?.id } });
     }
     function continueWork(w: DotWork) {
-        address({ label: "接着做「" + workName(w) + "」· 新建工作", action: { kind: "work" }, based_on: link(w) });
+        address({ label: "接着做「" + workName(w) + "」", action: w.dot_activity ? { kind: "subtask" } : { kind: "work" }, based_on: link(w) });
     }
     function quoteRow(row: DotMessage) {
         if (isSupplement.value) {
@@ -163,7 +163,7 @@ export function useDotDraft(models: () => AgentModelOption[], close: () => void)
         if (e.dataTransfer?.files.length) attachFiles(Array.from(e.dataTransfer.files));
     }
     function takeDraft(): { body: string; action: DotAction; options: DotDraft } {
-        const action: DotAction = target.value?.action ?? (files.value.length ? { kind:"work" } : { kind:"chat" });
+        const action: DotAction = target.value?.action ?? (files.value.length ? { kind:"subtask" } : { kind:"chat" });
         const body = text.value.trim() || (isSupplement.value ? "请结合补充的附件继续处理。" : "请查看附件。");
         const options: DotDraft = {
             files: files.value, quote: quote.value?.id, based_on: target.value?.based_on,

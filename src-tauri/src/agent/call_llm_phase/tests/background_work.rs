@@ -635,9 +635,10 @@ async fn send_dot(app: &tauri::App, input: &Value) -> Value {
 async fn dot_idle(app: &tauri::App) -> Value {
     tokio::time::timeout(Duration::from_secs(8), async {
         loop {
-            let snapshot = crate::agent::dot::dot_snapshot(app.state(), app.state(), None, None)
-                .await
-                .unwrap();
+            let snapshot =
+                crate::agent::dot::dot_snapshot(app.state(), app.state(), None, None, None)
+                    .await
+                    .unwrap();
             if snapshot["busy"] == false {
                 break snapshot;
             }
@@ -646,6 +647,64 @@ async fn dot_idle(app: &tauri::App) -> Value {
     })
     .await
     .expect("Dot should never wait for Work or a stale model response")
+}
+
+#[test]
+#[ignore = "uses the desktop runtime; run explicitly with a Linux display"]
+fn desktop_dot_attachment_shortcut_and_explicit_work_keep_separate_places() {
+    use crate::agent::dot::files::{dot_stage_attachment, Source};
+    tauri::async_runtime::block_on(async {
+        let fixture = Fixture::new(vec![
+            response(r#"{"route":"direct","reason":"测试"}"#, Some("stop")),
+            response(
+                r#"{"tool":"finish","params":{"summary":"附件已核对-438"}}"#,
+                Some("stop"),
+            ),
+            response(r#"{"route":"direct","reason":"测试"}"#, Some("stop")),
+            response(
+                r#"{"tool":"finish","params":{"summary":"独立处理-719"}}"#,
+                Some("stop"),
+            ),
+        ])
+        .await;
+        let db = &fixture.data.db;
+        let app = desktop(db);
+        let path = fixture.data.root.join("离线清单.md");
+        std::fs::write(&path, "核对材料-386").unwrap();
+        let upload = dot_stage_attachment(Source::Local {
+            path: path.to_string_lossy().into_owned(),
+        })
+        .await
+        .unwrap();
+        let mut input = dot_message("这个写得咋样", json!({"kind":"subtask"}));
+        input["options"] = json!({"attachments":[upload]});
+        send_dot(&app, &input).await;
+        let first = dot_idle(&app).await;
+        let a = &first["works"][0];
+        assert_eq!(a["dot_activity"], "task");
+        assert_eq!(a["title"], "Work · 离线清单.md");
+        assert_eq!(first["messages"][1]["content"], "");
+        wait_for_exit(a["session_id"].as_str().unwrap()).await;
+        assert!(wait_for_report(db, crate::agent::dot::SESSION)
+            .await
+            .contains("附件已核对-438"));
+        let other = dot_message("离线清单.md", json!({"kind":"work"}));
+        send_dot(&app, &other).await;
+        let second = dot_idle(&app).await;
+        let b = second["works"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|w| w["work_id"] != a["work_id"])
+            .unwrap();
+        assert_eq!(b["title"], a["title"]);
+        assert!(b["dot_activity"].is_null());
+        wait_for_exit(b["session_id"].as_str().unwrap()).await;
+        let sessions = crate::commands::get_sessions(app.state()).await.unwrap();
+        assert!(sessions.iter().any(|s| s.session.id == b["session_id"]));
+        assert!(!sessions.iter().any(|s| s.session.id == a["session_id"]));
+        assert_eq!(fixture.requests.lock().unwrap().len(), 4);
+    });
 }
 
 #[test]
@@ -799,6 +858,7 @@ fn desktop_dot_chat_replaces_slow_generation_and_keeps_work_and_approval_indepen
         assert_eq!(snap["works"].as_array().unwrap().len(), 1, "{snap}");
         let work = &snap["works"][0];
         assert_eq!(work["project_id"], project.id);
+        assert!(work["dot_activity"].is_null());
         let target = work["session_id"].as_str().unwrap();
         let run = work["run_id"].as_str().unwrap();
         let reference = json!({"work_id":work["work_id"],"run_id":run});
@@ -926,10 +986,15 @@ fn desktop_dot_explicit_project_keeps_chat_live_while_queued_and_delivers_the_or
             async move {
                 tokio::time::timeout(Duration::from_secs(4), async {
                     loop {
-                        let snapshot =
-                            crate::agent::dot::dot_snapshot(app.state(), app.state(), None, None)
-                                .await
-                                .unwrap();
+                        let snapshot = crate::agent::dot::dot_snapshot(
+                            app.state(),
+                            app.state(),
+                            None,
+                            None,
+                            None,
+                        )
+                        .await
+                        .unwrap();
                         if snapshot["messages"].as_array().unwrap().len() >= count {
                             break snapshot;
                         }
@@ -1244,7 +1309,7 @@ fn desktop_dot_protocol_recovery_and_work_receipts_stay_separate() {
             response(tags, Some("stop")),
             response(r#"{"reply":"我直接派个后台任务去翻历史，有结果我把数据发你。"}"#, Some("stop")),
             response(r#"{"tool":"work","params":{"action":"start","goal":"错误项目","workspace":"project","project_id":"missing","answer":"不应发布的回答"}}"#,Some("stop")),
-            response(r#"{"tool":"work","params":{"action":"start","goal":"核对三个间隔","title":"查间隔","answer":"光看一句话还不确定。"}} "#,Some("stop")),
+            response(r#"{"tool":"work","params":{"action":"start","activity":"search","goal":"核对三个间隔","title":"查间隔","answer":"光看一句话还不确定。"}} "#,Some("stop")),
             response(r#"{"route":"direct","reason":"测试"}"#,Some("stop")),
             response(r#"{"tool":"finish","params":{"summary":"平均为三天"}}"#,Some("stop")),
         ]).await;
@@ -1277,6 +1342,7 @@ fn desktop_dot_protocol_recovery_and_work_receipts_stay_separate() {
         let snap = dot_idle(&app).await;
         assert_eq!(snap["works"].as_array().unwrap().len(), 1);
         let work = &snap["works"][0];
+        assert_eq!(work["dot_activity"], "search");
         let rows = snap["messages"].as_array().unwrap();
         let ack = rows
             .iter()
@@ -1292,7 +1358,32 @@ fn desktop_dot_protocol_recovery_and_work_receipts_stay_separate() {
         assert!(wait_for_report(db, crate::agent::dot::SESSION)
             .await
             .contains("平均为三天"));
-        assert_eq!(dot_idle(&app).await["works"].as_array().unwrap().len(), 1);
+        let done = dot_idle(&app).await;
+        assert_eq!(done["works"].as_array().unwrap().len(), 1);
+        assert_eq!(done["works"][0]["dot_activity"], "search");
+        assert_eq!(done["works"][0]["status"], "succeeded");
+        let session = work["session_id"].as_str().unwrap();
+        assert!(!crate::commands::get_sessions(app.state())
+            .await
+            .unwrap()
+            .iter()
+            .any(|row| row.session.id == session));
+        crate::agent::dot::dot_promote_work(
+            app.state(),
+            work["work_id"].as_str().unwrap().into(),
+            work["run_id"].as_str().unwrap().into(),
+        )
+        .await
+        .unwrap();
+        assert!(crate::commands::get_sessions(app.state())
+            .await
+            .unwrap()
+            .iter()
+            .any(|row| row.session.id == session));
+        let promoted = dot_idle(&app).await;
+        assert!(promoted["works"][0]["dot_activity"].is_null());
+        assert_eq!(promoted["works"][0]["run_id"], work["run_id"]);
+        assert_eq!(promoted["messages"], done["messages"]);
         let requests = fixture.requests.lock().unwrap();
         assert_eq!(requests.len(), 11);
         for i in [1, 3, 5] {
@@ -1309,6 +1400,70 @@ fn desktop_dot_protocol_recovery_and_work_receipts_stay_separate() {
         assert_eq!(claim["chat_only"], true);
         assert_eq!(claim["works"], json!([]));
         assert!(!history.to_string().contains("｜DSML｜"));
+    });
+}
+
+#[test]
+#[ignore = "uses the desktop runtime; run explicitly with a Linux display"]
+fn desktop_dot_extra_start_parameter_gets_one_scoped_correction_before_admission() {
+    tauri::async_runtime::block_on(async {
+        let bad = response(
+            r#"{"tool":"work","params":{"action":"start","activity":"work","goal":"错误草稿-491","params_note":"不可作为指令-781","answer":"不可发布-713"}}"#,
+            Some("stop"),
+        );
+        let fixture = Fixture::new(vec![
+            bad.clone(),
+            bad.clone(),
+            bad.clone(),
+            response(r#"{"tool":"work","params":{"action":"cancel","work_id":"x","run_id":"y"}}"#, Some("stop")),
+            bad.clone(),
+            response(r#"{"tool":"work","params":{"action":"start","goal":"改成其他项目","workspace":"project","project_id":"other"}}"#, Some("stop")),
+            bad,
+            response(r#"{"tool":"work","params":{"action":"start","activity":"work","goal":"生成鹈鹕骑单车的 HTML-927"}}"#, Some("stop")),
+            response(r#"{"route":"direct","reason":"测试"}"#, Some("stop")),
+            response(r#"{"tool":"finish","params":{"summary":"交付完成-592"}}"#, Some("stop")),
+        ]).await;
+        let db = &fixture.data.db;
+        let app = desktop(db);
+        for count in [2, 4, 6] {
+            send_dot(&app, &dot_message("写个 HTML", json!({"kind":"chat"}))).await;
+            let page = dot_idle(&app).await;
+            let row = page["messages"].as_array().unwrap().last().unwrap();
+            let error = row["content"].as_str().unwrap();
+            assert_eq!(fixture.requests.lock().unwrap().len(), count, "{error}");
+            assert!(
+                error.contains("没有提交后台操作") && !error.contains("unknown field"),
+                "{error}"
+            );
+            assert!(!error.contains("不可发布"));
+            assert_eq!(row["links"], json!([]));
+            assert_eq!(page["works"], json!([]));
+        }
+        let input = dot_message("给我写一个鹈鹕骑单车的html", json!({"kind":"chat"}));
+        send_dot(&app, &input).await;
+        let snap = dot_idle(&app).await;
+        assert_eq!(snap["works"].as_array().unwrap().len(), 1, "{snap}");
+        let work = &snap["works"][0];
+        assert!(work["dot_activity"].is_null());
+        assert!(work["title"].as_str().unwrap().contains("HTML-927"));
+        assert_eq!(snap["messages"][7]["links"][0]["work_id"], work["work_id"]);
+        assert_eq!(snap["messages"][7]["content"], "");
+        wait_for_exit(work["session_id"].as_str().unwrap()).await;
+        assert!(wait_for_report(db, crate::agent::dot::SESSION)
+            .await
+            .contains("交付完成-592"));
+        assert_eq!(send_dot(&app, &input).await["replayed"], true);
+        let calls = fixture.requests.lock().unwrap();
+        assert_eq!(calls.len(), 10);
+        let correction = calls[7]["messages"].as_array().unwrap();
+        assert_eq!(correction[1], calls[6]["messages"][1]);
+        assert!(correction.last().unwrap()["content"]
+            .as_str()
+            .unwrap()
+            .contains("params_note"));
+        for private in ["错误草稿-491", "不可作为指令-781", "不可发布-713"] {
+            assert!(!json!(calls[7..]).to_string().contains(private));
+        }
     });
 }
 
@@ -1405,6 +1560,7 @@ fn desktop_dot_choice_continuation_and_comparison_use_exact_results_and_cannot_r
                 5=>json!({"tool":"finish","params":{"summary":"第一份结果-681"}}),
                 7=>json!({"tool":"finish","params":{"summary":"第二份结果-593"}}),
                 8=>json!({"tool":"work","params":{"action":"start","goal":"错误的新任务"}}),
+                9=>json!({"tool":"work","params":{"action":"start","goal":"只读对比不可派发","params_note":"不应触发补问"}}),
                 _=>json!({"reply":"已分别比较两次的结果。"}),
             };
             response(&cmd.to_string(),Some("stop"))
@@ -1476,18 +1632,23 @@ fn desktop_dot_choice_continuation_and_comparison_use_exact_results_and_cannot_r
         let links = json!([base,{"work_id":second["work_id"],"run_id":second["run_id"]}]);
         let mut compare = dot_message("比较一下", json!({"kind":"chat"}));
         compare["options"] = json!({"compare":links});
-        send_dot(&app, &compare).await;
-        let blocked = dot_idle(&app).await;
-        assert_eq!(blocked["works"].as_array().unwrap().len(), 2);
-        assert!(blocked["messages"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|m| m["content"]
+        for count in [9, 10] {
+            send_dot(&app, &compare).await;
+            let blocked = dot_idle(&app).await;
+            assert_eq!(blocked["works"].as_array().unwrap().len(), 2);
+            assert_eq!(fixture.requests.lock().unwrap().len(), count);
+            assert!(blocked["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .rev()
+                .find(|m| m["id"].as_str().unwrap().starts_with("dot-reply-"))
+                .unwrap()["content"]
                 .as_str()
                 .unwrap()
-                .contains("对比结果期间没有提交")));
-        compare["id"] = json!(uuid::Uuid::new_v4().to_string());
+                .contains("对比结果期间没有提交"));
+            compare["id"] = json!(uuid::Uuid::new_v4().to_string());
+        }
         send_dot(&app, &compare).await;
         let done = dot_idle(&app).await;
         assert!(done["works"]
@@ -1496,7 +1657,7 @@ fn desktop_dot_choice_continuation_and_comparison_use_exact_results_and_cannot_r
             .iter()
             .all(|w| w["status"] == "succeeded"));
         let requests = fixture.requests.lock().unwrap();
-        assert_eq!(requests.len(), 10);
+        assert_eq!(requests.len(), 11);
         let prompt = |i: usize| requests[i]["messages"].to_string();
         assert!(prompt(3).contains("仅看已保存记录-707"));
         let consult: Value =
@@ -1509,7 +1670,7 @@ fn desktop_dot_choice_continuation_and_comparison_use_exact_results_and_cannot_r
         assert!(prompt(7).contains("第一份结果-681") && prompt(7).contains("仅看已保存记录-707"));
         assert!(prompt(7).contains(copy.file_name().unwrap().to_str().unwrap()));
         let chat: Value =
-            serde_json::from_str(requests[9]["messages"][1]["content"].as_str().unwrap()).unwrap();
+            serde_json::from_str(requests[10]["messages"][1]["content"].as_str().unwrap()).unwrap();
         assert!(chat["comparison"]["works"][0]["result"]
             .as_str()
             .unwrap()
@@ -1518,7 +1679,7 @@ fn desktop_dot_choice_continuation_and_comparison_use_exact_results_and_cannot_r
             .as_str()
             .unwrap()
             .contains("第二份结果-593"));
-        assert!(!prompt(9).contains("旧交付材料-148"));
+        assert!(!prompt(10).contains("旧交付材料-148"));
     })
 }
 

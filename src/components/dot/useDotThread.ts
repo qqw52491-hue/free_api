@@ -20,7 +20,7 @@ export interface InputReceipt {
     input_id: string;
     state: "queued" | "delivered" | "context" | "ended" | "unavailable";
 }
-export type DotAction = { kind: "chat" } | { kind: "work"; project_id?: string }
+export type DotAction = { kind: "chat" } | { kind: "subtask" } | { kind: "work"; project_id?: string }
     | ({ kind: "supplement" } & WorkLink);
 export interface DotQuestion {
     session_id: string;
@@ -34,6 +34,7 @@ export interface DotWork extends WorkLink {
     title: string;
     session_id: string;
     project_id?: string;
+    dot_activity?: "search" | "task";
     status: "queued" | "running" | "waiting_human" | "succeeded" | "failed" | "cancelled";
     questions?: DotQuestion[];
     recent_inputs?: InputReceipt[];
@@ -59,6 +60,8 @@ interface Snapshot {
     works: DotWork[];
     next_before_id?: string;
     busy: boolean;
+    subtasks_supported?: boolean;
+    tray?: { subtasks: boolean; ids: string[]; more: boolean };
 }
 
 export const workLabels: Record<DotWork["status"], string> = {
@@ -91,17 +94,32 @@ function submission(text: string, action: DotAction, model: string, effort: stri
     };
 }
 
-export function useDotThread(active: Ref<boolean>, following: Ref<boolean>) {
+export function useDotThread(active: Ref<boolean>, following: Ref<boolean>, chosen: Ref<DotWork[]>) {
     const delegate = useStorage("free-api.dot.delegate", true);
     const messages = shallowRef<DotMessage[]>([]);
     const works = shallowRef<DotWork[]>([]);
+    const byId = computed(() => new Map(works.value.map(w => [w.work_id, w])));
+    const supportsSubtasks = ref(false);
+    const tray = shallowRef<{ subtasks: boolean; limit: number }>();
+    const trayPage = shallowRef<Snapshot["tray"]>();
+    const trayRows = computed(() => {
+        const group = tray.value;
+        if (!group) return [];
+        const page = trayPage.value;
+        const rows = works.value.filter(w => !!w.dot_activity === group.subtasks);
+        if (page?.subtasks !== group.subtasks) return rows;
+        // Keep all live jobs visible, then follow the session order of this page.
+        return rows.filter(ongoing).concat(page.ids.flatMap(id => {
+            const work = byId.value.get(id);
+            return work && !!work.dot_activity === group.subtasks && !ongoing(work) ? [work] : [];
+        }));
+    });
     const before = ref<string>();
     const busy = ref(false);
     const ready = ref(false);
     const error = ref("");
     const paging = ref(false);
     const sending = new Map<string, ReturnType<typeof submission>>();
-    const byId = computed(() => new Map(works.value.map(w => [w.work_id, w])));
     let disposed = false;
     let loadOlder = false;
     let newestSavedId: string | undefined;
@@ -114,10 +132,13 @@ export function useDotThread(active: Ref<boolean>, following: Ref<boolean>) {
         const cursor = loadOlder ? before.value : undefined;
         loadOlder = false;
         try {
-            const linkedWorkIds = [...new Set(messages.value.flatMap(m =>
-                [...m.links, ...(m.compare || []), m.based_on, m.supplement_to]
-                    .flatMap(link => link ? [link.work_id] : [])))];
-            const data = await invoke<Snapshot>("dot_snapshot", { beforeId: cursor, linkedWorkIds });
+            // A selected older job can be outside both the chat and the next tray page.
+            const linkedWorkIds = [...new Set([
+                ...chosen.value.map(w => w.work_id),
+                ...messages.value.flatMap(m => [...m.links, ...(m.compare || []), m.based_on, m.supplement_to]
+                    .flatMap(link => link ? [link.work_id] : [])),
+            ])];
+            const data = await invoke<Snapshot>("dot_snapshot", { beforeId: cursor, linkedWorkIds, tray: tray.value });
             if (disposed) return;
             const incoming = new Set(data.messages.map(m => m.id));
             for (const id of incoming) sending.delete(id);
@@ -143,6 +164,8 @@ export function useDotThread(active: Ref<boolean>, following: Ref<boolean>) {
                 newestSavedId = newest;
             }
             works.value = data.works;
+            supportsSubtasks.value = data.subtasks_supported === true;
+            trayPage.value = data.tray;
             busy.value = data.busy;
             ready.value = true;
             error.value = "";
@@ -150,6 +173,11 @@ export function useDotThread(active: Ref<boolean>, following: Ref<boolean>) {
             if (!disposed) error.value = String(e);
         }
     }).request;
+
+    function showTray(subtasks: boolean, more = false) {
+        tray.value = { subtasks, limit: more && tray.value ? tray.value.limit + 30 : 30 };
+        void refresh();
+    }
 
     async function older() {
         if (paging.value || !before.value) return;
@@ -181,6 +209,8 @@ export function useDotThread(active: Ref<boolean>, following: Ref<boolean>) {
         });
     }
     function send(text: string, action: DotAction, model: string, effort: string, draft: DotDraft = {}) {
+        // A hot-reloaded UI can still be connected to a pre-subtask desktop.
+        if (action.kind === "subtask" && !supportsSubtasks.value) action = { kind: "work" };
         const input = submission(text, action, model, effort, delegate.value, draft);
         const id = "dot-user-" + input.id;
         sending.set(id, input);
@@ -225,5 +255,6 @@ export function useDotThread(active: Ref<boolean>, following: Ref<boolean>) {
         window.removeEventListener("focus", onFocus);
         document.removeEventListener("visibilitychange", onFocus);
     });
-    return { messages, works, byId, ready, busy, error, before, paging, delegate, refresh, older, send, retry };
+    return { messages, works, byId, ready, busy, error, before, paging, delegate, refresh, older, send, retry,
+        tray, trayPage, trayRows, showTray, supportsSubtasks };
 }

@@ -137,24 +137,7 @@ use super::runtime::*;
     // ------------------------------------------------ 网页控制台：会话列表与 trace
 
     fn web_test_conn() -> rusqlite::Connection {
-        let conn = rusqlite::Connection::open_in_memory().unwrap();
-        conn.execute_batch(
-            "CREATE TABLE chat_sessions (
-                id TEXT PRIMARY KEY, title TEXT NOT NULL, model_id TEXT NOT NULL,
-                created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
-                message_count INTEGER NOT NULL DEFAULT 0);
-            CREATE TABLE agent_child_runs (id TEXT PRIMARY KEY, kind TEXT NOT NULL);
-            CREATE TABLE agent_projects (
-                id TEXT PRIMARY KEY, name TEXT NOT NULL, root_path TEXT NOT NULL);
-            CREATE TABLE agent_project_sessions (
-                project_id TEXT NOT NULL, session_id TEXT NOT NULL, created_at TEXT NOT NULL);
-            CREATE TABLE agent_run_traces (
-                id TEXT PRIMARY KEY, session_id TEXT NOT NULL, goal TEXT, status TEXT NOT NULL,
-                steps_json TEXT NOT NULL, completion_json TEXT,
-                started_at TEXT NOT NULL, updated_at TEXT NOT NULL, completed_at TEXT);",
-        )
-        .unwrap();
-        conn
+        crate::db::init_db(&std::path::PathBuf::from(":memory:")).unwrap()
     }
 
     fn insert_session(conn: &rusqlite::Connection, id: &str, updated_at: &str) {
@@ -179,7 +162,8 @@ use super::runtime::*;
     fn session_listing_filters_and_orders() {
         let conn = web_test_conn();
         conn.execute(
-            "INSERT INTO agent_projects (id, name, root_path) VALUES ('p1', 'free_api', '/tmp/free_api')",
+            "INSERT INTO agent_projects (id, name, root_path, created_at, updated_at)
+             VALUES ('p1', 'free_api', '/tmp/free_api', 'now', 'now')",
             [],
         )
         .unwrap();

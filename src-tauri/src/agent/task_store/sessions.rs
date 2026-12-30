@@ -15,6 +15,7 @@ const ORDINARY: &str = "SELECT s.id,substr(s.title,1,180),s.updated_at,p.id,subs
     LEFT JOIN agent_project_sessions ps ON ps.session_id=s.id
     LEFT JOIN agent_projects p ON p.id=ps.project_id
     WHERE s.id<>?1 AND s.id NOT LIKE 'agent-evaluation-%'
+      AND NOT EXISTS (SELECT 1 FROM agent_dot_subtasks d WHERE d.session_id=s.id)
       AND NOT EXISTS (SELECT 1 FROM agent_child_runs c
                       WHERE c.id=substr(s.id,6) AND s.id='task-'||c.id)";
 

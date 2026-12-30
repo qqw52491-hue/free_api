@@ -9,9 +9,10 @@ const SELECT: &str = "SELECT w.id,w.session_id,w.run_id,s.title,w.project_id,t.s
         CASE WHEN json_extract(cp.snapshot_json,'$.data.history_task_id')=w.id
                AND coalesce(json_extract(cp.snapshot_json,'$.workspace_moved'),0)=0
              THEN cp.version END
-    END AS saved_wait
+    END AS saved_wait, d.dot_activity
     FROM agent_works w JOIN chat_sessions s ON s.id=w.session_id
     JOIN agent_run_traces t ON t.id=w.run_id AND t.session_id=w.session_id
+    LEFT JOIN agent_dot_subtasks d ON d.session_id=w.session_id
     LEFT JOIN agent_checkpoints cp ON cp.run_id=w.session_id AND cp.phase='wait_user'
         AND t.status IN ('cancelled','failed')";
 
@@ -29,6 +30,8 @@ struct Summary {
     #[serde(skip)]
     dismissed: Option<String>,
     owner_session_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dot_activity: Option<String>,
     saved_wait: bool,
     #[serde(skip)]
     event_id: Option<String>,
@@ -68,6 +71,7 @@ fn summary(row: &rusqlite::Row<'_>) -> rusqlite::Result<Summary> {
         seen: row.get(7)?,
         dismissed: row.get(8)?,
         owner_session_id: row.get(9)?,
+        dot_activity: row.get(11)?,
         saved_wait: saved.is_some(),
         event_id,
     })
@@ -218,6 +222,12 @@ pub(super) fn reports(conn: &Connection, owner: &str) -> Result<Vec<super::wake:
         if item.saved_wait {
             continue;
         }
+        // Give a conversational subtask its own result, even when multiple
+        // runs finish in the same wake. Its progress line has a single owner.
+        let subtask = item.dot_activity.is_some();
+        if subtask && !items.is_empty() {
+            break;
+        }
         let full = owner == crate::agent::dot::SESSION && item.status == "succeeded";
         let (goal, _, text) = delivery(
             conn,
@@ -244,7 +254,7 @@ pub(super) fn reports(conn: &Connection, owner: &str) -> Result<Vec<super::wake:
             model,
             body: text.unwrap_or_default(),
         });
-        if items.len() == 6 || bytes >= 256 * 1024 {
+        if subtask || items.len() == 6 || bytes >= 256 * 1024 {
             break;
         }
     }
@@ -353,7 +363,10 @@ fn unacknowledged(conn: &Connection, owner: Option<&str>) -> Result<Vec<Summary>
     let filter = if owner.is_some() {
         "WHERE w.owner_session_id=?1 AND (cp.phase IS NOT NULL OR w.seen_event IS NOT (t.id||':'||t.status))"
     } else {
-        "WHERE ?1 IS NULL AND (cp.phase IS NOT NULL OR w.dismissed_event IS NOT (t.id||':'||t.status))"
+        // Successful Dot subtasks already post their result in chat. Preserve
+        // questions and failures even when the user is outside Dot.
+        "WHERE ?1 IS NULL AND (d.dot_activity IS NULL OR t.status<>'succeeded')
+            AND (cp.phase IS NOT NULL OR w.dismissed_event IS NOT (t.id||':'||t.status))"
     };
     let mut stmt = conn
         .prepare(&format!(

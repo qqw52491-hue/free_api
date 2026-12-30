@@ -494,7 +494,7 @@ const ExternalAgentsView = defineAsyncComponent(() => import("./ExternalAgentsVi
 
 import type { AgentModelOption as ModelOption } from "../components/agent/types";
 interface ChatSessionRow { id: string; title: string; model_id: string; created_at: string; updated_at: string; message_count: number; project_id?: string | null; }
-interface TabInfo { uid: string; id: string; label: string; running: boolean; projectId?: string; isDraft?: boolean; }
+interface TabInfo { uid: string; id: string; label: string; running: boolean; projectId?: string; isDraft?: boolean; dotSubtask?: boolean; }
 interface FloatingToast { id: number; text: string; type: "success" | "info" | "warning"; }
 
 const DotChat = defineAsyncComponent(() => import("../components/dot/DotChat.vue"));
@@ -803,7 +803,7 @@ const { isDraggingOver } = useGlobalFileDrop({
 const independentTabs = computed(() => {
     const query = taskSearchQuery.value.trim().toLowerCase();
     return tabs.value.filter((tab) => {
-        if (tab.projectId) return false;
+        if (tab.projectId || tab.dotSubtask) return false;
         if (!query) return true;
         return tab.label.toLowerCase().includes(query) || tab.id.toLowerCase().includes(query);
     });
@@ -909,8 +909,8 @@ function handleSplitRight() {
         return;
     }
     const leftSet = new Set(workbench.leftTabIds.value);
-    const fallback = tabs.value.find((t) => !leftSet.has(t.id) && !t.isDraft)
-        ?? tabs.value.find((t) => !leftSet.has(t.id));
+    const fallback = tabs.value.find((t) => !leftSet.has(t.id) && !t.dotSubtask && !t.isDraft)
+        ?? tabs.value.find((t) => !leftSet.has(t.id) && !t.dotSubtask);
     const res = workbench.splitRight(fallback?.id);
     if (res.status === "needs_new_draft") {
         createNewTask("right");
@@ -983,6 +983,7 @@ function openTreeSession(session: TreeSessionItem) {
             running: false,
             isDraft: session.isDraft,
             projectId: session.projectId,
+            dotSubtask: session.dotSubtask,
         });
     } else {
         // 已存在的 tab 提到最前——增量合并后新会话沉在列表末尾，
@@ -1130,7 +1131,7 @@ function handleSessionDeleted(sessionId: string) {
     }
     const stillHasOpen = workbench.pruneDeleted(sessionId);
     if (!stillHasOpen) {
-        const fallback = tabs.value.find((t) => !t.isDraft) ?? tabs.value[0];
+        const fallback = tabs.value.find((t) => !t.isDraft && !t.dotSubtask) ?? tabs.value.find(t => !t.dotSubtask);
         if (fallback) {
             workbench.openSession(fallback.id, "left");
         }
@@ -1220,6 +1221,8 @@ async function loadSessions() {
         for (const s of sessions) {
             const existing = existingMap.get(s.id);
             if (existing) {
+                // A promoted subtask keeps the same panel, session and run.
+                existing.dotSubtask = false;
                 if (s.project_id !== undefined) existing.projectId = s.project_id ?? undefined;
                 if (s.title && s.title !== existing.label && !existing.label.includes("…")) {
                     existing.label = s.title;
@@ -1235,7 +1238,7 @@ async function loadSessions() {
             createNewTask();
             return;
         }
-        workbench.syncAvailable(new Set(tabs.value.map((t) => t.id)), tabs.value[0]?.id);
+        workbench.syncAvailable(new Set(tabs.value.map((t) => t.id)), tabs.value.find(t => !t.dotSubtask)?.id);
         void backfillSessionTitles(sessions);
     } catch {}
 }
@@ -1256,7 +1259,7 @@ function handleCloseOpenTab(id: string) {
         delete forkDrafts.value[id];
     }
     if (!stillHasOpen) {
-        const fallback = tabs.value.find((t) => t.id !== id);
+        const fallback = tabs.value.find((t) => t.id !== id && !t.dotSubtask);
         if (fallback) {
             workbench.openSession(fallback.id, "left");
         } else {
@@ -1332,6 +1335,7 @@ let sidebarPollTimer: number | undefined;
 let sidebarDebounce: number | undefined;
 let mounted = true;
 const changedSessions = new Set<string>();
+const promotedSessions = new Set<string>();
 const channelRuns = new Map<string, string>();
 
 const refreshSidebar = createSerialRefresher(async () => {
@@ -1348,6 +1352,11 @@ const refreshSidebar = createSerialRefresher(async () => {
         const tab = tabs.value.find(item => item.id === id);
         if (tab?.projectId) projectIds.add(tab.projectId);
         if (tab && channelRuns.has(id)) tab.running = true;
+        // Place a promoted task at the top without switching out of Dot.
+        if (promotedSessions.delete(id) && tab && !tab.dotSubtask) {
+            const index = tabs.value.indexOf(tab);
+            if (index > 0) tabs.value.unshift(...tabs.value.splice(index, 1));
+        }
     }
     await Promise.all([
         loadProjectNames(),
@@ -1395,7 +1404,8 @@ onMounted(async () => {
             if (["waiting_human", "message", "start", "done", "failed", "cancelled", "deleted"].includes(payload.kind)) {
                 void workNotices.value?.refresh();
             }
-            if (payload.kind === "created" || payload.kind === "deleted") {
+            if (payload.kind === "created" || payload.kind === "deleted" || payload.kind === "dot_promoted") {
+                if (payload.kind === "dot_promoted") promotedSessions.add(payload.session_id);
                 scheduleSidebarRefresh(payload.session_id);
                 if (payload.kind === "deleted") {
                     const projectId = tabs.value.find(item => item.id === payload.session_id)?.projectId

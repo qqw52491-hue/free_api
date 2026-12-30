@@ -477,7 +477,8 @@ pub fn init_db(path: &PathBuf) -> Result<Connection> {
             created_at TEXT NOT NULL,
             seen_event TEXT,
             dismissed_event TEXT,
-            reported_run_id TEXT
+            reported_run_id TEXT,
+            dot_activity TEXT
         );
         CREATE INDEX IF NOT EXISTS idx_agent_works_owner ON agent_works(owner_session_id,created_at DESC);
         CREATE INDEX IF NOT EXISTS idx_agent_works_family ON agent_works(family_id);
@@ -905,6 +906,20 @@ pub fn init_db(path: &PathBuf) -> Result<Connection> {
                 AND t.session_id=agent_works.session_id AND t.status IN ('succeeded','failed','cancelled'));")?;
         tx.commit()?;
     }
+    // NULL keeps existing and explicitly independent Work in ordinary session lists.
+    if !conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('agent_works')
+        WHERE name='dot_activity')",
+        [],
+        |row| row.get::<_, bool>(0),
+    )? {
+        conn.execute("ALTER TABLE agent_works ADD COLUMN dot_activity TEXT", [])?;
+    }
+    conn.execute_batch(
+        "CREATE VIEW IF NOT EXISTS agent_dot_subtasks AS
+         SELECT session_id, dot_activity FROM agent_works
+         WHERE owner_session_id='dot-home' AND project_id IS NULL AND dot_activity IN ('search','task')"
+    )?;
     let _ = conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_messages_run ON chat_messages(run_id);",
         [],

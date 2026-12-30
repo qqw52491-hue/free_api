@@ -1,19 +1,23 @@
 //! A single regeneration under the original turn's deadline. Never execute
 //! tag contents. Only a fresh, fully valid JSON decision can create a Work.
+use super::super::handoff::Attempt;
 use super::*;
 
 #[derive(Debug, PartialEq)]
-struct Target {
+pub(super) struct Target {
     workspace: work::Workspace,
     project_id: Option<String>,
+    request_id: Option<String>,
+    based_on: Option<Attempt>,
 }
 
 impl Target {
-    fn of(request: &work::Request) -> Option<Self> {
+    fn of(request: &work::Request, based_on: Option<&Attempt>) -> Option<Self> {
         let work::Request::Start {
             goal,
             workspace,
             project_id,
+            request_id,
             ..
         } = request
         else {
@@ -30,7 +34,22 @@ impl Target {
         Some(Self {
             workspace: *workspace,
             project_id: project_id.clone(),
+            request_id: request_id.clone(),
+            based_on: based_on.cloned(),
         })
+    }
+
+    // Only a destination can survive a malformed proposal. Never execute a
+    // request with fields silently removed, or echo the model's note as input.
+    pub(super) fn from_noted_start(mut params: Value) -> Result<Self, String> {
+        const INVALID: &str =
+            "聊天模型给后台操作附加了不支持的 params_note，参数未通过校验。本轮没有提交后台操作。";
+        params
+            .as_object_mut()
+            .and_then(|m| m.remove("params_note"))
+            .ok_or(INVALID)?;
+        let (request, start) = parse_work(&mut params).map_err(|_| INVALID)?;
+        Self::of(&request, start.based_on.as_ref()).ok_or_else(|| INVALID.to_owned())
     }
 
     /// The upstream sometimes changes format *after* a successful projects
@@ -54,9 +73,11 @@ impl Target {
             request: work::Request,
             #[serde(rename = "answer")]
             _answer: Option<String>,
+            #[serde(rename = "activity")]
+            _activity: Option<super::super::handoff::Activity>,
         }
         let proposal = serde_json::from_str::<Frame>(fields).ok()?;
-        Self::of(&proposal.request)
+        Self::of(&proposal.request, None)
     }
 }
 
@@ -67,28 +88,34 @@ pub(super) async fn once(
     effort: &str,
     messages: &mut Vec<Value>,
 ) -> Result<Decision, String> {
-    let target = match problem {
-        Problem::Dsml if result.finish_reason.as_deref() == Some("stop") => {
-            Target::from_frame(&result.full_response)
+    let first_empty = matches!(problem, Problem::Empty);
+    let (target, reason) = match problem {
+        Problem::StartNote(target) => (
+            Some(target),
+            "上一条新建任务附带了不支持的 params_note，未执行。不要添加备注字段，任务要求写进 goal。",
+        ),
+        Problem::Dsml => {
+            let target = (result.finish_reason.as_deref() == Some("stop"))
+                .then(|| Target::from_frame(&result.full_response))
+                .flatten();
+            (target, "上一条返回了工具标签，未执行。不要再输出 DSML。")
         }
-        _ => None,
+        Problem::InvalidEnvelope => (None, "上一条 JSON 无法解析，未执行。请正确转义引号和换行。"),
+        Problem::Empty => {
+            let empty = if result.full_response.trim().is_empty() {
+                "{}"
+            } else {
+                &result.full_response
+            };
+            messages.push(json!({"role":"assistant","content":empty}));
+            (None, "上一条回复为空。")
+        }
     };
     let correction = if target.is_some() {
-        r#"上一条输出了 DSML 标签，没有执行。仅根据用户的 current 和已有查询结果，重新判断是否要新建后台任务。若确实要做，在正文写一个完整 JSON 对象 {"tool":"work","params":{"action":"start","goal":"完整任务","title":"简短标题"}}，项目任务还需要 workspace 为 project 和准确的 project_id。否则只写 {"reply":"给用户的正文"}。不允许其他操作，不要输出任何工具标签。"#.to_string()
+        format!(
+            r#"{reason}仅根据用户的 current 和已有查询结果，重新判断是否要新建后台任务。若确实要做，在正文写一个完整 JSON 对象 {{"tool":"work","params":{{"action":"start","goal":"完整任务","title":"简短标题"}}}}。按原规则选择 activity，制作交付物用 work。项目任务还需要 workspace 为 project 和准确的 project_id。否则只写 {{"reply":"给用户的正文"}}。不允许其他操作，不要输出任何工具标签。"#
+        )
     } else {
-        let reason = match problem {
-            Problem::Empty => {
-                let empty = if result.full_response.trim().is_empty() {
-                    "{}"
-                } else {
-                    &result.full_response
-                };
-                messages.push(json!({"role":"assistant","content":empty}));
-                "上一条回复为空。"
-            }
-            Problem::Dsml => "上一条返回了工具标签，未执行。不要再输出 DSML。",
-            Problem::InvalidEnvelope => "上一条 JSON 无法解析，未执行。请正确转义引号和换行。",
-        };
         format!(
             r#"{reason}请根据 current 和已有资料，只补一条 {{"reply":"给用户的正文"}}。这次不能调用工具，没有提交后台操作，不能声称已派发或承诺稍后执行。"#
         )
@@ -97,14 +124,15 @@ pub(super) async fn once(
     let retry = generate(config, messages, effort).await?;
     match decode(&retry.full_response, retry.finish_reason.as_deref())? {
         Output::Text(text) => Ok(Decision::Text(text)),
-        Output::Retry(Problem::Empty) => {
+        Output::Retry(Problem::Empty) if first_empty => {
             Err("聊天模型连续两次没有返回正文，本轮没有提交后台操作。".into())
         }
+        Output::Retry(Problem::StartNote(_)) => Err("补正后的新建请求含有不支持的 params_note，本轮没有提交后台操作。可以点「＋」选择项目或独立临时目录直接发送。".into()),
         Output::Retry(_) => Err("聊天模型没有按要求返回正文，本轮没有提交后台操作。".into()),
         Output::Tool(mut call) if target.is_some() && call.tool == "work" => {
             let (request, answer) = parse_work(&mut call.params)?;
-            if answer.based_on.is_some() || Target::of(&request) != target {
-                return Err("补正后的操作或目标项目不一致，本轮没有提交后台操作。".into());
+            if Target::of(&request, answer.based_on.as_ref()) != target {
+                return Err("补正后的操作或目标项目不一致，或接续来源、请求编号有变化。本轮没有提交后台操作。".into());
             }
             Ok(Decision::Work(request, answer))
         }
@@ -115,6 +143,58 @@ pub(super) async fn once(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_note_only_identifies_a_valid_start_for_one_correction() {
+        let mut params = json!({"action":"start","goal":"给我写一个鹈鹕骑单车的html",
+            "workspace":"project","project_id":"A","request_id":"same",
+            "based_on":{"work_id":"old","run_id":"prior"},"params_note":"不要执行这份草稿"});
+        assert!(parse_work(&mut params.clone()).is_err());
+        assert!(work::parse("work", &params).is_err());
+        let envelope = |args: &Value| json!({"tool":"work","params":args}).to_string();
+        let draft = envelope(&params);
+        let Ok(Output::Retry(Problem::StartNote(target))) = decode(&draft, Some("stop")) else {
+            panic!("expected a correction, never a dispatch");
+        };
+        assert!(decode(&draft, Some("length")).is_err());
+        assert!(matches!(
+            decode(&json!({"reply":draft}).to_string(), Some("stop")),
+            Ok(Output::Text(_))
+        ));
+        let binding = |mut args| {
+            let (request, start) = parse_work(&mut args).unwrap();
+            Target::of(&request, start.based_on.as_ref())
+        };
+        params.as_object_mut().unwrap().remove("params_note");
+        assert_eq!(binding(params.clone()).as_ref(), Some(&target));
+        for (key, value) in [
+            ("based_on", json!(null)),
+            ("based_on", json!({"work_id":"old","run_id":"new"})),
+            ("request_id", json!("other")),
+            ("project_id", json!("B")),
+        ] {
+            let mut changed = params.clone();
+            changed[key] = value;
+            assert_ne!(binding(changed).as_ref(), Some(&target));
+        }
+        for mut invalid in [
+            json!({"action":"list"}),
+            json!({"action":"cancel","work_id":"w","run_id":"r"}),
+            json!({"action":"resume","work_id":"w","run_id":"r"}),
+            json!({"action":"supplement","work_id":"w","run_id":"r","message":"ok"}),
+            json!({"action":"start","goal":" "}),
+            json!({"action":"start","goal":"test","workspace":"project"}),
+            json!({"action":"start","goal":"test","auto_pilot":true}),
+            json!({"action":"start","goal":"test","answer":"<｜DSML｜ calls>"}),
+        ] {
+            invalid["params_note"] = json!("test");
+            assert!(
+                decode(&envelope(&invalid), Some("stop")).is_err(),
+                "{invalid}"
+            );
+        }
+    }
+
     #[test]
     fn only_a_single_complete_start_can_be_reconsidered() {
         let frame = r#"<｜DSML｜ calls>
@@ -123,6 +203,8 @@ mod tests {
 </｜DSML｜ invoke>
 </｜DSML｜ calls>"#;
         let target = Target::from_frame(frame).unwrap();
+        let search = frame.replace("\"goal\":", "\"activity\":\"search\",\"goal\":");
+        assert_eq!(Target::from_frame(&search).as_ref(), Some(&target));
         assert_eq!(target.project_id.as_deref(), Some("A"));
         assert_ne!(
             Target::from_frame(&frame.replace("\"A\"", "\"B\"")),

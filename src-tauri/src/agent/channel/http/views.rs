@@ -189,6 +189,7 @@ pub(crate) fn list_channel_sessions(
              ORDER BY t2.started_at DESC, t2.id DESC LIMIT 1
          )
          WHERE s.id<>:dot AND {where_clause}
+           AND NOT EXISTS (SELECT 1 FROM agent_dot_subtasks d WHERE d.session_id=s.id)
          ORDER BY COALESCE(t.updated_at, s.updated_at) DESC
          LIMIT 200"
     );

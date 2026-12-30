@@ -1401,3 +1401,53 @@ async fn dot_wake_keeps_complete_markdown_while_other_owners_get_bounded_excerpt
     assert_eq!(status["next_offset"], 4000);
     assert_eq!(status["result"].as_str().unwrap().chars().count(), 4000);
 }
+
+#[tokio::test]
+async fn simultaneous_dot_subtasks_each_deliver_one_exact_result() {
+    use crate::agent::dot::SESSION;
+    let f = Fixture::new();
+    let jobs = [f.start(1, Workspace::Private), f.start(2, Workspace::Private)];
+    for (id, launch) in &jobs {
+        run_trace::upsert_snapshot(
+            f.db(),
+            &launch.run,
+            &launch.session,
+            &launch.goal,
+            "succeeded",
+            &[],
+            Some(&json!({"summary":format!("预报-{id}")})),
+        )
+        .unwrap();
+    }
+    {
+        let conn = f.db().writer().unwrap();
+        conn.execute(
+            "INSERT INTO chat_sessions(id,title,model_id,created_at,updated_at)
+             VALUES(?1,'Dot','mock','now','now')",
+            [SESSION],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE agent_works SET owner_session_id=?1,dot_activity='search'",
+            [SESSION],
+        )
+        .unwrap();
+    }
+    wake::deliver(f.db(), SESSION, false).await.unwrap();
+    wake::deliver(f.db(), SESSION, false).await.unwrap();
+    assert_eq!(report_messages(f.db(), SESSION).len(), 2);
+    let conn = f.db().reader().unwrap();
+    for (id, launch) in &jobs {
+        let content: String = conn
+            .query_row(
+                "SELECT content FROM chat_messages c JOIN agent_dot_metadata m ON c.id=m.message_id
+                 WHERE c.session_id=?1 AND json_array_length(m.links_json)=1
+                 AND json_extract(m.links_json,'$[0].work_id')=?2
+                 AND json_extract(m.links_json,'$[0].run_id')=?3",
+                params![SESSION, id, launch.run],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(content, format!("Work · 检查  ·  已完成\n\n预报-{id}"));
+    }
+}

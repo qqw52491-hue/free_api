@@ -365,6 +365,7 @@ export interface TreeSessionItem {
   title: string;
   isDraft?: boolean;
   projectId?: string;
+  dotSubtask?: boolean;
 }
 
 const props = defineProps<{

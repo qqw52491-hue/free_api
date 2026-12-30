@@ -43,7 +43,7 @@ fn admission_is_idempotent_and_terminal_receipt_is_atomic() {
         .unwrap();
     assert!(store::finish(db, "run-a", "后台", &links, None, false).is_err());
     assert_eq!(
-        store::snapshot(db, None, true, vec![]).unwrap()["messages"]
+        store::snapshot(db, None, true, vec![], None).unwrap()["messages"]
             .as_array()
             .unwrap()
             .len(),
@@ -56,7 +56,7 @@ fn admission_is_idempotent_and_terminal_receipt_is_atomic() {
     store::finish(db, "run-a", "后台", &links, None, false).unwrap();
     assert!(store::finish(db, "run-a", "重复", &[], None, true).is_err());
     assert!(!store::accept(db, &first).unwrap());
-    let snap = store::snapshot(db, None, false, vec![]).unwrap();
+    let snap = store::snapshot(db, None, false, vec![], None).unwrap();
     assert_eq!(snap["messages"][0]["interrupted"], false);
     assert_eq!(snap["messages"][1]["links"], json!(links));
     assert_eq!(snap["works"], json!([]));
@@ -111,12 +111,12 @@ fn identical_text_has_distinct_ids_and_only_a_compatible_prefix_joins() {
     assert_eq!(extra.len(), 2);
     assert_eq!(inbox.state().pending.len(), 2);
     store::extend(db, "thread", &extra).unwrap();
-    let snap = store::snapshot(db, None, true, vec![]).unwrap();
+    let snap = store::snapshot(db, None, true, vec![], None).unwrap();
     let rows = snap["messages"].as_array().unwrap();
     assert_eq!(rows.len(), 5);
     assert_ne!(rows[0]["id"], rows[1]["id"]);
     store::finish(db, "thread", "收到", &[], Some("fast"), false).unwrap();
-    let idle = store::snapshot(db, None, false, vec![]).unwrap();
+    let idle = store::snapshot(db, None, false, vec![], None).unwrap();
     assert_eq!(idle["messages"][2]["interrupted"], false);
     assert_eq!(idle["messages"][3]["interrupted"], true);
     assert_eq!(idle["messages"][4]["interrupted"], true);
@@ -141,15 +141,15 @@ async fn thread_is_hidden_from_tabs_pages_by_insertion_and_keeps_exact_namesakes
             [SESSION],
         )
         .unwrap();
-    let page = store::snapshot(db, None, false, vec![]).unwrap();
+    let page = store::snapshot(db, None, false, vec![], None).unwrap();
     assert_eq!(page["messages"][0]["content"], "msg-3");
     assert_eq!(page["messages"][59]["content"], "msg-62");
     assert_eq!(page["messages"][0]["id"], page["next_before_id"]);
-    let older = store::snapshot(db, page["next_before_id"].as_str(), false, vec![]).unwrap();
+    let older = store::snapshot(db, page["next_before_id"].as_str(), false, vec![], None).unwrap();
     assert!(older["next_before_id"].is_null());
     assert_eq!(older["messages"].as_array().unwrap().len(), 3);
     assert_eq!(older["messages"][0]["content"], "msg-0");
-    assert!(store::snapshot(db, Some("missing"), false, vec![]).is_err());
+    assert!(store::snapshot(db, Some("missing"), false, vec![], None).is_err());
     let sessions = crate::commands::chat::get_sessions(app.state())
         .await
         .unwrap();
@@ -204,10 +204,10 @@ fn legacy_work_excerpt_only_expands_the_linked_attempt_without_rewriting_history
         )
         .unwrap();
     }
-    let page = store::snapshot(db, None, false, vec![]).unwrap();
+    let page = store::snapshot(db, None, false, vec![], None).unwrap();
     assert_eq!(page["messages"].as_array().unwrap().len(), 1);
     assert_eq!(page["messages"][0]["content"], format!("{title}{document}"));
-    let older = store::snapshot(db, page["next_before_id"].as_str(), false, vec![]).unwrap();
+    let older = store::snapshot(db, page["next_before_id"].as_str(), false, vec![], None).unwrap();
     assert_eq!(older["messages"][0]["content"], "旧消息");
     {
         let conn = db.writer().unwrap();
@@ -226,7 +226,7 @@ fn legacy_work_excerpt_only_expands_the_linked_attempt_without_rewriting_history
         )
         .unwrap();
     }
-    let restored = store::snapshot(db, None, false, vec![]).unwrap();
+    let restored = store::snapshot(db, None, false, vec![], None).unwrap();
     assert_eq!(restored["messages"][1]["content"], original);
 }
 
@@ -250,7 +250,7 @@ fn only_legacy_dot_text_is_repaired_and_old_claims_never_create_links() {
     db.writer().unwrap().execute(
         "UPDATE chat_messages SET id='dot-text-'||run_id WHERE role='assistant' AND run_id IN ('old','tags')", [],
     ).unwrap();
-    let data = store::snapshot(db, None, false, vec![]).unwrap();
+    let data = store::snapshot(db, None, false, vec![], None).unwrap();
     let rows = &data["messages"];
     assert_eq!(rows[1]["content"], "第一行\n\n我这就派个后台任务。");
     assert_eq!(rows[1]["chat_only"], true);

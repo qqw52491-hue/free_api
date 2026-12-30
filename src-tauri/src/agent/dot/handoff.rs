@@ -5,7 +5,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Attempt {
     pub work_id: String,
@@ -26,7 +26,9 @@ impl Options {
         if self.quote.is_some() && matches!(action, Action::Supplement { .. }) {
             return Err("请直接补充给选定的任务，或先取消引用。".into());
         }
-        if self.based_on.is_some() && !matches!(action, Action::Work { project_id: None }) {
+        if self.based_on.is_some()
+            && !matches!(action, Action::Work { project_id: None } | Action::Subtask)
+        {
             return Err("接续已完成工作请使用原任务入口。".into());
         }
         if !self.compare.is_empty()
@@ -49,16 +51,29 @@ impl Options {
     }
 }
 
+/// A display choice only. It grants no tool, workspace or control privileges.
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Activity {
+    Search,
+    Task,
+    Work,
+}
+
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(super) struct Start {
     pub answer: Option<String>,
+    pub activity: Option<Activity>,
     pub context_ids: Vec<String>,
     pub based_on: Option<Attempt>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Brief {
+    // Admission persists this on agent_works, independently of settings and retries.
+    #[serde(skip)]
+    activity: Option<Activity>,
     source_message: String,
     references: Vec<String>,
     previous_exchange: bool,
@@ -67,6 +82,14 @@ pub(crate) struct Brief {
 }
 
 impl Brief {
+    pub(crate) fn dot_activity(&self) -> Option<&'static str> {
+        match self.activity.unwrap_or(Activity::Task) {
+            Activity::Search => Some("search"),
+            Activity::Task => Some("task"),
+            Activity::Work => None,
+        }
+    }
+
     pub(crate) fn previous_attempt(&self) -> Option<&Attempt> {
         self.based_on.as_ref()
     }
@@ -78,6 +101,11 @@ impl Brief {
             }
         }
         Self {
+            activity: match input.action {
+                Action::Chat => start.activity,
+                Action::Subtask => Some(Activity::Task),
+                _ => Some(Activity::Work),
+            },
             source_message: input.message_id(),
             previous_exchange: matches!(input.action, Action::Chat) && references.is_empty(),
             references,
@@ -133,11 +161,14 @@ impl Brief {
         let Some(prev) = &self.based_on else {
             return Ok(None);
         };
-        let (session,project): (String,Option<String>)=conn.query_row(
-            "SELECT w.session_id,w.project_id FROM agent_works w JOIN agent_run_traces t ON t.session_id=w.session_id AND t.id=w.run_id
+        let (session,project,independent): (String,Option<String>,bool)=conn.query_row(
+            "SELECT w.session_id,w.project_id,w.dot_activity IS NULL FROM agent_works w JOIN agent_run_traces t ON t.session_id=w.session_id AND t.id=w.run_id
              WHERE w.owner_session_id=?1 AND w.id=?2 AND w.run_id=?3 AND t.status='succeeded'",
-             params![SESSION,prev.work_id,prev.run_id],|r|Ok((r.get(0)?,r.get(1)?)))
+             params![SESSION,prev.work_id,prev.run_id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))
              .optional().map_err(|e|e.to_string())?.ok_or("原任务已变化或没有成功结果，请核对后再继续。")?;
+        if independent && self.activity.is_none() {
+            self.activity = Some(Activity::Work);
+        }
         work::verify_project(conn, &session, &prev.run_id)?;
         if let work::Request::Start {
             workspace,

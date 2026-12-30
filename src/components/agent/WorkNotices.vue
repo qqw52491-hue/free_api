@@ -31,6 +31,7 @@ interface Notice {
     work_id: string;
     event_id: string;
     session_id: string;
+    dot_activity?: "search" | "task";
     project_id?: string | null;
     title: string;
     status: keyof typeof labels;
@@ -68,7 +69,8 @@ async function dismiss(item: Notice) {
 function open(item: Notice) {
     // Only navigate. The existing conversation fetches the live question and
     // scopes the user's answer to its own run and wait identity.
-    emit("open", { id: item.session_id, title: item.title, projectId: item.project_id ?? undefined, isDraft: false });
+    emit("open", { id: item.session_id, title: item.title, projectId: item.project_id ?? undefined,
+        isDraft: false, dotSubtask: !!item.dot_activity });
     void dismiss(item);
 }
 

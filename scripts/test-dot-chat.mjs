@@ -26,6 +26,7 @@ const f = window.f = {
     picture:preview.toDataURL(),
     drag:type=>emit('tauri://drag-'+type,{paths:['/local/核对表.csv','/local/gone.txt'],position:{x:120,y:90}}),
     messages:[],works:[],sent:[],answers:[],staged:[],reads:0,busy:false,hold:false,work,event,
+    subtasks:true,promoted:[],
     message(role,content,id,links=[]) { f.messages.push({role,content,id,links,created_at:now}); },
     async reply(content,withWork=false) {
         if (withWork) f.works=[work];
@@ -45,7 +46,15 @@ const f = window.f = {
 };
 mockIPC(async(cmd,args)=>{
     switch (cmd) {
-        case 'get_sessions': return [{id:'work-a',title:work.title,created_at:now,updated_at:now,message_count:1,model_id:'m'}];
+        case 'get_sessions': return [work,...f.promoted].map(w=>({
+            id:w.session_id,title:w.title,created_at:now,updated_at:now,message_count:1,model_id:'m'}));
+        case 'dot_promote_work': {
+            const row=f.works.find(w=>w.work_id===args.workId&&w.run_id===args.runId&&w.dot_activity);
+            if(!row) throw Error('工作已变化');
+            delete row.dot_activity;
+            f.promoted.push(row);
+            return f.event('dot_promoted',row.session_id);
+        }
         case 'get_all_models_with_platform':return [
             {id:'m',name:'m',display_name:'本地测试',platform_name:'mock',effort_tiers:['auto','轻快','max']},
             {id:'custom',name:'custom',display_name:'后台专用',platform_name:'mock',effort_tiers:['auto','精细']}];
@@ -80,7 +89,10 @@ mockIPC(async(cmd,args)=>{
             f.linked=args.linkedWorkIds;
             const end=args.beforeId ? f.messages.findIndex(m=>m.id===args.beforeId) : f.messages.length;
             const messages=f.messages.slice(Math.max(0,end-60),end);
-            return JSON.parse(JSON.stringify({ messages,works:f.works,busy:f.busy,
+            const group=args.tray && f.works.filter(w=>!!w.dot_activity===args.tray.subtasks);
+            const tray=group && {subtasks:args.tray.subtasks,ids:group.slice(0,args.tray.limit).map(w=>w.work_id),more:group.length>args.tray.limit};
+            const works=f.works.filter(w=>!w.archived||args.linkedWorkIds?.includes(w.work_id)||tray?.ids.includes(w.work_id));
+            return JSON.parse(JSON.stringify({ messages,works,busy:f.busy,tray,subtasks_supported:f.subtasks,
                 next_before_id:end>60?messages[0].id:undefined }));
         }
         case 'dot_send': {
@@ -447,7 +459,7 @@ await withAgentBrowser({entry},async({call,evaluate,waitFor,screenshot})=>{
     await reply('收到，按这两份材料继续。');
     await waitFor(el('[data-dot-id="dot-user-'+sent.id+'"]')+'?.querySelectorAll(".dot-reference").length===2');
     await click('.dot-tray');
-    await click('.work-drawer .dot-work:last-child .work-add');
+    await click('.work-drawer [data-work="other"] .work-add');
     await attach('paste');
     await enter({});
     await waitFor('f.sent.length===12');
@@ -469,8 +481,8 @@ await withAgentBrowser({entry},async({call,evaluate,waitFor,screenshot})=>{
     await resize(390,820);
     await click('.dot-tray');
     await click('.compare-toggle');
-    await click('.compare-check');
-    await click('.dot-work:last-child .compare-check');
+    await click('.work-drawer [data-work="w"] .compare-check');
+    await click('.work-drawer [data-work="other"] .compare-check');
     await waitFor(el('.dot-compare button')+'?.disabled===false');
     await settle();
     await screenshot('dot-compare-mobile.png');
@@ -511,7 +523,7 @@ await withAgentBrowser({entry},async({call,evaluate,waitFor,screenshot})=>{
     await evaluate('f.reject=false');
     await click('.dot-failure button');
     await waitFor('f.sent.length===16');
-    assert.equal(await evaluate('f.sent[14].action.kind'),'work');
+    assert.equal(await evaluate('f.sent[14].action.kind'),'subtask');
     assert.equal(await evaluate('f.staged.length'),oldCount+1);
     assert.equal(await evaluate('f.staged.at(-1).kind'),'pasted');
     assert.equal(await evaluate('f.staged.at(-1).name'),'粘贴图片.png');
@@ -544,7 +556,7 @@ await withAgentBrowser({entry},async({call,evaluate,waitFor,screenshot})=>{
     assert.equal(await evaluate('f.sent.length'),17);
     await enter({});
     await waitFor('f.sent.length===18');
-    assert.equal(await evaluate('f.sent[17].action.kind'),'work');
+    assert.equal(await evaluate('f.sent[17].action.kind'),'subtask');
     assert.deepEqual(await evaluate('f.staged.at(-1)'),{kind:'local',path:'/local/核对表.csv'});
     assert.equal(await evaluate('JSON.stringify(f.sent[17]).includes("/local/")'),false);
     await resize(1100,720);
@@ -552,16 +564,139 @@ await withAgentBrowser({entry},async({call,evaluate,waitFor,screenshot})=>{
         document.documentElement.dataset.theme='dark';
         f.messages=[]; f.busy=false;
         const link={work_id:'fresh',run_id:'fresh-run'};
-        f.works=[{...link,session_id:'fresh-s',title:'Work · 这个写的咋样',status:'running'}];
+        f.works=[{...link,session_id:'fresh-s',title:'Work · 离线部署测试清单.md',status:'running',dot_activity:'task'}];
         f.message('user','这个写的咋样','file-request');
         f.messages.at(-1).attachments=[{name:'离线部署测试清单.md',size_bytes:42}];
         f.message('assistant','','dot-reply-fresh',[link]);
         return f.event();
     })()`);
-    await waitFor('!!'+el('[data-dot-id="dot-reply-fresh"] .work-add'));
-    assert.equal(await evaluate('document.querySelectorAll(".dot-thread .dot-work").length'),1);
+    await waitFor('!!'+el('[data-dot-id="dot-reply-fresh"] .dot-activity.running'));
+    assert.ok(await evaluate(el('.dot-activity.running')+'.innerText.includes("离线部署测试清单.md")'));
+    assert.equal(await evaluate('document.querySelectorAll(".dot-thread .dot-work").length'),0);
     assert.equal(await evaluate('!!'+el('[data-dot-id="dot-reply-fresh"] :is(.dot-bubble,.dot-quote,.dot-chat-note)')),false);
     await settle();
     await screenshot('dot-quiet-start.png');
+
+    // Search gets one status line. A different job with the same title and
+    // a different attempt must never claim it, even on a later refresh.
+    await evaluate(`(()=>{
+        f.messages=[];
+        const link={work_id:'weather',run_id:'weather-run'};
+        f.weather={...link,session_id:'weather-s',title:'Work · 太原今日天气',dot_activity:'search',status:'queued'};
+        f.works=[f.weather,{...f.work,questions:[],status:'succeeded'}];
+        f.message('user','帮我查查太原今天的天气','weather-user');
+        f.message('assistant','','dot-reply-weather',[link]);
+        return f.event();
+    })()`);
+    const line='.dot-thread .dot-activity[data-work="weather"]';
+    const sidebar='[data-reference-session="weather-s"]';
+    await waitFor(el(line)+'?.innerText.includes("排队中")');
+    await evaluate('f.weather.status="running";f.event("work_started","weather-s")');
+    await waitFor(el(line)+'?.innerText.includes("我正在搜索「太原今日天气」")');
+    assert.equal(await evaluate('!!'+el('.dot-thread :is(.dot-work,.dot-answer,.work-add)')),false);
+    assert.equal(await evaluate('!!'+el(sidebar)),false);
+    await settle();
+    await screenshot('dot-search-running.png');
+    await click('.dot-tray');
+    await waitFor('!!'+el('.work-drawer [data-work="weather"] .work-add'));
+    assert.equal(await evaluate('!!'+el('.work-drawer [data-work="w"]')),false);
+    await settle();
+    await screenshot('dot-subtasks.png');
+    await click('.tray-groups button:last-child');
+    await waitFor('!!'+el('.work-drawer [data-work="w"]'));
+    assert.equal(await evaluate('!!'+el('.work-drawer [data-work="weather"]')),false);
+    await click('.dot-tray');
+    await click(line);
+    await waitFor('!!'+el('[data-session-composer="weather-s"]'));
+    await evaluate('window.dispatchEvent(new Event("focus"))');
+    await frame();
+    assert.equal(await evaluate('!!'+el(sidebar)),false,'opening a subtask never pins it to Tasks');
+    await click('.dot-entry');
+    await evaluate(`(()=>{
+        const link={work_id:'weather',run_id:'weather-run',finding_kind:'milestone'};
+        f.message('assistant','找到了预报','dot-progress-weather-run-1',[link]);
+        f.message('assistant','正在核对更新时间','dot-progress-weather-run-2',[link]);
+        return f.event();
+    })()`);
+    await waitFor(el(line)+'?.innerText.includes("正在核对更新时间")');
+    assert.equal(await evaluate('!!'+el('.dot-thread .dot-progress')),false);
+    assert.equal(await evaluate(el('.dot-thread')+'.innerText.includes("找到了预报")'),false);
+    await evaluate(`(()=>{
+        f.weather.status='succeeded';
+        const text=[f.weather.title+'  ·  已完成','','示例预报显示，太原今天晴，出门带件外套。'];
+        f.message('assistant',text.join(String.fromCharCode(10)),'work-report-weather',[{work_id:'weather',run_id:'weather-run'}]);
+        return f.event();
+    })()`);
+    await waitFor(el(line)+'?.innerText.includes("搜索完成")');
+    assert.equal(await evaluate('document.querySelectorAll(".dot-thread .dot-activity").length'),1);
+    assert.ok(await evaluate('!!'+el('[data-dot-id="work-report-weather"] .dot-activity[data-work="weather"]')));
+    assert.equal(await evaluate(el('.dot-thread .dot-answer')+'.innerText'),'示例预报显示，太原今天晴，出门带件外套。');
+    assert.equal(await evaluate('!!'+el('.dot-thread .dot-work')),false);
+    await settle();
+    await screenshot('dot-search-finished.png');
+    await evaluate(`(()=>{
+        f.second={...f.weather,session_id:"weather-b",work_id:"b",run_id:"b-run",status:"running"};
+        f.works.push(f.second);
+        f.message('assistant','','dot-reply-second',[{work_id:"b",run_id:"b-run"}]);
+        return f.event();
+    })()`);
+    await waitFor('!!'+el('.dot-activity[data-work="b"].running'));
+    await evaluate(`(()=>{
+        f.message('assistant','来源暂时不可用','dot-progress-b-run-3',[{work_id:'b',run_id:'b-run',finding_kind:'warning'}]);
+        return f.event();
+    })()`);
+    await waitFor(el('.dot-progress.warning')+'?.innerText.includes("来源暂时不可用")');
+    await evaluate('f.second.status="failed";f.event("failed","weather-b")');
+    await waitFor(el('.dot-activity[data-work="b"]')+'?.innerText.includes("搜索未完成")');
+    assert.ok(await evaluate(el(line)+'.innerText.includes("搜索完成")'));
+    await resize(390,820);
+    await click('.dot-tray');
+    await waitFor('!!'+el('.work-drawer [data-work="weather"] .continue-work'));
+    await settle();
+    await screenshot('dot-subtasks-mobile.png');
+    assert.ok(await evaluate(el('.work-drawer')+'.scrollWidth<='+el('.work-drawer')+'.clientWidth'));
+    await click('.work-drawer [data-work="weather"] .work-promote');
+    await waitFor('!!'+el('.work-drawer [data-work="weather"]')+' && !!'+el('.dot-thread .dot-work[data-work="weather"]'));
+    await resize(1100,720);
+    await waitFor('!!'+el(sidebar));
+    await waitFor('!!'+el('.task-list .task-row:first-child'+sidebar));
+    assert.equal(await evaluate('!!'+el(line)),false);
+    assert.equal(await evaluate('f.sent.length'),18,'promotion must not dispatch another run');
+    assert.equal(await evaluate('f.promoted[0].run_id'),'weather-run');
+
+    // Late results follow their actual attempts, not the order of the questions.
+    await evaluate(`(()=>{
+        const refs=['a1','a2'].map(id=>({work_id:id,run_id:'run-'+id}));
+        for(const ref of refs){
+            f.works.push({...f.second,...ref,session_id:'s-'+ref.work_id,status:'succeeded'});
+            f.message('assistant','','dot-reply-'+ref.work_id,[ref]);
+        }
+        for(const ref of refs.reverse()) f.message('assistant','结果-'+ref.work_id,'work-report-'+ref.work_id,[ref]);
+        for(let n=0;n<33;n++) f.works.push({...f.second,archived:true,work_id:'old-'+n,run_id:'r-'+n,session_id:'s-'+n});
+        return f.event();
+    })()`);
+    for (const id of ['a1','a2']) {
+        const result = '[data-dot-id="work-report-'+id+'"]';
+        await waitFor('!!'+el(result+' .dot-activity[data-work="'+id+'"]'));
+        assert.equal(await evaluate(el(result+' .dot-answer')+'.innerText'),'结果-'+id);
+        assert.equal(await evaluate('!!'+el('[data-dot-id="dot-reply-'+id+'"]')),false);
+    }
+    await click('.tray-groups button:first-child');
+    await waitFor('!!'+el('.tray-more'));
+    assert.equal(await evaluate('!!'+el('.work-drawer [data-work="old-32"]')),false);
+    await click('.tray-more');
+    await waitFor('!!'+el('.work-drawer [data-work="old-32"]'));
+    assert.equal(await evaluate('!!'+el('.tray-more')),false);
+    await click('.compare-toggle');
+    await click('.work-drawer [data-work="old-32"] .compare-check');
+    await click('.tray-groups button:last-child');
+    await waitFor('f.linked.includes("old-32")');
+    await click('.work-drawer [data-work="weather"] .compare-check');
+    await waitFor(el('.dot-compare button')+'?.disabled===false');
+    await click('.dot-compare button');
+    await enter({});
+    await waitFor('f.sent.length===19');
+    assert.deepEqual(await evaluate('f.sent[18].options.compare'),[
+        {work_id:'old-32',run_id:'r-32'},{work_id:'weather',run_id:'weather-run'}]);
 });
-console.log('PASS: Dot navigation, motion, work handoff, model overrides, Tauri and DOM drops, paste fallback, retries, progress, comparison and delegated decisions');
+console.log('PASS: Dot navigation, motion, work handoff, model overrides, attachments, retries, progress, comparison, delegated decisions, subtask status and promotion');

@@ -26,6 +26,7 @@ pub(crate) const SESSION: &str = "dot-home";
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum Action {
     Chat,
+    Subtask,
     Work { project_id: Option<String> },
     Supplement { work_id: String, run_id: String },
 }
@@ -154,12 +155,19 @@ pub(crate) async fn dot_send(
     Ok(json!({"accepted":true, "replayed":false}))
 }
 
+#[derive(Deserialize)]
+pub(crate) struct Tray {
+    subtasks: bool,
+    limit: u32,
+}
+
 #[tauri::command]
 pub(crate) async fn dot_snapshot(
     state: State<'_, DbState>,
     inbox: State<'_, Inbox>,
     before_id: Option<String>,
     linked_work_ids: Option<Vec<String>>,
+    tray: Option<Tray>,
 ) -> Result<Value, String> {
     let busy = inbox.state().running;
     store::snapshot(
@@ -167,7 +175,20 @@ pub(crate) async fn dot_snapshot(
         before_id.as_deref(),
         busy,
         linked_work_ids.unwrap_or_default(),
+        tray,
     )
+}
+
+/// Expose the existing session in Tasks without starting or resuming a run.
+#[tauri::command]
+pub(crate) async fn dot_promote_work(
+    state: State<'_, DbState>,
+    work_id: String,
+    run_id: String,
+) -> Result<(), String> {
+    let session = store::promote(state.inner(), &work_id, &run_id)?;
+    channel::notify_session_event(&session, "dot_promoted");
+    Ok(())
 }
 
 /// Explicit buttons already identify the exact destination. Service them even
@@ -212,6 +233,22 @@ async fn direct(app: &AppHandle, db: &DbState, input: Input) -> Result<(), Strin
     let run = Uuid::new_v4().to_string();
     store::begin(db, &run, &input)?;
     let decision = match &input.action {
+        Action::Subtask => {
+            // Use staged display names only. Keep the user's request as the actual goal.
+            let title = match input.options.attachments.as_slice() {
+                [] => None,
+                [file] => Some(file.name.clone()),
+                [first, ..] => Some(format!(
+                    "{} 等 {} 个附件",
+                    first.name,
+                    input.options.attachments.len()
+                )),
+            };
+            work::parse(
+                "work",
+                &json!({"action":"start","goal":input.text,"title":title}),
+            )
+        }
         Action::Work { project_id } => work::parse(
             "work",
             &json!({

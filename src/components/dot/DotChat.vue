@@ -7,7 +7,7 @@
                 <span ref="face" class="dot-avatar"><DotFace :thinking="active && busy" /></span>
                 <span class="dot-label">Dot<svg viewBox="0 0 16 16"><path d="m6 4 4 4-4 4"/></svg></span>
             </button>
-            <button type="button" class="dot-tray" aria-label="后台工作" :aria-expanded="menu === 'works'"
+            <button type="button" class="dot-tray" aria-label="子任务和独立 Work" :aria-expanded="menu === 'works'"
                 :class="{ waiting: hasWait }" @click.stop="toggle('works')">
                 <svg viewBox="0 0 24 24"><rect x="3" y="7" width="18" height="14" rx="3"/><path d="M8 7V5a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2M3 12q9 5 18 0M12 13v3"/></svg>
                 <span>后台</span><b v-if="live.length" :key="live.length">{{ live.length }}</b>
@@ -27,11 +27,15 @@
                 <label class="dot-setting">后台判断交给 Dot
                     <input type="checkbox" v-model="delegate" aria-label="后台判断交给 Dot" />
                 </label>
-                <p>仅影响新建的 Work。普通问题和终审故障会交给这里的聊天模型判断或复核，可能产生额外调用。审批仍由你确认。</p>
+                <p>仅影响新建的子任务和 Work。普通问题和终审故障会交给这里的聊天模型判断或复核，可能产生额外调用。审批仍由你确认。</p>
             </aside>
-            <aside v-else-if="menu === 'works'" class="dot-popup work-drawer" aria-label="Dot 发起的工作" @click.stop>
+            <aside v-else-if="menu === 'works'" ref="drawer" class="dot-popup work-drawer" aria-label="Dot 发起的工作" @click.stop>
                 <div class="dot-popup-head">
-                    <strong>后台工作</strong>
+                    <div v-if="supportsSubtasks" class="tray-groups" role="group" aria-label="任务分类">
+                        <button type="button" :aria-pressed="!!tray?.subtasks" @click="showTray(true)">子任务</button>
+                        <button type="button" :aria-pressed="!tray?.subtasks" @click="showTray(false)">独立 Work</button>
+                    </div>
+                    <strong v-else>后台工作</strong>
                     <div>
                         <button v-if="works.length > 1" class="compare-toggle" @click="toggleCompare">{{ choosing ? "取消" : "对比" }}</button>
                         <button @click="refresh">刷新</button>
@@ -41,21 +45,29 @@
                     <small>{{ files.length ? '请先移除待发附件' : '选 2 至 6 项，只读对比' }}</small>
                     <button type="button" :disabled="chosen.length < 2 || !!files.length" @click="compareSelected">对比 {{ chosen.length }} 项</button>
                 </div>
-                <p v-if="!works.length">交给后台的工作会出现在这里。</p>
-                <div v-for="work in works" :key="work.work_id" class="dot-work">
+                <p v-if="promoteError" role="alert">{{ promoteError }}</p>
+                <p v-if="!trayRows.length">{{ tray?.subtasks ? '聊天里的搜索和小任务会出现在这里。' : '独立工作会出现在这里。' }}</p>
+                <div v-for="work in trayRows" :key="work.work_id" class="dot-work" :data-work="work.work_id">
                     <button v-if="choosing" type="button" class="compare-check" role="checkbox"
                         :aria-label="'选择' + workName(work)" :aria-checked="isChosen(work)"
                         :disabled="!isChosen(work) && chosen.length >= 6" @click="choose(work)">
                         <svg v-if="isChosen(work)" viewBox="0 0 20 20"><path d="m4 10 4 4 8-8"/></svg>
                     </button>
-                    <button class="work-open" @click="choosing ? choose(work) : open(work)">
+                    <button class="work-open" :title="workName(work)" @click="choosing ? choose(work) : open(work)">
                         <span class="status-light" :class="work.status"></span>
                         <span>{{ workName(work) }}</span>
                         <small>{{ workLabels[work.status] }}</small>
                     </button>
                     <button v-if="!choosing && canAdd(work)" class="work-add" @click="supplement(work)">补充</button>
                     <button v-if="!choosing && work.status === 'succeeded'" class="work-add continue-work" @click="continueWork(work)">接着做</button>
+                    <button v-if="!choosing && work.dot_activity" type="button" class="work-promote"
+                        title="转为独立 Work，放到左侧任务列表" :aria-label="'将' + workName(work) + '转为独立 Work'"
+                        :disabled="!!promoting" @click="promote(work)">
+                        <svg viewBox="0 0 24 24"><path d="M13 5h6v6m0-6-9 9m-1-8H6a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-3"/></svg>
+                    </button>
                 </div>
+                <button v-if="tray && trayPage?.subtasks === tray.subtasks && trayPage.more"
+                    type="button" class="dot-older tray-more" @click="showTray(tray.subtasks, true)">查看更多</button>
             </aside>
         </Transition>
 
@@ -71,6 +83,20 @@
                     <time v-if="showDate(row, timeline[i - 1])" :datetime="row.created_at">{{ stamp(row.created_at) }}</time>
                     <div class="dot-bundle" :title="row.chat_only ? '这条是聊天回复，本轮未新建后台任务' : undefined">
                         <small v-for="refText in row.references" :key="refText" class="dot-reference" :title="refText">{{ refText }}</small>
+                        <button v-for="job in row.subtasks" :key="job.work_id" type="button"
+                            class="dot-activity" :class="job.status" :data-work="job.work_id"
+                            :title="'查看子任务 · ' + (job.status === 'running' ? activityLabel(job) : workName(job))" @click="open(job)">
+                            <svg aria-hidden="true" :key="job.status" viewBox="0 0 24 24">
+                                <path v-if="job.status === 'succeeded'" d="m4 12 5 5L20 6"/>
+                                <path v-else-if="job.status === 'failed' || job.status === 'cancelled'" d="m6 6 12 12M6 18 18 6"/>
+                                <path v-else-if="job.status === 'waiting_human'" d="M4 5h16v11h-9l-5 4v-4H4zM9 10h.2m2.8 0h.2m2.8 0h.2"/>
+                                <g v-else-if="job.status === 'queued'"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></g>
+                                <g v-else-if="job.dot_activity === 'search'" class="activity-search"><circle cx="10" cy="10" r="6.5"/><path d="m15 15 5 5"/></g>
+                                <path v-else class="activity-spin" d="M21 12a9 9 0 1 1-9-9"/>
+                            </svg>
+                            <span role="status">{{ activityLabel(job) }}</span>
+                            <svg aria-hidden="true" viewBox="0 0 16 16"><path d="m6 4 4 4-4 4"/></svg>
+                        </button>
                         <div v-if="row.role === 'user'" class="dot-bubble">
                             <div v-for="(file,n) in row.attachments" :key="n" class="dot-shared-file">
                                 <svg viewBox="0 0 24 24"><path d="M5 3h9l5 5v13H5ZM14 3v6h5M8 13h8M8 17h5"/></svg>
@@ -139,7 +165,7 @@
                         <ModelEffortPicker v-if="workModel" v-model="workTier" :models="models" :model-id="workModel" class="dot-chat-tier" />
                         <small v-if="workModel">仅本条消息新建的 Work 使用。视觉与审查沿用原设置。</small>
                     </div>
-                    <div class="dot-one-title">新建工作</div>
+                    <div class="dot-one-title">新建独立 Work</div>
                     <button @click="dispatchTo()">独立临时目录</button>
                     <button v-for="project in projects" :key="project.id" @click="dispatchTo(project)">
                         {{ project.name }}<small>{{ project.root_path }}</small>
@@ -148,7 +174,7 @@
             </Transition>
             <div class="dot-input" ref="composer">
                 <div v-if="target || files.length" class="dot-target">
-                    <span>{{ target?.label || '附件交给后台 · 独立临时目录' }}</span>
+                    <span>{{ target?.label || (supportsSubtasks ? '附件交给 Dot 子任务' : '附件交给后台 · 独立临时目录') }}</span>
                     <button v-if="target" aria-label="取消指定目标" @click="clearTarget">×</button>
                     <button v-else class="change-target" @click.stop="toggle('projects')">选项目</button>
                 </div>
@@ -206,7 +232,13 @@ import { makeRoom, popMessage, tap } from "./motion";
 const props = defineProps<{ active: boolean; models: AgentModelOption[] }>();
 const emit = defineEmits<{ open: [item: TreeSessionItem]; models: [] }>();
 const following = ref(true);
-const { messages, ready, works, before, paging, byId, busy, error, delegate, refresh, send, older, retry } = useDotThread(toRef(props, "active"), following);
+const {
+    text, target, quote, files, isSupplement, workModel, workTier, overrideName, draftError, fileError, readingPaste,
+    chosen, choosing, isChosen, choose, toggleCompare, compareSelected, quoteRow, clearTarget,
+    continueWork, supplement, dispatchTo, attachFiles, removeFile, pickFiles, pasteFiles, dropFiles, takeDraft,
+} = useDotDraft(() => props.models, closeMenu);
+const { messages, ready, works, before, paging, byId, busy, error, delegate, refresh, send, older, retry,
+    tray, trayPage, trayRows, showTray, supportsSubtasks } = useDotThread(toRef(props, "active"), following, chosen);
 const preferredModel = useStorage("free-api.dot.model", "");
 const routing = useModelRoutingPreferences();
 const currentModel = computed(() => preferredModel.value || routing.value.flash || routing.value.pro || "");
@@ -225,16 +257,12 @@ const composer = ref<HTMLElement | null>(null);
 const button = ref<HTMLElement | null>(null);
 const face = ref<HTMLElement | null>(null);
 const scroll = ref<HTMLElement | null>(null);
+const drawer = ref<HTMLElement | null>(null);
 const thread = ref<HTMLElement | null>(null);
 const menu = ref<"projects" | "settings" | "works" | "questions" | null>(null);
 const projects = ref<AgentProject[]>([]);
 const live = computed(() => works.value.filter(ongoing));
 const hasWait = computed(() => live.value.some(w => w.status === "waiting_human"));
-const {
-    text, target, quote, files, isSupplement, workModel, workTier, overrideName, draftError, fileError, readingPaste,
-    chosen, choosing, isChosen, choose, toggleCompare, compareSelected, quoteRow, clearTarget,
-    continueWork, supplement, dispatchTo, attachFiles, removeFile, pickFiles, pasteFiles, dropFiles, takeDraft,
-} = useDotDraft(() => props.models, closeMenu);
 defineExpose({ attachFiles });
 const placeholder = computed(() => isSupplement.value
     ? "补充给这项工作…" : target.value?.compare ? "想对比什么？" : target.value || files.value.length ? "输入后台任务…" : "发消息");
@@ -266,10 +294,29 @@ function followLink(event: MouseEvent) {
     if (href && /^https?:\/\//i.test(href)) void openUrl(href).catch(e => { error.value = String(e); });
 }
 
+// A subtask has one line. Fold routine progress into it and keep it with
+// the eventual answer, even if other chats or searches finished in between.
+const activityUpdates = computed(() => {
+    const reports = new Map<string, string>();
+    const milestones = new Map<string, string>();
+    const folded = new Set<string>();
+    for (const row of messages.value) {
+        if (row.role !== "assistant" || row.links.length !== 1) continue;
+        const link = row.links[0];
+        const work = byId.value.get(link.work_id);
+        if (!work?.dot_activity || work.run_id !== link.run_id) continue;
+        if (row.id.startsWith("work-report-")) reports.set(work.work_id, row.id);
+        if (row.id.startsWith("dot-progress-") && link.finding_kind === "milestone") {
+            milestones.set(work.work_id, row.content);
+            folded.add(row.id);
+        }
+    }
+    return { reports, milestones, folded };
+});
 const timeline = computed(() => {
-    // Keep one live card at the earliest loaded reference. If the receipt is
-    // on an older page, the report keeps its link until we load that page.
+    // Independent Work cards stay at their earliest loaded reference.
     const shown = new Set<string>();
+    const { reports, folded } = activityUpdates.value;
     const sources = new Map(messages.value.map(m => [m.id, m.content]));
     const receipts = new Map(works.value.flatMap(w => w.recent_inputs || []).map(r => [r.input_id, r]));
     return messages.value.flatMap(row => {
@@ -278,11 +325,13 @@ const timeline = computed(() => {
             return work && work.run_id === link.run_id ? [work] : [];
         });
         const cards = linked.filter(work => {
+            const report = reports.get(work.work_id);
+            if (report && report !== row.id) return false;
             if (shown.has(work.work_id)) return false;
             shown.add(work.work_id);
             return true;
         });
-        let content = row.content;
+        let content = folded.has(row.id) ? "" : row.content;
         // Older versions saved this acknowledgement alongside the Work card.
         if (row.role === "assistant" && row.id.startsWith("dot-reply-")
             && row.links.length === 1 && cards.length === 1
@@ -300,7 +349,7 @@ const timeline = computed(() => {
         if (!content && !cards.length && !row.failed && !row.interrupted) return [];
         const source = row.links[0];
         const kind = source?.finding_kind;
-        const finding = kind ? { kind, label: findingLabels[kind] || "工作进展",
+        const finding = kind && content ? { kind, label: findingLabels[kind] || "工作进展",
             name: linked.length ? workName(linked[0]) : "历史工作" } : undefined;
         const receipt = (source?.input_id && receipts.get(source.input_id)) || row.supplement;
         const references: string[] = [];
@@ -315,13 +364,53 @@ const timeline = computed(() => {
             references.push("对比 " + names.length + " 项 · " + names.join("、"));
         }
         if (row.quote) references.push("引用 · " + (sources.get(row.quote)?.slice(0, 120) || "较早的消息"));
-        return [{ ...row, cards, content, finding, receipt, references }];
+        return [{ ...row, cards: cards.filter(w => !w.dot_activity), subtasks: cards.filter(w => w.dot_activity),
+            content, finding, receipt, references }];
     });
 });
 function canAdd(w: DotWork) { return w.status === "running" || w.status === "queued"; }
+function activityLabel(w: DotWork) {
+    const name = workName(w);
+    const search = w.dot_activity === "search";
+    if (w.status === "running") {
+        const milestone = activityUpdates.value.milestones.get(w.work_id);
+        if (milestone) return name + " · " + milestone;
+        return (search ? "我正在搜索「" : "我在处理「") + name + "」…";
+    }
+    if (w.status === "succeeded" && search) return "搜索完成 · " + name;
+    if (w.status === "failed") return (search ? "搜索未完成 · " : "未完成 · ") + name;
+    return workLabels[w.status] + " · " + name;
+}
+const promoting = ref(false);
+const promoteError = ref("");
+async function promote(work: DotWork) {
+    if (promoting.value) return;
+    promoting.value = true;
+    promoteError.value = "";
+    try {
+        await invoke("dot_promote_work", { workId: work.work_id, runId: work.run_id });
+        if (menu.value === "works") showTray(false);
+        else void refresh();
+    } catch (e) {
+        promoteError.value = String(e);
+        void refresh();
+    } finally {
+        promoting.value = false;
+    }
+}
+watch(menu, current => {
+    if (current !== "works") {
+        tray.value = undefined;
+        promoteError.value = "";
+    }
+});
+watch(() => tray.value?.subtasks, () => {
+    if (drawer.value) drawer.value.scrollTop = 0;
+});
 function open(w: DotWork) {
     menu.value = null;
-    emit("open", { id: w.session_id, title: w.title, projectId: w.project_id ?? undefined, isDraft: false });
+    emit("open", { id: w.session_id, title: w.title, projectId: w.project_id ?? undefined,
+        isDraft: false, dotSubtask: !!w.dot_activity });
 }
 function closeMenu() {
     menu.value = null;
@@ -333,7 +422,11 @@ async function toggle(which: NonNullable<typeof menu.value>) {
         try { projects.value = await invoke<AgentProject[]>("list_agent_projects"); }
         catch (e) { error.value = String(e); }
     }
-    if (menu.value === "works" || menu.value === "questions") void refresh();
+    if (menu.value === "works") {
+        const first = live.value.find(w => w.status === "waiting_human") ?? live.value[0] ?? works.value[0];
+        showTray(supportsSubtasks.value && (!first || !!first.dot_activity));
+    }
+    if (menu.value === "questions") void refresh();
 }
 function showDate(m: DotMessage, prior?: DotMessage) {
     return !prior || Date.parse(m.created_at) - Date.parse(prior.created_at) > 5 * 60_000;
