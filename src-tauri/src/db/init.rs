@@ -482,6 +482,18 @@ pub fn init_db(path: &PathBuf) -> Result<Connection> {
         CREATE INDEX IF NOT EXISTS idx_agent_works_owner ON agent_works(owner_session_id,created_at DESC);
         CREATE INDEX IF NOT EXISTS idx_agent_works_family ON agent_works(family_id);
 
+        -- Admission to the inbox is distinct from checkpointed consumption.
+        -- The same message ID survives staging, delivery and a later resume.
+        CREATE TABLE IF NOT EXISTS agent_work_inputs (
+            message_id TEXT PRIMARY KEY,
+            work_id TEXT NOT NULL REFERENCES agent_works(id) ON DELETE CASCADE,
+            run_id TEXT NOT NULL,
+            author TEXT NOT NULL,
+            uploads_json TEXT NOT NULL DEFAULT '[]',
+            consumed_by TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_work_inputs_work ON agent_work_inputs(work_id,run_id);
+
         -- 受理凭据归发起方所有，只存摘要及标识。删掉目标会话后重放不会复活它。
         CREATE TABLE IF NOT EXISTS agent_work_requests (
             session_id TEXT NOT NULL,

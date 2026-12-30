@@ -1,6 +1,9 @@
 //! A permanent desktop thread. Work uses the standard root executor. Questions
 //! and independent review fallback run on Work's side, never on the chat queue.
 pub(crate) mod delegate;
+pub(crate) mod files;
+pub(crate) mod handoff;
+mod recall;
 mod reply;
 mod store;
 #[cfg(test)]
@@ -16,7 +19,7 @@ use tauri::{AppHandle, Manager, State};
 use tokio::sync::Notify;
 use uuid::Uuid;
 
-pub(crate) use store::link;
+pub(crate) use store::{link, progress};
 pub(crate) const SESSION: &str = "dot-home";
 
 #[derive(Serialize, Deserialize)]
@@ -33,6 +36,8 @@ pub(crate) struct Input {
     id: String,
     text: String,
     action: Action,
+    #[serde(default)]
+    options: handoff::Options,
     model: String,
     #[serde(default = "crate::llm::default_effort")]
     effort: String,
@@ -54,6 +59,7 @@ impl Input {
 
     fn settings(&self) -> work::WorkSettings {
         work::WorkSettings {
+            handoff: None,
             routing: self.routing.clone(),
             plan_mode: self.plan_mode,
             auto_pilot: self.plan_mode != PlanExecutionMode::PlanApproval,
@@ -70,6 +76,7 @@ impl Input {
 
     fn joins(&self, first: &Self) -> bool {
         matches!(self.action, Action::Chat)
+            && self.options == first.options
             && self.model == first.model
             && self.effort == first.effort
             && self.delegate == first.delegate
@@ -127,6 +134,7 @@ pub(crate) async fn dot_send(
     if input.text.is_empty() {
         return Err("不能发送空消息。".into());
     }
+    input.options.validate(&input.action)?;
     let inbox = app.state::<Inbox>();
     let start = {
         // Keep persistence order and queue order identical across windows.
@@ -223,7 +231,7 @@ async fn direct(app: &AppHandle, db: &DbState, input: Input) -> Result<(), Strin
         db,
         &input,
         &run,
-        decision.map(|req| turn::Decision::Work(req, None)),
+        decision.map(|req| turn::Decision::Work(req, Default::default())),
     )
     .await
 }
@@ -267,7 +275,7 @@ async fn commit(
     run: &str,
     decision: Result<turn::Decision, String>,
 ) -> Result<(), String> {
-    let (request, answer) = match decision {
+    let (request, mut start) = match decision {
         Err(e) => return store::finish(db, run, &e, &[], None, true),
         Ok(turn::Decision::Text(text)) => {
             return store::finish(db, run, &text, &[], Some(&input.model), false)
@@ -290,6 +298,11 @@ async fn commit(
     control::finish_run_recovery(run);
     use work::Request;
     let stopping = matches!(request, Request::Cancel { .. });
+    let answer = start.answer.take();
+    let mut settings = input.settings();
+    if matches!(request, Request::Start { .. }) {
+        settings.handoff = Some(handoff::Brief::from_input(input, start));
+    }
     let reply = match request {
         Request::Start { .. } => answer
             .as_deref()
@@ -309,9 +322,16 @@ async fn commit(
         }
     };
     let result = if let Action::Supplement { work_id, run_id } = &input.action {
-        work::dot_user_message(db, work_id, run_id, &input.id, &input.text)
+        work::dot_user_message(
+            db,
+            work_id,
+            run_id,
+            &input.id,
+            &input.text,
+            &input.options.attachments,
+        )
     } else {
-        work::from_dot(app, db, run, 1, request, input.settings()).await
+        work::from_dot(app, db, run, 1, request, settings).await
     };
     match result {
         Ok(receipt) => {
@@ -336,7 +356,10 @@ async fn commit(
                     true,
                 );
             }
-            let link = json!({"work_id":receipt["work_id"],"run_id":receipt["run_id"]});
+            let mut link = json!({"work_id":receipt["work_id"],"run_id":receipt["run_id"]});
+            if let Some(id) = receipt["input_id"].as_str() {
+                link["input_id"] = json!(id);
+            }
             let reply = if receipt["replayed"] == true {
                 "这项请求已经受理，没有重复执行。"
             } else {

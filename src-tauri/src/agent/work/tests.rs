@@ -59,6 +59,7 @@ fn settings() -> Settings {
     crate::agent::execution::runtime::bind_primary_model(&mut routing, "mock");
     routing.stages.final_review = Some(true);
     Settings {
+        handoff:None,
         routing,
         auto_pilot: false,
         plan_mode: PlanExecutionMode::PlanApproval,

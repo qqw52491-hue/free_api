@@ -2,14 +2,16 @@
 //! cards. Quoted examples and unfinished model responses never run as tools.
 mod recovery;
 
-use super::{reply::ChatReply, store, work, Input, SESSION};
+use super::{
+    recall::{history, lookup},
+    reply::ChatReply,
+    work, Input,
+};
 use crate::agent::protocol::dsml;
 use crate::{
-    agent::task_store::sessions,
     db::DbState,
     llm::{self, ModelConfig},
 };
-use rusqlite::params;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::time::Duration;
@@ -20,9 +22,11 @@ reply 只聊天，发完本轮就结束，不会再有机会执行。要接下�
 需要动手、访问文件、写代码、运行测试、审查、长时间研究等交给独立后台 Work。你自己不等待任务。把用户目标、必要上下文和限制写进 goal，关联已有任务时优先查询或补充。待回答的普通问题可在 Dot 提醒卡里回复，审批和接管要打开原 Work。闲聊和补充消息不会提交回答。
 查已登记项目 {"tool":"work","params":{"action":"projects","query":"名称"}}。指定项目使用查询得到的准确 project_id，目标不明时询问。
 派发 {"tool":"work","params":{"action":"start","goal":"完整任务","title":"简短标题","workspace":"project","project_id":"登记编号"}}。无需现有项目时省略 workspace 和 project_id，将用独立临时目录。边答边做示例 {"tool":"work","params":{"action":"start","goal":"整理用户提供的数据并核对差异","answer":"初步看两份数据的单位不同。"}}。
+新建时把必要的用户约束、方案原话的 message_id 放到 params.context_ids 数组（最多 6 条）。在已完成成果上继续做，用 start 加 params.based_on={"work_id":"任务编号","run_id":"已完成执行编号"}，保留原结果并沿用原项目。resume 只用于停止或失败的工作。
 查自己的 Work 用 {"tool":"work","params":{"action":"list"}} 或 {"tool":"work","params":{"action":"status","work_id":"编号"}}。
+supplement_to 是用户指定的接收方，recent_inputs 才是补充回执。queued 为排队，delivered 为保存待收，context 为已进入上下文，ended 为执行结束且未确认读取，unavailable 为记录不可用。回执不证明按要求完成。comparison 是用户指定的只读对比，本轮只查询和回复。
 补充 {"tool":"work","params":{"action":"supplement","work_id":"编号","run_id":"本次执行编号","message":"补充要求"}}。用户明确要停止或继续时可用 cancel 或 resume，带这两个编号，去掉 message。
-回忆聊天可用 {"tool":"history","params":{"query":"关键词"}}。只读查询本机其他普通会话可用 {"tool":"sessions","params":{"query":"关键词"}}，传 session_id 看消息，加 message_id 看原文，before_id 向前翻页。"#;
+回忆聊天可用 {"tool":"history","params":{"query":"关键词"}}，也可传 queries 关键词数组查同一话题的不同说法。around_id 看命中前后，message_id 和 offset 分页读原文。truncated 为真时按需回查，尤其长报告。对比多项 Work 用 {"tool":"compare","params":{"work_ids":["编号一","编号二"]}}，按各自实际状态和结果对比，必要时用 status 翻页。只读查询本机其他普通会话可用 {"tool":"sessions","params":{"query":"关键词"}}，传 session_id 看消息，加 message_id 看原文，before_id 向前翻页。"#;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -33,7 +37,7 @@ struct Call {
 
 pub(super) enum Decision {
     Text(String),
-    Work(work::Request, Option<String>),
+    Work(work::Request, super::handoff::Start),
 }
 
 enum Output {
@@ -105,74 +109,6 @@ pub(super) fn model(db: &DbState, id: &str) -> Result<ModelConfig, String> {
     Ok(config)
 }
 
-/// Preserve the complete current input, including repeated messages. The
-/// recent window is for continuity. Older originals remain searchable.
-fn history(db: &DbState, run: &str) -> Result<Value, String> {
-    let conn = db.reader()?;
-    let mut stmt = conn
-        .prepare(
-            "SELECT m.role,CASE WHEN m.id GLOB 'dot-reply-*' OR m.id GLOB 'dot-text-*' THEN m.content
-                ELSE substr(m.content,1,1200) END,m.created_at,d.links_json,m.id,m.model_id IS NOT NULL
-        FROM chat_messages m LEFT JOIN agent_dot_metadata d ON d.message_id=m.id
-        LEFT JOIN agent_run_traces t ON t.id=m.run_id AND t.session_id=m.session_id
-        WHERE m.session_id=?1 AND (m.role='assistant' OR t.status IN ('succeeded','failed'))
-        ORDER BY m.rowid DESC LIMIT 24",
-        )
-        .map_err(|e| e.to_string())?;
-    let mut recent = stmt
-        .query_map([SESSION], |r| {
-            let role: String = r.get(0)?;
-            let id: String = r.get(4)?;
-            let Some(mut text) = store::stored_text(&id, &role, r.get(5)?, r.get(1)?) else {
-                return Ok(None);
-            };
-            // Legacy JSON needs the complete closing delimiter before we
-            // can clip the decoded text. Other rows are bounded in SQL.
-            if let Some((end, _)) = text.char_indices().nth(1200) {
-                text.truncate(end);
-            }
-            let links: Vec<Value> = r
-                .get::<_, Option<String>>(3)?
-                .and_then(|v| serde_json::from_str(&v).ok())
-                .unwrap_or_default();
-            let mut row = json!({"role":role,"text":text,
-                "at":r.get::<_,String>(2)?,"works":links,"message_id":id});
-            if store::chat_only(&id, &role, r.get(5)?, &links) {
-                row["chat_only"] = json!(true);
-            }
-            Ok(Some(row))
-        })
-        .map_err(|e| e.to_string())?
-        .filter_map(Result::transpose)
-        .collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(|e| e.to_string())?;
-    recent.reverse();
-    let mut stmt = conn
-        .prepare(
-            "SELECT content FROM chat_messages
-        WHERE session_id=?1 AND role='user' AND run_id=?2 ORDER BY rowid",
-        )
-        .map_err(|e| e.to_string())?;
-    let current = stmt
-        .query_map(params![SESSION, run], |r| r.get::<_, String>(0))
-        .map_err(|e| e.to_string())?
-        .collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(|e| e.to_string())?;
-    Ok(json!({"recent":recent,"current":current,"now":chrono::Local::now().to_rfc3339()}))
-}
-
-async fn lookup(db: &DbState, own: bool, mut params: Value) -> Result<Value, String> {
-    let db = db.clone();
-    tokio::task::spawn_blocking(move || {
-        if own {
-            params["session_id"] = json!(SESSION);
-        }
-        sessions::browse(&db, if own { "" } else { SESSION }, &params)
-    })
-    .await
-    .map_err(|_| "会话读取中断。")?
-}
-
 pub(super) async fn plan(db: &DbState, input: &Input, run: &str) -> Result<Decision, String> {
     let config = model(db, &input.model)?;
     let limit = Duration::from_secs(config.request_timeout_or(30));
@@ -202,13 +138,34 @@ async fn plan_inner(
 ) -> Result<Decision, String> {
     use work::Request;
     let mut context = history(db, run)?;
-    context["recent_work"] = work::dot_query(
-        db,
-        &Request::List {
-            offset: 0,
-            limit: Some(8),
-        },
-    )?;
+    let mut links = super::recall::linked_ids(&context["recent"]);
+    if let Some(id) = &input.options.quote {
+        let quoted =
+            super::recall::excerpt(&*db.reader()?, id)?.ok_or("引用消息已不可用，请重新选择。")?;
+        links.extend(super::recall::linked_ids(&json!([quoted])));
+        context["quoted"] = quoted;
+    }
+    if !input.options.compare.is_empty() {
+        let ids = input
+            .options
+            .compare
+            .iter()
+            .map(|item| &item.work_id)
+            .collect::<Vec<_>>();
+        let comparison = super::recall::compare(db, &json!({"work_ids":ids}))?;
+        for (item, result) in input
+            .options
+            .compare
+            .iter()
+            .zip(comparison["works"].as_array().into_iter().flatten())
+        {
+            if result["run_id"] != item.run_id {
+                return Err("要对比的任务已变化，请重新选择。".into());
+            }
+        }
+        context["comparison"] = comparison;
+    }
+    context["recent_work"] = work::dot_context(db, &links)?;
     let mut messages = vec![
         json!({"role":"system","content":INSTRUCTIONS}),
         json!({"role":"user","content":context.to_string()}),
@@ -220,8 +177,12 @@ async fn plan_inner(
             Output::Text(text) => return Ok(Decision::Text(text)),
             Output::Tool(call) => call,
             Output::Retry(problem) => {
-                return recovery::once(problem, &result, &config, &input.effort, &mut messages)
-                    .await;
+                let decision =
+                    recovery::once(problem, &result, &config, &input.effort, &mut messages).await?;
+                if !input.options.compare.is_empty() && matches!(decision, Decision::Work(..)) {
+                    return Err("对比结果期间没有提交后台操作。".into());
+                }
+                return Ok(decision);
             }
         };
         let operation = match call.tool.as_str() {
@@ -231,9 +192,12 @@ async fn plan_inner(
                     @ (Request::Projects { .. } | Request::List { .. } | Request::Status { .. }),
                     _,
                 ) => Some(req),
+                (_, _) if !input.options.compare.is_empty() => {
+                    return Err("对比结果期间没有提交后台操作。".into())
+                }
                 (req, answer) => return Ok(Decision::Work(req, answer)),
             },
-            "history" | "sessions" => None,
+            "history" | "sessions" | "compare" => None,
             _ => return Err("Dot 仅支持查询聊天和管理后台 Work，这次操作未执行。".into()),
         };
         if reads == MAX_READS {
@@ -241,6 +205,8 @@ async fn plan_inner(
         }
         let body = if let Some(req) = operation {
             work::dot_query(db, &req)
+        } else if call.tool == "compare" {
+            super::recall::compare(db, &call.params)
         } else {
             lookup(db, call.tool == "history", call.params).await
         };
@@ -257,27 +223,41 @@ async fn plan_inner(
     Err("这次已经查询了三次资料，还没有提交后台操作。可以指定项目，或用加号直接发给后台。".into())
 }
 
-// The optional answer belongs only to the initiating chat and never becomes
-// part of the task's goal, its replay fingerprint or its authorization.
-fn parse_work(params: &mut Value) -> Result<(work::Request, Option<String>), String> {
-    let answer = params.as_object_mut().and_then(|o| o.remove("answer"));
-    let request = work::parse("work", params)?;
-    let answer = match answer {
-        None => None,
-        Some(Value::String(s))
-            if matches!(request, work::Request::Start { .. }) && !dsml::starts_call(&s) =>
-        {
-            Some(s).filter(|s| !s.trim().is_empty())
+// Display text and context references must never alter another Work action.
+fn parse_work(params: &mut Value) -> Result<(work::Request, super::handoff::Start), String> {
+    let mut fields = json!({});
+    if let Some(map) = params.as_object_mut() {
+        for name in ["answer", "context_ids", "based_on"] {
+            if let Some(v) = map.remove(name) {
+                fields[name] = v;
+            }
         }
-        _ => return Err("只有新建 Work 可以附带 answer 纯文字，本次操作未执行。".into()),
-    };
-    Ok((request, answer))
+    }
+    let request = work::parse("work", params)?;
+    if !matches!(request, work::Request::Start { .. }) && fields != json!({}) {
+        return Err(
+            "只有新建 Work 可以附带 answer、context_ids 或 based_on，本次操作未执行。".into(),
+        );
+    }
+    let mut start:super::handoff::Start=serde_json::from_value(fields)
+        .map_err(|_|"新建任务的 answer 应为文字，context_ids 为消息编号数组，based_on 包含 work_id 和 run_id。未执行。")?;
+    if start.context_ids.len() > 6 {
+        return Err("一次最多引用 6 条 Dot 消息，未创建 Work。".into());
+    }
+    if start.answer.as_deref().is_some_and(dsml::starts_call) {
+        return Err("新建 Work 的 answer 含工具标签，本次操作未执行。".into());
+    }
+    start.answer = start.answer.filter(|s| !s.trim().is_empty());
+    Ok((request, start))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::agent::review_team::tests::TestDb;
+    use crate::agent::{
+        dot::{store, SESSION},
+        review_team::tests::TestDb,
+    };
 
     #[test]
     fn chat_replies_are_decoded_once_and_are_never_tools() {
@@ -341,7 +321,7 @@ mod tests {
     fn a_chat_answer_never_changes_the_work_or_supplies_an_action() {
         let mut params = json!({"action":"start","goal":"核对数据","answer":"第一行\n第二行"});
         let (req, answer) = parse_work(&mut params).unwrap();
-        assert_eq!(answer.as_deref(), Some("第一行\n第二行"));
+        assert_eq!(answer.answer.as_deref(), Some("第一行\n第二行"));
         assert_eq!(params, json!({"action":"start","goal":"核对数据"}));
         assert_eq!(
             serde_json::to_value(req).unwrap(),
@@ -443,7 +423,7 @@ mod tests {
         store::accept(db, &input("未处理")).unwrap();
         let context = history(db, "live").unwrap();
         assert_eq!(context["current"], json!([long, "继续"]));
-        assert_eq!(context["recent"].as_array().unwrap().len(), 24);
+        assert_eq!(context["recent"].as_array().unwrap().len(), 28);
         assert!(!context.to_string().contains("old-0"));
         assert!(!context.to_string().contains("未处理"));
         let result = lookup(db, true, json!({"query":"old-0","session_id":"different"}))

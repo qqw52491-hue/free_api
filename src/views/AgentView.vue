@@ -267,7 +267,7 @@
                 </button>
             </header>
             <WorkNotices v-show="currentNavView !== 'dot'" ref="workNotices" @open="openTreeSession" />
-            <DotChat v-if="dotMounted" v-show="currentNavView === 'dot'"
+            <DotChat v-if="dotMounted" ref="dotChatRef" v-show="currentNavView === 'dot'"
                 :active="currentNavView === 'dot'" :models="allModels"
                 @open="openTreeSession" @models="currentNavView = 'llm'" />
             <!-- 1. 🤖 Agent 对话主面板（顶部会话 Tab + 可选左右双屏） -->
@@ -433,7 +433,7 @@
                     </div>
                     <div class="drag-text-group">
                         <h3 v-if="currentNavView === 'project'">松开将数据文件添加至项目受管资源</h3>
-                        <h3 v-else-if="currentNavView === 'dot'">要添加文件，请先打开对应的后台工作</h3>
+                        <h3 v-else-if="currentNavView === 'dot'">松开将文件添加到 Dot 草稿，发送前可选择后台工作</h3>
                         <h3 v-else>松开将文件附加至当前会话</h3>
                         <p>
                             <span class="hint-highlight">💡 无论何处，拖入文件夹将自动识别并创建/导入本地新项目</span>
@@ -498,6 +498,7 @@ interface TabInfo { uid: string; id: string; label: string; running: boolean; pr
 interface FloatingToast { id: number; text: string; type: "success" | "info" | "warning"; }
 
 const DotChat = defineAsyncComponent(() => import("../components/dot/DotChat.vue"));
+const dotChatRef = ref<{ attachFiles: (paths: string[]) => void } | null>(null);
 const dotMounted = ref(false);
 const dotUnread = ref(false);
 const currentNavView = ref<"agent" | "dot" | "project" | "llm" | "roles" | "child-workflow" | "external-agents" | "plugins" | "scheduled" | "wechat">("agent");
@@ -771,7 +772,8 @@ async function handleGlobalDrop(paths: string[]) {
         }
 
         if (currentNavView.value === "dot") {
-            showToast("请打开要接收文件的后台工作，再拖入附件。", "info");
+            if (dotChatRef.value) dotChatRef.value.attachFiles(validFilePaths);
+            else showToast("Dot 还在加载，请稍后再拖入附件。", "info");
             return;
         }
         // 2c. 场景 C: 其他视图或无活跃会话，自动切回对话并附加

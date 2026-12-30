@@ -15,13 +15,72 @@ fn bump(conn: &Connection, now: &str) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// Publish only the existing user-facing findings. No tool output, private
+/// thoughts or synthetic "still working" traffic. A retry of the same step
+/// and a repeated finding in the same execution both produce a single bubble.
+pub(crate) fn progress(
+    db: &DbState,
+    session: &str,
+    run: &str,
+    step: usize,
+    kind: Option<&str>,
+    finding: Option<&str>,
+) -> Result<bool, String> {
+    let Some(kind @ ("breakthrough" | "milestone" | "warning" | "blocker")) = kind else {
+        return Ok(false);
+    };
+    let Some(text) = finding.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(false);
+    };
+    let id = format!("dot-progress-{run}-{step}");
+    let now = Utc::now().to_rfc3339();
+    {
+        let mut conn = db.writer()?;
+        let tx = conn.transaction().map_err(err)?;
+        let work:Option<String>=tx.query_row("SELECT w.id FROM agent_works w JOIN agent_run_traces t
+            ON t.session_id=w.session_id AND t.id=w.run_id
+            WHERE w.owner_session_id=?1 AND w.session_id=?2 AND w.run_id=?3 AND t.status='running'
+            AND NOT EXISTS(SELECT 1 FROM chat_messages m JOIN agent_dot_metadata d ON d.message_id=m.id
+            WHERE m.session_id=?1 AND m.id GLOB 'dot-progress-*' AND m.content=?4
+            AND json_extract(d.links_json,'$[0].run_id')=?3 AND json_extract(d.links_json,'$[0].finding_kind')=?5)",
+            params![SESSION,session,run,text,kind],|r|r.get(0)).optional().map_err(err)?;
+        let Some(work) = work else { return Ok(false) };
+        if tx
+            .execute(
+                "INSERT INTO chat_messages(id,session_id,role,content,created_at)
+            VALUES(?1,?2,'assistant',?3,?4) ON CONFLICT(id) DO NOTHING",
+                params![id, SESSION, text, now],
+            )
+            .map_err(err)?
+            == 0
+        {
+            return Ok(false);
+        }
+        link(
+            &tx,
+            &id,
+            &[json!({"work_id":work,"run_id":run,"finding_kind":kind,"step_id":step})],
+        )?;
+        bump(&tx, &now).map_err(err)?;
+        tx.commit().map_err(err)?;
+    }
+    crate::agent::channel::notify_session_event(SESSION, "message");
+    Ok(true)
+}
+
 /// Replay checks happen before any new run, request or dispatch. A client
 /// retrying after a lost IPC response gets the existing bubble.
 pub(super) fn accept(db: &DbState, input: &Input) -> Result<bool, String> {
     let mut conn = db.writer()?;
     let tx = conn.transaction().map_err(err)?;
     let id = input.message_id();
-    let action = serde_json::to_string(&input.action).map_err(err)?;
+    let action = if input.options == Default::default() {
+        serde_json::to_string(&input.action).map_err(err)?
+    } else {
+        let mut value = json!(input.action);
+        value["options"] = json!(input.options);
+        value.to_string()
+    };
     let prior = tx
         .query_row(
             "SELECT m.content,d.action_json FROM chat_messages m
@@ -197,6 +256,34 @@ pub(super) fn stored_text(
     Some(body)
 }
 
+/// Projection shared by chat, lookup and handoff. Never expose a staging
+/// path, attachment handle or digest in the model's readable history.
+pub(super) fn project_action(item: &mut Value, raw: Option<String>) {
+    let Some(action) = raw.and_then(|s| serde_json::from_str::<Value>(&s).ok()) else {
+        return;
+    };
+    // The user's selected recipient is intent. Only the separate host link
+    // and its inbox record can establish delivery, even for identical titles.
+    if action["kind"] == "supplement" {
+        item["supplement_to"] = json!({
+            "work_id": action["work_id"], "run_id": action["run_id"]
+        });
+    }
+    let options = &action["options"];
+    if let Some(files) = options["attachments"].as_array().filter(|a| !a.is_empty()) {
+        item["attachments"] = json!(files
+            .iter()
+            .map(|f| json!({"name":f["name"],"size_bytes":f["size_bytes"]}))
+            .collect::<Vec<_>>());
+    }
+    for key in ["quote", "based_on", "compare"] {
+        let value = &options[key];
+        if !value.is_null() && !value.as_array().is_some_and(Vec::is_empty) {
+            item[key] = value.clone();
+        }
+    }
+}
+
 pub(super) fn snapshot(
     db: &DbState,
     before: Option<&str>,
@@ -217,7 +304,7 @@ pub(super) fn snapshot(
         .map_err(err)?;
     let mut stmt = tx
         .prepare(
-            "SELECT m.id,m.role,m.content,m.created_at,d.links_json,t.status,m.model_id IS NOT NULL
+            "SELECT m.id,m.role,m.content,m.created_at,d.links_json,t.status,m.model_id IS NOT NULL,d.action_json
         FROM chat_messages m LEFT JOIN agent_dot_metadata d ON d.message_id=m.id
         LEFT JOIN agent_run_traces t ON t.id=m.run_id AND t.session_id=m.session_id
         WHERE m.session_id=?1 AND m.rowid<=coalesce(?2-1,9223372036854775807)
@@ -240,11 +327,6 @@ pub(super) fn snapshot(
             .map_err(err)?
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
-        refs.extend(
-            links
-                .iter()
-                .filter_map(|v| v["work_id"].as_str().map(str::to_owned)),
-        );
         let role: String = row.get(1).map_err(err)?;
         let id: String = row.get(0).map_err(err)?;
         let has_model = row.get(6).map_err(err)?;
@@ -261,8 +343,21 @@ pub(super) fn snapshot(
             && (state.as_deref() == Some("cancelled")
                 || (!busy && matches!(state.as_deref(), None | Some("running" | "queued"))));
         let chat_only = chat_only(&id, &role, has_model, &links);
-        rows.push(json!({"id":id,"role":role,"content":content,"chat_only":chat_only,
-            "created_at":row.get::<_,String>(3).map_err(err)?,"links":links,"interrupted":interrupted}));
+        let mut bubble = json!({"id":id,"role":role,"content":content,"chat_only":chat_only,
+            "created_at":row.get::<_,String>(3).map_err(err)?,"links":links,"interrupted":interrupted});
+        project_action(&mut bubble, row.get(7).map_err(err)?);
+        refs.extend(super::recall::row_links(&bubble));
+        for link in &links {
+            if let (Some(work), Some(run), Some(input)) = (
+                link["work_id"].as_str(),
+                link["run_id"].as_str(),
+                link["input_id"].as_str(),
+            ) {
+                bubble["supplement"] =
+                    json!(work::receipts::state(&tx, SESSION, work, run, input)?);
+            }
+        }
+        rows.push(bubble);
     }
     rows.reverse();
     let next = more.then(|| rows[0]["id"].clone());

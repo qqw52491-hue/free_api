@@ -38,7 +38,7 @@ pub(crate) fn claim_messages_on(
         stmt.execute(params![run_id, id, session_id])
             .map_err(|e| e.to_string())?;
     }
-    Ok(())
+    crate::agent::work::receipts::claim(conn, session_id, run_id, message_ids)
 }
 
 pub(crate) struct EntryHistory {
@@ -235,6 +235,16 @@ pub(crate) fn import_live_messages(
     }).map_err(|e| e.to_string())?;
     // 先完整读取成功，再推进内存游标，查询错误不能造成半导入。
     let rows = rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
+    drop(stmt);
+    drop(conn);
+    let ids = rows.iter()
+        .filter(|(pos, role, _)| {
+            role == "user" && pos.id.starts_with("inbox-")
+                && !context.acknowledged_chat_ids.contains(&pos.id)
+        })
+        .map(|(pos, _, _)| pos.id.clone())
+        .collect::<Vec<_>>();
+    crate::agent::work::receipts::inject(db, session_id, &ids, context)?;
     let mut imported = 0;
     for (position, role, content) in rows {
         if role == "user" && !context.acknowledged_chat_ids.contains(&position.id) {

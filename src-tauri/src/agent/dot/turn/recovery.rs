@@ -103,7 +103,7 @@ pub(super) async fn once(
         Output::Retry(_) => Err("聊天模型没有按要求返回正文，本轮没有提交后台操作。".into()),
         Output::Tool(mut call) if target.is_some() && call.tool == "work" => {
             let (request, answer) = parse_work(&mut call.params)?;
-            if Target::of(&request) != target {
+            if answer.based_on.is_some() || Target::of(&request) != target {
                 return Err("补正后的操作或目标项目不一致，本轮没有提交后台操作。".into());
             }
             Ok(Decision::Work(request, answer))

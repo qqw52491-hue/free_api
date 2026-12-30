@@ -4,7 +4,7 @@ import { withAgentBrowser } from './agent-browser-fixture.mjs';
 
 const entry = `
 import { createApp } from 'vue';
-import { mockIPC } from '@tauri-apps/api/mocks';
+import { mockIPC, mockWindows } from '@tauri-apps/api/mocks';
 import { emit } from '@tauri-apps/api/event';
 import AgentView from '/src/views/AgentView.vue';
 import '/src/style.css';
@@ -15,8 +15,17 @@ const now = new Date().toISOString();
 const work = {work_id:'w',run_id:'r1',session_id:'work-a',project_id:'one',title:'Work · 检查移动端消息',status:'running'};
 const link = () => [{work_id:work.work_id,run_id:work.run_id}];
 const event = (kind='message',session_id='dot-home') => emit('channel-session-event',{session_id, kind});
+const preview = document.createElement('canvas');
+preview.width=72;preview.height=60;
+const ctx = preview.getContext('2d');
+ctx.fillStyle='#dbeafe';ctx.fillRect(0,0,72,60);
+ctx.fillStyle='#3773ba';ctx.fillRect(0,0,72,12);
+ctx.fillStyle='#fff';ctx.fillRect(5,16,62,39);
+ctx.fillStyle='#93a8c0';ctx.fillRect(9,20,41,5);ctx.fillRect(9,30,52,5);ctx.fillRect(9,40,29,5);
 const f = window.f = {
-    messages:[],works:[],sent:[],answers:[],reads:0,busy:false,hold:false,work,event,
+    picture:preview.toDataURL(),
+    drag:type=>emit('tauri://drag-'+type,{paths:['/local/核对表.csv','/local/gone.txt'],position:{x:120,y:90}}),
+    messages:[],works:[],sent:[],answers:[],staged:[],reads:0,busy:false,hold:false,work,event,
     message(role,content,id,links=[]) { f.messages.push({role,content,id,links,created_at:now}); },
     async reply(content,withWork=false) {
         if (withWork) f.works=[work];
@@ -37,7 +46,25 @@ const f = window.f = {
 mockIPC(async(cmd,args)=>{
     switch (cmd) {
         case 'get_sessions': return [{id:'work-a',title:work.title,created_at:now,updated_at:now,message_count:1,model_id:'m'}];
-        case 'get_all_models_with_platform':return [{id:'m',name:'m',display_name:'本地测试',platform_name:'mock',effort_tiers:['auto','轻快','max']}];
+        case 'get_all_models_with_platform':return [
+            {id:'m',name:'m',display_name:'本地测试',platform_name:'mock',effort_tiers:['auto','轻快','max']},
+            {id:'custom',name:'custom',display_name:'后台专用',platform_name:'mock',effort_tiers:['auto','精细']}];
+        case 'plugin:dialog|open':return ['/unshared/报告.txt'];
+        case 'inspect_dragged_paths':
+            return args.paths.map(path=>({path,name:path.split('/').at(-1),is_dir:false,
+                exists:!path.endsWith('gone.txt'),size_bytes:42}));
+        case 'read_clipboard_image':
+            f.clipboardReads=(f.clipboardReads||0)+1;
+            if (f.holdPaste) await new Promise(resolve=>f.releasePaste=resolve);
+            return {file_paths:f.copiedPaths||[],data_urls:[preview.toDataURL('image/jpeg'),f.picture]};
+        case 'parse_attachment_file':
+            if (args.path==='/local/too-large.png') return {image_data_url:null,size_bytes:10485761};
+            return {image_data_url:f.picture,size_bytes:384};
+        case 'dot_stage_attachment':{
+            const {source}=args;
+            f.staged.push(source);
+            return {id:'staged-'+f.staged.length,digest:'signed',name:source.name||'报告.txt',size_bytes:42};
+        }
         case 'get_agent_checkpoint':return null;
         case 'get_agent_execution_snapshot':return {active:null};
         case 'control_child_task':return {tasks:[]};
@@ -62,12 +89,15 @@ mockIPC(async(cmd,args)=>{
             if (f.hold) await new Promise(resolve=>f.release=resolve);
             if (f.reject) throw new Error("暂时无法保存");
             f.message('user',input.text,'dot-user-'+input.id);
+            if (input.options) Object.assign(f.messages.at(-1),input.options);
+            if (input.action.kind==='supplement') f.messages.at(-1).supplement_to=input.action;
             f.busy=true;
             return {accepted:true};
         }
         default:return [];
     }
 },{shouldMockEvents:true});
+mockWindows('main');
 createApp(AgentView).mount('#app');
 `;
 
@@ -353,5 +383,165 @@ await withAgentBrowser({entry},async({call,evaluate,waitFor,screenshot})=>{
     await click('.dot-tray');
     await click('.work-drawer .work-open');
     await waitFor('!!'+el('[data-session-composer="work-a"]'));
+    await click('.dot-entry');
+    await resize(1200,810);
+    await evaluate(`(()=>{
+        f.messages=[];f.busy=false;f.work.status='succeeded';f.work.questions=[];
+        f.works=[f.work,{...f.work,work_id:'other',run_id:'ro',title:'Work · 对照昨天的设计',session_id:'other-s',status:'running'}];
+        f.message('assistant','方案一只检查消息记录，方案二同时复核文件。','options');
+        f.message('user','选第一个','pick');
+        f.message('assistant','好，交给后台了。','receipt',[{work_id:'w',run_id:f.work.run_id}]);
+        f.message('assistant','消息记录已经查完，发现两处差异。','work-report-1',[{work_id:'w',run_id:f.work.run_id}]);
+        return f.event();
+    })()`);
+    await fill('');
+    await waitFor('!!'+el('.dot-bundle .continue-work'));
+    await click('[data-dot-id="options"] .dot-quote');
+    await click('.dot-bundle .continue-work');
+    await click('.dot-plus');
+    await click('.dot-once .model-select-trigger');
+    await click('.group-models-container .model-option-row:last-child');
+    await click('.dot-once .effort-step-btn[title="精细"]');
+    await settle();
+    await screenshot('dot-work-options.png');
+    await click('.dot-add-files');
+    await waitFor('!!'+el('.dot-file'));
+    const attach=kind=>evaluate(`(()=>{
+        const data=new DataTransfer();
+        const sample=Uint8Array.from(atob(f.picture.split(',')[1]),ch=>ch.charCodeAt(0));
+        data.items.add(new File([sample],'示例截图.png',{type:'image/png'}));
+        const target=document.querySelector('.dot-input textarea');
+        target.dispatchEvent(${kind==="paste"?"new ClipboardEvent('paste',{clipboardData:data,bubbles:true,cancelable:true})":"new DragEvent('drop',{dataTransfer:data,bubbles:true,cancelable:true})"});
+    })()`);
+    await attach('paste');
+    await attach('drop');
+    await waitFor('document.querySelectorAll(".dot-file").length===3');
+    await waitFor('Array.from(document.querySelectorAll(".dot-file img")).filter(i=>i.naturalWidth===72).length===2');
+    await click('.dot-file:last-child button');
+    await fill('把这份报告和截图也一起核对一下。');
+    assert.equal(await evaluate('f.staged.length'),0,'discarding draft attachments must not stage them');
+    await settle();
+    await screenshot('dot-work-draft.png');
+    await enter({});
+    await waitFor('f.sent.length===11');
+    const sent=await evaluate('f.sent[10]');
+    assert.equal(sent.action.kind,'work');
+    assert.equal(sent.options.quote,'options');
+    assert.deepEqual(sent.options.based_on,{work_id:'w',run_id:'r2'});
+    assert.equal(sent.options.attachments.length,2);
+    assert.ok(!JSON.stringify(sent).includes('data:image') && !JSON.stringify(sent).includes('/unshared/'));
+    assert.equal(await evaluate('f.staged[0].kind==="local" && f.staged[1].kind==="pasted"'),true);
+    assert.equal(sent.routing.pro,'custom');
+    assert.equal(sent.routing.flash,'custom');
+    assert.equal(sent.routing.pro_reasoning_effort,'精细');
+    assert.equal(sent.routing.flash_reasoning_effort,'精细');
+    assert.equal(sent.routing.role_models.planner,'custom');
+    assert.equal(sent.routing.role_models.executor,'custom');
+    assert.equal(sent.effort,'轻快');
+    assert.equal(sent.model,'m');
+    assert.equal(await evaluate('!!'+el('.dot-target')),false);
+    await reply('收到，按这两份材料继续。');
+    await waitFor(el('[data-dot-id="dot-user-'+sent.id+'"]')+'?.querySelectorAll(".dot-reference").length===2');
+    await click('.dot-tray');
+    await click('.work-drawer .dot-work:last-child .work-add');
+    await attach('paste');
+    await enter({});
+    await waitFor('f.sent.length===12');
+    assert.deepEqual(await evaluate('f.sent[11].action'),{kind:'supplement',work_id:'other',run_id:'ro'});
+    assert.deepEqual(await evaluate('f.sent[11].routing'),await evaluate('f.sent[9].routing'));
+    assert.equal(await evaluate('f.sent[11].options.attachments.length'),1);
+    await evaluate(`(()=>{
+        f.busy=false;
+        f.message('assistant','已把补充发给后台。','ack',[{work_id:'other',run_id:'ro',input_id:'u'}]);
+        f.messages.at(-1).supplement={input_id:'u',state:'queued'};
+        return f.event();
+    })()`);
+    await waitFor(el('.dot-input-receipt')+'?.innerText.includes("已排队")');
+    await waitFor(el('.dot-thread')+'.innerText.includes("补充给 · 对照昨天的设计")');
+    await evaluate('f.works[1].recent_inputs=[{input_id:"u",state:"context"}]; f.event("work_input","other-s")');
+    await waitFor(el('.dot-input-receipt')+'?.innerText.includes("已进入任务上下文")');
+    await evaluate('f.message("assistant","检查完成，正在汇总两个版本的差异。","progress",[{work_id:"other",run_id:"ro",finding_kind:"milestone"}]);f.event()');
+    await waitFor(el('.dot-progress')+'?.innerText.includes("阶段进展")');
+    await resize(390,820);
+    await click('.dot-tray');
+    await click('.compare-toggle');
+    await click('.compare-check');
+    await click('.dot-work:last-child .compare-check');
+    await waitFor(el('.dot-compare button')+'?.disabled===false');
+    await settle();
+    await screenshot('dot-compare-mobile.png');
+    assert.ok(await evaluate('document.querySelector(".dot-chat").scrollWidth<=390'));
+    await click('.dot-compare button');
+    await enter({});
+    await waitFor('f.sent.length===13');
+    assert.equal(await evaluate('f.sent[12].action.kind'),'chat');
+    assert.deepEqual(await evaluate('f.sent[12].options.compare'),[{work_id:'w',run_id:'r2'},{work_id:'other',run_id:'ro'}]);
+    await send('继续聊天');
+    await waitFor('f.sent.length===14');
+    assert.equal(await evaluate('!!f.sent[13].options'),false);
+
+    // WebKitGTK may expose a paste event with no DataTransfer at all. Never
+    // turn plain text (even path-shaped text) into an attachment.
+    assert.equal(await evaluate(`(()=>{
+        const clipboardData=new DataTransfer();
+        clipboardData.setData('text/plain','/home/普通文字.png');
+        return document.querySelector('.dot-input textarea').dispatchEvent(
+            new ClipboardEvent('paste',{clipboardData,bubbles:true,cancelable:true}));
+    })()`),true);
+    assert.equal(await evaluate('f.clipboardReads||0'),0);
+    const nativePaste=()=>evaluate(`document.querySelector('.dot-input textarea').dispatchEvent(
+        new ClipboardEvent('paste',{bubbles:true,cancelable:true}))`);
+    await fill('只把截图发给新工作');
+    await evaluate('f.holdPaste=true;f.reject=true');
+    await nativePaste();
+    await waitFor('!!f.releasePaste');
+    await enter({});
+    assert.equal(await evaluate('f.sent.length'),14);
+    await evaluate('f.holdPaste=false;f.releasePaste()');
+    await waitFor('!!'+el('.dot-file'));
+    await waitFor(el('.dot-file img')+'?.naturalWidth===72');
+    assert.equal(await evaluate('document.querySelectorAll(".dot-file").length'),1,'alternate clipboard encodings must not duplicate the same screenshot');
+    const oldCount=await evaluate('f.staged.length');
+    await enter({});
+    await waitFor('!!'+el('.dot-failure'));
+    await evaluate('f.reject=false');
+    await click('.dot-failure button');
+    await waitFor('f.sent.length===16');
+    assert.equal(await evaluate('f.sent[14].action.kind'),'work');
+    assert.equal(await evaluate('f.staged.length'),oldCount+1);
+    assert.equal(await evaluate('f.staged.at(-1).kind'),'pasted');
+    assert.equal(await evaluate('f.staged.at(-1).name'),'粘贴图片.png');
+    assert.deepEqual(await evaluate('f.sent[14]'),await evaluate('f.sent[15]'));
+    assert.equal(await evaluate('JSON.stringify(f.sent[14]).includes("data:image")'),false);
+    await evaluate('f.copiedPaths=["/local/picture.jpg","/local/picture.jpg"]');
+    await nativePaste();
+    await waitFor('!!'+el('.dot-file'));
+    assert.equal(await evaluate('document.querySelectorAll(".dot-file").length'),1);
+    assert.ok(await evaluate(el('.dot-file')+'.innerText.includes("picture.jpg")'));
+    await waitFor(el('.dot-file img')+'?.naturalWidth===72');
+    await evaluate('f.copiedPaths=["/local/too-large.png"]');
+    await nativePaste();
+    await waitFor(el('.dot-alert')+'?.innerText.includes("10 MB")');
+    await enter({});
+    assert.equal(await evaluate('f.sent.length'),16);
+    await click('.dot-file:last-child button');
+    await evaluate('f.picture=""');
+    await enter({});
+    await waitFor('f.sent.length===17');
+    assert.equal(await evaluate('f.staged.at(-1).name'),'picture.jpg');
+    assert.equal(await evaluate('f.staged.at(-1).data'),await evaluate('f.staged.at(-2).data'));
+    assert.equal(await evaluate('JSON.stringify(f.sent.at(-1)).includes("/local/")'),false);
+    // The OS drag event travels via the workbench, not the textarea's drop handler.
+    await evaluate('f.drag("enter")');
+    await waitFor('document.body.innerText.includes("松开将文件添加到 Dot 草稿")');
+    await evaluate('f.drag("drop")');
+    await waitFor(el('.dot-file')+'?.innerText.includes("核对表.csv")');
+    assert.equal(await evaluate('document.querySelectorAll(".dot-file").length'),1);
+    assert.equal(await evaluate('f.sent.length'),17);
+    await enter({});
+    await waitFor('f.sent.length===18');
+    assert.equal(await evaluate('f.sent[17].action.kind'),'work');
+    assert.deepEqual(await evaluate('f.staged.at(-1)'),{kind:'local',path:'/local/核对表.csv'});
+    assert.equal(await evaluate('JSON.stringify(f.sent[17]).includes("/local/")'),false);
 });
-console.log('PASS: Dot navigation, motion, work handoff, report cards, model settings, delegated decisions and targeted replies');
+console.log('PASS: Dot navigation, motion, work handoff, model overrides, Tauri and DOM drops, paste fallback, retries, progress, comparison and delegated decisions');

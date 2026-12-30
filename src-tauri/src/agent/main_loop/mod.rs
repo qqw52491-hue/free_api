@@ -685,10 +685,15 @@ pub(crate) async fn run_agent_main_loop_in_workspace_inner(
             entry_history.mark_new_goal(cursor);
         }
     }
-    let pending_live_goals: Vec<String> = if is_resuming_existing {
-        entry_history.messages.iter().filter(|m| m.role == "user")
-            .filter_map(|m| m.content.as_str().map(str::to_owned)).collect()
-    } else { Vec::new() };
+    // A Work stopped while waiting for a workspace has no checkpoint yet.
+    // Its accepted inbox rows have already been drained into chat. Recover
+    // those rows without re-importing the original goal as a supplement.
+    let (incoming_ids, pending_live_goals): (Vec<_>, Vec<_>) = entry_history
+        .messages.iter().filter(|m| m.role == "user")
+        .zip(entry_history.consumed_user_message_ids.iter())
+        .filter(|(_, id)| is_resuming_existing || (background_work && id.starts_with("inbox-")))
+        .filter_map(|(m, id)| m.content.as_str().map(|text| (id.clone(), text.to_owned())))
+        .unzip();
     context.turns_history = entry_history.messages;
     context.conversation_cursor = entry_history.cursor;
     crate::agent::inbox::open(state.inner(), &final_session_id, &run_id)?;
@@ -696,10 +701,8 @@ pub(crate) async fn run_agent_main_loop_in_workspace_inner(
         context.add_host_feedback(&format!(
             "这是独立后台 Work，发起会话 {owner}。如需背景，可用 task_store.sessions 只读回查。任务自行交付，人工审批仍由用户处理。"
         ));
-    }
-    if is_resuming_existing {
-        for msg_id in entry_history.consumed_user_message_ids {
-            context.queue_claim_chat_id(msg_id);
+        if owner == crate::agent::dot::SESSION {
+            crate::agent::dot::handoff::inject(state.inner(), &mut context, &final_session_id, &run_id)?;
         }
     }
     let dispatch_snapshot = if !is_resuming_existing && delegation.is_some() && initial_review.is_none() {
@@ -810,7 +813,9 @@ pub(crate) async fn run_agent_main_loop_in_workspace_inner(
     if execution_config.workflow.completion.as_deref()==Some("handoff") && checkpoint.stages.final_review != Some(true) {
         context.add_host_feedback("【当前宿主流程】本轮 finish 交回子任务结果；父任务负责集成及整体正式交付。已明确的验证要求和有效阻塞仍须处理；不要把本轮交接称为已独立终审的完整交付。");
     }
-    for message in pending_live_goals {
+    crate::agent::work::receipts::inject(state.inner(), &final_session_id, &incoming_ids, &mut context)?;
+    for (msg_id, message) in incoming_ids.into_iter().zip(pending_live_goals) {
+        context.queue_claim_chat_id(msg_id);
         crate::agent::conversation::append_live_goal(&mut context, &message);
         checkpoint.invalidate_delivery_after_supplement(&context);
     }
@@ -1076,7 +1081,9 @@ pub(crate) async fn run_agent_main_loop_in_workspace_inner(
                 );
             }
         }
-        save_checkpoint(state.inner(), &mut checkpoint)?;
+        crate::agent::checkpoint::save_checkpoint_and_claim_chats(
+            state.inner(), &mut checkpoint, &run_id, &mut context,
+        )?;
     }
 
     // 初始工作区是会话选择的已声明资源；恢复时保留 checkpoint 中已有的显式契约。

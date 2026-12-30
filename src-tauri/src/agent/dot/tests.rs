@@ -1,5 +1,6 @@
 use super::*;
 use crate::agent::review_team::tests::TestDb;
+mod context;
 
 fn chat(text: &str) -> Input {
     serde_json::from_value(json!({
@@ -159,7 +160,8 @@ async fn thread_is_hidden_from_tabs_pages_by_insertion_and_keeps_exact_namesakes
         "someone-else",
         "stale",
         &Uuid::new_v4().to_string(),
-        "改目标"
+        "改目标",
+        &[]
     )
     .is_err());
 }

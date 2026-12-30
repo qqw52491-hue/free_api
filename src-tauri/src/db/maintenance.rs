@@ -27,6 +27,8 @@ enum SessionKey {
     ViaRunTraces,
     /// 消息附属记录的归属由原消息决定
     ViaChatMessages,
+    /// Work 补充可暂存在收件箱，也可在恢复后由新的执行读取。
+    ViaWorks,
 }
 
 impl SessionKey {
@@ -46,6 +48,7 @@ impl SessionKey {
             Self::ViaChatMessages => {
                 "message_id IN (SELECT id FROM chat_messages WHERE session_id=?1)"
             }
+            Self::ViaWorks => "work_id IN (SELECT id FROM agent_works WHERE session_id=?1)",
         }
     }
 
@@ -58,6 +61,9 @@ impl SessionKey {
             Self::RunIdIsSessionId => "run_id NOT IN (SELECT id FROM chat_sessions)",
             Self::ViaChatMessages => {
                 "NOT EXISTS (SELECT 1 FROM chat_messages m JOIN chat_sessions s ON s.id=m.session_id WHERE m.id=message_id)"
+            }
+            Self::ViaWorks => {
+                "NOT EXISTS (SELECT 1 FROM agent_works w JOIN chat_sessions s ON s.id=w.session_id WHERE w.id=work_id)"
             }
             Self::ViaTaskResources => {
                 "resource_id NOT IN (SELECT resource_id FROM agent_task_resources) \
@@ -86,6 +92,7 @@ const SESSION_SCOPED_TABLES: &[(&str, SessionKey)] = &[
     ("agent_checkpoints", SessionKey::RunIdIsSessionId),
     ("agent_checkpoint_history", SessionKey::SessionId),
     ("agent_run_steps", SessionKey::ViaRunTraces),
+    ("agent_work_inputs", SessionKey::ViaWorks),
     ("agent_works", SessionKey::SessionId),
     ("agent_work_requests", SessionKey::SessionId),
     ("agent_inbox_pending", SessionKey::SessionId),
@@ -439,6 +446,7 @@ mod tests {
                 SessionKey::RunIdIsSessionId | SessionKey::ViaRunTraces => "run_id",
                 SessionKey::ViaTaskResources => "resource_id",
                 SessionKey::ViaChatMessages => "message_id",
+                SessionKey::ViaWorks => "work_id",
             };
             let cols: Vec<String> = {
                 let mut stmt = conn.prepare(&format!("PRAGMA table_info({name})")).unwrap();
@@ -466,6 +474,10 @@ mod tests {
              VALUES ('m1', 's1', 'user', 'x', '2026-01-01'),
                     ('m2', 's2', 'user', 'y', '2026-01-01');
              INSERT INTO agent_dot_metadata (message_id) VALUES ('m1'), ('m2');
+             INSERT INTO agent_works(id,session_id,run_id,family_id,settings_json,created_at)
+             VALUES ('w1','s1','r1','family','{}','now'),('w2','s2','r2','family','{}','now');
+             INSERT INTO agent_work_inputs(message_id,work_id,run_id,author)
+             VALUES ('inbox-1','w1','r1','user'),('inbox-2','w2','r2','user');
              INSERT INTO agent_stage_marks (session_id, stage, updated_at)
              VALUES ('s1', 'done', '2026-01-01'), ('s2', 'done', '2026-01-01');
              INSERT INTO agent_card_sections (session_id, step_id, card_level, sections_json, total_bytes, created_at)
@@ -485,6 +497,15 @@ mod tests {
         .unwrap();
 
         delete_session_completely(&conn, "s1", None).unwrap();
+        conn.execute_batch("PRAGMA foreign_keys=OFF;
+             INSERT INTO agent_work_inputs(message_id,work_id,run_id,author)
+             VALUES ('inbox-3','gone','gone','agent');
+             PRAGMA foreign_keys=ON;").unwrap();
+        cleanup_orphaned_session_data_at(&conn, None, None).unwrap();
+        assert_eq!(
+            conn.query_row("SELECT group_concat(work_id) FROM agent_work_inputs", [], |r| r.get::<_,String>(0)).unwrap(),
+            "w2"
+        );
         assert_eq!(
             conn.query_row("SELECT group_concat(message_id) FROM agent_dot_metadata", [], |r| r.get::<_,String>(0)).unwrap(),
             "m2"

@@ -973,7 +973,9 @@ pub(crate) fn save_checkpoint_with_chat_claims(
                 &context.pending_claim_chat_ids,
             )
         },
-    )
+    )?;
+    crate::agent::work::receipts::notify(&session_id, &context.pending_claim_chat_ids);
+    Ok(())
 }
 
 /// 消费游标持久化与聊天消息 `run_id` 认领同事务提交。
@@ -1027,6 +1029,7 @@ pub(crate) fn save_checkpoint_and_claim_chats_and_jobs(
         }
         Ok(())
     })?;
+    crate::agent::work::receipts::notify(&session, &context.pending_claim_chat_ids);
     context.pending_claim_chat_ids.clear();
     Ok(())
 }
@@ -1054,6 +1057,7 @@ pub(crate) fn bind_run_and_save_checkpoint(
         crate::agent::work::record_entry(tx, &session_id, run_id, &context.history_task_id, &updates)?;
         crate::agent::conversation::claim_messages_on(tx, &session_id, run_id, &context.pending_claim_chat_ids)
     })?;
+    crate::agent::work::receipts::notify(&session_id, &context.pending_claim_chat_ids);
     context.pending_claim_chat_ids.clear();
     Ok(())
 }

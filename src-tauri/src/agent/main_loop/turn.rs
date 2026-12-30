@@ -1400,6 +1400,13 @@ pub(super) async fn turn_main<'a, 'b>(
         )
         .map_err(|e| e.to_string())?;
 
+        if let Err(error) = crate::agent::dot::progress(
+            state.inner(), &final_session_id, &run_id, step_id,
+            instruction.finding_kind.as_deref(), instruction.finding.as_deref(),
+        ) {
+            eprintln!("[dot] 后台进度通知未写入 {error}");
+        }
+
         if checkpoint.waiting_for_gate_intervention() {
             if let Some(reason) = wait_for_gate_intervention(
                 &app, state.inner(), &final_session_id, &run_id, &mut run_machine,

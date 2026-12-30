@@ -5,8 +5,21 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { createSerialRefresher } from "../agent/delegatedTaskState";
 import { useModelRoutingPreferences } from "../../composables/useModelRoutingPreferences";
 import { newDesktopId } from "../../utils/desktopId";
+import { stage, type DraftFile, type FileSummary } from "./uploads";
 
-export type WorkLink = { work_id: string; run_id: string };
+export type WorkLink = { work_id: string; run_id: string; input_id?: string; finding_kind?: string };
+export interface DotDraft {
+    files?: DraftFile[];
+    quote?: string;
+    based_on?: WorkLink;
+    compare?: WorkLink[];
+    workModel?: string;
+    workTier?: string;
+}
+export interface InputReceipt {
+    input_id: string;
+    state: "queued" | "delivered" | "context" | "ended" | "unavailable";
+}
 export type DotAction = { kind: "chat" } | { kind: "work"; project_id?: string }
     | ({ kind: "supplement" } & WorkLink);
 export interface DotQuestion {
@@ -23,6 +36,7 @@ export interface DotWork extends WorkLink {
     project_id?: string;
     status: "queued" | "running" | "waiting_human" | "succeeded" | "failed" | "cancelled";
     questions?: DotQuestion[];
+    recent_inputs?: InputReceipt[];
 }
 export interface DotMessage {
     id: string;
@@ -30,6 +44,12 @@ export interface DotMessage {
     role: "user" | "assistant";
     created_at: string;
     links: WorkLink[];
+    attachments?: FileSummary[];
+    supplement?: InputReceipt;
+    supplement_to?: WorkLink;
+    quote?: string;
+    based_on?: WorkLink;
+    compare?: WorkLink[];
     chat_only?: boolean;
     interrupted?: boolean;
     failed?: string;
@@ -48,14 +68,24 @@ export const workLabels: Record<DotWork["status"], string> = {
 export const ongoing = (work: DotWork) => ["queued", "running", "waiting_human"].includes(work.status);
 export const workName = (work: DotWork) => work.title.replace(/^Work · /, "");
 
-function submission(text: string, action: DotAction, model: string, effort: string, delegate: boolean) {
-    const routing = useModelRoutingPreferences().value;
+function submission(text: string, action: DotAction, model: string, effort: string, delegate: boolean, draft: DotDraft) {
+    // Freeze the routing snapshot for retries. A temporary model changes
+    // only this launch's planner and executor. Vision and reviews keep their settings.
+    const preferences = useModelRoutingPreferences().value;
+    const routing = JSON.parse(JSON.stringify(preferences)) as typeof preferences;
+    if (draft.workModel && action.kind !== "supplement" && !draft.compare?.length) {
+        routing.pro = routing.flash = draft.workModel;
+        routing.pro_reasoning_effort = routing.flash_reasoning_effort = draft.workTier || "auto";
+        // Explicit role bindings outrank the ordinary planning/execution slots.
+        routing.role_models = { ...routing.role_models, planner: draft.workModel, executor: draft.workModel };
+    }
     const saved = localStorage.getItem("free_api_plan_mode");
     const planMode = saved === "cross_review" || saved === "plan_approval" || saved === "auto"
         ? saved : localStorage.getItem("free_api_auto_pilot") === "false" ? "plan_approval" : "auto";
     const retries = Number(localStorage.getItem("agent_llm_retries"));
     return {
         id: newDesktopId(), text, action: { ...action }, model, effort, delegate, plan_mode: planMode,
+        draft,
         retries: Number.isInteger(retries) && retries >= 0 && retries <= 100 ? Math.min(100, retries + 1) : 4,
         routing: { ...routing, pro: routing.pro ?? "", flash: routing.flash ?? "", vision: routing.vision ?? "" },
     };
@@ -84,7 +114,9 @@ export function useDotThread(active: Ref<boolean>, following: Ref<boolean>) {
         const cursor = loadOlder ? before.value : undefined;
         loadOlder = false;
         try {
-            const linkedWorkIds = [...new Set(messages.value.flatMap(m => m.links.map(link => link.work_id)))];
+            const linkedWorkIds = [...new Set(messages.value.flatMap(m =>
+                [...m.links, ...(m.compare || []), m.based_on, m.supplement_to]
+                    .flatMap(link => link ? [link.work_id] : [])))];
             const data = await invoke<Snapshot>("dot_snapshot", { beforeId: cursor, linkedWorkIds });
             if (disposed) return;
             const incoming = new Set(data.messages.map(m => m.id));
@@ -134,8 +166,12 @@ export function useDotThread(active: Ref<boolean>, following: Ref<boolean>) {
             try {
                 // Keep the strict message envelope readable by a running
                 // desktop build while the development UI is hot-reloaded.
-                const { delegate: enabled, ...message } = input;
-                await invoke("dot_send", { input: message, delegate: enabled });
+                const { delegate: enabled, draft, ...message } = input;
+                const { files, quote, based_on, compare } = draft;
+                const attachments = files?.length ? await stage(files) : undefined;
+                const request = attachments || quote || based_on || compare?.length
+                    ? { ...message, options: { attachments, quote, based_on, compare } } : message;
+                await invoke("dot_send", { input: request, delegate: enabled });
                 void refresh();
             } catch (e) {
                 if (!sending.has(id)) return;
@@ -144,12 +180,15 @@ export function useDotThread(active: Ref<boolean>, following: Ref<boolean>) {
             }
         });
     }
-    function send(text: string, action: DotAction, model: string, effort: string) {
-        const input = submission(text, action, model, effort, delegate.value);
+    function send(text: string, action: DotAction, model: string, effort: string, draft: DotDraft = {}) {
+        const input = submission(text, action, model, effort, delegate.value, draft);
         const id = "dot-user-" + input.id;
         sending.set(id, input);
         messages.value = [...messages.value, {
             id, role: "user", content: text, created_at: new Date().toISOString(), links: [],
+            attachments: draft.files?.map(({name, size_bytes}) => ({name, size_bytes})),
+            supplement_to: action.kind === "supplement" ? action : undefined,
+            quote: draft.quote, based_on: draft.based_on, compare: draft.compare,
         }];
         deliver(id);
         return id;

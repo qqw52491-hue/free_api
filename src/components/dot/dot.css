@@ -317,3 +317,57 @@ html[data-theme="light"] .dot-chat {
     .dot-bubble { padding: 8px 13px; }
     .settings { top: 77px; }
 }
+
+/* Sources, receipts and user-facing Work updates */
+.dot-bundle { position: relative; }
+.dot-bundle .dot-quote {
+    position: absolute; top: 6px; left: calc(100% + 3px);
+    display: grid; place-items: center; width: 28px; height: 28px;
+    opacity: 0; color: var(--dot-hint); transition: opacity .12s;
+}
+.user .dot-bundle .dot-quote { left: auto; right: calc(100% + 3px); }
+.dot-bundle:hover .dot-quote, .dot-quote:focus-visible { opacity: 1; }
+.dot-bundle .dot-quote svg { width: 16px; height: 16px; }
+.dot-reference, .dot-input-receipt {
+    color: var(--dot-hint); font-size: 12px; margin-inline: 12px;
+    overflow: hidden; text-overflow: ellipsis; max-width: calc(100% - 24px); white-space: nowrap;
+}
+.dot-reference { border-inline-start: 2px solid currentColor; padding-inline-start: 7px; }
+.dot-input-receipt.ended { color: #dc9358; }
+.dot-progress {
+    margin: 3px 0 4px 12px; padding-inline-start: 11px; border-inline-start: 2px solid var(--dot-blue);
+    max-width: calc(100% - 14px); font-size: 14px; white-space: pre-wrap; overflow-wrap: anywhere; user-select: text;
+}
+.dot-progress.warning, .dot-progress.blocker { border-color: #dc9358; }
+.dot-progress small { font-size: 12px; color: var(--dot-hint); display: block; margin-bottom: 3px; }
+.dot-popup .dot-add-files, .dot-shared-file, .dot-file { display: flex; align-items: center; gap: 9px; }
+.dot-popup .dot-add-files { background: var(--dot-hover); font-size: 14px; }
+.dot-popup .dot-add-files svg { color: var(--dot-blue); }
+.dot-popup .dot-add-files small { font-size: 12px; }
+.dot-once { padding: 0 4px 12px; margin-bottom: 8px; border-bottom: 1px solid var(--dot-hover); }
+.dot-once > small { margin-top: 6px; }
+.dot-one-title { margin: 12px 4px 6px; font-size: 12px; color: var(--dot-hint); }
+.dot-shared-file { margin: 2px 0 5px; font-size: 14px; font-weight: 500; }
+.dot-shared-file span { min-width: 0; overflow-wrap: anywhere; }
+.dot-target .change-target { font-size: 13px; color: var(--dot-blue); width: auto; padding-inline: 6px; }
+.dot-files { display: flex; align-items: center; gap: 7px; padding: 5px 8px; overflow-x: auto; scrollbar-width: thin; }
+.dot-file {
+    background: var(--dot-hover); max-width: min(245px, 95%); flex: none;
+    padding: 4px 5px 4px 10px; border-radius: 12px; font-size: 13px;
+}
+.dot-file span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.dot-file button { font-size: 18px; color: var(--dot-hint); min-width: 26px; }
+.dot-file svg { color: var(--dot-blue); }
+.dot-file img { flex: none; width: 31px; height: 31px; object-fit: cover; border-radius: 6px; margin-inline-start: -5px; }
+.dot-compare { display: flex; align-items: center; justify-content: space-between; padding: 1px 5px 8px; color: var(--dot-hint); }
+.dot-compare button { font-size: 13px; color: var(--dot-blue); padding: 4px 8px; }
+.dot-compare button:disabled, .dot-popup button:disabled { opacity: .5; }
+.dot-work .compare-check { display: grid; place-items: center; width: 19px; height: 19px; border: 1px solid var(--dot-hint); }
+.dot-work .compare-check[aria-checked=true] { background: var(--dot-blue); color: white; border: 0; }
+.dot-work .compare-check svg { width: 15px; height: 15px; }
+@media (hover: none) {
+    .dot-bundle .dot-quote { opacity: .6; }
+}
+@media (max-width: 420px) {
+    .dot-bundle { max-width: calc(100% - 32px); }
+}

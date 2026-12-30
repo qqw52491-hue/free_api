@@ -1,6 +1,7 @@
 //! Detached Work uses the normal root executor. A conversation owns only the
 //! Work it started. A cross-session read or a child run grants no control.
 mod admission;
+pub(crate) mod receipts;
 mod runtime;
 #[cfg(test)]
 mod tests;
@@ -14,15 +15,25 @@ use crate::agent::{
     types::{AgentInstruction, DispatchResult},
 };
 use crate::db::DbState;
+pub(super) use admission::verify_project;
 pub(crate) use admission::Settings as WorkSettings;
 pub(crate) use runtime::{enter_workspace, opening_message};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+pub(super) use views::dot_result;
 pub(crate) fn dot_works(conn: &Connection, links: &[String]) -> Result<Vec<Value>, String> {
-    let mut works = views::dot_works(conn, links)?;
+    let mut works = views::dot_works(conn, links, 30)?;
     control::project_dot_questions(&mut works, control::DotQuestions::Cards);
     Ok(works)
+}
+
+/// The live set and the exact references in the visible chat survive the
+/// cut on *recent* jobs. A question never exposes reply handles to the model.
+pub(super) fn dot_context(db: &DbState, links: &[String]) -> Result<Value, String> {
+    let mut works = views::dot_works(&*db.reader()?, links, 8)?;
+    control::project_dot_questions(&mut works, control::DotQuestions::Counts);
+    Ok(json!({"works":works}))
 }
 pub(crate) use views::{dismiss_notice, notices, pending_updates, record_entry};
 
@@ -244,6 +255,7 @@ pub(super) fn dot_user_message(
     run: &str,
     id: &str,
     text: &str,
+    attachments: &[crate::agent::dot::files::Upload],
 ) -> Result<Value, String> {
     let session = {
         let conn = db.reader()?;
@@ -251,8 +263,15 @@ pub(super) fn dot_user_message(
         admission::verify_project(&conn, &session, run)?;
         session
     };
-    crate::agent::inbox::send(db, &session, run, id, text)?;
-    Ok(json!({"work_id":work, "run_id":run, "session_id":session, "accepted":true}))
+    let ack =
+        crate::agent::inbox::send_registered(db, &session, run, id, text, |tx, input, replay| {
+            target(tx, super::dot::SESSION, work, run)?;
+            receipts::record(tx, work, run, input, "user", attachments, replay)
+        })?;
+    Ok(
+        json!({"work_id":work, "run_id":run, "session_id":session, "accepted":true,
+        "input_id":ack["id"],"pending":ack["pending"],"replayed":ack["replayed"]}),
+    )
 }
 
 async fn execute_for(

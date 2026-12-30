@@ -24,6 +24,8 @@ pub(crate) struct Settings {
     // Bound at Dot dispatch, never inherited by a Work that starts its own Work.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dot: Option<crate::agent::dot::delegate::Binding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff: Option<crate::agent::dot::handoff::Brief>,
 }
 
 impl Settings {
@@ -38,6 +40,7 @@ impl Settings {
             .unwrap_or(crate::agent::main_loop::DEFAULT_TRANSIENT_LLM_REQUEST_RETRIES);
         Ok(Self {
             dot: None,
+            handoff: None,
             mobile: routing.mobile_run.is_some(),
             mobile_role: routing
                 .mobile_run
@@ -189,10 +192,12 @@ fn create(
             projects::create_project_session_row(tx, &p.id, &title, &settings.routing.pro)?;
         // Keep narrower shared-directory overrides, including explicit exclusions.
         // Session-only grants and attachments do not transfer.
+        let previous = settings.handoff.as_ref().and_then(|h| h.previous_attempt());
         tx.execute("INSERT INTO agent_session_directory_overrides(session_id,project_id,canonical_path,access)
             SELECT ?1,project_id,canonical_path,access FROM agent_session_directory_overrides
-            WHERE session_id=?2 AND project_id=?3 AND (access IS NULL OR access='read_only')",
-            params![session.id,src.session,p.id]).map_err(|e|e.to_string())?;
+            WHERE session_id=coalesce((SELECT session_id FROM agent_works WHERE id=?4 AND run_id=?5 AND owner_session_id=?2),?2)
+            AND project_id=?3 AND (access IS NULL OR access='read_only')",
+            params![session.id,src.session,p.id,previous.map(|v|&v.work_id),previous.map(|v|&v.run_id)]).map_err(|e|e.to_string())?;
         session
     } else {
         projects::create_plain_session_row(tx, &title, &settings.routing.pro)?
@@ -224,7 +229,7 @@ fn create(
     Ok((work, session.id, message))
 }
 
-pub(super) fn verify_project(conn: &Connection, session: &str, run: &str) -> Result<(), String> {
+pub(crate) fn verify_project(conn: &Connection, session: &str, run: &str) -> Result<(), String> {
     let (project,root) = conn.query_row(
         "SELECT w.project_id,w.project_root FROM agent_works w JOIN chat_sessions s ON s.id=w.session_id
          WHERE w.session_id=?1 AND w.run_id=?2", params![session,run],
@@ -314,7 +319,18 @@ pub(super) fn admit(
                 .routing
                 .stages
                 .validate_for_new_task(Some(settings.plan_mode.as_str()))?;
+            let prior_project = match settings.handoff.as_mut() {
+                Some(brief) if src.session == crate::agent::dot::SESSION => {
+                    brief.bind(&tx, src.run, req)?
+                }
+                Some(_) => return Err("只有 Dot 可以附带 Dot 交接资料。".into()),
+                None => None,
+            };
             let project = match workspace {
+                Workspace::Private if prior_project.is_some() => Some(projects::get_project(
+                    &tx,
+                    prior_project.as_deref().unwrap(),
+                )?),
                 Workspace::Private => None,
                 Workspace::CurrentProject => Some(
                     projects::project_for_session(&tx, src.session)?
@@ -376,7 +392,7 @@ pub(super) fn admit(
     tx.commit().map_err(|e| e.to_string())?;
     let receipt = json!({"accepted":true,"work_id":work,"session_id":session,"run_id":run,"status":"queued",
         "project_id":project,
-        "workspace":match req { Request::Start{workspace,..} => *workspace, _ if project.is_some()=>Workspace::Project, _=>Workspace::Private },
+        "workspace":match req { Request::Start{workspace:Workspace::CurrentProject,..} => Workspace::CurrentProject, _ if project.is_some()=>Workspace::Project, _=>Workspace::Private },
         "note":if project.is_some() {"已受理。可写目录有重叠时须等持有者释放，可结束本轮，稍后用 work.status 核对。"}
         else {"已受理。可继续聊天或结束本轮，完成和人工问题会另行通知。"}});
     Ok((
@@ -406,12 +422,22 @@ pub(super) fn supplement(db: &DbState, src: &Source, req: &Request) -> Result<Va
         return Err("需要补充内容。".into());
     };
     let identity = Identity::new(src, req)?;
+    let input_id = format!(
+        "inbox-{}",
+        Uuid::new_v5(
+            &Uuid::NAMESPACE_OID,
+            json!([src.session, identity.key]).to_string().as_bytes()
+        )
+    );
     let session = {
         let runs = channel::runs_store().lock().map_err(|e| e.to_string())?;
         let mut conn = db.0.lock().map_err(|e| e.to_string())?;
         let tx = conn.transaction().map_err(|e| e.to_string())?;
         src.verify(&tx)?;
-        if let Some(receipt) = identity.replay(&tx, src.session)? {
+        if let Some(mut receipt) = identity.replay(&tx, src.session)? {
+            if receipts::state(&tx, src.session, work_id, run_id, &input_id)?.is_some() {
+                receipt["input_id"] = json!(input_id);
+            }
             return Ok(receipt);
         }
         let session = target(&tx, src.session, work_id, run_id)?;
@@ -425,16 +451,17 @@ pub(super) fn supplement(db: &DbState, src: &Source, req: &Request) -> Result<Va
             runs.get(run_id),
             &session,
             run_id,
-            &format!("inbox-{}", Uuid::new_v4()),
+            &input_id,
             &content,
         )?;
+        receipts::record(&tx, work_id, run_id, &input_id, "agent", &[], false)?;
         identity.record(&tx, src.session, work_id, &session, run_id)?;
         tx.commit().map_err(|e| e.to_string())?;
         session
     };
     channel::notify_session_event(&session, "message");
     Ok(
-        json!({"accepted":true,"work_id":work_id,"session_id":session,"run_id":run_id,
+        json!({"accepted":true,"work_id":work_id,"session_id":session,"run_id":run_id,"input_id":input_id,
         "note":"补充已保存，供 Work 在下一安全边界读取。未代答人工问题。"}),
     )
 }

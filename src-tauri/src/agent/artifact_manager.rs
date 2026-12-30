@@ -83,6 +83,11 @@ pub fn auto_register_run_artifacts(
     let since: std::time::SystemTime = started_at.into();
     let mut candidates = Vec::new();
     walk(workspace, 0, since, &mut candidates);
+    // In a private Work its tmp directory can itself be the workspace.
+    // Input files and copies of previous results are not new deliverables.
+    let temp = crate::agent::path_guard::get_session_tmp_dir(session_id);
+    let inputs = [temp.join("attachments"), temp.join("image-observations")];
+    candidates.retain(|(path, _)| !inputs.iter().any(|dir| path.starts_with(dir)));
     candidates.sort_by(|a, b| b.1.cmp(&a.1));
     candidates.truncate(MAX_AUTO_ARTIFACTS);
 

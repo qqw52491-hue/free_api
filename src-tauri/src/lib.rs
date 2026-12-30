@@ -265,6 +265,7 @@ pub fn run() {
             agent::inbox::submit_agent_message,
             agent::dot::dot_snapshot,
             agent::dot::dot_send,
+            agent::dot::files::dot_stage_attachment,
             agent::child_task::control_child_task,
             agent::replace_agent_goal,
             agent::cancel_agent_execution,

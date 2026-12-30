@@ -860,6 +860,7 @@ fn desktop_dot_chat_replaces_slow_generation_and_keeps_work_and_approval_indepen
         assert!(!prompt(0).contains("就看移动端项目-398"));
         assert!(prompt(1).contains("帮我排查重试-892") && prompt(1).contains("就看移动端项目-398"));
         assert!(prompt(2).contains(&project.id));
+        assert!(prompt(4).contains("帮我排查重试-892") && prompt(4).contains("就看移动端项目-398"));
         assert!(prompt(5).contains("帮我排查重试-892") && prompt(5).contains("就看移动端项目-398"));
         assert!(prompt(6).contains("Dot 代为判断") && prompt(6).contains("mobile（移动端）"));
         assert!(prompt(9).contains("waiting_human"));
@@ -873,16 +874,32 @@ fn desktop_dot_chat_replaces_slow_generation_and_keeps_work_and_approval_indepen
 #[ignore = "uses the desktop runtime; run explicitly with a Linux display"]
 fn desktop_dot_explicit_project_keeps_chat_live_while_queued_and_delivers_the_original_supplement_once(
 ) {
-    use crate::agent::{dot::SESSION, workspace_lock};
+    use crate::agent::{
+        dot::{
+            files::{dot_stage_attachment, Source},
+            SESSION,
+        },
+        workspace_lock,
+    };
     tauri::async_runtime::block_on(async {
-        let fixture=Fixture::with_responder(move |index,_body|{
-            match index {
-                0=> json!({"fixture_delay":true}),
-                1=> response("聊天没有等工作区。",Some("stop")),
-                2=> response(&json!({"route":"direct","reason":"项目任务"}).to_string(),Some("stop")),
-                _=> response(&json!({"tool":"finish","params":{"summary":"按补充执行"}}).to_string(),Some("stop")),
+        let fixture = Fixture::with_responder(move |index, body| {
+            if body["messages"][1]["content"].is_array() {
+                return response("图片观察已完成-187", Some("stop"));
             }
-        }).await;
+            match index {
+                0 => json!({"fixture_delay":true}),
+                1 => response("聊天没有等工作区。", Some("stop")),
+                2 | 5 => response(
+                    &json!({"route":"direct","reason":"项目任务"}).to_string(),
+                    Some("stop"),
+                ),
+                _ => response(
+                    &json!({"tool":"finish","params":{"summary":"按补充执行"}}).to_string(),
+                    Some("stop"),
+                ),
+            }
+        })
+        .await;
         let db = &fixture.data.db;
         let app = desktop(db);
         let path = fixture.data.root.join("busy");
@@ -893,7 +910,8 @@ fn desktop_dot_explicit_project_keeps_chat_live_while_queued_and_delivers_the_or
         let guard = workspace_lock::acquire_workspace_lock(&path, "other", "outside", "占用项目")
             .await
             .unwrap();
-        send_dot(&app, &dot_message("慢回复-446", json!({"kind":"chat"}))).await;
+        let slow = dot_message("慢回复-446", json!({"kind":"chat"}));
+        send_dot(&app, &slow).await;
         tokio::time::timeout(Duration::from_secs(5), async {
             while fixture.requests.lock().unwrap().is_empty() {
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -924,20 +942,53 @@ fn desktop_dot_explicit_project_keeps_chat_live_while_queued_and_delivers_the_or
             "排队的目标-383",
             json!({"kind":"work","project_id":project.id}),
         );
+        db.writer().unwrap().execute(
+            "INSERT INTO models (id,platform_id,name,display_name,max_tokens,created_at,provider_capabilities)
+             VALUES ('temp','mock','temp-executor','单次模型',8192,'now',?1)",
+            [json!({"tiers":{"精细":{"reasoning_effort":"custom-tier"}}}).to_string()]).unwrap();
+        first["routing"]["pro"] = json!("temp");
+        first["routing"]["flash"] = json!("temp");
+        first["routing"]["pro_reasoning_effort"] = json!("精细");
+        first["routing"]["flash_reasoning_effort"] = json!("精细");
+        first["routing"]["role_models"] = json!({"planner":"temp","executor":"temp"});
+        first["routing"]["reasoning_effort_version"] = json!(2);
         first["model"] = json!("unavailable-chat-model");
+        let note = fixture.data.root.join("说明.txt");
+        std::fs::write(&note, "原始材料-976").unwrap();
+        let upload = dot_stage_attachment(Source::Local {
+            path: note.to_string_lossy().into_owned(),
+        })
+        .await
+        .unwrap();
+        first["options"] = json!({"attachments":[upload],"quote":format!("dot-user-{}",slow["id"].as_str().unwrap())});
+        std::fs::write(&note, "补充材料-458").unwrap();
         send_dot(&app, &first).await;
         let snap = until_messages(3).await;
         assert_eq!(snap["busy"], true);
         let w = &snap["works"][0];
         assert_eq!(w["status"], "queued", "{snap}");
         let target = w["session_id"].as_str().unwrap();
-        let add = dot_message(
+        let mut add = dot_message(
             "补充原文-374",
             json!({"kind":"supplement","work_id":w["work_id"],"run_id":w["run_id"]}),
         );
+        let later = dot_stage_attachment(Source::Local {
+            path: note.to_string_lossy().into_owned(),
+        })
+        .await
+        .unwrap();
+        let photo=dot_stage_attachment(Source::Pasted{name:"示例.png".into(),
+            data:"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=".into()}).await.unwrap();
+        add["options"] = json!({"attachments":[later,photo]});
         send_dot(&app, &add).await;
         assert_eq!(send_dot(&app, &add).await["replayed"], true);
         let after = until_messages(5).await;
+        assert_eq!(after["messages"][3]["attachments"][1]["name"], "示例.png");
+        assert_eq!(
+            after["messages"][4]["supplement"]["state"], "queued",
+            "{after}"
+        );
+        assert!(!after.to_string().contains("base64") && !after.to_string().contains("digest"));
         assert_eq!(
             after["messages"][4]["links"][0]["work_id"], w["work_id"],
             "{after}"
@@ -950,16 +1001,111 @@ fn desktop_dot_explicit_project_keeps_chat_live_while_queued_and_delivers_the_or
         assert_eq!(fixture.requests.lock().unwrap().len(), 2);
         drop(guard);
         wait_for_exit(target).await;
-        assert!(wait_for_report(db, SESSION)
-            .await
-            .contains("按补充执行"));
+        assert!(wait_for_report(db, SESSION).await.contains("按补充执行"));
+        let done = dot_idle(&app).await;
+        assert_eq!(
+            done["messages"][4]["supplement"]["state"], "context",
+            "{done}"
+        );
+        assert_eq!(
+            done["messages"][4]["supplement"]["consumed_by"],
+            w["run_id"]
+        );
+        assert!(!path.join("说明.txt").exists() && !path.join(".attachments").exists());
+        assert_eq!(std::fs::read_to_string(&note).unwrap(), "补充材料-458");
         assert_eq!(db.writer().unwrap().query_row(
             "SELECT count(*) FROM chat_messages WHERE session_id=?1 AND role='user' AND content='补充原文-374'",
             [target],|r|r.get::<_,i64>(0)).unwrap(),1);
         let requests = fixture.requests.lock().unwrap();
         let last = requests.iter().rfind(|b| b["stream"] != false).unwrap()["messages"].to_string();
         assert!(last.contains("排队的目标-383") && last.contains("补充原文-374"));
+        assert!(last.contains("原始材料-976") && last.contains("补充材料-458"));
+        assert!(
+            last.contains("慢回复-446"),
+            "an explicitly quoted in-flight message was lost"
+        );
+        assert!(last.contains("图片观察已完成-187"));
+        assert_eq!(requests.last().unwrap()["model"], "temp-executor");
+        assert_eq!(requests.last().unwrap()["reasoning_effort"], "custom-tier");
+        assert_eq!(
+            requests
+                .iter()
+                .find(|b| b["messages"][1]["content"].is_array())
+                .unwrap()["model"],
+            "fixture"
+        );
+        assert_eq!(requests[1]["model"], "fixture");
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|b| b["messages"].to_string().contains("data:image/png;base64,"))
+                .count(),
+            1
+        );
+        assert!(!requests[1].to_string().contains("原始材料-976"));
         assert!(!last.contains("聊点别的-268"));
+        drop(requests);
+
+        // The next attempt gets the original project's exclusions, never the
+        // original session's personal grants. Its routing is a fresh selection.
+        let excluded = fixture.data.root.join("excluded");
+        std::fs::create_dir_all(&excluded).unwrap();
+        let private = fixture.data.root.join("private");
+        std::fs::create_dir_all(&private).unwrap();
+        {
+            let c = db.writer().unwrap();
+            c.execute(
+                "INSERT INTO agent_project_directories VALUES(?1,?2,'read_write','now')",
+                rusqlite::params![project.id, excluded.to_string_lossy()],
+            )
+            .unwrap();
+            c.execute("INSERT INTO agent_session_directory_overrides(session_id,project_id,canonical_path,access)
+                VALUES(?1,?2,?3,NULL)",rusqlite::params![target,project.id,excluded.to_string_lossy()]).unwrap();
+            c.execute(
+                "INSERT INTO agent_session_directories(session_id,canonical_path,access,updated_at)
+                VALUES(?1,?2,'read_write','now')",
+                rusqlite::params![target, private.to_string_lossy()],
+            )
+            .unwrap();
+        }
+        let mut next = dot_message("接着检查", json!({"kind":"work"}));
+        next["options"] = json!({"based_on":{"work_id":w["work_id"],"run_id":w["run_id"]}});
+        send_dot(&app, &next).await;
+        let latest = dot_idle(&app).await;
+        let work = latest["works"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|x| x["work_id"] != w["work_id"])
+            .unwrap();
+        assert_eq!(work["project_id"], project.id);
+        let second = work["session_id"].as_str().unwrap();
+        wait_for_exit(second).await;
+        let c = db.reader().unwrap();
+        assert_eq!(
+            c.query_row(
+                "SELECT count(*) FROM agent_session_directory_overrides
+            WHERE session_id=?1 AND canonical_path=?2 AND access IS NULL",
+                rusqlite::params![second, excluded.to_string_lossy()],
+                |r| r.get::<_, usize>(0)
+            )
+            .unwrap(),
+            1
+        );
+        assert_eq!(
+            c.query_row(
+                "SELECT count(*) FROM agent_session_directories WHERE session_id=?1",
+                [second],
+                |r| r.get::<_, usize>(0)
+            )
+            .unwrap(),
+            0
+        );
+        let requests = fixture.requests.lock().unwrap();
+        assert_eq!(requests.last().unwrap()["model"], "fixture");
+        assert!(requests.last().unwrap()["messages"]
+            .to_string()
+            .contains("按补充执行"));
     });
 }
 
@@ -1237,4 +1383,253 @@ fn desktop_dot_after_lookup_replans_a_start_only_for_the_same_destination() {
             assert!(!b.last().unwrap().to_string().contains("｜DSML｜"));
         }
     });
+}
+
+#[test]
+#[ignore = "uses the desktop runtime; run explicitly with a Linux display"]
+fn desktop_dot_choice_continuation_and_comparison_use_exact_results_and_cannot_reopen_or_mutate() {
+    use crate::agent::{artifact_manager, dot::SESSION, path_guard};
+    tauri::async_runtime::block_on(async {
+        let fixture = Fixture::with_responder(|index,_| {
+            let cmd=match index {
+                0=>json!({"reply":"方案 1 仅看已保存记录-707，方案 2 重新测试。"}),
+                1=>json!({"tool":"work","params":{"action":"start","goal":"核对方案的记录-245","title":"检查记录"}}),
+                2|6=>json!({"route":"direct","reason":"后台任务"}),
+                3=>json!({"tool":"ask_human","params":{"message":"选择哪个方案？"},
+                    "finding":"已找到两份记录-552","finding_kind":"milestone"}),
+                4=>json!({"answer":"采用方案一"}),
+                5=>json!({"tool":"finish","params":{"summary":"第一份结果-681"}}),
+                7=>json!({"tool":"finish","params":{"summary":"第二份结果-593"}}),
+                8=>json!({"tool":"work","params":{"action":"start","goal":"错误的新任务"}}),
+                _=>json!({"reply":"已分别比较两次的结果。"}),
+            };
+            response(&cmd.to_string(),Some("stop"))
+        }).await;
+        let db = &fixture.data.db;
+        let app = desktop(db);
+        send_dot(&app, &dot_message("先讨论方案-616", json!({"kind":"chat"}))).await;
+        let options = dot_idle(&app).await;
+        let option_id = &options["messages"][1]["id"];
+        send_dot(&app, &dot_message("1", json!({"kind":"chat"}))).await;
+        let snap = dot_idle(&app).await;
+        let first = &snap["works"][0];
+        let session = first["session_id"].as_str().unwrap();
+        let run = first["run_id"].as_str().unwrap();
+        wait_for_exit(session).await;
+        assert!(wait_for_report(db, SESSION)
+            .await
+            .contains("第一份结果-681"));
+        let original = dot_idle(&app).await;
+        assert_eq!(original["works"][0]["status"], "succeeded", "{original}");
+        assert!(
+            original["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["links"][0]["finding_kind"] == "milestone"
+                    && m["content"] == "已找到两份记录-552"),
+            "{original}"
+        );
+        let artifact = artifact_manager::save_managed_artifact(
+            db,
+            session,
+            Some(run),
+            "检查记录.md",
+            "旧交付材料-148",
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let base = json!({"work_id":first["work_id"],"run_id":run});
+        let mut next = dot_message("继续核对下一份", json!({"kind":"work"}));
+        next["options"] = json!({"based_on":base,"quote":option_id});
+        send_dot(&app, &next).await;
+        let snap = dot_idle(&app).await;
+        assert_eq!(snap["works"].as_array().unwrap().len(), 2, "{snap}");
+        let second = snap["works"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|w| w["work_id"] != first["work_id"])
+            .unwrap();
+        let second_session = second["session_id"].as_str().unwrap();
+        assert_ne!(second_session, session);
+        wait_for_exit(second_session).await;
+        let input_dir = path_guard::get_session_tmp_dir(second_session).join("attachments");
+        let copy = std::fs::read_dir(&input_dir)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        assert_eq!(std::fs::read_to_string(&copy).unwrap(), "旧交付材料-148");
+        assert_ne!(copy.to_string_lossy(), artifact.canonical_path);
+        assert_eq!(
+            std::fs::read_to_string(&artifact.canonical_path).unwrap(),
+            "旧交付材料-148"
+        );
+        let links = json!([base,{"work_id":second["work_id"],"run_id":second["run_id"]}]);
+        let mut compare = dot_message("比较一下", json!({"kind":"chat"}));
+        compare["options"] = json!({"compare":links});
+        send_dot(&app, &compare).await;
+        let blocked = dot_idle(&app).await;
+        assert_eq!(blocked["works"].as_array().unwrap().len(), 2);
+        assert!(blocked["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["content"]
+                .as_str()
+                .unwrap()
+                .contains("对比结果期间没有提交")));
+        compare["id"] = json!(uuid::Uuid::new_v4().to_string());
+        send_dot(&app, &compare).await;
+        let done = dot_idle(&app).await;
+        assert!(done["works"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|w| w["status"] == "succeeded"));
+        let requests = fixture.requests.lock().unwrap();
+        assert_eq!(requests.len(), 10);
+        let prompt = |i: usize| requests[i]["messages"].to_string();
+        assert!(prompt(3).contains("仅看已保存记录-707"));
+        let consult: Value =
+            serde_json::from_str(requests[4]["messages"][1]["content"].as_str().unwrap()).unwrap();
+        assert_eq!(consult["user"], json!(["1"]));
+        assert_eq!(
+            consult["handoff"]["references"][0]["message_id"],
+            *option_id
+        );
+        assert!(prompt(7).contains("第一份结果-681") && prompt(7).contains("仅看已保存记录-707"));
+        assert!(prompt(7).contains(copy.file_name().unwrap().to_str().unwrap()));
+        let chat: Value =
+            serde_json::from_str(requests[9]["messages"][1]["content"].as_str().unwrap()).unwrap();
+        assert!(chat["comparison"]["works"][0]["result"]
+            .as_str()
+            .unwrap()
+            .contains("第一份结果-681"));
+        assert!(chat["comparison"]["works"][1]["result"]
+            .as_str()
+            .unwrap()
+            .contains("第二份结果-593"));
+        assert!(!prompt(9).contains("旧交付材料-148"));
+    })
+}
+
+#[test]
+#[ignore = "uses the desktop runtime; run explicitly with a Linux display"]
+fn desktop_dot_restart_before_first_checkpoint_preserves_the_inbox_files_and_shares_only_consumed_inputs(
+) {
+    use crate::agent::{
+        dot::files::{dot_stage_attachment, Source},
+        workspace_lock,
+    };
+    tauri::async_runtime::block_on(async {
+        let fixture=Fixture::with_responder(|idx,body|{
+            let command=match idx{
+                0=>{
+                    let chat:Value=serde_json::from_str(body["messages"][1]["content"].as_str().unwrap()).unwrap();
+                    let work=&chat["recent_work"]["works"][0];
+                    json!({"tool":"work","params":{"action":"resume","work_id":work["work_id"],"run_id":work["run_id"]}})
+                }
+                1=>json!({"route":"direct","reason":"继续任务"}),
+                2=>json!({"tool":"ask_human","params":{"message":"使用哪个来源？"}}),
+                3=>json!({"answer":"只看补充的文件"}),
+                _=>json!({"tool":"finish","params":{"summary":"完成续跑-831"}})
+            };
+            response(&command.to_string(),Some("stop"))
+        }).await;
+        let db = &fixture.data.db;
+        let app = desktop(db);
+        let path = fixture.data.root.join("busy-before-start");
+        std::fs::create_dir_all(&path).unwrap();
+        let project =
+            projects::create_project_row(&db.writer().unwrap(), "项目", path.to_str().unwrap())
+                .unwrap();
+        let lock = workspace_lock::acquire_workspace_lock(&path, "outside", "block", "排队")
+            .await
+            .unwrap();
+        send_dot(
+            &app,
+            &dot_message("核对文档", json!({"kind":"work","project_id":project.id})),
+        )
+        .await;
+        let queued = dot_idle(&app).await;
+        let first = &queued["works"][0];
+        let session = first["session_id"].as_str().unwrap();
+        assert_eq!(first["status"], "queued");
+        let note = fixture.data.root.join("补充.txt");
+        std::fs::write(&note, "材料-573").unwrap();
+        let upload = dot_stage_attachment(Source::Local {
+            path: note.to_string_lossy().into_owned(),
+        })
+        .await
+        .unwrap();
+        let mut add = dot_message(
+            "只核对第二段-222",
+            json!({"kind":"supplement","work_id":first["work_id"],"run_id":first["run_id"]}),
+        );
+        add["options"] = json!({"attachments":[upload]});
+        send_dot(&app, &add).await;
+        let before = dot_idle(&app).await;
+        assert_eq!(
+            before["messages"][3]["supplement"]["state"], "queued",
+            "{before}"
+        );
+        let ack = control::cancel_run(session, first["run_id"].as_str())
+            .await
+            .unwrap();
+        assert!(ack.delivered);
+        wait_for_exit(session).await;
+        drop(lock);
+        let stopped = dot_idle(&app).await;
+        assert_eq!(
+            stopped["messages"][3]["supplement"]["state"], "ended",
+            "{stopped}"
+        );
+        assert!(checkpoint::load_checkpoint(db, session).unwrap().is_none());
+        send_dot(
+            &app,
+            &dot_message("恢复之前的工作-668", json!({"kind":"chat"})),
+        )
+        .await;
+        let again = dot_idle(&app).await;
+        assert_ne!(again["works"][0]["run_id"], first["run_id"], "{again}");
+        wait_for_exit(session).await;
+        let done = dot_idle(&app).await;
+        assert_eq!(done["works"][0]["status"], "succeeded", "{done}");
+        let requests = fixture.requests.lock().unwrap();
+        let actual = requests.last().unwrap()["messages"].to_string();
+        assert!(actual.contains("只核对第二段-222"));
+        assert!(
+            actual.contains("材料-573"),
+            "resumed executor missed a queued attachment"
+        );
+        assert_eq!(
+            done["messages"][3]["supplement"]["state"], "context",
+            "{done}"
+        );
+        assert_eq!(
+            done["messages"][3]["supplement"]["consumed_by"],
+            again["works"][0]["run_id"]
+        );
+        let delegate: Value =
+            serde_json::from_str(requests[3]["messages"][1]["content"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            delegate["confirmed_supplements"][0]["text"],
+            "只核对第二段-222"
+        );
+        assert_eq!(
+            delegate["confirmed_supplements"][0]["attachments"],
+            json!(["补充.txt"])
+        );
+        assert!(delegate["goal"]
+            .as_str()
+            .unwrap()
+            .contains("只核对第二段-222"));
+        assert!(!delegate.to_string().contains("恢复之前的工作-668"));
+        assert!(!delegate.to_string().contains("材料-573"));
+    })
 }

@@ -29,6 +29,31 @@ pub(crate) fn send(
     message_id: &str,
     body: &str,
 ) -> Result<Value, String> {
+    send_registered(db, session, run, message_id, body, |tx, id, replay| {
+        // Direct messages from the Work window or mobile belong to the same
+        // Work. Its ordinary children may need the confirmed supplement too.
+        if !replay {
+            tx.execute(
+                "INSERT INTO agent_work_inputs(message_id,work_id,run_id,author)
+                SELECT ?1,id,run_id,'user' FROM agent_works
+                WHERE session_id=?2 AND run_id=?3 AND owner_session_id=?4",
+                params![id, session, run, crate::agent::dot::SESSION],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    })
+}
+
+/// A Work attaches its receipt and upload handles to the same transaction.
+pub(super) fn send_registered(
+    db: &DbState,
+    session: &str,
+    run: &str,
+    message_id: &str,
+    body: &str,
+    register: impl FnOnce(&Connection, &str, bool) -> Result<(), String>,
+) -> Result<Value, String> {
     let message = body.trim();
     if message.is_empty() {
         return Err("补充消息不能为空。".into());
@@ -49,11 +74,13 @@ pub(crate) fn send(
             if s != session || r.as_deref() != Some(run) || text != message {
                 return Err("消息标识已用于不同的会话、任务或正文，未重复发送。".into());
             }
+            register(&tx, &id, true)?;
             return Ok(
                 json!({"ok":true,"id":id,"session_id":session,"run_id":run,"message_id":message_id,"pending":pending,"replayed":true}),
             );
         }
         let staged = insert_on(&tx, runs.get(run), session, run, &id, message)?;
+        register(&tx, &id, false)?;
         tx.commit().map_err(|e| e.to_string())?;
         staged
     };

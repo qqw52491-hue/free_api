@@ -106,22 +106,29 @@ pub(super) fn projects(
 
 /// A chat page can reference old jobs outside the recent tray. Resolve the
 /// live attempt by its registered owner, never by the displayed task title.
-pub(crate) fn dot_works(conn: &Connection, links: &[String]) -> Result<Vec<Value>, String> {
+pub(super) fn dot_works(
+    conn: &Connection,
+    links: &[String],
+    recent: usize,
+) -> Result<Vec<Value>, String> {
     let mut stmt = conn.prepare(&format!("{SELECT}
         WHERE w.owner_session_id=?1 AND (
             t.status IN ('running','queued','waiting_human') OR saved_wait IS NOT NULL
             OR w.id IN (SELECT value FROM json_each(?2))
-            OR w.id IN (SELECT id FROM agent_works WHERE owner_session_id=?1 ORDER BY created_at DESC LIMIT 30))
+            OR w.id IN (SELECT id FROM agent_works WHERE owner_session_id=?1 ORDER BY created_at DESC,id DESC LIMIT ?3))
         ORDER BY t.updated_at DESC,w.id")).map_err(|e| e.to_string())?;
     let rows = stmt
         .query_map(
-            params![crate::agent::dot::SESSION, json!(links).to_string()],
+            params![crate::agent::dot::SESSION, json!(links).to_string(), recent],
             summary,
         )
         .map_err(|e| e.to_string())?;
-    rows.map(|r| r.map(|item| json!(item)))
-        .collect::<Result<_, _>>()
-        .map_err(|e| e.to_string())
+    rows.map(|r| {
+        let mut item = json!(r.map_err(|e| e.to_string())?);
+        receipts::project(conn, crate::agent::dot::SESSION, &mut item)?;
+        Ok(item)
+    })
+    .collect()
 }
 
 pub(super) fn list(db: &DbState, owner: &str, offset: u32, limit: u32) -> Result<Value, String> {
@@ -244,36 +251,66 @@ pub(super) fn reports(conn: &Connection, owner: &str) -> Result<Vec<super::wake:
     Ok(items)
 }
 
+fn status_page(
+    conn: &Connection,
+    owner: &str,
+    id: &str,
+    offset: u32,
+    page: usize,
+) -> Result<(Summary, Value), String> {
+    let item = conn
+        .query_row(
+            &format!("{SELECT} WHERE w.owner_session_id=?1 AND w.id=?2"),
+            params![owner, id],
+            summary,
+        )
+        .optional()
+        .map_err(|e| e.to_string())?
+        .ok_or("当前对话找不到该 Work，请先用 work.list。")?;
+    let mut value = json!(item);
+    receipts::project(conn, owner, &mut value)?;
+    let (goal, count, body) = delivery(conn, &item.session_id, &item.run_id, offset, Some(page))?;
+    value["goal_preview"] = json!(goal);
+    value["step_count"] = json!(count);
+    if let Some(text) = body.filter(|_| !item.saved_wait) {
+        let field = if item.status == "succeeded" {
+            "result"
+        } else {
+            "reason"
+        };
+        let mut chars = text.chars();
+        value[field] = json!(chars.by_ref().take(page).collect::<String>());
+        value["next_offset"] = json!(chars.next().map(|_| u64::from(offset) + page as u64));
+    }
+    Ok((item, value))
+}
+
+/// A comparison reads all selected results in one database snapshot. Preserve
+/// the last part of a long conclusion without breaking the result's page cursor.
+pub(crate) fn dot_result(conn: &Connection, id: &str, limit: usize) -> Result<Value, String> {
+    let (item, mut value) = status_page(conn, crate::agent::dot::SESSION, id, 0, limit)?;
+    if item.status == "succeeded" {
+        let next = value["next_offset"].as_u64().is_some();
+        value["truncated"] = json!(next);
+        let source=conn.query_row("SELECT id,CASE WHEN ?3 THEN substr(content,max(1+?4,length(content)-359)) END
+            FROM chat_messages WHERE session_id=?1 AND run_id=?2 AND role='assistant' ORDER BY rowid DESC LIMIT 1",
+            params![item.session_id,item.run_id,next,limit],|r| Ok((r.get::<_,String>(0)?,r.get::<_,Option<String>>(1)?)))
+            .optional().map_err(|e|e.to_string())?;
+        if let Some((message, tail)) = source {
+            value["message_id"] = json!(message);
+            if let Some(tail) = tail {
+                value["result_tail"] = json!(tail);
+            }
+        }
+    }
+    Ok(value)
+}
+
 pub(super) fn status(db: &DbState, owner: &str, id: &str, offset: u32) -> Result<Value, String> {
-    const PAGE: usize = 4000;
     let (item, mut value) = {
         let conn = db.reader()?;
         let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
-        let item = tx
-            .query_row(
-                &format!("{SELECT} WHERE w.owner_session_id=?1 AND w.id=?2"),
-                params![owner, id],
-                summary,
-            )
-            .optional()
-            .map_err(|e| e.to_string())?
-            .ok_or("当前对话找不到该 Work，请先用 work.list。")?;
-        let mut value = json!(item);
-        let (goal, count, body) =
-            delivery(&tx, &item.session_id, &item.run_id, offset, Some(PAGE))?;
-        value["goal_preview"] = json!(goal);
-        value["step_count"] = json!(count);
-        if let Some(text) = body.filter(|_| !item.saved_wait) {
-            let field = if item.status == "succeeded" {
-                "result"
-            } else {
-                "reason"
-            };
-            value[field] = json!(text.chars().take(PAGE).collect::<String>());
-            value["next_offset"] =
-                json!((text.chars().count() > PAGE).then(|| u64::from(offset) + PAGE as u64));
-        }
-        (item, value)
+        status_page(&tx, owner, id, offset, 4000)?
     };
     if item.saved_wait {
         value["active"] = json!(false);
