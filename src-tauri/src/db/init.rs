@@ -204,6 +204,11 @@ pub fn init_db(path: &PathBuf) -> Result<Connection> {
             FOREIGN KEY (session_id) REFERENCES chat_sessions(id) ON DELETE CASCADE
         );
 
+        -- Dot 自动选型独立于模型的全局启用状态，新增模型和档位均需主动勾选。
+        CREATE TABLE IF NOT EXISTS agent_dot_models (
+            model_id TEXT PRIMARY KEY NOT NULL REFERENCES models(id) ON DELETE CASCADE,
+            tiers_json TEXT NOT NULL
+        );
         -- Dot 消息沿用聊天表。重试核对原动作，汇报和任务卡按工作及执行编号关联。
         CREATE TABLE IF NOT EXISTS agent_dot_metadata (
             message_id TEXT PRIMARY KEY REFERENCES chat_messages(id) ON DELETE CASCADE,

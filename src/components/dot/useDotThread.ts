@@ -35,6 +35,7 @@ export interface DotWork extends WorkLink {
     session_id: string;
     project_id?: string;
     dot_activity?: "search" | "task";
+    work_model?: { source: "dot" | "manual"; name: string; platform: string; effort: string };
     status: "queued" | "running" | "waiting_human" | "succeeded" | "failed" | "cancelled";
     questions?: DotQuestion[];
     recent_inputs?: InputReceipt[];
@@ -61,6 +62,7 @@ interface Snapshot {
     next_before_id?: string;
     busy: boolean;
     subtasks_supported?: boolean;
+    work_models_supported?: boolean;
     tray?: { subtasks: boolean; ids: string[]; more: boolean };
 }
 
@@ -71,12 +73,14 @@ export const workLabels: Record<DotWork["status"], string> = {
 export const ongoing = (work: DotWork) => ["queued", "running", "waiting_human"].includes(work.status);
 export const workName = (work: DotWork) => work.title.replace(/^Work · /, "");
 
-function submission(text: string, action: DotAction, model: string, effort: string, delegate: boolean, draft: DotDraft) {
+function submission(text: string, action: DotAction, model: string, effort: string, delegate: boolean, draft: DotDraft, auto: boolean) {
     // Freeze the routing snapshot for retries. A temporary model changes
     // only this launch's planner and executor. Vision and reviews keep their settings.
     const preferences = useModelRoutingPreferences().value;
     const routing = JSON.parse(JSON.stringify(preferences)) as typeof preferences;
+    let workMode = auto && action.kind === "chat" && !draft.compare?.length ? "auto" : "agent";
     if (draft.workModel && action.kind !== "supplement" && !draft.compare?.length) {
+        workMode = "manual";
         routing.pro = routing.flash = draft.workModel;
         routing.pro_reasoning_effort = routing.flash_reasoning_effort = draft.workTier || "auto";
         // Explicit role bindings outrank the ordinary planning/execution slots.
@@ -88,7 +92,7 @@ function submission(text: string, action: DotAction, model: string, effort: stri
     const retries = Number(localStorage.getItem("agent_llm_retries"));
     return {
         id: newDesktopId(), text, action: { ...action }, model, effort, delegate, plan_mode: planMode,
-        draft,
+        draft, workMode,
         retries: Number.isInteger(retries) && retries >= 0 && retries <= 100 ? Math.min(100, retries + 1) : 4,
         routing: { ...routing, pro: routing.pro ?? "", flash: routing.flash ?? "", vision: routing.vision ?? "" },
     };
@@ -96,6 +100,8 @@ function submission(text: string, action: DotAction, model: string, effort: stri
 
 export function useDotThread(active: Ref<boolean>, following: Ref<boolean>, chosen: Ref<DotWork[]>) {
     const delegate = useStorage("free-api.dot.delegate", true);
+    const autoPaused = useStorage("free-api.dot.work-models-paused", false);
+    const supportsWorkModels = ref(false);
     const messages = shallowRef<DotMessage[]>([]);
     const works = shallowRef<DotWork[]>([]);
     const byId = computed(() => new Map(works.value.map(w => [w.work_id, w])));
@@ -165,6 +171,7 @@ export function useDotThread(active: Ref<boolean>, following: Ref<boolean>, chos
             }
             works.value = data.works;
             supportsSubtasks.value = data.subtasks_supported === true;
+            supportsWorkModels.value = data.work_models_supported === true;
             trayPage.value = data.tray;
             busy.value = data.busy;
             ready.value = true;
@@ -194,12 +201,12 @@ export function useDotThread(active: Ref<boolean>, following: Ref<boolean>, chos
             try {
                 // Keep the strict message envelope readable by a running
                 // desktop build while the development UI is hot-reloaded.
-                const { delegate: enabled, draft, ...message } = input;
+                const { delegate: enabled, draft, workMode, ...message } = input;
                 const { files, quote, based_on, compare } = draft;
                 const attachments = files?.length ? await stage(files) : undefined;
                 const request = attachments || quote || based_on || compare?.length
                     ? { ...message, options: { attachments, quote, based_on, compare } } : message;
-                await invoke("dot_send", { input: request, delegate: enabled });
+                await invoke("dot_send", { input: request, delegate: enabled, workMode });
                 void refresh();
             } catch (e) {
                 if (!sending.has(id)) return;
@@ -211,7 +218,7 @@ export function useDotThread(active: Ref<boolean>, following: Ref<boolean>, chos
     function send(text: string, action: DotAction, model: string, effort: string, draft: DotDraft = {}) {
         // A hot-reloaded UI can still be connected to a pre-subtask desktop.
         if (action.kind === "subtask" && !supportsSubtasks.value) action = { kind: "work" };
-        const input = submission(text, action, model, effort, delegate.value, draft);
+        const input = submission(text, action, model, effort, delegate.value, draft, supportsWorkModels.value && !autoPaused.value);
         const id = "dot-user-" + input.id;
         sending.set(id, input);
         messages.value = [...messages.value, {
@@ -256,5 +263,5 @@ export function useDotThread(active: Ref<boolean>, following: Ref<boolean>, chos
         document.removeEventListener("visibilitychange", onFocus);
     });
     return { messages, works, byId, ready, busy, error, before, paging, delegate, refresh, older, send, retry,
-        tray, trayPage, trayRows, showTray, supportsSubtasks };
+        tray, trayPage, trayRows, showTray, supportsSubtasks, supportsWorkModels, autoPaused };
 }

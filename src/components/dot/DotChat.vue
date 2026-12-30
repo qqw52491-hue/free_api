@@ -3,7 +3,7 @@
         @keydown.esc="closeMenu" @click="menu = null" @dragover.prevent @drop.prevent="dropFiles">
         <header class="dot-head">
             <button type="button" class="dot-id" title="聊天设置" aria-label="Dot 聊天设置"
-                :aria-expanded="menu === 'settings'" @click.stop="toggle('settings')">
+                :aria-expanded="menu === 'settings' || menu === 'models'" @click.stop="toggle('settings')">
                 <span ref="face" class="dot-avatar"><DotFace :thinking="active && busy" /></span>
                 <span class="dot-label">Dot<svg viewBox="0 0 16 16"><path d="m6 4 4 4-4 4"/></svg></span>
             </button>
@@ -13,13 +13,17 @@
                 <span>后台</span><b v-if="live.length" :key="live.length">{{ live.length }}</b>
             </button>
         </header>
-        <Transition name="dot-menu">
+        <Transition name="dot-menu" mode="out-in">
             <aside v-if="menu === 'settings'" class="dot-popup settings" aria-label="聊天设置" @click.stop>
                 <div class="dot-popup-head"><strong>聊天模型</strong><button @click="emit('models')">管理模型</button></div>
                 <ModelSelectDropdown v-model="preferredModel" :models="models" :auto-fetch="false" size="sm"
                     clear-option-label="跟随执行模型" placeholder="跟随执行模型" />
                 <ModelEffortPicker v-model="chatTier" :models="models" :model-id="currentModel" class="dot-chat-tier" />
-                <p>后台默认跟随 Agent。点输入框旁的 ＋ 可以只为这次工作选择模型和档位。</p>
+                <button v-if="supportsWorkModels" class="work-model-settings" type="button" @click="menu = 'models'">
+                    后台模型
+                    <span>{{ modelStatus }} <svg viewBox="0 0 16 16"><path d="m6 4 4 4-4 4"/></svg></span>
+                </button>
+                <p v-else>后台默认跟随 Agent。点输入框旁的 ＋ 可以只为这次工作选择模型和档位。</p>
                 <label class="dot-setting">消息回弹
                     <input type="checkbox" v-model="motion" aria-label="消息回弹" />
                 </label>
@@ -29,6 +33,8 @@
                 </label>
                 <p>仅影响新建的子任务和 Work。普通问题和终审故障会交给这里的聊天模型判断或复核，可能产生额外调用。审批仍由你确认。</p>
             </aside>
+            <DotWorkModels v-else-if="menu === 'models'" class="dot-popup settings model-settings"
+                :catalog="catalog" v-model:paused="autoPaused" @back="menu = 'settings'" @close="closeMenu" />
             <aside v-else-if="menu === 'works'" ref="drawer" class="dot-popup work-drawer" aria-label="Dot 发起的工作" @click.stop>
                 <div class="dot-popup-head">
                     <div v-if="supportsSubtasks" class="tray-groups" role="group" aria-label="任务分类">
@@ -53,9 +59,9 @@
                         :disabled="!isChosen(work) && chosen.length >= 6" @click="choose(work)">
                         <svg v-if="isChosen(work)" viewBox="0 0 20 20"><path d="m4 10 4 4 8-8"/></svg>
                     </button>
-                    <button class="work-open" :title="workName(work)" @click="choosing ? choose(work) : open(work)">
+                    <button class="work-open" :title="workTitle(work)" @click="choosing ? choose(work) : open(work)">
                         <span class="status-light" :class="work.status"></span>
-                        <span>{{ workName(work) }}</span>
+                        <span>{{ workName(work) }}<small v-if="work.work_model" class="work-model">{{ modelLabel(work) }}</small></span>
                         <small>{{ workLabels[work.status] }}</small>
                     </button>
                     <button v-if="!choosing && canAdd(work)" class="work-add" @click="supplement(work)">补充</button>
@@ -85,7 +91,7 @@
                         <small v-for="refText in row.references" :key="refText" class="dot-reference" :title="refText">{{ refText }}</small>
                         <button v-for="job in row.subtasks" :key="job.work_id" type="button"
                             class="dot-activity" :class="job.status" :data-work="job.work_id"
-                            :title="'查看子任务 · ' + (job.status === 'running' ? activityLabel(job) : workName(job))" @click="open(job)">
+                            :title="'查看子任务 · ' + workTitle(job, job.status === 'running' ? activityLabel(job) : workName(job))" @click="open(job)">
                             <svg aria-hidden="true" :key="job.status" viewBox="0 0 24 24">
                                 <path v-if="job.status === 'succeeded'" d="m4 12 5 5L20 6"/>
                                 <path v-else-if="job.status === 'failed' || job.status === 'cancelled'" d="m6 6 12 12M6 18 18 6"/>
@@ -118,7 +124,7 @@
                             仅回复 · 本轮未新建任务
                         </small>
                         <div v-for="work in row.cards" class="dot-work" :key="work.work_id" :data-work="work.work_id">
-                            <button class="work-open" @click="open(work)" :title="work.title">
+                            <button class="work-open" @click="open(work)" :title="workTitle(work, work.title)">
                                 <span :key="work.status" class="status-light" :class="work.status"></span>
                                 <span>{{ workName(work) }}</span>
                                 <small>{{ work.status === 'waiting_human' ? '去回答' : workLabels[work.status] }}</small>
@@ -161,9 +167,10 @@
                     <div v-if="!isSupplement && !target?.compare" class="dot-once">
                         <div class="dot-one-title">本次 Work 模型</div>
                         <ModelSelectDropdown v-model="workModel" :models="models" :auto-fetch="false" size="sm"
-                            clear-option-label="跟随 Agent" placeholder="跟随 Agent" />
+                            :clear-option-label="workDefault" :placeholder="workDefault" />
                         <ModelEffortPicker v-if="workModel" v-model="workTier" :models="models" :model-id="workModel" class="dot-chat-tier" />
                         <small v-if="workModel">仅本条消息新建的 Work 使用。视觉与审查沿用原设置。</small>
+                        <small v-else-if="autoSelect && !target && !files.length">选下方目标会直接派发，未指定模型时跟随 Agent。</small>
                     </div>
                     <div class="dot-one-title">新建独立 Work</div>
                     <button @click="dispatchTo()">独立临时目录</button>
@@ -183,7 +190,7 @@
                 </div>
                 <div v-if="workModel" class="dot-target">
                     <span>本次 Work · {{ overrideName }} · {{ workTier === 'auto' ? '自动' : workTier }}</span>
-                    <button aria-label="恢复跟随 Agent" @click="workModel = ''">×</button>
+                    <button :aria-label="'恢复' + workDefault" @click="workModel = ''">×</button>
                 </div>
                 <div v-if="readingPaste" class="dot-target" role="status">正在读取剪贴板…</div>
                 <div v-if="files.length" class="dot-files">
@@ -225,6 +232,8 @@ import ModelSelectDropdown from "../common/ModelSelectDropdown.vue";
 import type { AgentModelOption } from "../agent/types";
 import DotFace from "./DotFace.vue";
 import DotQuestions from "./DotQuestions.vue";
+import DotWorkModels from "./DotWorkModels.vue";
+import { useDotModels } from "./useDotModels";
 import { useDotThread, workLabels, workName, ongoing, type DotMessage, type DotWork, type InputReceipt } from "./useDotThread";
 import { useDotDraft } from "./useDotDraft";
 import { makeRoom, popMessage, tap } from "./motion";
@@ -238,7 +247,19 @@ const {
     continueWork, supplement, dispatchTo, attachFiles, removeFile, pickFiles, pasteFiles, dropFiles, takeDraft,
 } = useDotDraft(() => props.models, closeMenu);
 const { messages, ready, works, before, paging, byId, busy, error, delegate, refresh, send, older, retry,
-    tray, trayPage, trayRows, showTray, supportsSubtasks } = useDotThread(toRef(props, "active"), following, chosen);
+    tray, trayPage, trayRows, showTray, supportsSubtasks, supportsWorkModels, autoPaused } = useDotThread(toRef(props, "active"), following, chosen);
+const catalog = useDotModels();
+const autoSelect = computed(() => supportsWorkModels.value && !autoPaused.value && catalog.count.value > 0);
+const modelStatus = computed(() => catalog.error.value ? "查看设置" : catalog.loading.value ? "加载中"
+    : autoSelect.value ? `Dot 自选 · ${catalog.count.value} 个` : "跟随 Agent");
+const workDefault = computed(() => autoSelect.value && !target.value && !files.value.length ? "Dot 自选" : "跟随 Agent");
+function modelLabel({ work_model: model }: DotWork) {
+    if (!model) return "";
+    return [model.source === "dot" ? "Dot 选择" : "手动指定", model.name, model.effort === "auto" ? "自动" : model.effort].join(" · ");
+}
+function workTitle(work: DotWork, title = workName(work)) {
+    return work.work_model ? title + "\n" + modelLabel(work) + " · " + work.work_model.platform : title;
+}
 const preferredModel = useStorage("free-api.dot.model", "");
 const routing = useModelRoutingPreferences();
 const currentModel = computed(() => preferredModel.value || routing.value.flash || routing.value.pro || "");
@@ -259,7 +280,10 @@ const face = ref<HTMLElement | null>(null);
 const scroll = ref<HTMLElement | null>(null);
 const drawer = ref<HTMLElement | null>(null);
 const thread = ref<HTMLElement | null>(null);
-const menu = ref<"projects" | "settings" | "works" | "questions" | null>(null);
+const menu = ref<"projects" | "settings" | "models" | "works" | "questions" | null>(null);
+watch([menu, supportsWorkModels], ([current, supported]) => {
+    if (supported && (current === "settings" || current === "projects")) void catalog.load();
+});
 const projects = ref<AgentProject[]>([]);
 const live = computed(() => works.value.filter(ongoing));
 const hasWait = computed(() => live.value.some(w => w.status === "waiting_human"));

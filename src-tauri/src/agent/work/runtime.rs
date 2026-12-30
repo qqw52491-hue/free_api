@@ -21,11 +21,17 @@ pub(super) fn spawn(app: AppHandle, launch: Launch) {
         session,
         run,
         goal,
-        settings,
+        mut settings,
         resume,
         owner,
         starting,
     } = launch;
+    // Reconstruct on resume from the original receipt, never the current menu.
+    settings.routing.triage_effort_session = settings
+        .handoff
+        .as_ref()
+        .and_then(|brief| brief.work_model.as_ref())
+        .map(|_| session.clone());
     channel::notify_session_event(&session, "created");
     tauri::async_runtime::spawn(async move {
         let _starting = starting;

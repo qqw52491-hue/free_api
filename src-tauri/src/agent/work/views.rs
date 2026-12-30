@@ -9,7 +9,9 @@ const SELECT: &str = "SELECT w.id,w.session_id,w.run_id,s.title,w.project_id,t.s
         CASE WHEN json_extract(cp.snapshot_json,'$.data.history_task_id')=w.id
                AND coalesce(json_extract(cp.snapshot_json,'$.workspace_moved'),0)=0
              THEN cp.version END
-    END AS saved_wait, d.dot_activity
+    END AS saved_wait, d.dot_activity,
+    CASE WHEN w.owner_session_id='dot-home' AND json_valid(w.settings_json)
+         THEN json_extract(w.settings_json,'$.handoff.work_model') END AS work_model
     FROM agent_works w JOIN chat_sessions s ON s.id=w.session_id
     JOIN agent_run_traces t ON t.id=w.run_id AND t.session_id=w.session_id
     LEFT JOIN agent_dot_subtasks d ON d.session_id=w.session_id
@@ -32,6 +34,8 @@ struct Summary {
     owner_session_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     dot_activity: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    work_model: Option<crate::agent::dot::models::Receipt>,
     saved_wait: bool,
     #[serde(skip)]
     event_id: Option<String>,
@@ -72,6 +76,9 @@ fn summary(row: &rusqlite::Row<'_>) -> rusqlite::Result<Summary> {
         dismissed: row.get(8)?,
         owner_session_id: row.get(9)?,
         dot_activity: row.get(11)?,
+        work_model: row
+            .get::<_, Option<String>>(12)?
+            .and_then(|s| serde_json::from_str(&s).ok()),
         saved_wait: saved.is_some(),
         event_id,
     })

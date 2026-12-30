@@ -627,6 +627,7 @@ async fn send_dot(app: &tauri::App, input: &Value) -> Value {
         app.handle().clone(),
         serde_json::from_value(input.clone()).unwrap(),
         None,
+        Some(crate::agent::dot::models::Mode::Auto),
     )
     .await
     .unwrap()
@@ -647,6 +648,160 @@ async fn dot_idle(app: &tauri::App) -> Value {
     })
     .await
     .expect("Dot should never wait for Work or a stale model response")
+}
+
+#[test]
+#[ignore = "uses the desktop runtime; run explicitly with a Linux display"]
+fn desktop_dot_selects_allowed_models_and_tiers_only_for_new_work() {
+    use crate::agent::dot::{
+        dot_send,
+        models::{dot_set_work_model, Mode},
+    };
+    tauri::async_runtime::block_on(async {
+        let bad = response(
+            r#"{"tool":"work","params":{"action":"start","goal":"未受理的草稿","model":"mock"}}"#,
+            Some("stop"),
+        );
+        let pick = response(
+            r#"{"tool":"work","params":{"action":"start","goal":"检查清单","activity":"task","model":"m2"}}"#,
+            Some("stop"),
+        );
+        let route = response(r#"{"route":"direct","reason":"测试"}"#, Some("stop"));
+        let done = response(
+            r#"{"tool":"finish","params":{"summary":"选择检查完成-369"}}"#,
+            Some("stop"),
+        );
+        let fixture = Fixture::new(vec![
+            response(r#"{"reply":"你好"}"#, Some("stop")),
+            bad.clone(),
+            bad.clone(),
+            pick.clone(),
+            route.clone(),
+            done.clone(),
+            bad,
+            pick.clone(),
+            route.clone(),
+            done.clone(),
+            pick,
+            route,
+            done,
+        ])
+        .await;
+        let db = &fixture.data.db;
+        let app = desktop(db);
+        db.writer().unwrap().execute(
+            "INSERT INTO models (id,platform_id,name,display_name,max_tokens,provider_capabilities,created_at)
+             VALUES ('choice-id','mock','chosen-backend','助手',8192,?1,'now')",
+            [r#"{"tiers":{"精细":{"reasoning_effort":"max"},"不共享":{"unlisted":"not-in-catalog"}}}"#]
+        ).unwrap();
+        let chat = |text| dot_message(text, json!({"kind":"chat"}));
+        send_dot(&app, &chat("你好")).await;
+        assert_eq!(dot_idle(&app).await["works"], json!([]));
+        dot_set_work_model(
+            app.state(),
+            "choice-id".into(),
+            vec!["auto".into(), "精细".into()],
+        )
+        .await
+        .unwrap();
+        send_dot(&app, &chat("这次测试越界")).await;
+        let rejected = dot_idle(&app).await;
+        assert_eq!(rejected["works"], json!([]));
+        assert!(
+            rejected["messages"].as_array().unwrap().last().unwrap()["content"]
+                .as_str()
+                .unwrap()
+                .contains("没有提交后台操作")
+        );
+        assert_eq!(fixture.requests.lock().unwrap().len(), 3);
+        let mut seen = Vec::<Value>::new();
+        for (source, name, id, effort, total) in [
+            ("dot", "chosen-backend", "choice-id", "精细", 6),
+            ("dot", "chosen-backend", "choice-id", "精细", 10),
+            ("manual", "fixture", "mock", "auto", 13),
+        ] {
+            let mut input = chat("请检查清单");
+            input["routing"]["role_models"] =
+                json!({"planner":"mock","executor":"mock","reviewer":"mock"});
+            let mode = if source == "manual" {
+                input["routing"]["pro_reasoning_effort"] = json!("auto");
+                Mode::Manual
+            } else {
+                Mode::Auto
+            };
+            dot_send(
+                app.handle().clone(),
+                serde_json::from_value(input).unwrap(),
+                None,
+                Some(mode),
+            )
+            .await
+            .unwrap();
+            let snap = dot_idle(&app).await;
+            let items = snap["works"].as_array().unwrap();
+            assert_eq!(items.len(), seen.len() + 1, "{snap}");
+            let work = items
+                .iter()
+                .find(|w| !seen.contains(&w["work_id"]))
+                .unwrap();
+            seen.push(work["work_id"].clone());
+            assert_eq!(
+                work["work_model"],
+                json!({"source":source,"name":name,"platform":"mock","effort":effort})
+            );
+            let session = work["session_id"].as_str().unwrap();
+            wait_for_exit(session).await;
+            assert!(wait_for_report(db, crate::agent::dot::SESSION)
+                .await
+                .contains("选择检查完成-369"));
+            let settings: String = db
+                .reader()
+                .unwrap()
+                .query_row(
+                    "SELECT settings_json FROM agent_works WHERE session_id=?1",
+                    [session],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            let settings: Value = serde_json::from_str(&settings).unwrap();
+            let routing = &settings["routing"];
+            assert_eq!(settings["handoff"]["work_model"], work["work_model"]);
+            for slot in ["pro", "flash"] {
+                assert_eq!(routing[slot], id);
+                assert_eq!(routing[format!("{slot}_reasoning_effort")], effort);
+            }
+            assert_eq!(routing["role_models"]["planner"], id);
+            assert_eq!(routing["role_models"]["executor"], id);
+            assert_eq!(routing["role_models"]["reviewer"], "mock");
+            assert_eq!(routing["vision"], "mock");
+            let calls = fixture.requests.lock().unwrap();
+            assert_eq!(calls.len(), total);
+            assert_eq!(calls[total - 3]["model"], "fixture");
+            for req in &calls[total - 2..total] {
+                assert_eq!(req["model"], name);
+                if source == "dot" {
+                    assert_eq!(req["reasoning_effort"], "max");
+                } else {
+                    assert!(req.get("reasoning_effort").is_none());
+                }
+            }
+        }
+        let calls = fixture.requests.lock().unwrap();
+        for n in [0, 10] {
+            assert!(!calls[n]["messages"]
+                .to_string()
+                .contains("available_models"));
+        }
+        let context: Value =
+            serde_json::from_str(calls[3]["messages"][1]["content"].as_str().unwrap()).unwrap();
+        let catalog = &context["available_models"];
+        assert_eq!(catalog.as_array().unwrap().len(), 1);
+        assert_eq!(catalog[0]["choices"], json!({"m1":"auto","m2":"精细"}));
+        for private in ["choice-id", "不共享", "not-in-catalog", "reasoning_effort"] {
+            assert!(!catalog.to_string().contains(private));
+        }
+        assert_eq!(calls[6]["messages"][1], calls[7]["messages"][1]);
+    });
 }
 
 #[test]

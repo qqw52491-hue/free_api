@@ -156,26 +156,58 @@ pub async fn get_all_models_with_platform(
     state: State<'_, DbState>,
 ) -> Result<Vec<serde_json::Value>, String> {
     let conn = state.0.lock().map_err(|e| e.to_string())?;
+    Ok(enabled_models(&conn, None)?
+        .into_iter()
+        .map(|m| {
+            json!({
+                "id":m.id, "name":m.name, "display_name":m.display_name,
+                "platform_id":m.platform_id, "platform_name":m.platform_name,
+                "enabled":true, "effort_tiers":m.tiers,
+            })
+        })
+        .collect())
+}
+
+/// Shared by the manual picker and Dot. Do not carry credentials, endpoints
+/// or raw request patches past this query.
+pub(crate) struct EnabledModel {
+    pub id: String,
+    pub name: String,
+    pub display_name: String,
+    pub platform_id: String,
+    pub platform_name: String,
+    pub context_window: i64,
+    pub tiers: Vec<String>,
+}
+
+pub(crate) fn enabled_models(
+    conn: &rusqlite::Connection,
+    ids: Option<&[&str]>,
+) -> Result<Vec<EnabledModel>, String> {
     let mut stmt = conn
         .prepare(
-            "SELECT m.id, m.name, m.display_name, m.platform_id, p.name as platform_name, m.enabled, m.provider_capabilities
+            "SELECT m.id, m.name, m.display_name, m.platform_id, p.name, m.context_window, m.provider_capabilities
          FROM models m JOIN platforms p ON p.id = m.platform_id
-         WHERE m.enabled = 1
-         ORDER BY p.name, m.name",
+         WHERE m.enabled = 1 AND (?1 IS NULL OR m.id IN (SELECT value FROM json_each(?1)))
+         ORDER BY p.name, m.name, m.id",
         )
         .map_err(|e| e.to_string())?;
     let list = stmt
-        .query_map([], |row| {
-            let profile = serde_json::from_str::<Value>(&row.get::<_, String>(6)?).unwrap_or_default();
-            Ok(json!({
-                "id": row.get::<_, String>(0)?,
-                "name": row.get::<_, String>(1)?,
-                "display_name": row.get::<_, String>(2)?,
-                "platform_id": row.get::<_, String>(3)?,
-                "platform_name": row.get::<_, String>(4)?,
-                "enabled": row.get::<_, i64>(5)? == 1,
-                "effort_tiers": crate::llm::profile_tiers(&profile),
-            }))
+        .query_map([ids.map(|keys| json!(keys).to_string())], |row| {
+            let profile =
+                serde_json::from_str::<Value>(&row.get::<_, String>(6)?).unwrap_or_default();
+            Ok(EnabledModel {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                display_name: row.get(2)?,
+                platform_id: row.get(3)?,
+                platform_name: row.get(4)?,
+                context_window: model_limit_or_default(row.get(5)?, DEFAULT_MODEL_CONTEXT_WINDOW),
+                tiers: crate::llm::profile_tiers(&profile)
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect(),
+            })
         })
         .map_err(|e| e.to_string())?
         .collect::<Result<Vec<_>, _>>()

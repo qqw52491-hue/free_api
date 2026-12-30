@@ -874,6 +874,7 @@ mod tests {
             auto_cross_family_reviewer: false,
             reviewer_backup_model: String::new(),
             mobile_run: None,
+            triage_effort_session: None,
         };
 
         let (resolved, metadata) = fixed_evaluation_model_routing(&db, requested, None).unwrap();

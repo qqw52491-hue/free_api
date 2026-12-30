@@ -266,6 +266,8 @@ pub fn run() {
             agent::dot::dot_snapshot,
             agent::dot::dot_send,
             agent::dot::dot_promote_work,
+            agent::dot::models::dot_work_models,
+            agent::dot::models::dot_set_work_model,
             agent::dot::files::dot_stage_attachment,
             agent::child_task::control_child_task,
             agent::replace_agent_goal,

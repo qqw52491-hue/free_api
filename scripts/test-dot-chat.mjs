@@ -27,6 +27,12 @@ const f = window.f = {
     drag:type=>emit('tauri://drag-'+type,{paths:['/local/核对表.csv','/local/gone.txt'],position:{x:120,y:90}}),
     messages:[],works:[],sent:[],answers:[],staged:[],reads:0,busy:false,hold:false,work,event,
     subtasks:true,promoted:[],
+    models:[
+        {id:'m',name:'deepseek-flash',display_name:'轻量模型',platform_name:'本地',effort_tiers:['auto','轻快','max'],selected:[]},
+        {id:'custom',name:'custom',display_name:'后台专用',platform_name:'测试平台',effort_tiers:['auto','精细'],selected:[]},
+        {id:'base',name:'base',display_name:'',platform_name:'测试平台',effort_tiers:['auto'],selected:[]},
+        ...Array.from({length:25},(_,i)=>({id:'extra'+i,name:'模型 '+(i+1),display_name:'',platform_name:'备用平台',effort_tiers:['auto'],selected:[]})),
+    ],
     message(role,content,id,links=[]) { f.messages.push({role,content,id,links,created_at:now}); },
     async reply(content,withWork=false) {
         if (withWork) f.works=[work];
@@ -75,6 +81,12 @@ mockIPC(async(cmd,args)=>{
             return {id:'staged-'+f.staged.length,digest:'signed',name:source.name||'报告.txt',size_bytes:42};
         }
         case 'get_agent_checkpoint':return null;
+        case 'dot_work_models': return structuredClone(f.models);
+        case 'dot_set_work_model': {
+            if (f.denyModel) throw new Error("档位已变化，请刷新后重选。");
+            f.models.find(m=>m.id===args.modelId).selected=[...args.tiers];
+            return;
+        }
         case 'get_agent_execution_snapshot':return {active:null};
         case 'control_child_task':return {tasks:[]};
         case 'list_agent_projects':return [{id:'one', name:'移动端', root_path:'/projects/mobile'}];
@@ -92,12 +104,13 @@ mockIPC(async(cmd,args)=>{
             const group=args.tray && f.works.filter(w=>!!w.dot_activity===args.tray.subtasks);
             const tray=group && {subtasks:args.tray.subtasks,ids:group.slice(0,args.tray.limit).map(w=>w.work_id),more:group.length>args.tray.limit};
             const works=f.works.filter(w=>!w.archived||args.linkedWorkIds?.includes(w.work_id)||tray?.ids.includes(w.work_id));
-            return JSON.parse(JSON.stringify({ messages,works,busy:f.busy,tray,subtasks_supported:f.subtasks,
+            return JSON.parse(JSON.stringify({ messages,works,busy:f.busy,tray,subtasks_supported:f.subtasks,work_models_supported:true,
                 next_before_id:end>60?messages[0].id:undefined }));
         }
         case 'dot_send': {
             const {input}=args;
-            f.sent.push({ ...input, delegate: args.delegate });
+            if ('workMode' in input || 'work_mode' in input) throw new Error('strict input envelope');
+            f.sent.push({ ...input, delegate: args.delegate, workMode:args.workMode });
             if (f.hold) await new Promise(resolve=>f.release=resolve);
             if (f.reject) throw new Error("暂时无法保存");
             f.message('user',input.text,'dot-user-'+input.id);
@@ -141,6 +154,39 @@ await withAgentBrowser({entry},async({call,evaluate,waitFor,screenshot})=>{
     await click('.dot-chat-tier .effort-step-btn[title="轻快"]');
     await settle();
     await screenshot('dot-tier.png');
+    const settings='.work-model-settings';
+    const modelRow=id=>'.models-row[data-model="'+id+'"]';
+    const check=id=>modelRow(id)+' input';
+    assert.ok(await evaluate(el(settings)+'.innerText.includes("跟随 Agent")'));
+    await click(settings);
+    await click(check('m'));
+    await waitFor(el(check('m'))+'?.checked===true');
+    assert.deepEqual(await evaluate('f.models[0].selected'),['auto','轻快','max']);
+    await click(modelRow('m')+' .models-tiers button:first-child');
+    await click(modelRow('m')+' .models-tiers button:nth-child(2)');
+    assert.deepEqual(await evaluate('f.models[0].selected'),['max']);
+    await click(modelRow('custom')+' .models-tiers button:last-child');
+    await waitFor(el(check('custom'))+'?.checked===true');
+    assert.deepEqual(await evaluate('f.models[1].selected'),['精细']);
+    await waitFor('!'+el('.dot-popup.settings:not(.model-settings)'));
+    await frame();
+    await settle();
+    await screenshot('dot-models.png');
+    await fill('DEEPSEEK','.models-search');
+    assert.equal(await evaluate('document.querySelectorAll(".models-row").length'),1);
+    await fill('测试平台','.models-search');
+    assert.equal(await evaluate('document.querySelectorAll(".models-row").length'),2);
+    await evaluate('f.denyModel=true');
+    await click(check('base'));
+    await waitFor(el('.models-error')+'?.innerText.includes("档位已变化")');
+    assert.equal(await evaluate(el(check('base'))+'.checked'),false);
+    await evaluate('f.denyModel=false');
+    await click('.models-error button');
+    await click(check('base'));
+    await waitFor(el(check('base'))+'?.checked===true');
+    await click(check('base'));
+    await click('.models-head button:first-child');
+    await waitFor(el(settings)+'?.innerText.includes("Dot 自选 · 2 个")');
     await click('.dot-id');
     await fill('帮我检查移动端的消息重试。');
     assert.equal(await enter({isComposing:true}),true);
@@ -150,6 +196,7 @@ await withAgentBrowser({entry},async({call,evaluate,waitFor,screenshot})=>{
     await waitFor('!!'+el('.dot-typing'));
     assert.equal(await evaluate(bubbleMotion),true,'outgoing bubble springs once');
     assert.equal(await evaluate('f.sent[0].action.kind'),'chat');
+    assert.equal(await evaluate('f.sent[0].workMode'),'auto');
     assert.equal(await evaluate('f.sent[0].effort'),'轻快');
     assert.equal(await evaluate('f.sent[0].delegate'),true);
     assert.equal(await evaluate('f.sent[0].routing.flash_reasoning_effort'),'auto','Dot tier does not change Work routing');
@@ -198,10 +245,12 @@ await withAgentBrowser({entry},async({call,evaluate,waitFor,screenshot})=>{
     await click(delegate);
     await click('.dot-id');
     await click('.dot-plus');
+    await waitFor(el('.dot-once .placeholder-text')+'?.innerText==="Dot 自选"');
     await click('.dot-projects > button:last-child');
     await send('在这个项目里排查');
     await waitFor('f.sent.length===5');
     assert.deepEqual(await evaluate('f.sent[4].action'),{kind:'work',project_id:'one'});
+    assert.equal(await evaluate('f.sent[4].workMode'),'agent');
     assert.equal(await evaluate('f.sent.slice(0,4).every(m=>m.delegate===true) && f.sent[4].delegate===false'),true);
     assert.equal(await evaluate('localStorage.getItem("free-api.dot.delegate")'),'false');
     await call('Emulation.setEmulatedMedia',{features:[{name:'prefers-reduced-motion',value:'reduce'}]});
@@ -415,6 +464,7 @@ await withAgentBrowser({entry},async({call,evaluate,waitFor,screenshot})=>{
     await click('[data-dot-id="options"] .dot-quote');
     await click('.dot-bundle .continue-work');
     await click('.dot-plus');
+    await waitFor(el('.dot-once .placeholder-text')+'?.innerText==="跟随 Agent"');
     await click('.dot-once .model-select-trigger');
     await click('.group-models-container .model-option-row:last-child');
     await click('.dot-once .effort-step-btn[title="精细"]');
@@ -441,6 +491,7 @@ await withAgentBrowser({entry},async({call,evaluate,waitFor,screenshot})=>{
     await enter({});
     await waitFor('f.sent.length===11');
     const sent=await evaluate('f.sent[10]');
+    assert.equal(sent.workMode,'manual');
     assert.equal(sent.action.kind,'work');
     assert.equal(sent.options.quote,'options');
     assert.deepEqual(sent.options.based_on,{work_id:'w',run_id:'r2'});
@@ -491,6 +542,7 @@ await withAgentBrowser({entry},async({call,evaluate,waitFor,screenshot})=>{
     await enter({});
     await waitFor('f.sent.length===13');
     assert.equal(await evaluate('f.sent[12].action.kind'),'chat');
+    assert.deepEqual(await evaluate('f.sent.slice(11,13).map(x=>x.workMode)'),['agent','agent']);
     assert.deepEqual(await evaluate('f.sent[12].options.compare'),[{work_id:'w',run_id:'r2'},{work_id:'other',run_id:'ro'}]);
     await send('继续聊天');
     await waitFor('f.sent.length===14');
@@ -582,7 +634,8 @@ await withAgentBrowser({entry},async({call,evaluate,waitFor,screenshot})=>{
     await evaluate(`(()=>{
         f.messages=[];
         const link={work_id:'weather',run_id:'weather-run'};
-        f.weather={...link,session_id:'weather-s',title:'Work · 太原今日天气',dot_activity:'search',status:'queued'};
+        f.weather={...link,session_id:'weather-s',title:'Work · 太原今日天气',dot_activity:'search',status:'queued',
+            work_model:{name:'deepseek-flash',platform:'本地',effort:'max',source:'dot'}};
         f.works=[f.weather,{...f.work,questions:[],status:'succeeded'}];
         f.message('user','帮我查查太原今天的天气','weather-user');
         f.message('assistant','','dot-reply-weather',[link]);
@@ -599,6 +652,8 @@ await withAgentBrowser({entry},async({call,evaluate,waitFor,screenshot})=>{
     await screenshot('dot-search-running.png');
     await click('.dot-tray');
     await waitFor('!!'+el('.work-drawer [data-work="weather"] .work-add'));
+    assert.equal(await evaluate(el('.work-drawer [data-work="weather"] .work-model')+'.innerText'),'Dot 选择 · deepseek-flash · max');
+    assert.ok(await evaluate(el(line)+'.title.includes("max · 本地")'));
     assert.equal(await evaluate('!!'+el('.work-drawer [data-work="w"]')),false);
     await settle();
     await screenshot('dot-subtasks.png');
@@ -698,5 +753,30 @@ await withAgentBrowser({entry},async({call,evaluate,waitFor,screenshot})=>{
     await waitFor('f.sent.length===19');
     assert.deepEqual(await evaluate('f.sent[18].options.compare'),[
         {work_id:'old-32',run_id:'r-32'},{work_id:'weather',run_id:'weather-run'}]);
+    await evaluate('f.reply("对比完成")');
+    await resize(385,730);
+    await click('.dot-id');
+    await click(settings);
+    await click('.models-controls div button:last-child');
+    await waitFor('document.querySelectorAll(".models-row").length===2');
+    await click('.models-controls .pause');
+    await waitFor(el('.models-intro')+'?.innerText.includes("已暂停")');
+    await settle();
+    assert.ok(await evaluate(el('.model-settings')+'.scrollWidth <= '+el('.model-settings')+'.clientWidth'));
+    await screenshot('dot-models-mobile.png');
+    await click('.models-head button:last-child');
+    await fill('暂停时用 Agent 的配置');
+    await enter({});
+    await waitFor('f.sent.length===20');
+    assert.equal(await evaluate('f.sent[19].workMode'),'agent');
+    await click('.dot-id');
+    await click(settings);
+    await waitFor(el(check('m'))+'?.checked');
+    await click('.models-controls .pause');
+    await click(check('m'));
+    await click(check('custom'));
+    await click('.models-head button:first-child');
+    await waitFor(el(settings)+'?.innerText.includes("跟随 Agent")');
+    assert.ok(await evaluate('f.models.every(m=>!m.selected.length)'));
 });
-console.log('PASS: Dot navigation, motion, work handoff, model overrides, attachments, retries, progress, comparison, delegated decisions, subtask status and promotion');
+console.log('PASS: Dot navigation, motion, work handoff, model selection and overrides, attachments, retries, progress, comparison, delegated decisions, subtask status and promotion');

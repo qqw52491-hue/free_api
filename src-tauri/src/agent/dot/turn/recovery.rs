@@ -12,7 +12,7 @@ pub(super) struct Target {
 }
 
 impl Target {
-    fn of(request: &work::Request, based_on: Option<&Attempt>) -> Option<Self> {
+    pub(super) fn of(request: &work::Request, based_on: Option<&Attempt>) -> Option<Self> {
         let work::Request::Start {
             goal,
             workspace,
@@ -75,6 +75,8 @@ impl Target {
             _answer: Option<String>,
             #[serde(rename = "activity")]
             _activity: Option<super::super::handoff::Activity>,
+            #[serde(rename = "model")]
+            _model: Option<String>,
         }
         let proposal = serde_json::from_str::<Frame>(fields).ok()?;
         Self::of(&proposal.request, None)
@@ -87,9 +89,14 @@ pub(super) async fn once(
     config: &ModelConfig,
     effort: &str,
     messages: &mut Vec<Value>,
+    menu: &super::super::models::Menu,
 ) -> Result<Decision, String> {
     let first_empty = matches!(problem, Problem::Empty);
     let (target, reason) = match problem {
+        Problem::ModelChoice(target) => (
+            Some(target),
+            "上一次新建未选到允许的模型和档位，未执行。",
+        ),
         Problem::StartNote(target) => (
             Some(target),
             "上一条新建任务附带了不支持的 params_note，未执行。不要添加备注字段，任务要求写进 goal。",
@@ -111,7 +118,7 @@ pub(super) async fn once(
             (None, "上一条回复为空。")
         }
     };
-    let correction = if target.is_some() {
+    let mut correction = if target.is_some() {
         format!(
             r#"{reason}仅根据用户的 current 和已有查询结果，重新判断是否要新建后台任务。若确实要做，在正文写一个完整 JSON 对象 {{"tool":"work","params":{{"action":"start","goal":"完整任务","title":"简短标题"}}}}。按原规则选择 activity，制作交付物用 work。项目任务还需要 workspace 为 project 和准确的 project_id。否则只写 {{"reply":"给用户的正文"}}。不允许其他操作，不要输出任何工具标签。"#
         )
@@ -120,6 +127,9 @@ pub(super) async fn once(
             r#"{reason}请根据 current 和已有资料，只补一条 {{"reply":"给用户的正文"}}。这次不能调用工具，没有提交后台操作，不能声称已派发或承诺稍后执行。"#
         )
     };
+    if target.is_some() && menu.enabled() {
+        correction.push_str("新建时还要带 params.model，填 available_models 中一个 choices 的键。");
+    }
     messages.push(json!({"role":"user","content":correction}));
     let retry = generate(config, messages, effort).await?;
     match decode(&retry.full_response, retry.finish_reason.as_deref())? {
@@ -130,10 +140,11 @@ pub(super) async fn once(
         Output::Retry(Problem::StartNote(_)) => Err("补正后的新建请求含有不支持的 params_note，本轮没有提交后台操作。可以点「＋」选择项目或独立临时目录直接发送。".into()),
         Output::Retry(_) => Err("聊天模型没有按要求返回正文，本轮没有提交后台操作。".into()),
         Output::Tool(mut call) if target.is_some() && call.tool == "work" => {
-            let (request, answer) = parse_work(&mut call.params)?;
+            let (request, mut answer) = parse_work(&mut call.params)?;
             if Target::of(&request, answer.based_on.as_ref()) != target {
                 return Err("补正后的操作或目标项目不一致，或接续来源、请求编号有变化。本轮没有提交后台操作。".into());
             }
+            answer.selection = menu.resolve(&answer.model)?;
             Ok(Decision::Work(request, answer))
         }
         Output::Tool(_) => Err("补充正文时模型返回了工具请求，本轮没有提交后台操作。".into()),

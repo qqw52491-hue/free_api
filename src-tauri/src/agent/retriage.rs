@@ -205,7 +205,7 @@ pub(crate) async fn run_retriage<R: tauri::Runtime>(
     let call = llm::stream_with_retry(
         &model_config,
         &messages,
-        "auto",
+        model_routing.triage_effort(session_id),
         &mut interrupt_rx,
         1,
         &mut ignore_stream,

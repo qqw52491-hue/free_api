@@ -1,6 +1,6 @@
 //! Stable source identities for Work and its question delegate. Only a Work
 //! started by Dot can carry this read-only context. No paths or approvals.
-use super::{files::Upload, store, work, Action, Input, SESSION};
+use super::{files::Upload, models, store, work, Action, Input, SESSION};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -63,6 +63,9 @@ pub(super) enum Activity {
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(super) struct Start {
+    pub model: Value,
+    #[serde(skip)]
+    pub selection: models::Pending,
     pub answer: Option<String>,
     pub activity: Option<Activity>,
     pub context_ids: Vec<String>,
@@ -74,6 +77,10 @@ pub(crate) struct Brief {
     // Admission persists this on agent_works, independently of settings and retries.
     #[serde(skip)]
     activity: Option<Activity>,
+    #[serde(skip)]
+    selection: models::Pending,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) work_model: Option<models::Receipt>,
     source_message: String,
     references: Vec<String>,
     previous_exchange: bool,
@@ -82,6 +89,15 @@ pub(crate) struct Brief {
 }
 
 impl Brief {
+    pub(crate) fn bind_model(
+        &mut self,
+        conn: &Connection,
+        routing: &mut crate::agent::router::ModelRoutingConfig,
+    ) -> Result<(), String> {
+        self.work_model = self.selection.bind(conn, routing)?;
+        Ok(())
+    }
+
     pub(crate) fn dot_activity(&self) -> Option<&'static str> {
         match self.activity.unwrap_or(Activity::Task) {
             Activity::Search => Some("search"),
@@ -101,6 +117,12 @@ impl Brief {
             }
         }
         Self {
+            selection: if input.work_mode == models::Mode::Manual {
+                models::Pending::Manual
+            } else {
+                start.selection
+            },
+            work_model: None,
             activity: match input.action {
                 Action::Chat => start.activity,
                 Action::Subtask => Some(Activity::Task),

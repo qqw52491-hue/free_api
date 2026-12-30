@@ -1,6 +1,7 @@
 use super::*;
 use crate::agent::review_team::tests::TestDb;
 mod context;
+mod work_models;
 
 fn chat(text: &str) -> Input {
     serde_json::from_value(json!({

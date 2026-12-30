@@ -327,7 +327,9 @@ pub(super) fn admit(
                 .validate_for_new_task(Some(settings.plan_mode.as_str()))?;
             let prior_project = match settings.handoff.as_mut() {
                 Some(brief) if src.session == crate::agent::dot::SESSION => {
-                    brief.bind(&tx, src.run, req)?
+                    let project = brief.bind(&tx, src.run, req)?;
+                    brief.bind_model(&tx, &mut settings.routing)?;
+                    project
                 }
                 Some(_) => return Err("只有 Dot 可以附带 Dot 交接资料。".into()),
                 None => None,

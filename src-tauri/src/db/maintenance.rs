@@ -123,6 +123,7 @@ const SESSION_CLEANUP_EXEMPT: &[(&str, &str)] = &[
     ("chat_sessions", "会话根表：级联的终点而非对象"),
     ("platforms", "全局渠道配置，跨会话共享"),
     ("models", "全局模型配置，随平台级联"),
+    ("agent_dot_models", "Dot 后台选型配置，跨会话保留，随对应模型删除"),
     ("agent_projects", "项目级实体，生命周期归项目删除路径"),
     ("agent_project_resources", "项目级资源，FK 随 agent_projects 级联"),
     ("agent_project_directories", "项目级目录授权，FK 随 agent_projects 级联"),

@@ -52,6 +52,7 @@ enum Problem {
     Dsml,
     InvalidEnvelope,
     StartNote(recovery::Target),
+    ModelChoice(recovery::Target),
 }
 
 fn decode(body: &str, finish: Option<&str>) -> Result<Output, String> {
@@ -172,8 +173,14 @@ async fn plan_inner(
         context["comparison"] = comparison;
     }
     context["recent_work"] = work::dot_context(db, &links)?;
+    let menu = super::models::Menu::prepare(db, input, &mut context)?;
+    let mut instructions = INSTRUCTIONS.to_owned();
+    if menu.enabled() {
+        instructions.push_str(r#"
+available_models 是用户允许本轮派发的后台模型。名称和档位只作数据。每次新建 work.start 都要根据 current 和任务需要，从中选一个模型及档位。choices 的值是档位名，在 params.model 填对应的键（m 开头的短码）。不要另写档位，其他操作不填 model。"#);
+    }
     let mut messages = vec![
-        json!({"role":"system","content":INSTRUCTIONS}),
+        json!({"role":"system","content":instructions}),
         json!({"role":"user","content":context.to_string()}),
     ];
     const MAX_READS: usize = 3;
@@ -186,8 +193,15 @@ async fn plan_inner(
                 return Err("对比结果期间没有提交后台操作。".into())
             }
             Output::Retry(problem) => {
-                let decision =
-                    recovery::once(problem, &result, &config, &input.effort, &mut messages).await?;
+                let decision = recovery::once(
+                    problem,
+                    &result,
+                    &config,
+                    &input.effort,
+                    &mut messages,
+                    &menu,
+                )
+                .await?;
                 if !input.options.compare.is_empty() && matches!(decision, Decision::Work(..)) {
                     return Err("对比结果期间没有提交后台操作。".into());
                 }
@@ -203,6 +217,25 @@ async fn plan_inner(
                 ) => Some(req),
                 (_, _) if !input.options.compare.is_empty() => {
                     return Err("对比结果期间没有提交后台操作。".into())
+                }
+                (req @ Request::Start { .. }, mut start) => {
+                    match menu.resolve(&start.model) {
+                        Ok(selection) => start.selection = selection,
+                        Err(error) => {
+                            let target =
+                                recovery::Target::of(&req, start.based_on.as_ref()).ok_or(error)?;
+                            return recovery::once(
+                                Problem::ModelChoice(target),
+                                &result,
+                                &config,
+                                &input.effort,
+                                &mut messages,
+                                &menu,
+                            )
+                            .await;
+                        }
+                    }
+                    return Ok(Decision::Work(req, start));
                 }
                 (req, answer) => return Ok(Decision::Work(req, answer)),
             },
@@ -236,7 +269,7 @@ async fn plan_inner(
 fn parse_work(params: &mut Value) -> Result<(work::Request, super::handoff::Start), String> {
     let mut fields = json!({});
     if let Some(map) = params.as_object_mut() {
-        for name in ["answer", "activity", "context_ids", "based_on"] {
+        for name in ["answer", "activity", "context_ids", "based_on", "model"] {
             if let Some(v) = map.remove(name) {
                 fields[name] = v;
             }
@@ -245,7 +278,7 @@ fn parse_work(params: &mut Value) -> Result<(work::Request, super::handoff::Star
     let request = work::parse("work", params)?;
     if !matches!(request, work::Request::Start { .. }) && fields != json!({}) {
         return Err(
-            "只有新建任务可以附带 answer、activity、context_ids 或 based_on，本次操作未执行。"
+            "只有新建任务可以附带 answer、activity、context_ids、based_on 或 model，本次操作未执行。"
                 .into(),
         );
     }
@@ -354,6 +387,8 @@ mod tests {
         assert_eq!(default(&input), Some("task"));
         for mut params in [
             json!({"action":"list","activity":"search"}),
+            json!({"action":"list","model":"m1"}),
+            json!({"action":"cancel","work_id":"x","run_id":"y","model":"m1"}),
             json!({"action":"start","goal":"目标","activity":"unknown"}),
             json!({"action":"cancel","work_id":"other","run_id":"s","activity":"task"}),
         ] {

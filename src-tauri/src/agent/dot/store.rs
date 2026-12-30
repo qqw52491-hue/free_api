@@ -427,7 +427,7 @@ pub(super) fn snapshot(
     let works = work::dot_works(&tx, &refs)?;
     Ok(
         json!({"messages":rows,"works":works,"next_before_id":next,"busy":busy,
-        "subtasks_supported":true,"tray":tray}),
+        "subtasks_supported":true,"work_models_supported":true,"tray":tray}),
     )
 }
 

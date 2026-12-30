@@ -3,6 +3,7 @@
 pub(crate) mod delegate;
 pub(crate) mod files;
 pub(crate) mod handoff;
+pub(crate) mod models;
 mod recall;
 mod reply;
 mod store;
@@ -44,6 +45,8 @@ pub(crate) struct Input {
     effort: String,
     #[serde(skip, default = "default_delegate")]
     delegate: bool,
+    #[serde(skip)]
+    work_mode: models::Mode,
     routing: ModelRoutingConfig,
     plan_mode: PlanExecutionMode,
     retries: u32,
@@ -81,6 +84,7 @@ impl Input {
             && self.model == first.model
             && self.effort == first.effort
             && self.delegate == first.delegate
+            && self.work_mode == first.work_mode
             && self.plan_mode == first.plan_mode
             && self.retries == first.retries
             && json!(self.routing) == json!(first.routing)
@@ -126,8 +130,11 @@ pub(crate) async fn dot_send(
     app: AppHandle,
     mut input: Input,
     delegate: Option<bool>,
+    work_mode: Option<models::Mode>,
 ) -> Result<Value, String> {
     input.delegate = delegate.unwrap_or_else(default_delegate);
+    // A legacy UI passes an already resolved routing snapshot.
+    input.work_mode = work_mode.unwrap_or_default();
     input.id = Uuid::parse_str(&input.id)
         .map_err(|_| "消息编号无效，未发送。")?
         .to_string();

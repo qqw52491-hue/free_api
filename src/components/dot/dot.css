@@ -233,6 +233,7 @@ html[data-theme="light"] .dot-chat {
 .status-light.waiting_human { background: #eeb451; }
 .status-light.failed { background: #eb716a; }
 .dot-work small { white-space: nowrap; font-size: 12px; color: var(--dot-hint); }
+.dot-work .work-model { display: block; overflow: hidden; text-overflow: ellipsis; font-size: 11px; }
 .dot-work .work-open svg { width: 13px; height: 13px; color: var(--dot-hint); margin-left: -6px; }
 .dot-work .work-add, .dot-popup .dot-popup-head button, .dot-alert button, .dot-failure button {
     padding: 5px 9px;
@@ -300,6 +301,16 @@ html[data-theme="light"] .dot-chat {
 .dot-popup-head strong { font-size: 14px; font-weight: 550; }
 .dot-popup p { padding: 10px 5px; color: var(--dot-hint); font-size: 13px; }
 .settings { top: 94px; left: 50%; translate: -50% 0; }
+.settings .work-model-settings {
+    display: flex; align-items: center; justify-content: space-between;
+    width: 100%; padding: 10px 5px; margin-top: 6px; border-radius: 9px;
+}
+.work-model-settings span { display: flex; align-items: center; gap: 4px; color: var(--dot-hint); font-size: 13px; }
+.work-model-settings svg { width: 14px; height: 14px; }
+.settings.model-settings {
+    width: min(410px, 100% - 24px); max-height: min(550px, 100% - 112px);
+    display: flex; flex-direction: column; overflow: hidden;
+}
 .dot-setting { padding-block: 10px 4px; border-top: 1px solid var(--dot-hover); }
 .dot-setting input { accent-color: var(--dot-blue); width: 16px; height: 16px; cursor: pointer; }
 .work-drawer { top: 58px; right: var(--dot-pad); transform-origin: 90% 0; width: min(380px, 100% - 24px); }

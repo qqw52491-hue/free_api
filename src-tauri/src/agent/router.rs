@@ -57,6 +57,10 @@ pub struct ModelRoutingConfig {
     /// Trusted settings attached by the dedicated phone admission path.
     #[serde(skip)]
     pub(crate) mobile_run: Option<Box<MobileRunSettings>>,
+    /// A model pinned for a Work also pins its entry and repeat triage.
+    /// Child runs and separate sessions must not inherit this override.
+    #[serde(skip)]
+    pub(crate) triage_effort_session: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -85,6 +89,7 @@ impl Default for ModelRoutingConfig {
             auto_cross_family_reviewer: false,
             reviewer_backup_model: String::new(),
             mobile_run: None,
+            triage_effort_session: None,
         }
     }
 }
@@ -238,6 +243,14 @@ impl ModelRoutingConfig {
             }
         }
         Ok(())
+    }
+
+    pub(crate) fn triage_effort(&self, session_id: &str) -> &str {
+        if self.triage_effort_session.as_deref() == Some(session_id) {
+            self.reasoning_effort_for(&RoutingTier::Pro)
+        } else {
+            "auto"
+        }
     }
 
     pub fn reasoning_effort_for(&self, tier: &RoutingTier) -> &str {
