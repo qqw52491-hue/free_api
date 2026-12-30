@@ -1075,3 +1075,166 @@ fn desktop_dot_child_replies_share_one_live_question_with_the_work_panel() {
         assert!(wait_for_report(db, SESSION).await.contains("完成-459"));
     });
 }
+
+#[test]
+#[ignore = "uses the desktop runtime; run explicitly with a Linux display"]
+fn desktop_dot_protocol_recovery_and_work_receipts_stay_separate() {
+    tauri::async_runtime::block_on(async {
+        let tags = r#"<｜DSML｜ calls>
+<｜DSML｜ invoke name="work">
+<｜DSML｜ parameter name="params" string="false">{"action":"list"}</｜DSML｜ parameter>
+</｜DSML｜ invoke>
+</｜DSML｜ calls>"#;
+        let fixture = Fixture::new(vec![
+            response(tags, Some("stop")),
+            response("{\"reply\":\"你好呀！\n\n今天想聊什么？\"}", Some("stop")),
+            response(tags, Some("stop")),
+            response(r#"{"tool":"work","params":{"action":"start","goal":"补正不可派发"}}"#,Some("stop")),
+            response(tags, Some("stop")),
+            response(tags, Some("stop")),
+            response(r#"{"reply":"我直接派个后台任务去翻历史，有结果我把数据发你。"}"#, Some("stop")),
+            response(r#"{"tool":"work","params":{"action":"start","goal":"错误项目","workspace":"project","project_id":"missing","answer":"不应发布的回答"}}"#,Some("stop")),
+            response(r#"{"tool":"work","params":{"action":"start","goal":"核对三个间隔","title":"查间隔","answer":"光看一句话还不确定。"}} "#,Some("stop")),
+            response(r#"{"route":"direct","reason":"测试"}"#,Some("stop")),
+            response(r#"{"tool":"finish","params":{"summary":"平均为三天"}}"#,Some("stop")),
+        ]).await;
+        let db = &fixture.data.db;
+        let app = desktop(db);
+        for (prompt, expected, count) in [
+            ("你好", "你好呀！\n\n今天想聊什么？", 2),
+            ("再聊聊", "没有提交后台操作", 4),
+            ("邪门了", "没有提交后台操作", 6),
+            ("估计呢", "派个后台", 7),
+            ("查项目", "未受理", 8),
+        ] {
+            send_dot(&app, &dot_message(prompt, json!({"kind":"chat"}))).await;
+            let snap = dot_idle(&app).await;
+            let last = snap["messages"].as_array().unwrap().last().unwrap();
+            let text = last["content"].as_str().unwrap();
+            assert!(
+                text.contains(expected)
+                    && !text.contains("DSML")
+                    && !text.contains("不应发布的回答"),
+                "{last}"
+            );
+            assert_eq!(last["links"], json!([]));
+            assert_eq!(last["chat_only"], count == 2 || count == 7);
+            assert_eq!(snap["works"], json!([]));
+            assert_eq!(fixture.requests.lock().unwrap().len(), count);
+        }
+        let input = dot_message("先说说你的判断，然后再核实。", json!({"kind":"chat"}));
+        send_dot(&app, &input).await;
+        let snap = dot_idle(&app).await;
+        assert_eq!(snap["works"].as_array().unwrap().len(), 1);
+        let work = &snap["works"][0];
+        let rows = snap["messages"].as_array().unwrap();
+        let ack = rows
+            .iter()
+            .find(|m| m["content"] == "光看一句话还不确定。")
+            .unwrap();
+        assert_eq!(ack["chat_only"], false);
+        assert_eq!(
+            ack["links"],
+            json!([{"work_id":work["work_id"],"run_id":work["run_id"]}])
+        );
+        assert_eq!(send_dot(&app, &input).await["replayed"], true);
+        wait_for_exit(work["session_id"].as_str().unwrap()).await;
+        assert!(wait_for_report(db, crate::agent::dot::SESSION)
+            .await
+            .contains("平均为三天"));
+        assert_eq!(dot_idle(&app).await["works"].as_array().unwrap().len(), 1);
+        let requests = fixture.requests.lock().unwrap();
+        assert_eq!(requests.len(), 11);
+        for i in [1, 3, 5] {
+            let msgs = &requests[i]["messages"];
+            assert!(!msgs.to_string().contains("｜DSML｜"));
+            assert!(msgs.as_array().unwrap().last().unwrap()["content"]
+                .as_str()
+                .unwrap()
+                .contains("未执行"));
+        }
+        let history: Value =
+            serde_json::from_str(requests[7]["messages"][1]["content"].as_str().unwrap()).unwrap();
+        let claim = history["recent"].as_array().unwrap().last().unwrap();
+        assert_eq!(claim["chat_only"], true);
+        assert_eq!(claim["works"], json!([]));
+        assert!(!history.to_string().contains("｜DSML｜"));
+    });
+}
+
+#[test]
+#[ignore = "uses the desktop runtime; run explicitly with a Linux display"]
+fn desktop_dot_after_lookup_replans_a_start_only_for_the_same_destination() {
+    tauri::async_runtime::block_on(async {
+        let fixture = Fixture::with_responder(move |index,body|{
+            let messages=body["messages"].as_array().unwrap();
+            let project = || {
+                let lookup:Value=serde_json::from_str(messages[3]["content"].as_str().unwrap()).unwrap();
+                lookup["result"]["projects"][0]["project_id"].as_str().unwrap().to_string()
+            };
+            let reply=match index {
+                0 | 3 => json!({"tool":"work","params":{"action":"projects","query":"测试项目"}}),
+                1 | 4 => return response(&format!(r#"<｜DSML｜ calls>
+<｜DSML｜ invoke name="work">
+<｜DSML｜ parameter name="params" string="false">{{"action":"start","goal":"绝不直接执行这份参数-120","workspace":"project","project_id":"{}"}}</｜DSML｜ parameter>
+</｜DSML｜ invoke>
+</｜DSML｜ calls>"#,project()),Some("stop")),
+                2=>json!({"tool":"work","params":{"action":"start","goal":"错误切换到临时工作区"}}),
+                5=>json!({"tool":"work","params":{"action":"start","goal":"使用重新生成的指令-128","workspace":"project","project_id":project(),"answer":"已经登记。"}}),
+                6=>json!({"route":"direct","reason":"测试"}),
+                _=>json!({"tool":"finish","params":{"summary":"后台答复-751"}})
+            };
+            response(&reply.to_string(), Some("stop"))
+        }).await;
+        let db = &fixture.data.db;
+        let app = desktop(db);
+        let project = projects::create_project_row(
+            &db.writer().unwrap(),
+            "测试项目",
+            fixture.data.root.to_str().unwrap(),
+        )
+        .unwrap();
+        send_dot(
+            &app,
+            &dot_message("在测试项目中处理", json!({"kind":"chat"})),
+        )
+        .await;
+        let snap = dot_idle(&app).await;
+        assert_eq!(snap["works"], json!([]));
+        assert!(
+            snap["messages"][1]["content"]
+                .as_str()
+                .unwrap()
+                .contains("目标项目不一致"),
+            "{snap}"
+        );
+        send_dot(
+            &app,
+            &dot_message("按原项目重新处理", json!({"kind":"chat"})),
+        )
+        .await;
+        let snap = dot_idle(&app).await;
+        assert_eq!(snap["works"].as_array().unwrap().len(), 1, "{snap}");
+        assert_eq!(snap["works"][0]["project_id"], project.id);
+        assert_eq!(snap["messages"][3]["content"], "已经登记。");
+        wait_for_exit(snap["works"][0]["session_id"].as_str().unwrap()).await;
+        assert!(wait_for_report(db, crate::agent::dot::SESSION)
+            .await
+            .contains("后台答复-751"));
+        let requests = fixture.requests.lock().unwrap();
+        assert_eq!(requests.len(), 8);
+        assert!(requests
+            .iter()
+            .all(|q| !q.to_string().contains("绝不直接执行这份参数-120")));
+        assert!(requests[7]["messages"]
+            .to_string()
+            .contains("使用重新生成的指令-128"));
+        for retry in [2, 5] {
+            let a = requests[retry - 1]["messages"].as_array().unwrap();
+            let b = requests[retry]["messages"].as_array().unwrap();
+            assert_eq!(&b[..a.len()], a);
+            assert_eq!(b.len(), a.len() + 1);
+            assert!(!b.last().unwrap().to_string().contains("｜DSML｜"));
+        }
+    });
+}

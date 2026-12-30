@@ -227,3 +227,60 @@ fn legacy_work_excerpt_only_expands_the_linked_attempt_without_rewriting_history
     let restored = store::snapshot(db, None, false, vec![]).unwrap();
     assert_eq!(restored["messages"][1]["content"], original);
 }
+
+#[test]
+fn only_legacy_dot_text_is_repaired_and_old_claims_never_create_links() {
+    let fixture = TestDb::new();
+    let db = &fixture.db;
+    let broken = "{\"reply\":\"第一行\n\n我这就派个后台任务。\"}";
+    let dsml = r#"<｜DSML｜ calls><｜DSML｜ invoke name="work">{"action":"start","goal":"不派发"}</｜DSML｜ invoke></｜DSML｜ calls>"#;
+    for (run, reply, model) in [
+        ("old", broken, Some("m")),
+        ("new", broken, Some("m")),
+        ("tags", dsml, Some("m")),
+        ("ack", dsml, None),
+    ] {
+        let input = chat("原话");
+        store::accept(db, &input).unwrap();
+        store::begin(db, run, &input).unwrap();
+        store::finish(db, run, reply, &[], model, false).unwrap();
+    }
+    db.writer().unwrap().execute(
+        "UPDATE chat_messages SET id='dot-text-'||run_id WHERE role='assistant' AND run_id IN ('old','tags')", [],
+    ).unwrap();
+    let data = store::snapshot(db, None, false, vec![]).unwrap();
+    let rows = &data["messages"];
+    assert_eq!(rows[1]["content"], "第一行\n\n我这就派个后台任务。");
+    assert_eq!(rows[1]["chat_only"], true);
+    assert_eq!(rows[1]["links"], json!([]));
+    assert_eq!(rows[3]["content"], broken);
+    assert!(rows[5]["content"].as_str().unwrap().contains("没有执行"));
+    assert!(!rows[5]["content"].as_str().unwrap().contains("DSML"));
+    assert_eq!(rows[7]["content"], dsml);
+    assert_eq!(rows[7]["chat_only"], false);
+    assert_eq!(data["works"], json!([]));
+    let original: String = db
+        .reader()
+        .unwrap()
+        .query_row(
+            "SELECT content FROM chat_messages WHERE id='dot-text-old'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(original, broken);
+    assert_eq!(
+        store::stored_text(
+            "dot-text-example",
+            "assistant",
+            true,
+            r#"{"reply":"原样展示"}"#.into()
+        )
+        .unwrap(),
+        r#"{"reply":"原样展示"}"#
+    );
+    assert_eq!(
+        store::stored_text("dot-user-original", "user", false, broken.into()).unwrap(),
+        broken
+    );
+}

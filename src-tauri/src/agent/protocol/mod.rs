@@ -2,6 +2,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeSet;
 
+pub(crate) mod dsml;
+
 /// 协议与多 Agent 基线保留字黑名单：禁止扩展字段与基线强类型字段碰撞。
 /// 该集合由单元测试 `test_baseline_reserved_fields_completeness` 守卫，
 /// 若基线 struct 增删字段，测试将立即报错，防止黑名单隐式腐烂。

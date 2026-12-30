@@ -20,6 +20,8 @@ use tokio::sync::watch;
 pub(crate) const FINAL_JSON_OUTPUT_ANCHOR: &str = "【本轮最终输出】现在直接输出一个合法 JSON 对象。首字符必须是 `{`；单工具在顶层写 tool 和 params，并行用顶层 parallel 数组，只有 params 无法执行。JSON 外不得添加说明文字，也不得用代码围栏包裹整个对象。summary、details 等面向用户的字符串正文可以使用 Markdown（标题、加粗、列表、代码块等）；字符串中的换行、双引号与反斜杠须按 JSON 规则转义。";
 const MISSING_TOOL_WITH_PARAMS: &str =
     "指令可执行性校验失败: 已收到顶层 params 对象，缺少可执行入口（tool/action）。";
+const DSML_RESPONSE: &str =
+    "收到 DSML 工具调用标签，当前接口要求单个 JSON 指令，未执行标签中的操作。";
 
 fn append_final_json_output_anchor(api_values: &mut Vec<serde_json::Value>) {
     api_values.push(json!({
@@ -56,7 +58,9 @@ fn replace_with_isolated_json_repair_context(
 }
 
 pub(crate) fn instruction_recovery_feedback(error: &str) -> String {
-    if error.starts_with("[output_incomplete]") {
+    if error == DSML_RESPONSE {
+        r#"上一次返回的是 DSML 标签，未执行任何操作。请根据当前任务重新生成下一步，直接在正文输出一个 JSON 对象。单项形如 {"tool":"工具名","params":{}}，多项形如 {"parallel":[{"tool":"工具名","params":{}}]}。不要调用原生工具，不要输出标签或代码围栏。"#.into()
+    } else if error.starts_with("[output_incomplete]") {
         format!("上一轮没有获得完整可执行的正式回复，本次响应未执行（{}）。保留此前已完成的工作，只提交下一项必要操作的完整 JSON；长脚本可以拆成较小的写入操作，不必重新规划整个任务。", error)
     } else if error.contains("{\"tool\":\"finish\"") {
         format!("上一轮指令未通过协议校验，本次响应未执行（{}）。请直接返回包含合法 \"tool\" 与 \"params\" 的完整 JSON 对象。", error)
@@ -73,6 +77,11 @@ fn parse_instruction_response(content: &str, thinking: &str, finish_reason: Opti
     }
     if content.trim().is_empty() {
         return Err(format!("[output_incomplete] 正式回复为空；收到 {} 字符思考文本，思考文本不能作为工具指令。", thinking.chars().count()));
+    }
+    // Never let JSON extraction promote an argument in a foreign tool call
+    // to a standalone instruction. The raw response stays in the audit log.
+    if crate::agent::protocol::dsml::outside_json(content) {
+        return Err(DSML_RESPONSE.into());
     }
     let candidate = extract_json_from_text(content).unwrap_or_else(|| content.to_owned());
     parse_executable_instruction(&candidate)
@@ -920,8 +929,11 @@ pub(crate) async fn call_llm(
                     instruction_attempts, instruction_attempt_limit, e
                 );
 
-                // 已截断的候选从未执行，不把残缺脚本再次送入上下文。
-                append_repair_candidate(&mut api_values, &result.full_response, result.finish_reason.as_deref());
+                // Do not teach the model to repeat a foreign call format. Keep
+                // the original task prefix and append only the JSON correction.
+                if e != DSML_RESPONSE {
+                    append_repair_candidate(&mut api_values, &result.full_response, result.finish_reason.as_deref());
+                }
                 // 保留完整任务历史与工具定义，追加精准纠偏提示让模型在原位上下文重新生成合规 JSON
                 if e == MISSING_TOOL_WITH_PARAMS {
                     repair_candidate = repairable_envelope(final_json_str);

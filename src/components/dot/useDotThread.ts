@@ -30,6 +30,7 @@ export interface DotMessage {
     role: "user" | "assistant";
     created_at: string;
     links: WorkLink[];
+    chat_only?: boolean;
     interrupted?: boolean;
     failed?: string;
 }

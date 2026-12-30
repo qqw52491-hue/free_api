@@ -1252,3 +1252,52 @@ fn desktop_history_rechecks_and_memory_requests_reach_next_decisions() {
 
 #[cfg(target_os = "linux")]
 mod background_work;
+
+#[tokio::test]
+async fn dsml_parameter_is_never_promoted_or_replayed_as_an_instruction() {
+    let foreign = r#"
+<｜DSML｜ calls>
+<｜DSML｜ invoke name="parallel">
+<｜DSML｜ parameter name="parallel" string="false">{"tool":"local_shell","params":{"command":"echo inner-915"}}</｜DSML｜ parameter>
+</｜DSML｜ invoke>
+</｜DSML｜ calls>"#;
+    let f = Fixture::new(vec![
+        response(foreign, Some("stop")),
+        response(&read("evidence.txt"), Some("stop")),
+    ])
+    .await;
+    let (inst, _, _, _, _) = f.run().await.unwrap();
+    assert_eq!(inst.get_tool(), "local_file");
+    let requests = f.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    let first = requests[0]["messages"].as_array().unwrap();
+    let retry = requests[1]["messages"].as_array().unwrap();
+    assert_eq!(&retry[..first.len()], first);
+    let correction = retry[first.len()]["content"].as_str().unwrap();
+    assert!(
+        correction.contains("DSML") && correction.contains("未执行") && correction.contains("JSON")
+    );
+    let context = requests[1]["messages"].to_string();
+    assert!(context.contains("不得遗失这条历史"));
+    assert!(!context.contains("inner-915") && !context.contains("｜DSML｜"));
+}
+
+#[tokio::test]
+async fn repeated_dsml_stops_with_the_actual_reason_and_accepts_literal_examples() {
+    let f = Fixture::new(vec![
+        response(r#"<｜DSML｜ calls><｜DSML｜ invoke name="parallel">{"params":{"command":"echo test"}}</｜DSML｜ invoke></｜DSML｜ calls>"#, Some("stop")),
+        response(r#"<｜｜DSML｜｜ calls><｜｜DSML｜｜ invoke name="local_shell">{"command":"pwd"}</｜｜DSML｜｜ invoke></｜｜DSML｜｜ calls>"#, Some("stop")),
+    ]).await;
+    let error = f.run().await.unwrap_err();
+    assert!(error.instruction_recovery_exhausted());
+    assert_eq!(error.message().matches("DSML").count(), 2);
+    assert!(!error.message().contains("缺少可执行入口"));
+    assert_eq!(f.requests.lock().unwrap().len(), 2);
+
+    let example = "示例 <｜DSML｜ calls> 不作为工具处理";
+    let command = json!({"tool":"finish","params":{"summary":example}});
+    let f = Fixture::new(vec![response(&command.to_string(), Some("stop"))]).await;
+    let (inst, _, _, _, _) = f.run().await.unwrap();
+    assert_eq!(inst.get_params()["summary"], example);
+    assert_eq!(f.requests.lock().unwrap().len(), 1);
+}

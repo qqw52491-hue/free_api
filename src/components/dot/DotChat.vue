@@ -53,10 +53,13 @@
                 <div v-for="(row, i) in timeline" :key="row.id" class="dot-line"
                     :class="row.role" :data-dot-id="row.id">
                     <time v-if="showDate(row, timeline[i - 1])" :datetime="row.created_at">{{ stamp(row.created_at) }}</time>
-                    <div class="dot-bundle">
+                    <div class="dot-bundle" :title="row.chat_only ? '这条是聊天回复，本轮未新建后台任务' : undefined">
                         <div v-if="row.role === 'user'" class="dot-bubble">{{ row.content }}</div>
                         <div v-else-if="row.content" class="dot-bubble dot-answer" v-memo="[row.content]"
                             v-html="markup(row.content)" @click="followLink"></div>
+                        <small v-if="row.chat_only && i === timeline.length - 1" class="dot-chat-note">
+                            仅回复 · 本轮未新建任务
+                        </small>
                         <div v-for="work in row.cards" class="dot-work" :key="work.work_id" :data-work="work.work_id">
                             <button class="work-open" @click="open(work)" :title="work.title">
                                 <span :key="work.status" class="status-light" :class="work.status"></span>

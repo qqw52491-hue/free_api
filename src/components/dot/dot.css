@@ -167,6 +167,7 @@ html[data-theme="light"] .dot-chat {
 }
 .user .dot-bubble { background: var(--dot-blue); color: white; }
 .dot-answer { white-space: normal; overflow-x: auto; }
+.dot-chat-note { color: var(--dot-hint); font-size: 12px; margin-inline-start: 14px; }
 .dot-answer :deep(p + p), .dot-answer :deep(pre) { margin-top: .55em; }
 .dot-answer :deep(ul), .dot-answer :deep(ol) { padding-left: 1.35em; }
 .dot-answer :deep(ul) { list-style: disc; }

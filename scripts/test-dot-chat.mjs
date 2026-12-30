@@ -21,6 +21,7 @@ const f = window.f = {
     async reply(content,withWork=false) {
         if (withWork) f.works=[work];
         f.message('assistant',content,'reply-'+f.messages.length,withWork?link():[]);
+        f.messages.at(-1).chat_only = !withWork && f.sent.at(-1)?.action.kind === 'chat';
         f.busy=false;
         await event();
     },
@@ -112,6 +113,7 @@ await withAgentBrowser({entry},async({call,evaluate,waitFor,screenshot})=>{
     assert.equal(await evaluate('f.sent[0].routing.flash_reasoning_effort'),'auto','Dot tier does not change Work routing');
     await reply('好，我放到后台查。你可以继续聊。',true);
     await waitFor('!!'+el('[data-work="w"]'));
+    assert.equal(await evaluate('!!'+el('.dot-chat-note')),false,'a real receipt is authoritative');
     await evaluate('f.hold=true');
     await send('对了，昨天的论文聊到哪了？');
     await send('就讲最关键的一点。');
@@ -120,6 +122,8 @@ await withAgentBrowser({entry},async({call,evaluate,waitFor,screenshot})=>{
     await evaluate('f.hold=false;f.release()');
     await waitFor('f.sent.length === 3 && f.messages.length === 4');
     await reply('我们聊到的是按需检索。平时只保留线索，等你问到具体细节时，再去翻原文。');
+    await waitFor('!!'+el('.dot-chat-note'));
+    assert.equal(await evaluate(el('.dot-chat-note')+'.innerText.includes("本轮未新建任务")'),true);
     assert.equal(await evaluate('document.querySelectorAll(".dot-line.user").length'),3);
     assert.equal(await evaluate('f.work.status'),'running');
     await click('.dot-work .work-add');
@@ -143,6 +147,7 @@ await withAgentBrowser({entry},async({call,evaluate,waitFor,screenshot})=>{
     assert.equal(await evaluate(el('.dot-chat textarea')+'.value'),'草稿还在这里');
     await settle();
     await screenshot('dot-report.png');
+    assert.equal(await evaluate('!!'+el('.dot-chat-note')),false,'no repeated status beneath a Work report');
     await evaluate('f.event()');
     await frame();
     assert.equal(await evaluate(bubbleMotion),false,'refreshes must not replay history');
@@ -177,7 +182,12 @@ await withAgentBrowser({entry},async({call,evaluate,waitFor,screenshot})=>{
     await click('.dot-id');
     await click('.dot-setting input');
     await click('.dot-id');
-    await reply('关闭动画时不再跳动');
+    await reply('我直接派个后台任务去翻历史，有结果我把数据发你。');
+    await waitFor('!!'+el('.dot-line:last-child .dot-chat-note'));
+    assert.equal(await evaluate('document.querySelectorAll(".dot-chat-note").length'),1);
+    assert.equal(await evaluate('!!'+el('.dot-line:last-child .dot-work')),false,
+        'a sentence cannot create a receipt or a second Work');
+    await screenshot('dot-chat-only.png');
     assert.equal(await evaluate(bubbleMotion),false);
     assert.equal(await evaluate('document.querySelector(".dot-eyes").getAnimations().length'),0);
     await click('.dot-id');

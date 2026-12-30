@@ -1,6 +1,7 @@
 //! A permanent desktop thread. Work uses the standard root executor. Questions
 //! and independent review fallback run on Work's side, never on the chat queue.
 pub(crate) mod delegate;
+mod reply;
 mod store;
 #[cfg(test)]
 mod tests;
@@ -44,28 +45,6 @@ pub(crate) struct Input {
 
 fn default_delegate() -> bool {
     true
-}
-
-// A missing or null reply in this exact envelope means no text. Never
-// interpret the string inside it as a second envelope or an instruction.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ChatReply {
-    reply: Option<String>,
-}
-
-impl ChatReply {
-    fn parse(text: &str) -> Option<Self> {
-        // Serde also accepts a positional array for a struct.
-        if !text.trim_start().starts_with('{') {
-            return None;
-        }
-        serde_json::from_str(text).ok()
-    }
-
-    fn into_text(self) -> Option<String> {
-        self.reply.filter(|s| !s.trim().is_empty())
-    }
 }
 
 impl Input {
@@ -239,7 +218,14 @@ async fn direct(app: &AppHandle, db: &DbState, input: Input) -> Result<(), Strin
         }),
         Action::Chat => return Err("聊天需要使用对话入口。".into()),
     };
-    commit(app, db, &input, &run, decision.map(turn::Decision::Work)).await
+    commit(
+        app,
+        db,
+        &input,
+        &run,
+        decision.map(|req| turn::Decision::Work(req, None)),
+    )
+    .await
 }
 
 /// New chat messages can replace unfinished generation and its read-only
@@ -281,18 +267,33 @@ async fn commit(
     run: &str,
     decision: Result<turn::Decision, String>,
 ) -> Result<(), String> {
-    let request = match decision {
+    let (request, answer) = match decision {
         Err(e) => return store::finish(db, run, &e, &[], None, true),
         Ok(turn::Decision::Text(text)) => {
             return store::finish(db, run, &text, &[], Some(&input.model), false)
         }
-        Ok(turn::Decision::Work(req)) => req,
+        Ok(turn::Decision::Work(req, answer)) => (req, answer),
     };
-    let _owner = control::SessionExecutionOwner::acquire(SESSION, run)?;
+    let _owner = match control::SessionExecutionOwner::acquire(SESSION, run) {
+        Ok(lease) => lease,
+        Err(reason) => {
+            return store::finish(
+                db,
+                run,
+                &format!("后台操作未提交。{reason}"),
+                &[],
+                None,
+                true,
+            )
+        }
+    };
     control::finish_run_recovery(run);
     use work::Request;
+    let stopping = matches!(request, Request::Cancel { .. });
     let reply = match request {
-        Request::Start { .. } => "好，交给后台了。完成后我在这里告诉你。",
+        Request::Start { .. } => answer
+            .as_deref()
+            .unwrap_or("好，交给后台了。完成后我在这里告诉你。"),
         Request::Resume { .. } => "已让后台继续处理。",
         Request::Supplement { .. } => "已把补充发给后台。",
         Request::Cancel { .. } => "停止请求已送达。",
@@ -314,9 +315,35 @@ async fn commit(
     };
     match result {
         Ok(receipt) => {
+            let accepted = if stopping {
+                "stop_requested"
+            } else {
+                "accepted"
+            };
+            if receipt[accepted] != true
+                || !["work_id", "run_id"].iter().all(|key| {
+                    receipt[*key]
+                        .as_str()
+                        .is_some_and(|id| !id.trim().is_empty())
+                })
+            {
+                return store::finish(
+                    db,
+                    run,
+                    "未取得完整的后台回执，请先打开后台核对任务状态。",
+                    &[],
+                    None,
+                    true,
+                );
+            }
             let link = json!({"work_id":receipt["work_id"],"run_id":receipt["run_id"]});
+            let reply = if receipt["replayed"] == true {
+                "这项请求已经受理，没有重复执行。"
+            } else {
+                reply
+            };
             store::finish(db, run, reply, &[link], None, false)
         }
-        Err(e) => store::finish(db, run, &e, &[], None, true),
+        Err(e) => store::finish(db, run, &format!("后台操作未受理。{e}"), &[], None, true),
     }
 }
