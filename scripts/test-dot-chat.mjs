@@ -29,7 +29,7 @@ const f = window.f = {
     message(role,content,id,links=[]) { f.messages.push({role,content,id,links,created_at:now}); },
     async reply(content,withWork=false) {
         if (withWork) f.works=[work];
-        f.message('assistant',content,'reply-'+f.messages.length,withWork?link():[]);
+        f.message('assistant',content,(withWork?'dot-reply-':'dot-body-')+f.messages.length,withWork?link():[]);
         f.messages.at(-1).chat_only = !withWork && f.sent.at(-1)?.action.kind === 'chat';
         f.busy=false;
         await event();
@@ -141,8 +141,9 @@ await withAgentBrowser({entry},async({call,evaluate,waitFor,screenshot})=>{
     assert.equal(await evaluate('f.sent[0].effort'),'轻快');
     assert.equal(await evaluate('f.sent[0].delegate'),true);
     assert.equal(await evaluate('f.sent[0].routing.flash_reasoning_effort'),'auto','Dot tier does not change Work routing');
-    await reply('好，我放到后台查。你可以继续聊。',true);
+    await reply('断网重连可能触发两次发送。',true);
     await waitFor('!!'+el('[data-work="w"]'));
+    assert.equal(await evaluate(el('[data-dot-id="dot-reply-1"] .dot-answer')+'.innerText'),'断网重连可能触发两次发送。');
     assert.equal(await evaluate('!!'+el('.dot-chat-note')),false,'a real receipt is authoritative');
     await evaluate('f.hold=true');
     await send('对了，昨天的论文聊到哪了？');
@@ -170,7 +171,7 @@ await withAgentBrowser({entry},async({call,evaluate,waitFor,screenshot})=>{
     await click('.dot-entry');
     await waitFor('!!'+el('.status-light.succeeded'));
     assert.equal(await evaluate('document.querySelectorAll(".dot-thread [data-work=w]").length'),1,'completion reuses the original work card');
-    assert.equal(await evaluate(el('[data-dot-id="reply-1"] [data-work=w] small')+'.innerText'),'已完成');
+    assert.equal(await evaluate(el('[data-dot-id="dot-reply-1"] [data-work=w] small')+'.innerText'),'已完成');
     assert.equal(await evaluate('!!'+el('[data-dot-id="work-report-a"] .dot-work')),false);
     assert.equal(await evaluate(el('[data-dot-id="work-report-a"] .dot-answer')+'.innerText.startsWith("手机端检查完了")'),true);
     assert.equal(await evaluate(el('[data-dot-id="work-report-a"] table td a')+'.href'),'https://example.org/reconnect');
@@ -390,12 +391,15 @@ await withAgentBrowser({entry},async({call,evaluate,waitFor,screenshot})=>{
         f.works=[f.work,{...f.work,work_id:'other',run_id:'ro',title:'Work · 对照昨天的设计',session_id:'other-s',status:'running'}];
         f.message('assistant','方案一只检查消息记录，方案二同时复核文件。','options');
         f.message('user','选第一个','pick');
-        f.message('assistant','好，交给后台了。','receipt',[{work_id:'w',run_id:f.work.run_id}]);
+        f.message('assistant','好，交给后台了。完成后我在这里告诉你。','dot-reply-legacy',[{work_id:'w',run_id:f.work.run_id}]);
         f.message('assistant','消息记录已经查完，发现两处差异。','work-report-1',[{work_id:'w',run_id:f.work.run_id}]);
         return f.event();
     })()`);
     await fill('');
     await waitFor('!!'+el('.dot-bundle .continue-work'));
+    assert.ok(await evaluate('!!'+el('[data-dot-id="dot-reply-legacy"] .continue-work')));
+    assert.equal(await evaluate('!!'+el('[data-dot-id="dot-reply-legacy"] .dot-bubble')),false);
+    assert.ok(await evaluate('!!'+el('[data-dot-id="work-report-1"] .dot-answer')));
     await click('[data-dot-id="options"] .dot-quote');
     await click('.dot-bundle .continue-work');
     await click('.dot-plus');
@@ -543,5 +547,21 @@ await withAgentBrowser({entry},async({call,evaluate,waitFor,screenshot})=>{
     assert.equal(await evaluate('f.sent[17].action.kind'),'work');
     assert.deepEqual(await evaluate('f.staged.at(-1)'),{kind:'local',path:'/local/核对表.csv'});
     assert.equal(await evaluate('JSON.stringify(f.sent[17]).includes("/local/")'),false);
+    await resize(1100,720);
+    await evaluate(`(()=>{
+        document.documentElement.dataset.theme='dark';
+        f.messages=[]; f.busy=false;
+        const link={work_id:'fresh',run_id:'fresh-run'};
+        f.works=[{...link,session_id:'fresh-s',title:'Work · 这个写的咋样',status:'running'}];
+        f.message('user','这个写的咋样','file-request');
+        f.messages.at(-1).attachments=[{name:'离线部署测试清单.md',size_bytes:42}];
+        f.message('assistant','','dot-reply-fresh',[link]);
+        return f.event();
+    })()`);
+    await waitFor('!!'+el('[data-dot-id="dot-reply-fresh"] .work-add'));
+    assert.equal(await evaluate('document.querySelectorAll(".dot-thread .dot-work").length'),1);
+    assert.equal(await evaluate('!!'+el('[data-dot-id="dot-reply-fresh"] :is(.dot-bubble,.dot-quote,.dot-chat-note)')),false);
+    await settle();
+    await screenshot('dot-quiet-start.png');
 });
 console.log('PASS: Dot navigation, motion, work handoff, model overrides, Tauri and DOM drops, paste fallback, retries, progress, comparison and delegated decisions');

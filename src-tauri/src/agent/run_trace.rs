@@ -523,8 +523,30 @@ pub(crate) fn cas_blob_still_referenced(conn: &rusqlite::Connection, hash: &str)
     .unwrap_or(true)
 }
 
-/// 孤儿 blob 清扫：outputs/blobs/ 下没有任何 step_logs 行引用的文件物理删除。
-/// 供会话级联删除与孤儿数据清理调用；目录缺失/读取失败一律静默跳过。
+/// 启动时持有数据库写锁。一次读齐引用，避免每个文件都在未索引的
+/// raw_output 列上扫描整张日志表。引用集合只在本次清扫期间有效。
+fn referenced_output_blobs(
+    conn: &rusqlite::Connection,
+) -> rusqlite::Result<std::collections::HashSet<String>> {
+    let mut stmt = conn.prepare(
+        "SELECT raw_output FROM agent_step_logs WHERE substr(raw_output, 1, length(?1)) = ?1",
+    )?;
+    let mut rows = stmt.query([CAS_BLOB_PREFIX])?;
+    let mut hashes = std::collections::HashSet::new();
+    while let Some(row) = rows.next()? {
+        let marker = row.get_ref(0)?.as_str()?;
+        if let Some(hash) = marker
+            .strip_prefix(CAS_BLOB_PREFIX)
+            .and_then(|v| v.strip_suffix(CAS_BLOB_SUFFIX))
+            .filter(|hash| is_valid_blob_hash(hash))
+        {
+            hashes.insert(hash.to_owned());
+        }
+    }
+    Ok(hashes)
+}
+
+/// 孤儿 blob 清扫：只有完整读取所有会话的引用后才允许删除 .log 文件。
 pub(crate) fn sweep_orphan_output_blobs(
     conn: &rusqlite::Connection,
     outputs_dir: &std::path::Path,
@@ -532,6 +554,13 @@ pub(crate) fn sweep_orphan_output_blobs(
     let blobs_dir = outputs_dir.join("blobs");
     let Ok(entries) = std::fs::read_dir(&blobs_dir) else {
         return 0;
+    };
+    let referenced = match referenced_output_blobs(conn) {
+        Ok(hashes) => Some(hashes),
+        Err(error) => {
+            eprintln!("[cleanup] 读取历史输出引用失败，已保留所有输出文件。{error}");
+            None
+        }
     };
     let mut removed = 0;
     for entry in entries.flatten() {
@@ -561,7 +590,10 @@ pub(crate) fn sweep_orphan_output_blobs(
         let Some(hash) = path.file_stem().and_then(|s| s.to_str()) else {
             continue;
         };
-        if !is_valid_blob_hash(hash) || cas_blob_still_referenced(conn, hash) {
+        let Some(live_hashes) = &referenced else {
+            continue;
+        };
+        if !is_valid_blob_hash(hash) || live_hashes.contains(hash) {
             continue;
         }
         if std::fs::remove_file(&path).is_ok() {
@@ -846,6 +878,86 @@ mod tests {
             )
             .unwrap();
         DbState(Arc::new(Mutex::new(connection)))
+    }
+
+    #[test]
+    fn startup_sweep_keeps_exact_shared_references_and_refreshes_on_next_run() {
+        let db = step_output_test_db();
+        let conn = db.0.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let blobs = root.join("blobs");
+        std::fs::create_dir(&blobs).unwrap();
+        let shared = "a".repeat(64);
+        let upper = "B".repeat(64);
+        let orphan = "c".repeat(64);
+        for hash in [&shared, &upper, &orphan] {
+            std::fs::write(cas_blob_path(root, hash), b"output").unwrap();
+        }
+        for (id, marker) in [
+            ("1", format!("[[cas_blob:{shared}]]")),
+            ("2", format!("[[cas_blob:{shared}]]")),
+            ("3", format!("[[cas_blob:{upper}]]")),
+            ("4", format!("[[cas_blob:{orphan}]] trailing text")),
+            ("5", format!("ordinary text [[cas_blob:{orphan}]]")),
+        ] {
+            conn.execute(
+                "INSERT INTO agent_step_logs VALUES (?1, ?1, 1, ?2, 'now')",
+                params![id, marker],
+            )
+            .unwrap();
+        }
+        let unknown = blobs.join("unrelated.log");
+        let pending = blobs.join(format!(".{shared}.tmp-current"));
+        std::fs::write(&unknown, b"other").unwrap();
+        std::fs::write(&pending, b"pending").unwrap();
+
+        assert_eq!(referenced_output_blobs(&conn).unwrap().len(), 2);
+        assert_eq!(sweep_orphan_output_blobs(&conn, root), 1);
+        for hash in [&shared, &upper, &orphan] {
+            assert_eq!(
+                cas_blob_path(root, hash).exists(),
+                cas_blob_still_referenced(&conn, hash)
+            );
+        }
+        conn.execute("DELETE FROM agent_step_logs WHERE session_id='1'", [])
+            .unwrap();
+        assert_eq!(sweep_orphan_output_blobs(&conn, root), 0);
+        conn.execute("DELETE FROM agent_step_logs WHERE session_id='2'", [])
+            .unwrap();
+        assert_eq!(sweep_orphan_output_blobs(&conn, root), 1);
+        assert!(!cas_blob_path(root, &shared).exists());
+        assert!(cas_blob_path(root, &upper).exists());
+        assert!(unknown.exists() && pending.exists());
+    }
+
+    #[test]
+    fn startup_sweep_never_deletes_from_an_incomplete_reference_scan() {
+        let db = step_output_test_db();
+        let conn = db.0.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir(root.join("blobs")).unwrap();
+        let hash = "d".repeat(64);
+        let output = cas_blob_path(root, &hash);
+        std::fs::write(&output, b"keep").unwrap();
+        // A decoding error before the live row must discard the partial set.
+        conn.execute_batch(
+            "INSERT INTO agent_step_logs VALUES ('bad', 's', 1,
+              CAST('[[cas_blob:' || x'80' AS TEXT), 'now')",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO agent_step_logs VALUES ('live', 's', 2, ?1, 'now')",
+            [format!("[[cas_blob:{hash}]]")],
+        )
+        .unwrap();
+        assert!(referenced_output_blobs(&conn).is_err());
+        assert_eq!(sweep_orphan_output_blobs(&conn, root), 0);
+        assert_eq!(std::fs::read(&output).unwrap(), b"keep");
+        conn.execute("DROP TABLE agent_step_logs", []).unwrap();
+        assert_eq!(sweep_orphan_output_blobs(&conn, root), 0);
+        assert!(output.exists());
     }
 
     /// 序列化所有触碰 outputs 目录的用例：env 覆盖是进程全局的，

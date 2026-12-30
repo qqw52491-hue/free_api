@@ -803,6 +803,8 @@ fn desktop_dot_chat_replaces_slow_generation_and_keeps_work_and_approval_indepen
         let run = work["run_id"].as_str().unwrap();
         let reference = json!({"work_id":work["work_id"],"run_id":run});
         assert_eq!(snap["messages"][2]["links"][0], reference);
+        assert_eq!(snap["messages"][2]["content"], "");
+        assert_eq!(snap["messages"][2]["chat_only"], false);
         assert_eq!(control::active_execution_run_id(SESSION).unwrap(), None);
         let wait = tokio::time::timeout(Duration::from_secs(10), async {
             loop {
@@ -967,6 +969,8 @@ fn desktop_dot_explicit_project_keeps_chat_live_while_queued_and_delivers_the_or
         assert_eq!(snap["busy"], true);
         let w = &snap["works"][0];
         assert_eq!(w["status"], "queued", "{snap}");
+        assert_eq!(snap["messages"][2]["links"][0]["work_id"], w["work_id"]);
+        assert_eq!(snap["messages"][2]["content"], "");
         let target = w["session_id"].as_str().unwrap();
         let mut add = dot_message(
             "补充原文-374",

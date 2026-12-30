@@ -283,6 +283,12 @@ const timeline = computed(() => {
             return true;
         });
         let content = row.content;
+        // Older versions saved this acknowledgement alongside the Work card.
+        if (row.role === "assistant" && row.id.startsWith("dot-reply-")
+            && row.links.length === 1 && cards.length === 1
+            && content === "好，交给后台了。完成后我在这里告诉你。") {
+            content = "";
+        }
         // Only strip the exact host heading for a single current attempt.
         // Older attempts retain their original title and outcome in the text.
         if (row.id.startsWith("work-report-") && row.links.length === 1 && linked.length === 1) {

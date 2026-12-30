@@ -304,9 +304,8 @@ async fn commit(
         settings.handoff = Some(handoff::Brief::from_input(input, start));
     }
     let reply = match request {
-        Request::Start { .. } => answer
-            .as_deref()
-            .unwrap_or("好，交给后台了。完成后我在这里告诉你。"),
+        // The receipt renders the Work card. Only an explicit answer needs a bubble.
+        Request::Start { .. } => answer.as_deref().unwrap_or_default(),
         Request::Resume { .. } => "已让后台继续处理。",
         Request::Supplement { .. } => "已把补充发给后台。",
         Request::Cancel { .. } => "停止请求已送达。",
