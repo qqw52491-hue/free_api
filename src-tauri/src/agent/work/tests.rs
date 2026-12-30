@@ -1403,10 +1403,171 @@ async fn dot_wake_keeps_complete_markdown_while_other_owners_get_bounded_excerpt
 }
 
 #[tokio::test]
-async fn simultaneous_dot_subtasks_each_deliver_one_exact_result() {
+async fn dot_checks_only_its_current_attempt_and_recovers_missed_progress_and_completion_once() {
+    use crate::agent::dot::{self, SESSION};
+    let f = Fixture::new();
+    let db = f.db();
+    let (id, a) = f.start(1, Workspace::Private);
+    let (_, other) = f.start(2, Workspace::Private);
+    {
+        let conn = db.writer().unwrap();
+        conn.execute(
+            "INSERT INTO chat_sessions(id,title,model_id,created_at,updated_at)
+            VALUES(?1,'Dot','mock','now','now')",
+            [SESSION],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE agent_works SET owner_session_id=?1 WHERE id=?2",
+            params![SESSION, id],
+        )
+        .unwrap();
+    }
+    let mut cursor = -1;
+    assert!(
+        !dot_watch::check(db, &other.session, &other.run, &mut cursor)
+            .await
+            .unwrap()
+    );
+    assert!(!dot_watch::check(db, &a.session, &other.run, &mut cursor)
+        .await
+        .unwrap());
+    assert!(dot_watch::check(db, &a.session, &a.run, &mut cursor)
+        .await
+        .unwrap());
+    run_trace::upsert_snapshot(db, &a.run, &a.session, &a.goal, "running", &[], None).unwrap();
+    let append = |seq, kind, text| {
+        let step = json!({
+            "id":seq+1, "status":"succeeded", "tool":"read_file", "finding_kind":kind, "finding":text,
+            "description":"private", "thinking":"private", "output":"private"
+        });
+        run_trace::append_step(db, &a.run, seq, &step).unwrap()
+    };
+    append(0, "start", "private");
+    append(1, "milestone", "完成第一项");
+    assert!(dot::progress(
+        db,
+        &a.session,
+        &a.run,
+        2,
+        Some("milestone"),
+        Some("完成第一项")
+    )
+    .unwrap());
+    append(2, "breakthrough", "完成第二项");
+    db.writer()
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER fail_progress BEFORE INSERT ON agent_dot_metadata
+        BEGIN SELECT RAISE(ABORT,'lost progress'); END;",
+        )
+        .unwrap();
+    assert!(dot_watch::check(db, &a.session, &a.run, &mut cursor)
+        .await
+        .is_err());
+    assert_eq!(cursor, 1);
+    db.writer()
+        .unwrap()
+        .execute_batch("DROP TRIGGER fail_progress")
+        .unwrap();
+    assert!(dot_watch::check(db, &a.session, &a.run, &mut cursor)
+        .await
+        .unwrap());
+    assert_eq!(cursor, 2);
+    assert!(!dot::progress(
+        db,
+        &a.session,
+        &a.run,
+        3,
+        Some("breakthrough"),
+        Some("完成第二项")
+    )
+    .unwrap());
+    append(3, "breakthrough", "完成第二项");
+    assert!(dot_watch::check(db, &a.session, &a.run, &mut cursor)
+        .await
+        .unwrap());
+    assert!(dot_watch::check(db, &a.session, &a.run, &mut cursor)
+        .await
+        .unwrap());
+    let recent = dot::recent_findings(&*db.reader().unwrap(), &id, &a.run, 6).unwrap();
+    assert_eq!(recent.len(), 2);
+    assert_eq!(recent[0]["text"], "完成第二项");
+    assert_eq!(recent[1]["text"], "完成第一项");
+    // Exercise the actual timer, including an interleaved failed retry that
+    // shares a step number but was never a public progress event.
+    use tokio::time::{pause, sleep, timeout, Duration};
+    pause();
+    let monitor = tokio::spawn(dot_watch::monitor(
+        db.clone(),
+        a.session.clone(),
+        a.run.clone(),
+    ));
+    tokio::task::yield_now().await;
+    run_trace::append_step(
+        db,
+        &a.run,
+        4,
+        &json!({
+            "id":"6-attempt-1","step_id":6,"status":"failed","tool":"read_file",
+            "finding_kind":"warning","finding":"private"
+        }),
+    )
+    .unwrap();
+    append(5, "milestone", "完成第三项");
+    let findings = || dot::recent_findings(&*db.reader().unwrap(), &id, &a.run, 6).unwrap();
+    // Let the runtime drive the paused clock to either side of the tick.
+    // Advancing exactly to a deadline need not poll the awakened task yet.
+    sleep(Duration::from_secs(29)).await;
+    assert_eq!(findings(), recent);
+    sleep(Duration::from_secs(2)).await;
+    let recovered = findings();
+    assert_eq!(recovered.len(), 3);
+    assert_eq!(recovered[0]["text"], "完成第三项");
+    append(6, "milestone", "不补发过期阶段");
+    run_trace::upsert_snapshot(
+        db,
+        &a.run,
+        &a.session,
+        &a.goal,
+        "succeeded",
+        &[],
+        Some(&json!({"summary":"全部完成"})),
+    )
+    .unwrap();
+    timeout(Duration::from_secs(31), monitor).await.unwrap().unwrap();
+    assert_eq!(report_messages(db, SESSION).len(), 1);
+    wake::deliver(db, SESSION, false).await.unwrap();
+    assert!(!dot_watch::check(db, &a.session, &a.run, &mut cursor)
+        .await
+        .unwrap());
+    assert_eq!(
+        report_messages(db, SESSION),
+        ["Work · 检查  ·  已完成\n\n全部完成"]
+    );
+    assert_eq!(findings(), recovered);
+    db.writer()
+        .unwrap()
+        .execute(
+            "UPDATE agent_works SET run_id='replacement' WHERE id=?1",
+            [&id],
+        )
+        .unwrap();
+    assert!(!dot_watch::check(db, &a.session, &a.run, &mut cursor)
+        .await
+        .unwrap());
+}
+
+#[tokio::test]
+async fn simultaneous_dot_subtasks_and_independent_work_each_deliver_one_exact_result() {
     use crate::agent::dot::SESSION;
     let f = Fixture::new();
-    let jobs = [f.start(1, Workspace::Private), f.start(2, Workspace::Private)];
+    let jobs = [
+        f.start(1, Workspace::Private),
+        f.start(2, Workspace::Private),
+        f.start(3, Workspace::Private),
+        f.start(4, Workspace::Private),
+    ];
     for (id, launch) in &jobs {
         run_trace::upsert_snapshot(
             f.db(),
@@ -1428,14 +1589,15 @@ async fn simultaneous_dot_subtasks_each_deliver_one_exact_result() {
         )
         .unwrap();
         conn.execute(
-            "UPDATE agent_works SET owner_session_id=?1,dot_activity='search'",
-            [SESSION],
+            "UPDATE agent_works SET owner_session_id=?1,
+                dot_activity=CASE WHEN id IN (?2,?3) THEN 'search' END",
+            params![SESSION, jobs[0].0, jobs[1].0],
         )
         .unwrap();
     }
     wake::deliver(f.db(), SESSION, false).await.unwrap();
     wake::deliver(f.db(), SESSION, false).await.unwrap();
-    assert_eq!(report_messages(f.db(), SESSION).len(), 2);
+    assert_eq!(report_messages(f.db(), SESSION).len(), jobs.len());
     let conn = f.db().reader().unwrap();
     for (id, launch) in &jobs {
         let content: String = conn

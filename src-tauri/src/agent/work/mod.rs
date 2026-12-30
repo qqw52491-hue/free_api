@@ -1,6 +1,7 @@
 //! Detached Work uses the normal root executor. A conversation owns only the
 //! Work it started. A cross-session read or a child run grants no control.
 mod admission;
+mod dot_watch;
 pub(crate) mod receipts;
 mod runtime;
 #[cfg(test)]
@@ -290,6 +291,11 @@ async fn execute_for(
             let settings = settings()?;
             let (receipt, launch) = admission::admit(db, &source, &req, settings)?;
             if let Some(launch) = launch {
+                if source.session == super::dot::SESSION {
+                    tauri::async_runtime::spawn(dot_watch::monitor(
+                        db.clone(), launch.session.clone(), launch.run.clone(),
+                    ));
+                }
                 runtime::spawn(app.clone(), launch);
             }
             Ok(receipt)
@@ -304,6 +310,15 @@ async fn execute_for(
 // waiting for the chat model. A query cannot change or launch a Work.
 pub(super) fn dot_query(db: &DbState, req: &Request) -> Result<Value, String> {
     let mut result = read_query(db, super::dot::SESSION, req)?;
+    if let Request::Status { work_id, .. } = req {
+        if let Some(run) = result["run_id"].as_str() {
+            let findings = super::dot::recent_findings(&*db.reader()?, work_id, run, 3)
+                .map_err(|e| e.to_string())?;
+            if !findings.is_empty() {
+                result["recent_findings"] = json!(findings);
+            }
+        }
+    }
     // The parent may still be running while a child waits for the user.
     // Chat needs to know that without receiving the child's form or reply handle.
     let rows = match req {

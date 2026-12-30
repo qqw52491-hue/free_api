@@ -52,25 +52,43 @@
                     <button type="button" :disabled="chosen.length < 2 || !!files.length" @click="compareSelected">对比 {{ chosen.length }} 项</button>
                 </div>
                 <p v-if="promoteError" role="alert">{{ promoteError }}</p>
-                <p v-if="!trayRows.length">{{ tray?.subtasks ? '聊天里的搜索和小任务会出现在这里。' : '独立工作会出现在这里。' }}</p>
-                <div v-for="work in trayRows" :key="work.work_id" class="dot-work" :data-work="work.work_id">
-                    <button v-if="choosing" type="button" class="compare-check" role="checkbox"
-                        :aria-label="'选择' + workName(work)" :aria-checked="isChosen(work)"
-                        :disabled="!isChosen(work) && chosen.length >= 6" @click="choose(work)">
-                        <svg v-if="isChosen(work)" viewBox="0 0 20 20"><path d="m4 10 4 4 8-8"/></svg>
-                    </button>
-                    <button class="work-open" :title="workTitle(work)" @click="choosing ? choose(work) : open(work)">
-                        <span class="status-light" :class="work.status"></span>
-                        <span>{{ workName(work) }}<small v-if="work.work_model" class="work-model">{{ modelLabel(work) }}</small></span>
-                        <small>{{ workLabels[work.status] }}</small>
-                    </button>
-                    <button v-if="!choosing && canAdd(work)" class="work-add" @click="supplement(work)">补充</button>
-                    <button v-if="!choosing && work.status === 'succeeded'" class="work-add continue-work" @click="continueWork(work)">接着做</button>
-                    <button v-if="!choosing && work.dot_activity" type="button" class="work-promote"
-                        title="转为独立 Work，放到左侧任务列表" :aria-label="'将' + workName(work) + '转为独立 Work'"
-                        :disabled="!!promoting" @click="promote(work)">
-                        <svg viewBox="0 0 24 24"><path d="M13 5h6v6m0-6-9 9m-1-8H6a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-3"/></svg>
-                    </button>
+                <p v-if="!trayRows.length">{{ tray?.subtasks ? 'Dot 在后台处理的事会出现在这里。' : '独立工作会出现在这里。' }}</p>
+                <div v-for="work in trayRows" :key="work.work_id" class="work-item" :class="{ expanded: !choosing && expandedWork === work }" :data-work="work.work_id">
+                    <div class="dot-work">
+                        <button v-if="choosing" type="button" class="compare-check" role="checkbox"
+                            :aria-label="'选择' + workName(work)" :aria-checked="isChosen(work)"
+                            :disabled="!isChosen(work) && chosen.length >= 6" @click="choose(work)">
+                            <svg v-if="isChosen(work)" viewBox="0 0 20 20"><path d="m4 10 4 4 8-8"/></svg>
+                        </button>
+                        <button type="button" class="work-summary" :title="workTitle(work)" :aria-expanded="choosing ? undefined : expandedWork === work"
+                            @click="choosing ? choose(work) : toggleWork(work)">
+                            <span class="status-light" :class="work.status"></span>
+                            <span>{{ workName(work) }}<small v-if="work.work_model" class="work-model">{{ modelLabel(work) }}</small></span>
+                            <small>{{ workLabels[work.status] }}</small>
+                            <svg v-if="!choosing" aria-hidden="true" viewBox="0 0 16 16"><path d="m4 6 4 4 4-4"/></svg>
+                        </button>
+                        <button v-if="!choosing && canAdd(work)" class="work-add" @click="supplement(work)">补充</button>
+                        <button v-if="!choosing && work.status === 'succeeded'" class="work-add continue-work" @click="continueWork(work)">接着做</button>
+                        <button v-if="!choosing && work.dot_activity" type="button" class="work-promote"
+                            title="转为独立 Work，放到左侧任务列表" :aria-label="'将' + workName(work) + '转为独立 Work'"
+                            :disabled="!!promoting" @click="promote(work)">
+                            <svg viewBox="0 0 24 24"><path d="M13 5h6v6m0-6-9 9m-1-8H6a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-3"/></svg>
+                        </button>
+                    </div>
+                    <section v-if="!choosing && expandedWork === work" class="work-detail" aria-label="最近进展">
+                        <div class="work-detail-head">
+                            <span>最近进展<template v-if="workDetail?.step_count"> · {{ workDetail.step_count }} 步</template></span>
+                            <button type="button" class="work-open" @click="open(work)">打开任务 ↗</button>
+                        </div>
+                        <div v-if="workDetail?.reason || workDetail?.result" class="work-outcome">{{ workDetail.reason || workDetail.result }}{{ workDetail.truncated ? '…' : '' }}</div>
+                        <div v-for="(item, index) in workDetail?.findings" :key="index" class="work-finding">
+                            <small>{{ findingLabels[item.kind] }} · {{ stamp(item.created_at) }}</small>
+                            <div>{{ item.text }}</div>
+                        </div>
+                        <div v-if="!workDetail?.findings.length && !workDetail?.result && !workDetail?.reason" class="work-muted">
+                            {{ workDetail ? '还没有进展消息。' : '可打开任务查看完整记录。' }}
+                        </div>
+                    </section>
                 </div>
                 <button v-if="tray && trayPage?.subtasks === tray.subtasks && trayPage.more"
                     type="button" class="dot-older tray-more" @click="showTray(tray.subtasks, true)">查看更多</button>
@@ -89,20 +107,7 @@
                     <time v-if="showDate(row, timeline[i - 1])" :datetime="row.created_at">{{ stamp(row.created_at) }}</time>
                     <div class="dot-bundle" :title="row.chat_only ? '这条是聊天回复，本轮未新建后台任务' : undefined">
                         <small v-for="refText in row.references" :key="refText" class="dot-reference" :title="refText">{{ refText }}</small>
-                        <button v-for="job in row.subtasks" :key="job.work_id" type="button"
-                            class="dot-activity" :class="job.status" :data-work="job.work_id"
-                            :title="'查看子任务 · ' + workTitle(job, job.status === 'running' ? activityLabel(job) : workName(job))" @click="open(job)">
-                            <svg aria-hidden="true" :key="job.status" viewBox="0 0 24 24">
-                                <path v-if="job.status === 'succeeded'" d="m4 12 5 5L20 6"/>
-                                <path v-else-if="job.status === 'failed' || job.status === 'cancelled'" d="m6 6 12 12M6 18 18 6"/>
-                                <path v-else-if="job.status === 'waiting_human'" d="M4 5h16v11h-9l-5 4v-4H4zM9 10h.2m2.8 0h.2m2.8 0h.2"/>
-                                <g v-else-if="job.status === 'queued'"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></g>
-                                <g v-else-if="job.dot_activity === 'search'" class="activity-search"><circle cx="10" cy="10" r="6.5"/><path d="m15 15 5 5"/></g>
-                                <path v-else class="activity-spin" d="M21 12a9 9 0 1 1-9-9"/>
-                            </svg>
-                            <span role="status">{{ activityLabel(job) }}</span>
-                            <svg aria-hidden="true" viewBox="0 0 16 16"><path d="m6 4 4 4-4 4"/></svg>
-                        </button>
+                        <small v-if="row.workHint" class="dot-source" :title="row.workHint">↳ {{ row.workHint }}</small>
                         <div v-if="row.role === 'user'" class="dot-bubble">
                             <div v-for="(file,n) in row.attachments" :key="n" class="dot-shared-file">
                                 <svg viewBox="0 0 24 24"><path d="M5 3h9l5 5v13H5ZM14 3v6h5M8 13h8M8 17h5"/></svg>
@@ -110,29 +115,18 @@
                             </div>
                             <span>{{ row.content }}</span>
                         </div>
-                        <div v-else-if="row.finding" class="dot-progress" :class="row.finding.kind">
-                            <small>{{ row.finding.label }} · {{ row.finding.name }}</small>
-                            <div>{{ row.content }}</div>
-                        </div>
+                        <DotReport v-else-if="row.report && row.content" :text="row.content" :preview="row.report_preview"
+                            :render="markup" @click="followLink" @toggle="anchorReport" />
+                        <div v-else-if="row.plain" class="dot-bubble dot-answer dot-plain">{{ row.content }}</div>
                         <div v-else-if="row.content" class="dot-bubble dot-answer" v-memo="[row.content]"
                             v-html="markup(row.content)" @click="followLink"></div>
-                        <button v-if="row.content && !row.failed" type="button" class="dot-quote" title="引用" aria-label="引用这条消息" @click="quoteRow(row)">
+                        <button v-if="row.content && !row.failed && !row.synthetic" type="button" class="dot-quote" title="引用" aria-label="引用这条消息" @click="quoteRow(row)">
                             <svg viewBox="0 0 20 20"><path d="M8 4 2 9l6 5V11c5 0 8 1 10 5 0-6-3-9-10-9Z"/></svg>
                         </button>
                         <small v-if="row.receipt" class="dot-input-receipt" :class="row.receipt.state">{{ receiptLabels[row.receipt.state] }}</small>
                         <small v-if="row.chat_only && i === timeline.length - 1" class="dot-chat-note">
                             仅回复 · 本轮未新建任务
                         </small>
-                        <div v-for="work in row.cards" class="dot-work" :key="work.work_id" :data-work="work.work_id">
-                            <button class="work-open" @click="open(work)" :title="workTitle(work, work.title)">
-                                <span :key="work.status" class="status-light" :class="work.status"></span>
-                                <span>{{ workName(work) }}</span>
-                                <small>{{ work.status === 'waiting_human' ? '去回答' : workLabels[work.status] }}</small>
-                                <svg viewBox="0 0 16 16"><path d="m6 4 4 4-4 4"/></svg>
-                            </button>
-                            <button v-if="canAdd(work)" class="work-add" @click="supplement(work)">补充</button>
-                            <button v-else-if="work.status === 'succeeded'" class="work-add continue-work" @click="continueWork(work)">接着做</button>
-                        </div>
                         <div v-if="row.failed" role="alert" class="dot-failure">{{ row.failed }}<button @click="retry(row.id)">重试</button></div>
                         <small v-if="row.interrupted" class="dot-failure">上次对话已中断，请核对后台工作。</small>
                     </div>
@@ -231,6 +225,7 @@ import ModelEffortPicker from "../common/ModelEffortPicker.vue";
 import ModelSelectDropdown from "../common/ModelSelectDropdown.vue";
 import type { AgentModelOption } from "../agent/types";
 import DotFace from "./DotFace.vue";
+import DotReport from "./DotReport.vue";
 import DotQuestions from "./DotQuestions.vue";
 import DotWorkModels from "./DotWorkModels.vue";
 import { useDotModels } from "./useDotModels";
@@ -247,7 +242,8 @@ const {
     continueWork, supplement, dispatchTo, attachFiles, removeFile, pickFiles, pasteFiles, dropFiles, takeDraft,
 } = useDotDraft(() => props.models, closeMenu);
 const { messages, ready, works, before, paging, byId, busy, error, delegate, refresh, send, older, retry,
-    tray, trayPage, trayRows, showTray, supportsSubtasks, supportsWorkModels, autoPaused } = useDotThread(toRef(props, "active"), following, chosen);
+    tray, trayPage, trayRows, showTray, expandedWork, workDetail, toggleWork,
+    supportsSubtasks, supportsWorkModels, autoPaused } = useDotThread(toRef(props, "active"), following, chosen);
 const catalog = useDotModels();
 const autoSelect = computed(() => supportsWorkModels.value && !autoPaused.value && catalog.count.value > 0);
 const modelStatus = computed(() => catalog.error.value ? "查看设置" : catalog.loading.value ? "加载中"
@@ -318,63 +314,65 @@ function followLink(event: MouseEvent) {
     if (href && /^https?:\/\//i.test(href)) void openUrl(href).catch(e => { error.value = String(e); });
 }
 
-// A subtask has one line. Fold routine progress into it and keep it with
-// the eventual answer, even if other chats or searches finished in between.
-const activityUpdates = computed(() => {
-    const reports = new Map<string, string>();
-    const milestones = new Map<string, string>();
-    const folded = new Set<string>();
-    for (const row of messages.value) {
-        if (row.role !== "assistant" || row.links.length !== 1) continue;
+// Both kinds of background work speak in ordinary messages. A current
+// attempt has at most one routine update. Real answers, warnings and blockers
+// are never replaced by a task status or another attempt with the same title.
+const timeline = computed(() => {
+    const current = (row: DotMessage) => {
+        if (row.role !== "assistant" || row.links.length !== 1) return;
         const link = row.links[0];
         const work = byId.value.get(link.work_id);
-        if (!work?.dot_activity || work.run_id !== link.run_id) continue;
-        if (row.id.startsWith("work-report-")) reports.set(work.work_id, row.id);
-        if (row.id.startsWith("dot-progress-") && link.finding_kind === "milestone") {
-            milestones.set(work.work_id, row.content);
-            folded.add(row.id);
+        return work?.run_id === link.run_id ? work : undefined;
+    };
+    // A run is unique. Keep a past run's own links even if the current
+    // attempt has changed, or its original receipt is on another page.
+    const reports = new Set<string>();
+    const grouped = new Set<string>();
+    const latest = new Map<string, string>();
+    for (const row of messages.value) {
+        if (row.role !== "assistant") continue;
+        if (row.id.startsWith("work-report-")) {
+            for (const link of row.links) {
+                reports.add(link.run_id);
+                if (row.links.length > 1) grouped.add(link.run_id);
+            }
+        }
+        if (row.id.startsWith("dot-progress-") && row.links[0]?.finding_kind === "milestone") {
+            latest.set(row.links[0].run_id, row.id);
         }
     }
-    return { reports, milestones, folded };
-});
-const timeline = computed(() => {
-    // Independent Work cards stay at their earliest loaded reference.
-    const shown = new Set<string>();
-    const { reports, folded } = activityUpdates.value;
     const sources = new Map(messages.value.map(m => [m.id, m.content]));
     const receipts = new Map(works.value.flatMap(w => w.recent_inputs || []).map(r => [r.input_id, r]));
+    let priorRun: string | undefined;
     return messages.value.flatMap(row => {
-        const linked = row.links.flatMap(link => {
-            const work = byId.value.get(link.work_id);
-            return work && work.run_id === link.run_id ? [work] : [];
-        });
-        const cards = linked.filter(work => {
-            const report = reports.get(work.work_id);
-            if (report && report !== row.id) return false;
-            if (shown.has(work.work_id)) return false;
-            shown.add(work.work_id);
-            return true;
-        });
-        let content = folded.has(row.id) ? "" : row.content;
-        // Older versions saved this acknowledgement alongside the Work card.
-        if (row.role === "assistant" && row.id.startsWith("dot-reply-")
-            && row.links.length === 1 && cards.length === 1
-            && content === "好，交给后台了。完成后我在这里告诉你。") {
-            content = "";
-        }
-        // Only strip the exact host heading for a single current attempt.
-        // Older attempts retain their original title and outcome in the text.
-        if (row.id.startsWith("work-report-") && row.links.length === 1 && linked.length === 1) {
-            const work = linked[0];
-            const heading = work.title + "  ·  " + workLabels[work.status];
-            if (content === heading) content = "";
-            else if (content.startsWith(heading + "\n\n")) content = content.slice(heading.length + 2);
-        }
-        if (!content && !cards.length && !row.failed && !row.interrupted) return [];
         const source = row.links[0];
-        const kind = source?.finding_kind;
-        const finding = kind && content ? { kind, label: findingLabels[kind] || "工作进展",
-            name: linked.length ? workName(linked[0]) : "历史工作" } : undefined;
+        const work = current(row);
+        const report = row.role === "assistant" && row.id.startsWith("work-report-");
+        const progress = row.role === "assistant" && row.id.startsWith("dot-progress-");
+        const finished = source && reports.has(source.run_id);
+        const milestone = source && latest.get(source.run_id);
+        if (progress && source?.finding_kind === "milestone" && (finished || milestone !== row.id)) return [];
+        // When a Work returns after we have moved on, give the reply a
+        // small source line. An uninterrupted exchange needs no extra label.
+        const workHint = (report || progress) && work && priorRun !== work.run_id ? workName(work) : "";
+        priorRun = row.links.length === 1 ? source.run_id : undefined;
+        let content = row.content;
+        let synthetic = false;
+        if (work) {
+            if (row.id.startsWith("dot-reply-") && !source?.input_id
+                && (!content || content === "好，交给后台了。完成后我在这里告诉你。")) {
+                if (finished || milestone) return [];
+                synthetic = true;
+                content = startMessage(work);
+            }
+            if (report) {
+                const heading = work.title + "  ·  " + workLabels[work.status];
+                if (content === heading && grouped.has(work.run_id)) return [];
+                if (content === heading) content = workLabels[work.status] + "。";
+                else if (content.startsWith(heading + "\n\n")) content = content.slice(heading.length + 2);
+            }
+        }
+        if (!content && !row.failed && !row.interrupted) return [];
         const receipt = (source?.input_id && receipts.get(source.input_id)) || row.supplement;
         const references: string[] = [];
         const target = row.supplement_to || row.based_on;
@@ -388,22 +386,17 @@ const timeline = computed(() => {
             references.push("对比 " + names.length + " 项 · " + names.join("、"));
         }
         if (row.quote) references.push("引用 · " + (sources.get(row.quote)?.slice(0, 120) || "较早的消息"));
-        return [{ ...row, cards: cards.filter(w => !w.dot_activity), subtasks: cards.filter(w => w.dot_activity),
-            content, finding, receipt, references }];
+        return [{ ...row, content, report, plain: progress || synthetic, synthetic, receipt, references, workHint }];
     });
 });
 function canAdd(w: DotWork) { return w.status === "running" || w.status === "queued"; }
-function activityLabel(w: DotWork) {
-    const name = workName(w);
-    const search = w.dot_activity === "search";
-    if (w.status === "running") {
-        const milestone = activityUpdates.value.milestones.get(w.work_id);
-        if (milestone) return name + " · " + milestone;
-        return (search ? "我正在搜索「" : "我在处理「") + name + "」…";
+function startMessage(work: DotWork) {
+    if (work.status === "running") {
+        return work.dot_activity === "search" ? "我正在搜索「" + workName(work) + "」…" : "后台执行中…";
     }
-    if (w.status === "succeeded" && search) return "搜索完成 · " + name;
-    if (w.status === "failed") return (search ? "搜索未完成 · " : "未完成 · ") + name;
-    return workLabels[w.status] + " · " + name;
+    if (work.status === "queued") return "已在后台排队。";
+    if (work.status === "waiting_human") return "有个问题需要你确认。";
+    return workLabels[work.status] + "。";
 }
 const promoting = ref(false);
 const promoteError = ref("");
@@ -493,6 +486,16 @@ function bottom() {
     if (scroll.value) scroll.value.scrollTop = scroll.value.scrollHeight;
     following.value = true;
     unread.value = false;
+}
+async function anchorReport(bubble: HTMLElement) {
+    const el = scroll.value;
+    if (!el) return;
+    // Expanding a long answer at the bottom should reveal its beginning.
+    const top = Math.max(el.getBoundingClientRect().top + 8, bubble.getBoundingClientRect().top);
+    following.value = false;
+    await nextTick();
+    if (bubble.isConnected) el.scrollTop += bubble.getBoundingClientRect().top - top;
+    onScroll();
 }
 async function loadEarlier() {
     const el = scroll.value;

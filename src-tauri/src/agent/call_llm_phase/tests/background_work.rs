@@ -1574,7 +1574,7 @@ fn desktop_dot_extra_start_parameter_gets_one_scoped_correction_before_admission
             bad.clone(),
             response(r#"{"tool":"work","params":{"action":"start","goal":"改成其他项目","workspace":"project","project_id":"other"}}"#, Some("stop")),
             bad,
-            response(r#"{"tool":"work","params":{"action":"start","activity":"work","goal":"生成鹈鹕骑单车的 HTML-927"}}"#, Some("stop")),
+            response(r#"{"tool":"work","params":{"action":"start","goal":"生成鹈鹕骑单车的 HTML-927"}}"#, Some("stop")),
             response(r#"{"route":"direct","reason":"测试"}"#, Some("stop")),
             response(r#"{"tool":"finish","params":{"summary":"交付完成-592"}}"#, Some("stop")),
         ]).await;
@@ -1599,7 +1599,7 @@ fn desktop_dot_extra_start_parameter_gets_one_scoped_correction_before_admission
         let snap = dot_idle(&app).await;
         assert_eq!(snap["works"].as_array().unwrap().len(), 1, "{snap}");
         let work = &snap["works"][0];
-        assert!(work["dot_activity"].is_null());
+        assert_eq!(work["dot_activity"], "task");
         assert!(work["title"].as_str().unwrap().contains("HTML-927"));
         assert_eq!(snap["messages"][7]["links"][0]["work_id"], work["work_id"]);
         assert_eq!(snap["messages"][7]["content"], "");
@@ -1611,6 +1611,9 @@ fn desktop_dot_extra_start_parameter_gets_one_scoped_correction_before_admission
         let calls = fixture.requests.lock().unwrap();
         assert_eq!(calls.len(), 10);
         let correction = calls[7]["messages"].as_array().unwrap();
+        assert!(correction[0]["content"].as_str().unwrap().contains("包括写 HTML"));
+        assert!(correction.last().unwrap()["content"].as_str().unwrap().contains("写 HTML 等默认省略"));
+        assert!(calls[9]["messages"].to_string().contains("finish.summary"));
         assert_eq!(correction[1], calls[6]["messages"][1]);
         assert!(correction.last().unwrap()["content"]
             .as_str()

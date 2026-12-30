@@ -751,6 +751,73 @@ async fn generation_exhaustion_does_not_restart_the_inner_budget() {
 }
 
 #[tokio::test]
+async fn web_model_template_survives_agent_history_without_an_image_placeholder_on_the_wire() {
+    // The model metadata contained a Jinja chat template in a JSON string.
+    // The latest observation and the retained text can both contain it.
+    let text = json!({"chat_template":r#"{%- set IMG = "<｜deepseek_image｜>" -%}"#}).to_string();
+    let f = Fixture::with_responder(|_, body| {
+        if body["messages"].to_string().contains("<｜deepseek_image｜>") {
+            return json!({"error":{"code":400,"type":"invalid_request_error",
+                "message":"unsupported multimodal content: image placeholder token in message text"}});
+        }
+        response(&read("evidence.txt"), Some("stop"))
+    }).await;
+    let app = tauri::test::mock_app();
+    app.manage(f.data.db.clone());
+    let mut context = SandwichContext::new("fixture system".into(), "核对更新记录".into());
+    context.turns_history.push(ChatMessage {
+        role: "user".into(),
+        content: json!(text),
+    });
+    context.current_observation = text.clone();
+    let (_sender, mut interrupt) = watch::channel(0);
+    let session = uuid::Uuid::new_v4().to_string();
+    let result = call_llm(
+        &context,
+        &app.state::<DbState>(),
+        "mock".into(),
+        "flash",
+        None,
+        5,
+        &session,
+        None,
+        false,
+        0,
+        "auto",
+        false,
+        &mut interrupt,
+    )
+    .await
+    .unwrap();
+    assert_eq!(result.0.get_tool(), "local_file");
+    let requests = f.requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    let wire = &requests[0]["messages"];
+    assert!(wire.to_string().contains("chat_template"));
+    assert!(!wire.to_string().contains("<｜deepseek_image｜>"));
+    assert!(wire.as_array().unwrap().iter().any(|m| m["content"]
+        .as_str()
+        .is_some_and(|s| s.contains(r"<\uFF5Cdeepseek_image\uFF5C>"))));
+    assert_eq!(context.current_observation, text);
+    assert_eq!(context.turns_history[0].content, json!(text));
+}
+
+#[tokio::test]
+async fn explicit_image_placeholder_400_is_not_a_transient_planning_error() {
+    let f = Fixture::new(vec![
+        json!({"error":{"code":400,"type":"invalid_request_error",
+        "message":"unsupported multimodal content: image placeholder token in message text"}}),
+    ])
+    .await;
+    let error = f.run().await.expect_err("the upstream rejected this input");
+    assert!(error.stops_planning_retries(), "{error}");
+    assert_eq!(f.requests.lock().unwrap().len(), 1);
+    assert!(!crate::llm::is_unprocessable_request(
+        "API 错误 500 Internal Server Error"
+    ));
+}
+
+#[tokio::test]
 async fn proxy_422_in_successful_sse_is_not_an_empty_instruction() {
     // A streaming proxy has already sent HTTP 200 when the upstream rejects the body.
     let f = Fixture::new(vec![

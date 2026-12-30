@@ -229,13 +229,10 @@ pub(super) fn reports(conn: &Connection, owner: &str) -> Result<Vec<super::wake:
         if item.saved_wait {
             continue;
         }
-        // Give a conversational subtask its own result, even when multiple
-        // runs finish in the same wake. Its progress line has a single owner.
-        let subtask = item.dot_activity.is_some();
-        if subtask && !items.is_empty() {
-            break;
-        }
-        let full = owner == crate::agent::dot::SESSION && item.status == "succeeded";
+        // Each Dot bubble has exactly one attempt, even when independent
+        // Work and a subtask finish together. Other owners can batch reports.
+        let direct = owner == crate::agent::dot::SESSION;
+        let full = direct && item.status == "succeeded";
         let (goal, _, text) = delivery(
             conn,
             &item.session_id,
@@ -261,7 +258,7 @@ pub(super) fn reports(conn: &Connection, owner: &str) -> Result<Vec<super::wake:
             model,
             body: text.unwrap_or_default(),
         });
-        if subtask || items.len() == 6 || bytes >= 256 * 1024 {
+        if direct || items.len() == 6 || bytes >= 256 * 1024 {
             break;
         }
     }

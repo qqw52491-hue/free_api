@@ -101,6 +101,7 @@ async fn only_registered_dot_subtasks_leave_ordinary_lists_and_promotion_keeps_t
         Some(Tray {
             subtasks: false,
             limit: 30,
+            expanded: None,
         }),
     )
     .unwrap();
@@ -147,6 +148,7 @@ async fn promoting_a_distant_subtask_surfaces_it_without_rewriting_its_history()
         Some(Tray {
             subtasks: false,
             limit: 1,
+            expanded: None,
         }),
     )
     .unwrap();
@@ -191,7 +193,18 @@ fn dot_activity_upgrade_keeps_old_work_visible_and_pages_subtasks_after_reopenin
     drop(upgraded);
     let db = reopen();
     let load = |subtasks, limit| {
-        store::snapshot(&db, None, false, vec![], Some(Tray { subtasks, limit })).unwrap()
+        store::snapshot(
+            &db,
+            None,
+            false,
+            vec![],
+            Some(Tray {
+                subtasks,
+                limit,
+                expanded: None,
+            }),
+        )
+        .unwrap()
     };
     let first = load(true, 30);
     assert_eq!(first["tray"]["more"], true);
@@ -372,6 +385,7 @@ fn live_works_and_distinct_owned_attempts_survive_the_recent_cut_and_progress_de
     assert!(!post("c", 1, "warning", "已完成"));
     assert!(!post("a", 1, "start", "准备开始"));
     assert!(post("a", 2, "milestone", "已完成第一步"));
+    assert!(!post("a", 1, "milestone", "补查不能盖过更新的阶段"));
     assert!(!post("a", 2, "milestone", "再次投递"));
     assert!(!post("a", 3, "milestone", "已完成第一步"));
     assert!(post("a", 4, "blocker", "缺少数据"));
@@ -664,4 +678,230 @@ fn a_requested_supplement_keeps_its_recipient_but_never_fakes_a_delivery() {
     assert_eq!(history["recent"][0]["supplement_to"], intended);
     assert_eq!(recall::linked_ids(&history["recent"]), vec!["old"]);
     assert_eq!(history["recent"][0]["works"], json!([]));
+}
+
+#[test]
+fn drawer_and_status_load_recent_public_findings_outside_the_current_chat_page() {
+    let fixture = TestDb::new();
+    let db = &fixture.db;
+    store::accept(db, &chat("写个 HTML")).unwrap();
+    add_work(db, "a", SESSION, "running");
+    add_work(db, "b", SESSION, "running");
+    add_work(db, "foreign", "s-b", "running");
+    db.writer()
+        .unwrap()
+        .execute(
+            "UPDATE agent_works SET dot_activity='task' WHERE id='a'",
+            [],
+        )
+        .unwrap();
+    for step in 1..=7 {
+        assert!(progress(
+            db,
+            "s-a",
+            "r-a",
+            step,
+            Some("milestone"),
+            Some(&format!("第{step}步"))
+        )
+        .unwrap());
+    }
+    assert!(progress(db, "s-b", "r-b", 8, Some("warning"), Some("同名任务的提醒")).unwrap());
+    db.writer()
+        .unwrap()
+        .execute_batch(
+            "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<65)
+         INSERT INTO chat_messages(id,session_id,role,content,created_at)
+         SELECT 'later-'||i,'dot-home','assistant','后续聊天','now' FROM n;",
+        )
+        .unwrap();
+    let expand = |id: &str, run: &str, subtasks| {
+        store::snapshot(
+            db,
+            None,
+            false,
+            vec![],
+            Some(Tray {
+                subtasks,
+                limit: 30,
+                expanded: Some(handoff::Attempt {
+                    work_id: id.into(),
+                    run_id: run.into(),
+                }),
+            }),
+        )
+        .unwrap()
+    };
+    let snap = expand("a", "r-a", true);
+    assert!(!snap["messages"].to_string().contains("第7步"));
+    let detail = &snap["tray"]["detail"];
+    assert_eq!(detail["findings"].as_array().unwrap().len(), 5);
+    assert_eq!(detail["findings"][0]["text"], "第7步");
+    assert_eq!(detail["findings"][4]["text"], "第3步");
+    assert!(!detail.to_string().contains("同名任务的提醒"));
+    assert!(expand("a", "r-b", true)["tray"]["detail"].is_null());
+    assert!(expand("a", "r-a", false)["tray"]["detail"].is_null());
+    assert!(expand("foreign", "r-foreign", false)["tray"]["detail"].is_null());
+    assert_eq!(
+        expand("b", "r-b", false)["tray"]["detail"]["findings"][0]["kind"],
+        "warning"
+    );
+    let status = work::dot_query(
+        db,
+        &work::Request::Status {
+            work_id: "a".into(),
+            offset: 0,
+        },
+    )
+    .unwrap();
+    assert_eq!(status["recent_findings"].as_array().unwrap().len(), 3);
+    assert_eq!(status["recent_findings"][0]["text"], "第7步");
+    assert!(work::dot_query(
+        db,
+        &work::Request::Status {
+            work_id: "foreign".into(),
+            offset: 0
+        }
+    )
+    .is_err());
+    assert!(!work::dot_context(db, &[])
+        .unwrap()
+        .to_string()
+        .contains("第7步"));
+}
+
+#[test]
+fn image_placeholder_failure_keeps_the_original_response_and_shows_a_short_reason() {
+    let fixture = TestDb::new();
+    let db = &fixture.db;
+    store::accept(db, &chat("联网核对更新记录")).unwrap();
+    add_work(db, "search", SESSION, "running");
+    let raw = r#"任务执行失败: ❌ LLM 请求失败 (已达重试上限): API 错误 400 Bad Request: {"error":{"message":"unsupported multimodal content: image placeholder token in message text","type":"invalid_request_error","param":null,"code":null}}"#;
+    assert!(progress(
+        db,
+        "s-search",
+        "r-search",
+        3,
+        Some("breakthrough"),
+        Some("核对了官方页面")
+    )
+    .unwrap());
+    let conn = db.writer().unwrap();
+    conn.execute(
+        "UPDATE agent_run_traces SET status='failed',completion_json=?1 WHERE id='r-search'",
+        [json!({"reason":raw}).to_string()],
+    )
+    .unwrap();
+    let links = [json!({"work_id":"search", "run_id":"r-search"})];
+    let short = updates::report_preview(&conn, &links).unwrap();
+    assert!(short.contains("图片占位符") && short.contains("中断"));
+    assert!(!short.contains("invalid_request_error") && !short.contains("官方页面"));
+    assert_eq!(
+        work::dot_result(&conn, "search", 480).unwrap()["reason"],
+        raw
+    );
+    conn.execute(
+        "UPDATE agent_run_traces SET completion_json=?1 WHERE id='r-search'",
+        [json!({"reason":"API 错误 400 Bad Request: missing parameter"}).to_string()],
+    )
+    .unwrap();
+    assert!(updates::report_preview(&conn, &links).is_none());
+}
+
+#[test]
+fn dot_report_has_a_short_preview_without_losing_original_outcomes_or_reusing_another_attempt() {
+    let fixture = TestDb::new();
+    let db = &fixture.db;
+    store::accept(db, &chat("核对清单")).unwrap();
+    add_work(db, "ok", SESSION, "succeeded");
+    add_work(db, "err", SESSION, "running");
+    assert!(progress(
+        db,
+        "s-err",
+        "r-err",
+        16,
+        Some("milestone"),
+        Some("手机画面完整，暂停还没验证。")
+    )
+    .unwrap());
+    let body = format!("关键结论。\n\n{}", "全文".repeat(1600));
+    let raw = crate::agent::utils::llm_client::DSML_RESPONSE;
+    let reason=format!("任务执行失败: 模型指令恢复已用完 2 次尝试；未取得可执行指令：第 1 次：{raw}\n第 2 次：{raw}");
+    {
+        let c = db.writer().unwrap();
+        c.execute(
+            "UPDATE agent_run_traces SET completion_json=?1 WHERE id='r-ok'",
+            [json!({"summary":"关键结论。","details":body}).to_string()],
+        )
+        .unwrap();
+        c.execute(
+            "UPDATE agent_run_traces SET status='failed',completion_json=?1 WHERE id='r-err'",
+            [json!({"reason":reason}).to_string()],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO chat_messages(id,session_id,role,content,created_at,run_id)
+                   VALUES('full','s-ok','assistant',?1,'now','r-ok')",
+            [&body],
+        )
+        .unwrap();
+        for (id, text) in [("ok", &body), ("err", &reason)] {
+            let message = format!("work-report-{id}");
+            c.execute(
+                "INSERT INTO chat_messages(id,session_id,role,content,created_at)
+                VALUES(?1,'dot-home','assistant',?2,'now')",
+                params![message, text],
+            )
+            .unwrap();
+            store::link(
+                &c,
+                &message,
+                &[json!({"work_id":id,"run_id":format!("r-{id}")})],
+            )
+            .unwrap();
+        }
+        assert!(updates::report_preview(&c, &[json!({"work_id":"ok","run_id":"r-err"})]).is_none());
+    }
+    let snap = store::snapshot(
+        db,
+        None,
+        false,
+        vec![],
+        Some(Tray {
+            subtasks: false,
+            limit: 5,
+            expanded: Some(handoff::Attempt {
+                work_id: "ok".into(),
+                run_id: "r-ok".into(),
+            }),
+        }),
+    )
+    .unwrap();
+    let success = &snap["messages"][2];
+    assert_eq!(success["content"], body);
+    assert_eq!(success["report_preview"], "关键结论。");
+    let failure = &snap["messages"][3];
+    let preview = failure["report_preview"].as_str().unwrap();
+    assert!(
+        preview.contains("中断") && preview.contains("暂停还没验证") && !preview.contains("DSML")
+    );
+    assert_eq!(failure["content"], reason);
+    assert_eq!(snap["tray"]["detail"]["truncated"], true);
+    assert_eq!(
+        snap["tray"]["detail"]["result"]
+            .as_str()
+            .unwrap()
+            .chars()
+            .count(),
+        480
+    );
+    let status = work::dot_query(
+        db,
+        &work::Request::Status {
+            work_id: "ok".into(),
+            offset: 0,
+        },
+    )
+    .unwrap();
+    assert_eq!(status["result"], body);
 }

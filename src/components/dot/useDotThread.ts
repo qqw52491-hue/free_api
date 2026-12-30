@@ -8,6 +8,13 @@ import { newDesktopId } from "../../utils/desktopId";
 import { stage, type DraftFile, type FileSummary } from "./uploads";
 
 export type WorkLink = { work_id: string; run_id: string; input_id?: string; finding_kind?: string };
+interface WorkDetail extends WorkLink {
+    findings: { kind: string; text: string; created_at: string }[];
+    result?: string;
+    reason?: string;
+    truncated: boolean;
+    step_count: number;
+}
 export interface DotDraft {
     files?: DraftFile[];
     quote?: string;
@@ -43,6 +50,7 @@ export interface DotWork extends WorkLink {
 export interface DotMessage {
     id: string;
     content: string;
+    report_preview?: string;
     role: "user" | "assistant";
     created_at: string;
     links: WorkLink[];
@@ -63,7 +71,7 @@ interface Snapshot {
     busy: boolean;
     subtasks_supported?: boolean;
     work_models_supported?: boolean;
-    tray?: { subtasks: boolean; ids: string[]; more: boolean };
+    tray?: { subtasks: boolean; ids: string[]; more: boolean; detail?: WorkDetail };
 }
 
 export const workLabels: Record<DotWork["status"], string> = {
@@ -106,8 +114,18 @@ export function useDotThread(active: Ref<boolean>, following: Ref<boolean>, chos
     const works = shallowRef<DotWork[]>([]);
     const byId = computed(() => new Map(works.value.map(w => [w.work_id, w])));
     const supportsSubtasks = ref(false);
-    const tray = shallowRef<{ subtasks: boolean; limit: number }>();
+    const tray = shallowRef<{ subtasks: boolean; limit: number; expanded?: WorkLink }>();
     const trayPage = shallowRef<Snapshot["tray"]>();
+    const expandedWork = computed(() => {
+        const selected = tray.value?.expanded;
+        const work = selected && byId.value.get(selected.work_id);
+        return work && work.run_id === selected?.run_id && !!work.dot_activity === tray.value?.subtasks ? work : undefined;
+    });
+    const workDetail = computed(() => {
+        const detail = trayPage.value?.detail;
+        const work = expandedWork.value;
+        return detail && work && detail.work_id === work.work_id && detail.run_id === work.run_id ? detail : undefined;
+    });
     const trayRows = computed(() => {
         const group = tray.value;
         if (!group) return [];
@@ -182,8 +200,16 @@ export function useDotThread(active: Ref<boolean>, following: Ref<boolean>, chos
     }).request;
 
     function showTray(subtasks: boolean, more = false) {
-        tray.value = { subtasks, limit: more && tray.value ? tray.value.limit + 30 : 30 };
+        tray.value = { subtasks, limit: more && tray.value ? tray.value.limit + 30 : 30,
+            expanded: more ? tray.value?.expanded : undefined };
         void refresh();
+    }
+
+    function toggleWork(work: DotWork) {
+        if (!tray.value) return;
+        const expanded = expandedWork.value === work ? undefined : { work_id: work.work_id, run_id: work.run_id };
+        tray.value = { ...tray.value, expanded };
+        if (expanded) void refresh();
     }
 
     async function older() {
@@ -263,5 +289,6 @@ export function useDotThread(active: Ref<boolean>, following: Ref<boolean>, chos
         document.removeEventListener("visibilitychange", onFocus);
     });
     return { messages, works, byId, ready, busy, error, before, paging, delegate, refresh, older, send, retry,
-        tray, trayPage, trayRows, showTray, supportsSubtasks, supportsWorkModels, autoPaused };
+        tray, trayPage, trayRows, showTray, expandedWork, workDetail, toggleWork,
+        supportsSubtasks, supportsWorkModels, autoPaused };
 }

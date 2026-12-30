@@ -309,6 +309,13 @@ impl ModelConfig {
             "stream_options": { "include_usage": true },
         });
         let applied = Self::apply_profile(&mut body, effort, profile);
+        if let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) {
+            for message in messages {
+                if let Some(content) = message.get_mut("content") {
+                    quote_image_marker(content);
+                }
+            }
+        }
         (body, applied)
     }
 
@@ -471,6 +478,32 @@ impl ModelConfig {
                 keys.len()
             );
         }
+    }
+}
+
+/// A fetched chat template can contain DeepSeek's reserved image token as
+/// literal text. Quote its full-width bars in the outbound copy only. The
+/// escape must survive JSON decoding by the server. Never walk image URLs,
+/// attachments, tool arguments, model profiles or the saved source records.
+fn quote_image_marker(content: &mut Value) {
+    fn quote(text: &mut String) {
+        const TOKEN: &str = "<｜deepseek_image｜>";
+        if text.contains(TOKEN) {
+            *text = text.replace(TOKEN, r"<\uFF5Cdeepseek_image\uFF5C>");
+        }
+    }
+    match content {
+        Value::String(text) => quote(text),
+        Value::Array(parts) => {
+            for part in parts {
+                if matches!(part["type"].as_str(), Some("text" | "input_text" | "output_text")) {
+                    if let Some(Value::String(text)) = part.get_mut("text") {
+                        quote(text);
+                    }
+                }
+            }
+        }
+        _ => {}
     }
 }
 

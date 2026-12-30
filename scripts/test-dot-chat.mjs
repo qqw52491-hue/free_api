@@ -103,6 +103,15 @@ mockIPC(async(cmd,args)=>{
             const messages=f.messages.slice(Math.max(0,end-60),end);
             const group=args.tray && f.works.filter(w=>!!w.dot_activity===args.tray.subtasks);
             const tray=group && {subtasks:args.tray.subtasks,ids:group.slice(0,args.tray.limit).map(w=>w.work_id),more:group.length>args.tray.limit};
+            const ref=args.tray?.expanded;
+            f.expanded=ref;
+            const expanded=ref && group.find(w=>w.work_id===ref.work_id && w.run_id===ref.run_id);
+            if(expanded) {
+                const findings=f.messages.filter(m=>m.id.startsWith('dot-progress-') && m.links[0]?.work_id===ref.work_id
+                    && m.links[0].run_id===ref.run_id).slice(-5).reverse()
+                    .map(m=>({kind:m.links[0].finding_kind,text:m.content,created_at:m.created_at}));
+                tray.detail={...ref,findings,step_count:expanded.steps||3,result:expanded.result,reason:expanded.reason};
+            }
             const works=f.works.filter(w=>!w.archived||args.linkedWorkIds?.includes(w.work_id)||tray?.ids.includes(w.work_id));
             return JSON.parse(JSON.stringify({ messages,works,busy:f.busy,tray,subtasks_supported:f.subtasks,work_models_supported:true,
                 next_before_id:end>60?messages[0].id:undefined }));
@@ -201,7 +210,8 @@ await withAgentBrowser({entry},async({call,evaluate,waitFor,screenshot})=>{
     assert.equal(await evaluate('f.sent[0].delegate'),true);
     assert.equal(await evaluate('f.sent[0].routing.flash_reasoning_effort'),'auto','Dot tier does not change Work routing');
     await reply('断网重连可能触发两次发送。',true);
-    await waitFor('!!'+el('[data-work="w"]'));
+    await waitFor('!!'+el('[data-dot-id="dot-reply-1"] .dot-answer'));
+    assert.equal(await evaluate('!!'+el('.dot-thread [data-work]')),false);
     assert.equal(await evaluate(el('[data-dot-id="dot-reply-1"] .dot-answer')+'.innerText'),'断网重连可能触发两次发送。');
     assert.equal(await evaluate('!!'+el('.dot-chat-note')),false,'a real receipt is authoritative');
     await evaluate('f.hold=true');
@@ -216,7 +226,8 @@ await withAgentBrowser({entry},async({call,evaluate,waitFor,screenshot})=>{
     assert.equal(await evaluate(el('.dot-chat-note')+'.innerText.includes("本轮未新建任务")'),true);
     assert.equal(await evaluate('document.querySelectorAll(".dot-line.user").length'),3);
     assert.equal(await evaluate('f.work.status'),'running');
-    await click('.dot-work .work-add');
+    await click('.dot-tray');
+    await click('.work-drawer [data-work="w"] .work-add');
     await send('记得测下断网重连。');
     await waitFor('f.sent.length===4');
     assert.deepEqual(await evaluate('f.sent[3].action'),{kind:"supplement",work_id:"w",run_id:"r1"});
@@ -228,9 +239,9 @@ await withAgentBrowser({entry},async({call,evaluate,waitFor,screenshot})=>{
     await evaluate('f.finish()');
     await waitFor('!!'+el('.dot-badge'));
     await click('.dot-entry');
-    await waitFor('!!'+el('.status-light.succeeded'));
-    assert.equal(await evaluate('document.querySelectorAll(".dot-thread [data-work=w]").length'),1,'completion reuses the original work card');
-    assert.equal(await evaluate(el('[data-dot-id="dot-reply-1"] [data-work=w] small')+'.innerText'),'已完成');
+    await waitFor('!!'+el('[data-dot-id="work-report-a"] .dot-answer'));
+    assert.equal(await evaluate('document.querySelectorAll(".dot-thread [data-work=w]").length'),0);
+    assert.equal(await evaluate(el('[data-dot-id="dot-reply-1"] .dot-answer')+'.innerText'),'断网重连可能触发两次发送。');
     assert.equal(await evaluate('!!'+el('[data-dot-id="work-report-a"] .dot-work')),false);
     assert.equal(await evaluate(el('[data-dot-id="work-report-a"] .dot-answer')+'.innerText.startsWith("手机端检查完了")'),true);
     assert.equal(await evaluate(el('[data-dot-id="work-report-a"] table td a')+'.href'),'https://example.org/reconnect');
@@ -286,7 +297,7 @@ await withAgentBrowser({entry},async({call,evaluate,waitFor,screenshot})=>{
     await click('.dot-setting input');
     await click('.dot-id');
     await evaluate("f.work.run_id='r2'; f.work.status='running'; f.event()");
-    await waitFor('!document.querySelector(".dot-thread .dot-work")','old reports cannot target the new attempt');
+    await waitFor(el('[data-dot-id="work-report-a"] .dot-answer')+'?.innerText.includes("已完成")','old reports cannot target the new attempt');
     assert.equal(await evaluate(el('[data-dot-id="work-report-a"] .dot-answer')+'.innerText.includes("已完成")'),true);
     await click('[title="Agent 对话"]');
     await evaluate("for(let i=0;i<85;i++) f.message(i%2?'assistant':'user','第 '+i+' 条历史消息','old-'+i); f.event()");
@@ -330,8 +341,8 @@ await withAgentBrowser({entry},async({call,evaluate,waitFor,screenshot})=>{
     const loaded=await evaluate('document.querySelectorAll(".dot-line").length');
     await click('.dot-older');
     await waitFor('document.querySelectorAll(".dot-line").length === '+(loaded+60),'released history is still pageable');
-    // The launch receipt may be on an unloaded page. Keep its link on the
-    // report until that page is loaded, then move it back without losing text.
+    // Receipt and report can be on different pages. Neither should grow a
+    // card on pagination, even for two distinct tasks with the same title.
     await evaluate(`(()=>{
         const first={work_id:"w",run_id:"r2"};
         const second={work_id:"w2",run_id:"r3"};
@@ -343,26 +354,31 @@ await withAgentBrowser({entry},async({call,evaluate,waitFor,screenshot})=>{
         f.message("assistant","两项检查的结果","work-report-more",[first,second]);
         return f.event();
     })()`);
-    await waitFor('!!'+el('[data-dot-id="work-report-status"] [data-work=w]'));
-    assert.equal(await evaluate('!!'+el('[data-dot-id="work-report-more"] [data-work=w]')),false);
-    assert.equal(await evaluate('!!'+el('[data-dot-id="work-report-more"] [data-work=w2]')),true,'same title, different work');
+    await waitFor('!!'+el('[data-dot-id="work-report-more"] .dot-answer'));
+    assert.equal(await evaluate('!!'+el('[data-dot-id="work-report-status"]')),false);
+    assert.equal(await evaluate('!!'+el('.dot-thread [data-work]')),false);
     await settle();
     const stable=el('[data-dot-id="page-0"] .dot-bundle')+'.getBoundingClientRect().top';
     const originalTop=await evaluate(stable);
     await click('.dot-older');
-    await waitFor('!!'+el('[data-dot-id="receipt-r2"] [data-work=w]'));
+    await waitFor(el('[data-dot-id="receipt-r2"] .dot-answer')+'?.innerText==="继续后台检查"');
     await frame();
-    assert.ok(Math.abs(await evaluate(stable)-originalTop)<2,'moving a status-only card must not jump the page');
-    assert.equal(await evaluate('!!'+el('[data-dot-id="work-report-status"]')),false,'no empty row for status-only duplicate');
+    assert.ok(Math.abs(await evaluate(stable)-originalTop)<2,'loading a receipt must not jump the page');
+    assert.equal(await evaluate('!!'+el('[data-dot-id="work-report-status"]')),false,'no extra status on earlier pages');
     assert.equal(await evaluate(el('[data-dot-id="work-report-more"] .dot-answer')+'.innerText'),'两项检查的结果');
-    assert.equal(await evaluate('document.querySelectorAll(".dot-thread [data-work]").length'),2);
+    assert.equal(await evaluate('document.querySelectorAll(".dot-thread [data-work]").length'),0);
     await evaluate(`(()=>{
         const report=[f.work.title+"  ·  已完成","","补充说明".repeat(310),"","| 测试 | 结果 |","| --- | --- |","| [重试](https://example.org/retry) | 通过 |","","报告尾段"];
         f.message("assistant",report.join(String.fromCharCode(10)),"work-report-long",[{work_id:"w",run_id:"r2"}]);
         return f.event();
     })()`);
+    await waitFor(el('[data-dot-id="work-report-long"] .report-more')+'?.innerText==="展开全文"');
+    assert.equal(await evaluate('!!'+el('[data-dot-id="work-report-long"] table')),false);
+    await click('[data-dot-id="work-report-long"] .report-more');
     await waitFor('!!'+el('[data-dot-id="work-report-long"] table td a'));
-    assert.equal(await evaluate(el('[data-dot-id="work-report-long"] .dot-answer')+'.innerText.endsWith("报告尾段")'),true);
+    assert.equal(await evaluate(el('[data-dot-id="work-report-long"] .dot-answer')+'.innerText.includes("报告尾段")'),true);
+    await click('[data-dot-id="work-report-long"] .report-more');
+    await waitFor('!'+el('[data-dot-id="work-report-long"] table'));
     assert.equal(await evaluate('!!'+el('[data-dot-id="work-report-long"] .dot-work')),false);
     // A background question never consumes the ordinary Dot composer or
     // silently follows the same child to a different wait.
@@ -443,7 +459,8 @@ await withAgentBrowser({entry},async({call,evaluate,waitFor,screenshot})=>{
     await evaluate('f.works.forEach(w=>w.status="running"); f.event()');
     await waitFor('!'+el('.ask-notice'));
     await click('.dot-tray');
-    await click('.work-drawer .work-open');
+    await click('.work-drawer [data-work="w"] .work-summary');
+    await click('.work-drawer [data-work="w"] .work-open');
     await waitFor('!!'+el('[data-session-composer="work-a"]'));
     await click('.dot-entry');
     await resize(1200,810);
@@ -457,12 +474,11 @@ await withAgentBrowser({entry},async({call,evaluate,waitFor,screenshot})=>{
         return f.event();
     })()`);
     await fill('');
-    await waitFor('!!'+el('.dot-bundle .continue-work'));
-    assert.ok(await evaluate('!!'+el('[data-dot-id="dot-reply-legacy"] .continue-work')));
-    assert.equal(await evaluate('!!'+el('[data-dot-id="dot-reply-legacy"] .dot-bubble')),false);
-    assert.ok(await evaluate('!!'+el('[data-dot-id="work-report-1"] .dot-answer')));
+    await waitFor('!!'+el('[data-dot-id="work-report-1"] .dot-answer'));
+    assert.equal(await evaluate('!!'+el('[data-dot-id="dot-reply-legacy"]')),false);
     await click('[data-dot-id="options"] .dot-quote');
-    await click('.dot-bundle .continue-work');
+    await click('.dot-tray');
+    await click('.work-drawer [data-work="w"] .continue-work');
     await click('.dot-plus');
     await waitFor(el('.dot-once .placeholder-text')+'?.innerText==="跟随 Agent"');
     await click('.dot-once .model-select-trigger');
@@ -527,8 +543,9 @@ await withAgentBrowser({entry},async({call,evaluate,waitFor,screenshot})=>{
     await waitFor(el('.dot-thread')+'.innerText.includes("补充给 · 对照昨天的设计")');
     await evaluate('f.works[1].recent_inputs=[{input_id:"u",state:"context"}]; f.event("work_input","other-s")');
     await waitFor(el('.dot-input-receipt')+'?.innerText.includes("已进入任务上下文")');
-    await evaluate('f.message("assistant","检查完成，正在汇总两个版本的差异。","progress",[{work_id:"other",run_id:"ro",finding_kind:"milestone"}]);f.event()');
-    await waitFor(el('.dot-progress')+'?.innerText.includes("阶段进展")');
+    await evaluate('f.message("assistant","检查完成，正在汇总两个版本的差异。","dot-progress-ro-1",[{work_id:"other",run_id:"ro",finding_kind:"milestone"}]);f.event()');
+    await waitFor(el('[data-dot-id="dot-progress-ro-1"] .dot-answer')+'?.innerText.includes("检查完成")');
+    assert.equal(await evaluate(el('.dot-thread')+'.innerText.includes("阶段进展")'),false);
     await resize(390,820);
     await click('.dot-tray');
     await click('.compare-toggle');
@@ -622,12 +639,96 @@ await withAgentBrowser({entry},async({call,evaluate,waitFor,screenshot})=>{
         f.message('assistant','','dot-reply-fresh',[link]);
         return f.event();
     })()`);
-    await waitFor('!!'+el('[data-dot-id="dot-reply-fresh"] .dot-activity.running'));
-    assert.ok(await evaluate(el('.dot-activity.running')+'.innerText.includes("离线部署测试清单.md")'));
-    assert.equal(await evaluate('document.querySelectorAll(".dot-thread .dot-work").length'),0);
-    assert.equal(await evaluate('!!'+el('[data-dot-id="dot-reply-fresh"] :is(.dot-bubble,.dot-quote,.dot-chat-note)')),false);
+    await waitFor(el('[data-dot-id="dot-reply-fresh"] .dot-answer')+'?.innerText==="后台执行中…"');
+    assert.equal(await evaluate('!!'+el('[data-dot-id="dot-reply-fresh"] :is(.dot-work,.dot-activity,.dot-quote,.dot-chat-note)')),false);
     await settle();
     await screenshot('dot-quiet-start.png');
+
+    // Independent Work uses the same chat bubbles. Once another topic
+    // intervenes a tiny source line disambiguates a late update.
+    await evaluate(`(()=>{
+        f.messages=[];
+        const link=f.pelican={work_id:'pelican',run_id:'pelican-run'};
+        f.works=[{...link,session_id:'pelican-s',title:'Work · 鹈鹕骑单车动画',status:'running',steps:16,
+            work_model:{name:'deepseek-flash',platform:'本地',effort:'max',source:'dot'}}];
+        f.message('user','给我做一个鹈鹕骑单车的 HTML 动画','pelican-user');
+        f.message('assistant','','dot-reply-pelican',[link]);
+        return f.event();
+    })()`);
+    await waitFor(el('[data-dot-id="dot-reply-pelican"] .dot-answer')+'?.innerText==="后台执行中…"');
+    const simpleThread=async()=>assert.equal(await evaluate('!!'+el('.dot-thread :is(.dot-work,.dot-progress,.dot-activity,.work-add,[data-work])')),false);
+    await simpleThread();
+    await evaluate(`(()=>{
+        const stage={...f.pelican,finding_kind:'milestone'};
+        f.message('assistant','单文件已写好，脚本语法检查通过。','dot-progress-pelican-run-3',[stage]);
+        f.message('assistant','桌面画面正常，正在检查手机显示。','dot-progress-pelican-run-7',[stage]);
+        f.message('user','我还能接着和你聊吗？','interleaved-user');
+        f.message('assistant','可以，动画还在后台做。','interleaved-reply');
+        f.message('assistant','桌面和手机画面都检查过了，接下来验证暂停功能。','dot-progress-pelican-run-16',[stage]);
+        return f.event('dot_sync');
+    })()`);
+    const newest='[data-dot-id="dot-progress-pelican-run-16"]';
+    await waitFor(el(newest+' .dot-answer')+'?.innerText.includes("暂停功能")');
+    assert.equal(await evaluate(el(newest+' .dot-source')+'.innerText'),'↳ 鹈鹕骑单车动画');
+    assert.equal(await evaluate('!!'+el('[data-dot-id="dot-reply-pelican"],[data-dot-id="dot-progress-pelican-run-7"]')),false);
+    await simpleThread();
+    await settle();
+    await screenshot('dot-progress-chat.png');
+    await click('.dot-tray');
+    const job='.work-drawer [data-work="pelican"]';
+    await click(job+' .work-summary');
+    await waitFor('document.querySelectorAll(".work-detail .work-finding").length===3');
+    assert.deepEqual(await evaluate('f.expanded'),{work_id:'pelican',run_id:'pelican-run'});
+    assert.ok(await evaluate(el(job+' .work-finding')+'.innerText.includes("暂停功能")'));
+    assert.ok(await evaluate(el(job+' .work-detail-head')+'.innerText.includes("16 步")'));
+    await settle();
+    await screenshot('dot-progress-drawer.png');
+    await click(job+' .work-summary');
+    await waitFor('!'+el(job+' .work-detail'));
+    await click('.dot-tray');
+    await evaluate(`(()=>{
+        f.works[0].status='failed';
+        f.works[0].reason='模型指令恢复已用完 2 次尝试。收到 DSML 工具调用标签。';
+        f.message('assistant',f.works[0].reason,'work-report-pelican',[f.pelican]);
+        f.messages.at(-1).report_preview='模型返回的操作指令格式有误，任务中断了。';
+        return f.event();
+    })()`);
+    const stopped='[data-dot-id="work-report-pelican"]';
+    await waitFor(el(stopped+' .dot-answer')+'?.innerText.includes("中断")');
+    assert.equal(await evaluate('!!'+el(newest)),false);
+    assert.equal(await evaluate(el('.dot-thread')+'.innerText.includes("DSML")'),false);
+    await click(stopped+' .report-more');
+    await waitFor(el(stopped+' .dot-answer')+'?.innerText.includes("DSML")');
+    await simpleThread();
+    // Full Markdown survives compact previews. Expanding it anchors the
+    // beginning of the reply instead of jumping to the end of the report.
+    await evaluate(`(()=>{
+        f.messages=[];
+        const link={work_id:'retry',run_id:'retry-run'};
+        f.works=[{...link,session_id:'retry-s',title:'Work · 离线消息重试',status:'succeeded',dot_activity:'task'}];
+        f.message('user','帮我看看手机断线重连时消息会不会发两次。','retry-user');
+        f.message('assistant','','dot-reply-retry',[link]);
+        f.message('assistant','复现了。断线后重试会生成新编号，服务器会把它当成两条消息。','dot-progress-retry-run-4',[{...link,finding_kind:'breakthrough'}]);
+        f.message('user','好，接着修吧。','retry-go');
+        f.message('assistant','已经修好了。'+String.fromCharCode(10,10)+'详细测试过程。'.repeat(1200),'work-report-retry',[link]);
+        f.messages.at(-1).report_preview='修好了。重连时会复用原来的消息编号，模拟断网测试只发出了一条。还没在真机上验证。';
+        return f.event();
+    })()`);
+    const completed='[data-dot-id="work-report-retry"]';
+    await waitFor(el(completed+' .dot-answer')+'?.innerText.includes("真机")');
+    await simpleThread();
+    assert.equal(await evaluate(el('.dot-thread')+'.innerText.includes("详细测试过程")'),false);
+    assert.equal(await evaluate('document.querySelectorAll(".dot-thread .dot-answer").length'),2);
+    await frame();
+    await settle();
+    await screenshot('dot-brief-result.png');
+    await click(completed+' .report-more');
+    await waitFor(el(completed+' .dot-answer')+'?.innerText.includes("详细测试过程")');
+    await frame();
+    assert.ok(await evaluate(el(completed+' .dot-answer')+'.getBoundingClientRect().top>='+el('.dot-scroll')+'.getBoundingClientRect().top-2'));
+    await click(completed+' .report-more');
+    await waitFor(el(completed+' .dot-answer')+'?.innerText.includes("真机")');
+    assert.equal(await evaluate('f.sent.length'),18,'viewing updates never sends a new model prompt');
 
     // Search gets one status line. A different job with the same title and
     // a different attempt must never claim it, even on a later refresh.
@@ -641,27 +742,28 @@ await withAgentBrowser({entry},async({call,evaluate,waitFor,screenshot})=>{
         f.message('assistant','','dot-reply-weather',[link]);
         return f.event();
     })()`);
-    const line='.dot-thread .dot-activity[data-work="weather"]';
+    const line='[data-dot-id="dot-reply-weather"] .dot-answer';
     const sidebar='[data-reference-session="weather-s"]';
-    await waitFor(el(line)+'?.innerText.includes("排队中")');
+    await waitFor(el(line)+'?.innerText==="已在后台排队。"');
     await evaluate('f.weather.status="running";f.event("work_started","weather-s")');
     await waitFor(el(line)+'?.innerText.includes("我正在搜索「太原今日天气」")');
-    assert.equal(await evaluate('!!'+el('.dot-thread :is(.dot-work,.dot-answer,.work-add)')),false);
+    assert.equal(await evaluate('!!'+el('.dot-thread :is(.dot-work,.dot-activity,.work-add)')),false);
     assert.equal(await evaluate('!!'+el(sidebar)),false);
     await settle();
     await screenshot('dot-search-running.png');
     await click('.dot-tray');
     await waitFor('!!'+el('.work-drawer [data-work="weather"] .work-add'));
     assert.equal(await evaluate(el('.work-drawer [data-work="weather"] .work-model')+'.innerText'),'Dot 选择 · deepseek-flash · max');
-    assert.ok(await evaluate(el(line)+'.title.includes("max · 本地")'));
+    assert.ok(await evaluate(el('.work-drawer [data-work="weather"] .work-summary')+'.title.includes("max · 本地")'));
     assert.equal(await evaluate('!!'+el('.work-drawer [data-work="w"]')),false);
     await settle();
     await screenshot('dot-subtasks.png');
     await click('.tray-groups button:last-child');
     await waitFor('!!'+el('.work-drawer [data-work="w"]'));
     assert.equal(await evaluate('!!'+el('.work-drawer [data-work="weather"]')),false);
-    await click('.dot-tray');
-    await click(line);
+    await click('.tray-groups button:first-child');
+    await click('.work-drawer [data-work="weather"] .work-summary');
+    await click('.work-drawer [data-work="weather"] .work-open');
     await waitFor('!!'+el('[data-session-composer="weather-s"]'));
     await evaluate('window.dispatchEvent(new Event("focus"))');
     await frame();
@@ -673,7 +775,8 @@ await withAgentBrowser({entry},async({call,evaluate,waitFor,screenshot})=>{
         f.message('assistant','正在核对更新时间','dot-progress-weather-run-2',[link]);
         return f.event();
     })()`);
-    await waitFor(el(line)+'?.innerText.includes("正在核对更新时间")');
+    await waitFor(el('[data-dot-id="dot-progress-weather-run-2"] .dot-answer')+'?.innerText.includes("正在核对更新时间")');
+    assert.equal(await evaluate('!!'+el(line)),false);
     assert.equal(await evaluate('!!'+el('.dot-thread .dot-progress')),false);
     assert.equal(await evaluate(el('.dot-thread')+'.innerText.includes("找到了预报")'),false);
     await evaluate(`(()=>{
@@ -682,9 +785,10 @@ await withAgentBrowser({entry},async({call,evaluate,waitFor,screenshot})=>{
         f.message('assistant',text.join(String.fromCharCode(10)),'work-report-weather',[{work_id:'weather',run_id:'weather-run'}]);
         return f.event();
     })()`);
-    await waitFor(el(line)+'?.innerText.includes("搜索完成")');
-    assert.equal(await evaluate('document.querySelectorAll(".dot-thread .dot-activity").length'),1);
-    assert.ok(await evaluate('!!'+el('[data-dot-id="work-report-weather"] .dot-activity[data-work="weather"]')));
+    const weatherReport='[data-dot-id="work-report-weather"] .dot-answer';
+    await waitFor('!!'+el(weatherReport));
+    assert.equal(await evaluate('document.querySelectorAll(".dot-thread .dot-activity").length'),0);
+    assert.equal(await evaluate('document.querySelectorAll(".dot-thread .dot-answer").length'),1);
     assert.equal(await evaluate(el('.dot-thread .dot-answer')+'.innerText'),'示例预报显示，太原今天晴，出门带件外套。');
     assert.equal(await evaluate('!!'+el('.dot-thread .dot-work')),false);
     await settle();
@@ -695,23 +799,29 @@ await withAgentBrowser({entry},async({call,evaluate,waitFor,screenshot})=>{
         f.message('assistant','','dot-reply-second',[{work_id:"b",run_id:"b-run"}]);
         return f.event();
     })()`);
-    await waitFor('!!'+el('.dot-activity[data-work="b"].running'));
+    await waitFor(el('[data-dot-id="dot-reply-second"] .dot-answer')+'?.innerText.includes("我正在搜索")');
     await evaluate(`(()=>{
         f.message('assistant','来源暂时不可用','dot-progress-b-run-3',[{work_id:'b',run_id:'b-run',finding_kind:'warning'}]);
         return f.event();
     })()`);
-    await waitFor(el('.dot-progress.warning')+'?.innerText.includes("来源暂时不可用")');
+    await waitFor(el('[data-dot-id="dot-progress-b-run-3"] .dot-answer')+'?.innerText.includes("来源暂时不可用")');
     await evaluate('f.second.status="failed";f.event("failed","weather-b")');
-    await waitFor(el('.dot-activity[data-work="b"]')+'?.innerText.includes("搜索未完成")');
-    assert.ok(await evaluate(el(line)+'.innerText.includes("搜索完成")'));
+    await waitFor(el('[data-dot-id="dot-reply-second"] .dot-answer')+'?.innerText.includes("未完成")');
+    assert.ok(await evaluate(el(weatherReport)+'.innerText.includes("晴")'));
     await resize(390,820);
     await click('.dot-tray');
     await waitFor('!!'+el('.work-drawer [data-work="weather"] .continue-work'));
+    await click('.work-drawer [data-work="weather"] .work-summary');
+    await waitFor('document.querySelectorAll(".work-detail .work-finding").length===2');
+    assert.ok(await evaluate(el('.work-detail .work-finding')+'.innerText.includes("正在核对更新时间")'));
+    assert.equal(await evaluate(el('.work-detail')+'.innerText.includes("来源暂时不可用")'),false);
     await settle();
     await screenshot('dot-subtasks-mobile.png');
     assert.ok(await evaluate(el('.work-drawer')+'.scrollWidth<='+el('.work-drawer')+'.clientWidth'));
     await click('.work-drawer [data-work="weather"] .work-promote');
-    await waitFor('!!'+el('.work-drawer [data-work="weather"]')+' && !!'+el('.dot-thread .dot-work[data-work="weather"]'));
+    await waitFor('!!'+el('.work-drawer [data-work="weather"]')+' && !'+el('.work-drawer [data-work="weather"] .work-promote'));
+    assert.equal(await evaluate('!!'+el('.dot-thread [data-work="weather"]')),false);
+    assert.ok(await evaluate(el(weatherReport)+'.innerText.includes("晴")'));
     await resize(1100,720);
     await waitFor('!!'+el(sidebar));
     await waitFor('!!'+el('.task-list .task-row:first-child'+sidebar));
@@ -732,7 +842,7 @@ await withAgentBrowser({entry},async({call,evaluate,waitFor,screenshot})=>{
     })()`);
     for (const id of ['a1','a2']) {
         const result = '[data-dot-id="work-report-'+id+'"]';
-        await waitFor('!!'+el(result+' .dot-activity[data-work="'+id+'"]'));
+        await waitFor('!!'+el(result+' .dot-answer'));
         assert.equal(await evaluate(el(result+' .dot-answer')+'.innerText'),'结果-'+id);
         assert.equal(await evaluate('!!'+el('[data-dot-id="dot-reply-'+id+'"]')),false);
     }
@@ -779,4 +889,4 @@ await withAgentBrowser({entry},async({call,evaluate,waitFor,screenshot})=>{
     await waitFor(el(settings)+'?.innerText.includes("跟随 Agent")');
     assert.ok(await evaluate('f.models.every(m=>!m.selected.length)'));
 });
-console.log('PASS: Dot navigation, motion, work handoff, model selection and overrides, attachments, retries, progress, comparison, delegated decisions, subtask status and promotion');
+console.log('PASS: Dot navigation, motion, handoff, models, attachments, retries, chat updates, compact reports, drawer details, comparison, delegated decisions and promotion');

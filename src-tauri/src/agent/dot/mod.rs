@@ -10,6 +10,7 @@ mod store;
 #[cfg(test)]
 mod tests;
 mod turn;
+mod updates;
 
 use super::{channel, checkpoint::PlanExecutionMode, control, router::ModelRoutingConfig, work};
 use crate::db::DbState;
@@ -21,6 +22,7 @@ use tokio::sync::Notify;
 use uuid::Uuid;
 
 pub(crate) use store::{link, progress};
+pub(super) use updates::recent_findings;
 pub(crate) const SESSION: &str = "dot-home";
 
 #[derive(Serialize, Deserialize)]
@@ -166,6 +168,7 @@ pub(crate) async fn dot_send(
 pub(crate) struct Tray {
     subtasks: bool,
     limit: u32,
+    expanded: Option<handoff::Attempt>,
 }
 
 #[tauri::command]
@@ -348,7 +351,7 @@ async fn commit(
         settings.handoff = Some(handoff::Brief::from_input(input, start));
     }
     let reply = match request {
-        // The receipt renders the Work card. Only an explicit answer needs a bubble.
+        // A receipt supplies the live status. Store only an actual reply here.
         Request::Start { .. } => answer.as_deref().unwrap_or_default(),
         Request::Resume { .. } => "已让后台继续处理。",
         Request::Supplement { .. } => "已把补充发给后台。",

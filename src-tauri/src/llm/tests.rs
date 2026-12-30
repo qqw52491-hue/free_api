@@ -82,6 +82,41 @@
         }
     }
 
+    #[test]
+    fn special_image_marker_is_quoted_only_in_wire_text_across_all_request_types() {
+        use serde_json::json;
+        let mut cfg = config("custom-route", "http://localhost:8123/v1");
+        cfg.provider_capabilities = json!({
+            "tiers":{"max":{"thinking":{"type":"enabled"},"reasoning_effort":"max"}}
+        }).to_string();
+        let marker = "<｜deepseek_image｜>";
+        let escaped = r"<\uFF5Cdeepseek_image\uFF5C>";
+        let messages = vec![
+            json!({"role":"system","content":format!("template: {marker} {marker}")}),
+            json!({"role":"user","content":[
+                {"type":"text","text":format!("这里是文字 {marker}")},
+                {"type":"image_url","image_url":{"url":"data:image/png;base64,QUJD"}},
+                {"type":"text","text":"<|deepseek_image|> <image> <｜Assistant｜>"},
+                {"type":"file","file":{"filename":marker}}
+            ]}),
+            json!({"role":"assistant","content":null}),
+            json!({"role":"tool","content":marker}),
+        ];
+        let original = messages.clone();
+        let mut expected = original.clone();
+        expected[0]["content"] = json!(format!("template: {escaped} {escaped}"));
+        expected[1]["content"][0]["text"] = json!(format!("这里是文字 {escaped}"));
+        expected[3]["content"] = json!(escaped);
+        let agent = cfg.agent_request(&messages, "max").0;
+        assert_eq!(agent["reasoning_effort"], "max");
+        assert_eq!(agent["thinking"]["type"], "enabled");
+        for body in [agent, cfg.build_body(&messages, "max"), cfg.summary_request(&messages, 128)] {
+            assert_eq!(body["messages"], json!(expected));
+        }
+        assert_eq!(original, messages);
+        assert_eq!(cfg.build_body(&expected, "auto")["messages"], json!(expected));
+    }
+
     // Advance Tokio only after the local server has the full HTTP request.
     // The transport, timer, and SSE parser are real. No provider is called.
     #[tokio::test]

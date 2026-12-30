@@ -51,9 +51,14 @@ fn is_rate_limit_error(err: &str) -> bool {
     lower.contains("api 错误 429") || lower.contains("429 too many") || lower.contains("too many requests") || lower.contains("rpm exhausted") || lower.contains("quota")
 }
 
-/// Both direct HTTP responses and errors inside a 200 stream use this prefix.
+/// The same invalid text can be rejected by HTTP or by a streaming proxy.
+pub(crate) fn is_image_placeholder_rejection(error: &str) -> bool {
+    (error.starts_with("API 错误 400 ") || error.starts_with("API 错误 (上游流式响应): "))
+        && error.contains("unsupported multimodal content: image placeholder token in message text")
+}
+
 pub(crate) fn is_unprocessable_request(error: &str) -> bool {
-    error.starts_with("API 错误 422 ")
+    error.starts_with("API 错误 422 ") || is_image_placeholder_rejection(error)
 }
 
 /// 带自动重试与多 Key 故障转移的流式请求。
@@ -183,7 +188,8 @@ async fn stream_with_attempt_budget<F: FnMut(StreamEvent) -> bool>(
                     if status == Some(422) {
                         return Err(format!("{e}\n上游拒绝了请求，请在「模型配置 → 请求预览」中核对当前档位的参数。"));
                     }
-                    if status == Some(400) || e.contains("API 错误 400") || e.contains("400 Bad Request") {
+                    if status == Some(400) || is_image_placeholder_rejection(&e)
+                        || e.contains("API 错误 400") || e.contains("400 Bad Request") {
                         return Err(e);
                     }
                     let rate_limited = status == Some(429) || (status.is_none() && is_rate_limit_error(&e));

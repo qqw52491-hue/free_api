@@ -20,7 +20,7 @@ use tokio::sync::watch;
 pub(crate) const FINAL_JSON_OUTPUT_ANCHOR: &str = "【本轮最终输出】现在直接输出一个合法 JSON 对象。首字符必须是 `{`；单工具在顶层写 tool 和 params，并行用顶层 parallel 数组，只有 params 无法执行。JSON 外不得添加说明文字，也不得用代码围栏包裹整个对象。summary、details 等面向用户的字符串正文可以使用 Markdown（标题、加粗、列表、代码块等）；字符串中的换行、双引号与反斜杠须按 JSON 规则转义。";
 const MISSING_TOOL_WITH_PARAMS: &str =
     "指令可执行性校验失败: 已收到顶层 params 对象，缺少可执行入口（tool/action）。";
-const DSML_RESPONSE: &str =
+pub(crate) const DSML_RESPONSE: &str =
     "收到 DSML 工具调用标签，当前接口要求单个 JSON 指令，未执行标签中的操作。";
 
 fn append_final_json_output_anchor(api_values: &mut Vec<serde_json::Value>) {

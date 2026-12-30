@@ -120,7 +120,7 @@ pub(super) async fn once(
     };
     let mut correction = if target.is_some() {
         format!(
-            r#"{reason}仅根据用户的 current 和已有查询结果，重新判断是否要新建后台任务。若确实要做，在正文写一个完整 JSON 对象 {{"tool":"work","params":{{"action":"start","goal":"完整任务","title":"简短标题"}}}}。按原规则选择 activity，制作交付物用 work。项目任务还需要 workspace 为 project 和准确的 project_id。否则只写 {{"reply":"给用户的正文"}}。不允许其他操作，不要输出任何工具标签。"#
+            r#"{reason}仅根据用户的 current 和已有查询结果，重新判断是否要新建后台任务。若确实要做，在正文写一个完整 JSON 对象 {{"tool":"work","params":{{"action":"start","goal":"完整任务","title":"简短标题"}}}}。按原规则选择 activity，写 HTML 等默认省略，用户明确要求独立 Work 才用 work。项目任务还需要 workspace 为 project 和准确的 project_id。否则只写 {{"reply":"给用户的正文"}}。不允许其他操作，不要输出任何工具标签。"#
         )
     } else {
         format!(
